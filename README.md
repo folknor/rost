@@ -53,12 +53,42 @@ tailscale serve --bg http://localhost:8765
 ## Files
 
 ```
-main.py          # WebSocket server + STT + Claude integration
-web/index.html   # Mobile web UI
-test_client.py   # CLI test client
-test_stt.py      # STT model benchmarks
-models/          # Symlink to model storage
+main.py              # WebSocket server + STT + Claude integration
+web/index.html       # Mobile web UI
+permission-hook.sh   # Hook script for permission approval from phone
+test_client.py       # CLI test client
+test_stt.py          # STT model benchmarks
+models/              # Symlink to model storage
 ```
+
+## Permission Approval from Phone
+
+To approve/deny Claude's tool usage from your phone in real-time:
+
+1. Copy the hook config to your project:
+   ```bash
+   cp -r example-config/.claude /path/to/your/project/
+   ```
+
+2. Edit the path in `.claude/settings.json` if needed:
+   ```json
+   {
+     "hooks": {
+       "PermissionRequest": [{
+         "matcher": "",
+         "hooks": [{
+           "type": "command",
+           "command": "/home/folk/Programs/røst/permission-hook.sh"
+         }]
+       }]
+     }
+   }
+   ```
+
+3. When Claude needs permission, your phone will vibrate and show the request.
+   Tap "Allow" or "Deny" to respond.
+
+The hook communicates with Røst on port 8766 (separate from WebSocket on 8765).
 
 ## Configuration
 

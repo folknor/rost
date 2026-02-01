@@ -70,6 +70,39 @@
     .transcription .approve { background: #16a34a; color: white; }
     .transcription .reject { background: #4b5563; color: white; }
 
+    .permission {
+      margin-top: 16px;
+      padding: 16px;
+      background: #4a1d1d;
+      border: 2px solid #dc2626;
+      border-radius: 8px;
+      display: none;
+    }
+    .permission.visible { display: block; }
+    .permission h3 { margin: 0 0 8px; color: #fca5a5; font-size: 16px; }
+    .permission .tool-name { color: #fbbf24; font-weight: bold; }
+    .permission pre {
+      background: #1a1a1a;
+      padding: 12px;
+      border-radius: 4px;
+      overflow-x: auto;
+      font-size: 13px;
+      margin: 8px 0 12px;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+    .permission .actions { display: flex; gap: 8px; }
+    .permission button {
+      flex: 1;
+      padding: 12px;
+      border: none;
+      border-radius: 8px;
+      font-size: 16px;
+      cursor: pointer;
+    }
+    .permission .allow { background: #16a34a; color: white; }
+    .permission .deny { background: #dc2626; color: white; }
+
     .messages {
       margin-top: 16px;
       display: flex;
@@ -103,6 +136,16 @@
     </div>
   </div>
 
+  <div id="permission" class="permission">
+    <h3>Permission Request</h3>
+    <p>Claude wants to run: <span id="permission-tool" class="tool-name"></span></p>
+    <pre id="permission-input"></pre>
+    <div class="actions">
+      <button class="allow" onclick="respondPermission(true)">Allow</button>
+      <button class="deny" onclick="respondPermission(false)">Deny</button>
+    </div>
+  </div>
+
   <div id="messages" class="messages"></div>
 
   <script>
@@ -115,12 +158,16 @@
     let mediaRecorder = null;
     let audioChunks = [];
     let currentTranscription = '';
+    let currentPermissionId = null;
 
     const statusEl = document.getElementById('status');
     const recordBtn = document.getElementById('record-btn');
     const transcriptionEl = document.getElementById('transcription');
     const transcriptionText = document.getElementById('transcription-text');
     const messagesEl = document.getElementById('messages');
+    const permissionEl = document.getElementById('permission');
+    const permissionTool = document.getElementById('permission-tool');
+    const permissionInput = document.getElementById('permission-input');
 
     function connect() {
       ws = new WebSocket(WS_URL);
@@ -171,7 +218,29 @@
         case 'error':
           addMessage('Error: ' + data.message, 'error');
           break;
+
+        case 'permission_request':
+          currentPermissionId = data.request_id;
+          permissionTool.textContent = data.tool_name;
+          permissionInput.textContent = JSON.stringify(data.tool_input, null, 2);
+          permissionEl.classList.add('visible');
+          // Vibrate to alert user
+          if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
+          break;
       }
+    }
+
+    function respondPermission(allowed) {
+      if (currentPermissionId && ws?.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({
+          type: 'permission_response',
+          request_id: currentPermissionId,
+          allowed: allowed
+        }));
+        addMessage(`${allowed ? 'Allowed' : 'Denied'}: ${permissionTool.textContent}`, allowed ? 'status' : 'error');
+      }
+      permissionEl.classList.remove('visible');
+      currentPermissionId = null;
     }
 
     function addMessage(text, type) {
