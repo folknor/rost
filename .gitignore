@@ -1,0 +1,23 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Models (symlink to external storage)
+models
+
+# Audio recordings
+*.mp3
+*.wav
+*.m4a
+*.webm
+recordings/
+
+# Logs
+*.log

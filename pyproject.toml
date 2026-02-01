@@ -1,0 +1,13 @@
+[project]
+name = "rost"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "faster-whisper>=1.2.1",
+    "numpy>=2.4.1",
+    "sounddevice>=0.5.5",
+    "vosk>=0.3.45",
+    "websockets>=16.0",
+]

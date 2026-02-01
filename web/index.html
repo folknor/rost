@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>Røst</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      font-family: -apple-system, system-ui, sans-serif;
+      margin: 0;
+      padding: 16px;
+      background: #1a1a1a;
+      color: #e0e0e0;
+      min-height: 100vh;
+    }
+    h1 { margin: 0 0 16px; font-size: 24px; }
+    .status {
+      padding: 8px 12px;
+      border-radius: 8px;
+      margin-bottom: 16px;
+      font-size: 14px;
+    }
+    .status.connected { background: #1b4332; }
+    .status.disconnected { background: #7f1d1d; }
+    .status.recording { background: #7c2d12; }
+
+    #record-btn {
+      width: 100%;
+      padding: 24px;
+      font-size: 20px;
+      border: none;
+      border-radius: 12px;
+      background: #2563eb;
+      color: white;
+      cursor: pointer;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    #record-btn:active, #record-btn.recording {
+      background: #dc2626;
+    }
+    #record-btn:disabled {
+      background: #4b5563;
+      cursor: not-allowed;
+    }
+
+    .transcription {
+      margin-top: 16px;
+      padding: 16px;
+      background: #2d2d2d;
+      border-radius: 8px;
+      display: none;
+    }
+    .transcription.visible { display: block; }
+    .transcription p { margin: 0 0 12px; line-height: 1.5; }
+    .transcription .actions {
+      display: flex;
+      gap: 8px;
+    }
+    .transcription button {
+      flex: 1;
+      padding: 12px;
+      border: none;
+      border-radius: 8px;
+      font-size: 16px;
+      cursor: pointer;
+    }
+    .transcription .approve { background: #16a34a; color: white; }
+    .transcription .reject { background: #4b5563; color: white; }
+
+    .messages {
+      margin-top: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .message {
+      padding: 12px;
+      border-radius: 8px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      word-wrap: break-word;
+    }
+    .message.user { background: #1e3a5f; align-self: flex-end; max-width: 85%; }
+    .message.assistant { background: #2d2d2d; }
+    .message.status { background: #3d3d3d; font-style: italic; color: #9ca3af; }
+    .message.error { background: #7f1d1d; }
+  </style>
+</head>
+<body>
+  <h1>Røst</h1>
+  <div id="status" class="status disconnected">Disconnected</div>
+
+  <button id="record-btn" disabled>Hold to Record</button>
+
+  <div id="transcription" class="transcription">
+    <p id="transcription-text"></p>
+    <div class="actions">
+      <button class="approve" onclick="approveTranscription()">Send to Claude</button>
+      <button class="reject" onclick="rejectTranscription()">Cancel</button>
+    </div>
+  </div>
+
+  <div id="messages" class="messages"></div>
+
+  <script>
+    // Use wss:// on HTTPS, ws:// on HTTP. Don't add port for Tailscale proxy.
+    const WS_URL = location.protocol === 'https:'
+      ? `wss://${location.host}`
+      : `ws://${location.hostname}:8765`;
+
+    let ws = null;
+    let mediaRecorder = null;
+    let audioChunks = [];
+    let currentTranscription = '';
+
+    const statusEl = document.getElementById('status');
+    const recordBtn = document.getElementById('record-btn');
+    const transcriptionEl = document.getElementById('transcription');
+    const transcriptionText = document.getElementById('transcription-text');
+    const messagesEl = document.getElementById('messages');
+
+    function connect() {
+      ws = new WebSocket(WS_URL);
+
+      ws.onopen = () => {
+        statusEl.textContent = 'Connected';
+        statusEl.className = 'status connected';
+        recordBtn.disabled = false;
+      };
+
+      ws.onclose = () => {
+        statusEl.textContent = 'Disconnected - tap to reconnect';
+        statusEl.className = 'status disconnected';
+        recordBtn.disabled = true;
+        setTimeout(connect, 3000);
+      };
+
+      ws.onerror = () => {
+        statusEl.textContent = 'Connection error';
+        statusEl.className = 'status disconnected';
+      };
+
+      ws.onmessage = (event) => {
+        const data = JSON.parse(event.data);
+        handleMessage(data);
+      };
+    }
+
+    function handleMessage(data) {
+      switch (data.type) {
+        case 'transcription':
+          currentTranscription = data.text;
+          transcriptionText.textContent = data.text;
+          transcriptionEl.classList.add('visible');
+          break;
+
+        case 'status':
+          addMessage(data.message, 'status');
+          break;
+
+        case 'response':
+          // Remove "Thinking..." status
+          const lastStatus = messagesEl.querySelector('.message.status:last-child');
+          if (lastStatus) lastStatus.remove();
+          addMessage(data.text, 'assistant');
+          break;
+
+        case 'error':
+          addMessage('Error: ' + data.message, 'error');
+          break;
+      }
+    }
+
+    function addMessage(text, type) {
+      const div = document.createElement('div');
+      div.className = `message ${type}`;
+      div.textContent = text;
+      messagesEl.appendChild(div);
+      div.scrollIntoView({ behavior: 'smooth' });
+    }
+
+    function approveTranscription() {
+      transcriptionEl.classList.remove('visible');
+      addMessage(currentTranscription, 'user');
+      ws.send(JSON.stringify({
+        type: 'approve',
+        text: currentTranscription
+      }));
+      currentTranscription = '';
+    }
+
+    function rejectTranscription() {
+      transcriptionEl.classList.remove('visible');
+      currentTranscription = '';
+    }
+
+    async function startRecording() {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+
+        // Try to use webm/opus, fall back to whatever is available
+        const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+          ? 'audio/webm;codecs=opus'
+          : MediaRecorder.isTypeSupported('audio/webm')
+            ? 'audio/webm'
+            : 'audio/mp4';
+
+        mediaRecorder = new MediaRecorder(stream, { mimeType });
+        audioChunks = [];
+
+        mediaRecorder.ondataavailable = (e) => {
+          if (e.data.size > 0) audioChunks.push(e.data);
+        };
+
+        mediaRecorder.onstop = async () => {
+          stream.getTracks().forEach(t => t.stop());
+          const blob = new Blob(audioChunks, { type: mimeType });
+
+          if (blob.size > 0 && ws?.readyState === WebSocket.OPEN) {
+            statusEl.textContent = 'Transcribing...';
+            ws.send(blob);
+          }
+        };
+
+        mediaRecorder.start(100); // Collect in 100ms chunks
+        recordBtn.classList.add('recording');
+        recordBtn.textContent = 'Recording...';
+        statusEl.textContent = 'Recording';
+        statusEl.className = 'status recording';
+
+      } catch (err) {
+        alert('Microphone access denied: ' + err.message);
+      }
+    }
+
+    function stopRecording() {
+      if (mediaRecorder?.state === 'recording') {
+        mediaRecorder.stop();
+        recordBtn.classList.remove('recording');
+        recordBtn.textContent = 'Hold to Record';
+        statusEl.textContent = 'Connected';
+        statusEl.className = 'status connected';
+      }
+    }
+
+    // Touch events for mobile
+    recordBtn.addEventListener('touchstart', (e) => {
+      e.preventDefault();
+      startRecording();
+    });
+    recordBtn.addEventListener('touchend', (e) => {
+      e.preventDefault();
+      stopRecording();
+    });
+    recordBtn.addEventListener('touchcancel', stopRecording);
+
+    // Mouse events for desktop
+    recordBtn.addEventListener('mousedown', startRecording);
+    recordBtn.addEventListener('mouseup', stopRecording);
+    recordBtn.addEventListener('mouseleave', stopRecording);
+
+    // Reconnect on status tap
+    statusEl.addEventListener('click', () => {
+      if (ws?.readyState !== WebSocket.OPEN) {
+        connect();
+      }
+    });
+
+    // Connect on load
+    connect();
+  </script>
+</body>
+</html>
