@@ -123,6 +123,42 @@ model_path = "./models/tts/no_NO-talesyntese-medium.onnx"
 
 Uses `piper_phonemize` for phonemization (~11ms) and ONNX Runtime for VITS inference (~90ms for 2.5s of audio).
 
+The voice language is auto-detected from the model's `.onnx.json` sidecar — to switch language, just point at a different model.
+
+#### Downloading other voices
+
+Piper has [hundreds of voices](https://rhasspy.github.io/piper-samples/) in 30+ languages. Each voice needs two files: the `.onnx` model and its `.onnx.json` config.
+
+Download from Hugging Face:
+
+```bash
+# English (US) — Amy, medium quality
+wget -P models/tts/ \
+  https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/amy/medium/en_US-amy-medium.onnx \
+  https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/amy/medium/en_US-amy-medium.onnx.json
+
+# English (GB) — Alba, medium quality
+wget -P models/tts/ \
+  https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/alba/medium/en_GB-alba-medium.onnx \
+  https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/alba/medium/en_GB-alba-medium.onnx.json
+
+# German — Thorsten, medium quality
+wget -P models/tts/ \
+  https://huggingface.co/rhasspy/piper-voices/resolve/main/de/de_DE/thorsten/medium/de_DE-thorsten-medium.onnx \
+  https://huggingface.co/rhasspy/piper-voices/resolve/main/de/de_DE/thorsten/medium/de_DE-thorsten-medium.onnx.json
+```
+
+The URL pattern is: `https://huggingface.co/rhasspy/piper-voices/resolve/main/{lang}/{locale}/{name}/{quality}/{locale}-{name}-{quality}.onnx`
+
+Then update `config.toml`:
+
+```toml
+[tts]
+model_path = "./models/tts/en_US-amy-medium.onnx"
+```
+
+Quality levels: `low` (fastest, smallest), `medium` (recommended), `high` (best quality, slower). All run comfortably on CPU.
+
 ### Claude
 
 ```toml
