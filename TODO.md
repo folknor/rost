@@ -93,11 +93,11 @@ Status: **Done**
 These are shortcuts taken during initial wiring that need to be addressed:
 
 - [x] **Replace energy-based VAD with Silero VAD** — ~~current RMS threshold is an anti-pattern~~ Replaced with Silero VAD v5 ONNX via `ort`. 512-sample frames, LSTM hidden state, speech probability 0.0–1.0.
-- [ ] **Replace Piper CLI subprocess with native ONNX TTS** — current approach shells out to piper binary (~200ms overhead per call). Spec marks this as "fallback only". Options: sherpa-rs (confirmed Norwegian support + Rust FFI), or run Piper ONNX directly via `ort`.
-- [x] **Drain audio channel before resuming wake word** — ~~stale audio including TTS output would false-trigger~~ `AudioStream::drain()` clears the channel before returning to Idle.
+- [ ] **Replace Piper CLI subprocess with native ONNX TTS** — current approach shells out to piper binary (~200ms overhead per call). Spec marks this as "fallback only". Options: sherpa-rs (confirmed Norwegian support + Rust FFI), or run Piper ONNX directly via `ort`. Requires espeak-ng for phonemization.
+- [x] **Drain audio channel before resuming wake word** — ~~stale audio including TTS output would false-trigger~~ `AudioStream::drain()` clears the channel before returning to Idle. (No longer needed with multi-threaded pipeline — main thread consumes audio continuously.)
 - [x] **Strip wake word from pre-roll buffer** — ~~pre-roll captured "hey jarvis"~~ Removed pre-roll seeding entirely. Speech buffer starts fresh after wake word detection.
-- [ ] **Multi-threaded pipeline** — spec describes separate audio/processing/STT threads connected by bounded crossbeam channels. Current implementation blocks the entire main loop on STT → Claude → TTS → playback sequentially. No concurrency.
-- [ ] **Sentence batching + streaming TTS** — entire Claude response is synthesized at once. Should batch at sentence boundaries and start speaking while Claude is still generating. The ai-mate pattern: parse stream-json events, extract partial text, feed to TTS incrementally.
+- [x] **Multi-threaded pipeline** — ~~blocks the entire main loop on STT → Claude → TTS → playback sequentially~~ Dedicated worker thread handles STT → Claude → TTS → playback via bounded(1) crossbeam channel. Main thread runs wake word + VAD continuously. AtomicU64 interrupt counter cancels in-progress work when new wake word detected. Wake word detection active during playback enables interruption.
+- [x] **Sentence batching + streaming TTS** — ~~entire Claude response synthesized at once~~ `SentenceBatcher` splits text at sentence boundaries (`. `, `! `, `? `). Claude's `send_streaming()` reads stdout line by line, batches at sentence boundaries, and calls TTS per sentence. Speaking starts while Claude is still generating.
 - [x] **Graceful Ctrl+C handling** — ~~process just dies on signal~~ `ctrlc` crate sets shutdown flag, main loop checks it and saves state before exiting.
 
 ## Milestone 5: Polish
@@ -109,6 +109,6 @@ These are shortcuts taken during initial wiring that need to be addressed:
 - [ ] Configurable wake sound (plays on wake word detection, file path in config.toml)
 - [ ] Configurable failure sound (plays on command match failure / misunderstanding)
 - [ ] Configurable volume for speech output and sound effects (separate levels in config.toml)
-- [ ] Interruption (wake word during TTS cancels playback)
-- [ ] Streaming TTS (start speaking before Claude finishes)
+- [x] Interruption (wake word during TTS cancels playback via interrupt counter — per-sentence granularity)
+- [x] Streaming TTS (start speaking before Claude finishes — sentence batching via SentenceBatcher)
 - [ ] Error recovery (mic disconnect, Claude timeout)

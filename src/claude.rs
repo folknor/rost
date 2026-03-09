@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+use std::io::BufRead;
 use tokio::process::Command;
 use tracing::{debug, info, warn};
 
@@ -106,6 +107,148 @@ impl Claude {
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         self.parse_stream_response(&stdout, project.map(|(_, name)| name), state)
+    }
+
+    /// Send text to Claude CLI with streaming sentence-by-sentence output.
+    ///
+    /// Instead of waiting for the full response, reads stdout line by line,
+    /// detects sentence boundaries, and calls `on_sentence` for each complete
+    /// sentence. This enables TTS to start speaking while Claude is still
+    /// generating.
+    ///
+    /// Uses `std::process::Command` (synchronous) for line-by-line reading.
+    /// Checks the interrupt counter between lines to support cancellation.
+    pub fn send_streaming(
+        &self,
+        text: &str,
+        project: Option<(&ProjectConfig, &str)>,
+        state: &mut AppState,
+        claude_config: &ClaudeConfig,
+        on_sentence: &mut dyn FnMut(&str),
+        expected: u64,
+    ) -> Result<String> {
+        let mut cmd = std::process::Command::new("claude");
+        cmd.arg("-p").arg(text);
+        cmd.arg("--output-format").arg("stream-json");
+
+        match project {
+            None => {
+                cmd.arg("--permission-mode")
+                    .arg(&claude_config.lobby_permission_mode);
+            }
+            Some((config, project_name)) => {
+                cmd.current_dir(&config.path);
+                let tools = config.allowed_tools.join(",");
+                cmd.arg("--allowedTools").arg(&tools);
+                if let Some(session_id) = state.session_id(project_name) {
+                    cmd.arg("--resume").arg(session_id);
+                }
+            }
+        }
+
+        info!(?cmd, "Spawning claude process (streaming)");
+
+        let mut child = cmd
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .context("Failed to spawn claude CLI — is it installed and on PATH?")?;
+
+        let stdout = child.stdout.take().context("No stdout pipe")?;
+        let reader = std::io::BufReader::new(stdout);
+
+        let mut batcher = crate::tts::SentenceBatcher::new();
+        let mut full_text = String::new();
+        let mut session_id: Option<String> = None;
+
+        for line_result in reader.lines() {
+            // Check for interrupt between lines
+            if crate::is_interrupted(expected) {
+                info!("Claude streaming interrupted");
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("Interrupted");
+            }
+
+            let line = match line_result {
+                Ok(l) => l,
+                Err(e) => {
+                    warn!("Error reading claude stdout: {e}");
+                    break;
+                }
+            };
+
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+
+            let event: StreamEvent = match serde_json::from_str(line) {
+                Ok(e) => e,
+                Err(err) => {
+                    debug!(line, %err, "Skipping unparseable stream event");
+                    continue;
+                }
+            };
+
+            if event.event_type == "content_block_delta" {
+                if let Some(delta) = &event.delta {
+                    if let Some(text) = &delta.text {
+                        full_text.push_str(text);
+                        for sentence in batcher.add(text) {
+                            on_sentence(&sentence);
+                        }
+                    }
+                }
+            }
+
+            if event.event_type == "result" {
+                if let Some(result_text) = &event.result {
+                    if !result_text.is_empty() {
+                        full_text = result_text.clone();
+                    }
+                }
+                if event.session_id.is_some() {
+                    session_id = event.session_id.clone();
+                }
+            }
+        }
+
+        // Flush remaining text from batcher as final sentence
+        if let Some(rest) = batcher.flush() {
+            if !crate::is_interrupted(expected) {
+                on_sentence(&rest);
+            }
+        }
+
+        // Wait for child to finish
+        let status = child.wait().context("Failed to wait for claude process")?;
+        if !status.success() {
+            let stderr_output = child
+                .stderr
+                .take()
+                .and_then(|mut s| {
+                    let mut buf = String::new();
+                    std::io::Read::read_to_string(&mut s, &mut buf).ok()?;
+                    Some(buf)
+                })
+                .unwrap_or_default();
+            if !stderr_output.is_empty() {
+                warn!("claude stderr: {stderr_output}");
+            }
+        }
+
+        // Store session_id for future --resume calls
+        if let (Some(name), Some(sid)) = (project.map(|(_, name)| name), &session_id) {
+            info!(project = name, session_id = &**sid, "Stored session ID");
+            state.set_session_id(name.to_string(), sid.clone());
+        }
+
+        if full_text.is_empty() {
+            bail!("Claude returned an empty response");
+        }
+
+        Ok(full_text)
     }
 
     /// Parse line-by-line stream-json output from Claude.

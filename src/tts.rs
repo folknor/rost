@@ -129,6 +129,68 @@ impl Tts {
     }
 }
 
+/// Accumulates streaming text and yields complete sentences for TTS.
+///
+/// Splits at sentence boundaries (`. `, `! `, `? `) to enable
+/// speaking while Claude is still generating.
+pub struct SentenceBatcher {
+    buffer: String,
+}
+
+impl SentenceBatcher {
+    pub fn new() -> Self {
+        Self {
+            buffer: String::new(),
+        }
+    }
+
+    /// Add text to the buffer and return any complete sentences.
+    pub fn add(&mut self, text: &str) -> Vec<String> {
+        self.buffer.push_str(text);
+        let mut sentences = Vec::new();
+
+        while let Some(pos) = find_sentence_end(&self.buffer) {
+            let sentence = self.buffer[..pos].trim().to_string();
+            self.buffer = self.buffer[pos..].to_string();
+            if !sentence.is_empty() {
+                sentences.push(sentence);
+            }
+        }
+
+        sentences
+    }
+
+    /// Flush any remaining text as a final sentence.
+    pub fn flush(&mut self) -> Option<String> {
+        let text = std::mem::take(&mut self.buffer);
+        let trimmed = text.trim().to_string();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    }
+}
+
+/// Find the end of the first complete sentence in text.
+/// Returns position after the sentence-ending punctuation (`.`, `!`, `?`).
+/// Requires at least 10 characters before the boundary to avoid splitting
+/// on abbreviations like "e.g." or "Mr.".
+fn find_sentence_end(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len().saturating_sub(1) {
+        let c = bytes[i];
+        let next = bytes[i + 1];
+        if (c == b'.' || c == b'!' || c == b'?')
+            && (next == b' ' || next == b'\n')
+            && i >= 10
+        {
+            return Some(i + 1);
+        }
+    }
+    None
+}
+
 /// Clean text for TTS consumption.
 ///
 /// Strips markdown formatting, code blocks, excessive punctuation,
@@ -268,5 +330,51 @@ mod tests {
     fn test_clean_empty() {
         assert_eq!(clean_for_tts(""), "");
         assert_eq!(clean_for_tts("```\ncode only\n```"), "");
+    }
+
+    #[test]
+    fn test_sentence_batcher_basic() {
+        let mut batcher = SentenceBatcher::new();
+        let sentences =
+            batcher.add("Hello world, this is great. How are you doing today? I am fine. ");
+        assert_eq!(sentences.len(), 3);
+        assert_eq!(sentences[0], "Hello world, this is great.");
+        assert_eq!(sentences[1], "How are you doing today?");
+        assert_eq!(sentences[2], "I am fine.");
+        // Nothing left in buffer (just trailing whitespace)
+        assert_eq!(batcher.flush(), None);
+    }
+
+    #[test]
+    fn test_sentence_batcher_streaming() {
+        let mut batcher = SentenceBatcher::new();
+        assert!(batcher.add("This is a ").is_empty());
+        assert!(batcher.add("longer sentence").is_empty());
+        let sentences = batcher.add(" that ends here. And ");
+        assert_eq!(sentences, vec!["This is a longer sentence that ends here."]);
+        let rest = batcher.flush();
+        assert_eq!(rest, Some("And".to_string()));
+    }
+
+    #[test]
+    fn test_sentence_batcher_flush_empty() {
+        let mut batcher = SentenceBatcher::new();
+        assert_eq!(batcher.flush(), None);
+        batcher.add("  ");
+        assert_eq!(batcher.flush(), None);
+    }
+
+    #[test]
+    fn test_sentence_batcher_multiple_sentences() {
+        let mut batcher = SentenceBatcher::new();
+        let sentences = batcher.add(
+            "First sentence here. Second sentence here. Third sentence here. Short. ",
+        );
+        // All three longer sentences should be detected; "Short." stays in buffer
+        assert_eq!(sentences.len(), 3);
+        assert_eq!(sentences[0], "First sentence here.");
+        assert_eq!(sentences[1], "Second sentence here.");
+        assert_eq!(sentences[2], "Third sentence here.");
+        assert_eq!(batcher.flush(), Some("Short.".to_string()));
     }
 }
