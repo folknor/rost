@@ -25,6 +25,67 @@
     .status.disconnected { background: #7f1d1d; }
     .status.recording { background: #7c2d12; }
 
+    /* Project selector */
+    .project-bar {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 16px;
+      align-items: center;
+    }
+    .project-bar select {
+      flex: 1;
+      padding: 12px;
+      font-size: 16px;
+      border: none;
+      border-radius: 8px;
+      background: #2d2d2d;
+      color: #e0e0e0;
+    }
+    .project-bar button {
+      padding: 12px;
+      font-size: 16px;
+      border: none;
+      border-radius: 8px;
+      background: #4b5563;
+      color: white;
+      cursor: pointer;
+    }
+    .project-bar button.add { background: #16a34a; }
+
+    /* Add project form */
+    .add-project {
+      padding: 16px;
+      background: #2d2d2d;
+      border-radius: 8px;
+      margin-bottom: 16px;
+      display: none;
+    }
+    .add-project.visible { display: block; }
+    .add-project input, .add-project select {
+      width: 100%;
+      padding: 12px;
+      font-size: 16px;
+      border: none;
+      border-radius: 8px;
+      background: #1a1a1a;
+      color: #e0e0e0;
+      margin-bottom: 8px;
+    }
+    .add-project .actions {
+      display: flex;
+      gap: 8px;
+    }
+    .add-project button {
+      flex: 1;
+      padding: 12px;
+      border: none;
+      border-radius: 8px;
+      font-size: 16px;
+      cursor: pointer;
+    }
+    .add-project .save { background: #16a34a; color: white; }
+    .add-project .cancel { background: #4b5563; color: white; }
+
     #record-btn {
       width: 100%;
       padding: 24px;
@@ -126,6 +187,25 @@
   <h1>Røst</h1>
   <div id="status" class="status disconnected">Disconnected</div>
 
+  <div class="project-bar">
+    <select id="project-select">
+      <option value="">-- Select Project --</option>
+    </select>
+    <button class="add" onclick="showAddProject()">+</button>
+    <button onclick="resetSession()">Reset</button>
+  </div>
+
+  <div id="add-project" class="add-project">
+    <input type="text" id="project-name" placeholder="Project name">
+    <select id="folder-select">
+      <option value="">-- Select folder --</option>
+    </select>
+    <div class="actions">
+      <button class="save" onclick="addProject()">Add Project</button>
+      <button class="cancel" onclick="hideAddProject()">Cancel</button>
+    </div>
+  </div>
+
   <button id="record-btn" disabled>Hold to Record</button>
 
   <div id="transcription" class="transcription">
@@ -159,6 +239,7 @@
     let audioChunks = [];
     let currentTranscription = '';
     let currentPermissionId = null;
+    let currentProject = null;
 
     const statusEl = document.getElementById('status');
     const recordBtn = document.getElementById('record-btn');
@@ -168,6 +249,10 @@
     const permissionEl = document.getElementById('permission');
     const permissionTool = document.getElementById('permission-tool');
     const permissionInput = document.getElementById('permission-input');
+    const projectSelect = document.getElementById('project-select');
+    const addProjectEl = document.getElementById('add-project');
+    const projectNameInput = document.getElementById('project-name');
+    const folderSelect = document.getElementById('folder-select');
 
     function connect() {
       ws = new WebSocket(WS_URL);
@@ -175,7 +260,9 @@
       ws.onopen = () => {
         statusEl.textContent = 'Connected';
         statusEl.className = 'status connected';
-        recordBtn.disabled = false;
+        // Request project list
+        ws.send(JSON.stringify({ type: 'list_projects' }));
+        ws.send(JSON.stringify({ type: 'list_folders' }));
       };
 
       ws.onclose = () => {
@@ -198,6 +285,23 @@
 
     function handleMessage(data) {
       switch (data.type) {
+        case 'projects':
+          updateProjectList(data.projects, data.active);
+          break;
+
+        case 'folders':
+          updateFolderList(data.folders);
+          break;
+
+        case 'project_added':
+        case 'project_deleted':
+        case 'project_selected':
+        case 'session_reset':
+          // Refresh project list
+          ws.send(JSON.stringify({ type: 'list_projects' }));
+          hideAddProject();
+          break;
+
         case 'transcription':
           currentTranscription = data.text;
           transcriptionText.textContent = data.text;
@@ -230,6 +334,81 @@
       }
     }
 
+    function updateProjectList(projects, active) {
+      projectSelect.innerHTML = '<option value="">-- Select Project --</option>';
+      for (const p of projects) {
+        const opt = document.createElement('option');
+        opt.value = p.name;
+        opt.textContent = p.name + (p.has_session ? ' *' : '');
+        if (p.name === active) opt.selected = true;
+        projectSelect.appendChild(opt);
+      }
+      currentProject = active;
+      recordBtn.disabled = !currentProject;
+      if (currentProject) {
+        statusEl.textContent = `Project: ${currentProject}`;
+      }
+    }
+
+    function updateFolderList(folders) {
+      folderSelect.innerHTML = '<option value="">-- Select folder --</option>';
+      for (const folder of folders) {
+        const opt = document.createElement('option');
+        opt.value = folder;
+        opt.textContent = folder;
+        folderSelect.appendChild(opt);
+      }
+    }
+
+    function showAddProject() {
+      addProjectEl.classList.add('visible');
+      projectNameInput.value = '';
+      ws.send(JSON.stringify({ type: 'list_folders' }));
+    }
+
+    function hideAddProject() {
+      addProjectEl.classList.remove('visible');
+    }
+
+    function addProject() {
+      const name = projectNameInput.value.trim() || folderSelect.value;
+      const folder = folderSelect.value;
+      if (!name) {
+        alert('Please enter a project name or select a folder');
+        return;
+      }
+      ws.send(JSON.stringify({
+        type: 'add_project',
+        name: name,
+        folder: folder || name
+      }));
+    }
+
+    function selectProject() {
+      const name = projectSelect.value;
+      if (name) {
+        ws.send(JSON.stringify({ type: 'select_project', name }));
+        currentProject = name;
+        recordBtn.disabled = false;
+        statusEl.textContent = `Project: ${name}`;
+        messagesEl.innerHTML = ''; // Clear messages for new project
+      } else {
+        currentProject = null;
+        recordBtn.disabled = true;
+        statusEl.textContent = 'Connected';
+      }
+    }
+
+    function resetSession() {
+      if (currentProject && confirm(`Reset session for "${currentProject}"? This will start a fresh conversation.`)) {
+        ws.send(JSON.stringify({ type: 'reset_session', name: currentProject }));
+        messagesEl.innerHTML = '';
+        addMessage('Session reset', 'status');
+      }
+    }
+
+    projectSelect.addEventListener('change', selectProject);
+
     function respondPermission(allowed) {
       if (currentPermissionId && ws?.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({
@@ -252,11 +431,16 @@
     }
 
     function approveTranscription() {
+      if (!currentProject) {
+        alert('Please select a project first');
+        return;
+      }
       transcriptionEl.classList.remove('visible');
       addMessage(currentTranscription, 'user');
       ws.send(JSON.stringify({
         type: 'approve',
-        text: currentTranscription
+        text: currentTranscription,
+        project: currentProject
       }));
       currentTranscription = '';
     }
@@ -267,6 +451,10 @@
     }
 
     async function startRecording() {
+      if (!currentProject) {
+        alert('Please select a project first');
+        return;
+      }
       try {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
 
@@ -310,7 +498,7 @@
         mediaRecorder.stop();
         recordBtn.classList.remove('recording');
         recordBtn.textContent = 'Hold to Record';
-        statusEl.textContent = 'Connected';
+        statusEl.textContent = currentProject ? `Project: ${currentProject}` : 'Connected';
         statusEl.className = 'status connected';
       }
     }

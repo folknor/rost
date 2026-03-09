@@ -1,0 +1,14 @@
+{
+  "synh8": {
+    "path": "/home/folk/Programs/synaptic8",
+    "session_id": null,
+    "allowed_tools": [
+      "Bash",
+      "Read",
+      "Edit",
+      "Write",
+      "Glob",
+      "Grep"
+    ]
+  }
+}

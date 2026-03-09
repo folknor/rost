@@ -6,6 +6,7 @@ Phone → WebSocket → STT → Claude -p → Response → Phone
 """
 
 import asyncio
+import base64
 import json
 import subprocess
 import uuid
@@ -21,19 +22,22 @@ WS_PORT = 8765
 HOOK_PORT = 8766  # HTTP port for permission hooks
 SAMPLE_RATE = 16000
 WEB_DIR = Path(__file__).parent / "web"
+CONFIG_FILE = Path(__file__).parent / "projects.json"
 
 # Models directory (symlinked to external storage)
 MODELS_DIR = Path(__file__).parent / "models"
 
-# Hardcoded project for now
-PROJECT = {
-    "name": "default",
-    "path": Path.home() / "Projects",
-    "allowed_tools": ["Bash", "Read", "Edit", "Write", "Glob", "Grep"],
-}
+# Base directory for projects - only allow projects under this path
+PROJECTS_BASE = Path("/home/folk/Programs")
 
-# Session storage: project_name -> session_id
-sessions: dict[str, str] = {}
+# Default tools allowed for new projects
+DEFAULT_TOOLS = ["Bash", "Read", "Edit", "Write", "Glob", "Grep"]
+
+# Projects storage: name -> {path, session_id, allowed_tools}
+projects: dict[str, dict] = {}
+
+# Currently active project name
+active_project: str | None = None
 
 # Whisper model (loaded lazily)
 _whisper_model = None
@@ -43,6 +47,89 @@ connected_clients: set = set()
 
 # Pending permission requests: request_id -> asyncio.Future
 pending_permissions: dict[str, asyncio.Future] = {}
+
+
+def load_projects():
+    """Load projects from config file."""
+    global projects
+    if CONFIG_FILE.exists():
+        try:
+            projects = json.loads(CONFIG_FILE.read_text())
+            print(f"Loaded {len(projects)} projects from {CONFIG_FILE}")
+        except Exception as e:
+            print(f"Error loading projects: {e}")
+            projects = {}
+    else:
+        projects = {}
+
+
+def save_projects():
+    """Save projects to config file."""
+    CONFIG_FILE.write_text(json.dumps(projects, indent=2))
+
+
+def list_available_folders() -> list[str]:
+    """List folders in PROJECTS_BASE that could be projects."""
+    if not PROJECTS_BASE.exists():
+        return []
+    return sorted([
+        d.name for d in PROJECTS_BASE.iterdir()
+        if d.is_dir() and not d.name.startswith(".")
+    ])
+
+
+def add_project(name: str, folder: str | None = None) -> dict | str:
+    """Add a new project. Returns project dict or error string."""
+    if name in projects:
+        return f"Project '{name}' already exists"
+
+    # Use folder name as project name if not specified
+    folder = folder or name
+    path = PROJECTS_BASE / folder
+
+    if not path.exists():
+        return f"Folder '{folder}' does not exist in {PROJECTS_BASE}"
+
+    if not path.is_dir():
+        return f"'{folder}' is not a directory"
+
+    # Security check - ensure path is under PROJECTS_BASE
+    try:
+        path.resolve().relative_to(PROJECTS_BASE.resolve())
+    except ValueError:
+        return f"Path must be under {PROJECTS_BASE}"
+
+    project = {
+        "path": str(path),
+        "session_id": None,
+        "allowed_tools": DEFAULT_TOOLS.copy(),
+    }
+    projects[name] = project
+    save_projects()
+    return project
+
+
+def delete_project(name: str) -> bool:
+    """Delete a project (not the folder, just the config)."""
+    if name in projects:
+        del projects[name]
+        save_projects()
+        return True
+    return False
+
+
+def reset_session(name: str) -> bool:
+    """Reset a project's session ID (start fresh conversation)."""
+    if name in projects:
+        projects[name]["session_id"] = None
+        save_projects()
+        return True
+    return False
+
+
+def get_project(name: str) -> dict | None:
+    """Get a project by name."""
+    return projects.get(name)
 
 
 def get_whisper_model():
@@ -102,24 +189,26 @@ def transcribe(audio_bytes: bytes) -> str:
     return text
 
 
-async def send_to_claude(text: str, project_name: str = "default") -> str:
+async def send_to_claude(text: str, project_name: str) -> str:
     """Send text to Claude -p and return response."""
-    project = PROJECT  # For now, ignore project_name
+    project = get_project(project_name)
+    if not project:
+        return f"Error: Project '{project_name}' not found"
 
     cmd = ["claude", "-p", text, "--output-format", "json"]
 
     # Add allowed tools
-    if project["allowed_tools"]:
+    if project.get("allowed_tools"):
         cmd.extend(["--allowedTools", ",".join(project["allowed_tools"])])
 
     # Resume session if exists
-    if project_name in sessions:
-        cmd.extend(["--resume", sessions[project_name]])
+    if project.get("session_id"):
+        cmd.extend(["--resume", project["session_id"]])
 
-    # Run in project directory
+    # Run in project directory (CRITICAL: sessions are per-folder)
     proc = await asyncio.create_subprocess_exec(
         *cmd,
-        cwd=str(project["path"]),
+        cwd=project["path"],
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
@@ -134,7 +223,8 @@ async def send_to_claude(text: str, project_name: str = "default") -> str:
         response = json.loads(stdout.decode())
         # Store session ID for future messages
         if "session_id" in response:
-            sessions[project_name] = response["session_id"]
+            project["session_id"] = response["session_id"]
+            save_projects()
 
         # Extract the response text
         # Claude -p JSON format has 'result' field
@@ -145,6 +235,8 @@ async def send_to_claude(text: str, project_name: str = "default") -> str:
 
 async def handle_client(websocket):
     """Handle a connected client."""
+    global active_project
+
     client_id = websocket.remote_address
     print(f"Client connected: {client_id}")
     connected_clients.add(websocket)
@@ -180,16 +272,23 @@ async def handle_client(websocket):
                     if msg_type == "approve":
                         # User approved transcription, send to Claude
                         text = data.get("text", "")
-                        project = data.get("project", "default")
+                        project_name = data.get("project") or active_project
 
-                        print(f"Sending to Claude: {text[:100]}...")
+                        if not project_name:
+                            await websocket.send(json.dumps({
+                                "type": "error",
+                                "message": "No project selected",
+                            }))
+                            continue
+
+                        print(f"[{project_name}] Sending to Claude: {text[:100]}...")
 
                         await websocket.send(json.dumps({
                             "type": "status",
                             "message": "Thinking...",
                         }))
 
-                        response = await send_to_claude(text, project)
+                        response = await send_to_claude(text, project_name)
 
                         await websocket.send(json.dumps({
                             "type": "response",
@@ -199,14 +298,72 @@ async def handle_client(websocket):
                     elif msg_type == "text":
                         # Direct text input (skip STT)
                         text = data.get("text", "")
-                        project = data.get("project", "default")
+                        project_name = data.get("project") or active_project
 
-                        response = await send_to_claude(text, project)
+                        if not project_name:
+                            await websocket.send(json.dumps({
+                                "type": "error",
+                                "message": "No project selected",
+                            }))
+                            continue
+
+                        response = await send_to_claude(text, project_name)
 
                         await websocket.send(json.dumps({
                             "type": "response",
                             "text": response,
                         }))
+
+                    elif msg_type == "audio":
+                        # Base64-encoded audio from Android app
+                        audio_b64 = data.get("audio", "")
+                        project_name = data.get("project") or active_project
+                        audio_bytes = base64.b64decode(audio_b64)
+                        print(f"Received {len(audio_bytes)} bytes of audio (base64)")
+
+                        await websocket.send(json.dumps({
+                            "type": "status",
+                            "status": "Transcribing...",
+                        }))
+
+                        try:
+                            text = transcribe(audio_bytes)
+                            print(f"Transcribed: {text}")
+
+                            await websocket.send(json.dumps({
+                                "type": "transcription",
+                                "text": text,
+                            }))
+
+                            if not project_name:
+                                await websocket.send(json.dumps({
+                                    "type": "error",
+                                    "message": "No project selected",
+                                }))
+                                continue
+
+                            await websocket.send(json.dumps({
+                                "type": "status",
+                                "status": "Thinking...",
+                            }))
+
+                            response = await send_to_claude(text, project_name)
+
+                            await websocket.send(json.dumps({
+                                "type": "response",
+                                "text": response,
+                            }))
+
+                            await websocket.send(json.dumps({
+                                "type": "status",
+                                "status": "Hold to Record",
+                            }))
+
+                        except Exception as e:
+                            await websocket.send(json.dumps({
+                                "type": "error",
+                                "message": f"Failed: {e}",
+                            }))
 
                     elif msg_type == "ping":
                         await websocket.send(json.dumps({"type": "pong"}))
@@ -219,6 +376,98 @@ async def handle_client(websocket):
                         if request_id in pending_permissions:
                             pending_permissions[request_id].set_result(allowed)
                             print(f"Permission {request_id}: {'allowed' if allowed else 'denied'}")
+
+                    elif msg_type == "list_projects":
+                        # List all configured projects
+                        await websocket.send(json.dumps({
+                            "type": "projects",
+                            "projects": [
+                                {
+                                    "name": name,
+                                    "path": p["path"],
+                                    "has_session": p.get("session_id") is not None,
+                                }
+                                for name, p in projects.items()
+                            ],
+                            "active": active_project,
+                        }))
+
+                    elif msg_type == "list_folders":
+                        # List available folders that could become projects
+                        await websocket.send(json.dumps({
+                            "type": "folders",
+                            "folders": list_available_folders(),
+                            "base": str(PROJECTS_BASE),
+                        }))
+
+                    elif msg_type == "add_project":
+                        # Add a new project
+                        name = data.get("name", "").strip()
+                        folder = data.get("folder", "").strip() or None
+
+                        if not name:
+                            await websocket.send(json.dumps({
+                                "type": "error",
+                                "message": "Project name is required",
+                            }))
+                        else:
+                            result = add_project(name, folder)
+                            if isinstance(result, str):
+                                await websocket.send(json.dumps({
+                                    "type": "error",
+                                    "message": result,
+                                }))
+                            else:
+                                await websocket.send(json.dumps({
+                                    "type": "project_added",
+                                    "name": name,
+                                    "project": result,
+                                }))
+
+                    elif msg_type == "delete_project":
+                        # Delete a project config (not the folder)
+                        name = data.get("name", "")
+                        if delete_project(name):
+                            if active_project == name:
+                                active_project = None
+                            await websocket.send(json.dumps({
+                                "type": "project_deleted",
+                                "name": name,
+                            }))
+                        else:
+                            await websocket.send(json.dumps({
+                                "type": "error",
+                                "message": f"Project '{name}' not found",
+                            }))
+
+                    elif msg_type == "select_project":
+                        # Set active project
+                        name = data.get("name", "")
+                        if name in projects:
+                            active_project = name
+                            await websocket.send(json.dumps({
+                                "type": "project_selected",
+                                "name": name,
+                            }))
+                        else:
+                            await websocket.send(json.dumps({
+                                "type": "error",
+                                "message": f"Project '{name}' not found",
+                            }))
+
+                    elif msg_type == "reset_session":
+                        # Reset project session (start fresh)
+                        name = data.get("name", "")
+                        if reset_session(name):
+                            await websocket.send(json.dumps({
+                                "type": "session_reset",
+                                "name": name,
+                            }))
+                        else:
+                            await websocket.send(json.dumps({
+                                "type": "error",
+                                "message": f"Project '{name}' not found",
+                            }))
 
                     else:
                         await websocket.send(json.dumps({
@@ -394,7 +643,14 @@ async def main():
     print(f"  Web UI: http://{HOST}:{WS_PORT}")
     print(f"  WebSocket: ws://{HOST}:{WS_PORT}")
     print(f"  Hook API: http://{HOST}:{HOOK_PORT}/permission")
-    print(f"Project: {PROJECT['name']} -> {PROJECT['path']}")
+    print(f"  Projects base: {PROJECTS_BASE}")
+
+    # Load project configurations
+    load_projects()
+    if projects:
+        print(f"  Projects: {', '.join(projects.keys())}")
+    else:
+        print("  No projects configured yet")
 
     # Pre-load the whisper model
     get_whisper_model()
