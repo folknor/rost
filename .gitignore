@@ -1,16 +1,11 @@
-# Python-generated files
-__pycache__/
-*.py[oc]
-build/
-dist/
-wheels/
-*.egg-info
+# Rust
+/target
 
-# Virtual environments
-.venv
-
-# Models (symlink to external storage)
-models
+# Models (large binary files)
+models/
+*.bin
+*.onnx
+*.gguf
 
 # Audio recordings
 *.mp3
@@ -21,3 +16,9 @@ recordings/
 
 # Logs
 *.log
+
+# Python (v1 legacy)
+__pycache__/
+*.py[oc]
+.venv
+*.egg-info

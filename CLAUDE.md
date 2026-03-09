@@ -1,45 +1,64 @@
-# Røst - Voice Interface for Claude Code
+# Røst v2 — Voice Home Assistant (Rust)
 
-Voice orchestrator: Phone → WebSocket → STT → Claude -p → Response → Phone
+Always-on wake word → Norwegian dialect STT → Claude Code → TTS → speaker.
+Single Rust binary. CPU-only (5900X, 32GB RAM). No Python. No CUDA.
 
 ## Architecture
 
-- **main.py** - Python async server (WebSocket + HTTP)
-  - Port 8765: WebSocket for clients + static file serving (web/)
-  - Port 8766: HTTP endpoint for permission hook callbacks
-  - STT via faster-whisper (small model, GPU/CUDA)
-  - Shells out to `claude -p` with `--resume` and `--output-format json`
-- **web/index.html** - Mobile web UI (push-to-talk, project management)
-- **android/** - Native Kotlin Android app (WIP)
-- **permission-hook.sh** - Claude hook script that forwards permission requests to the server
-- **start.sh / stop.sh** - Server lifecycle scripts, logs to `server.log`
-- **projects.json** - Runtime project config (name → path + session_id mapping)
-- **tts.md** - Research notes and implementation plan
+```
+cpal mic → [crossbeam bounded(64)] → Wake Word (ONNX/ort)
+                                          │ wake word detected
+                                          ▼
+                                     VAD + Capture
+                                          │ silence detected
+                                          ▼
+                                     nb-whisper STT (whisper-rs + openblas)
+                                          │
+                                          ▼
+rodio playback ← TTS (ONNX) ← claude -p
+```
+
+See `SPEC.md` for full architecture, component details, and build plan.
+
+## Project Layout
+
+- **src/** — Rust source (the v2 project)
+- **research/** — Analysis of 15 Rust voice/STT projects, `SUMMARY.md` has consolidated findings
+- **v1/** — Old Python prototype (WebSocket server, phone UI, faster-whisper). Archived, not actively developed.
+- **SPEC.md** — Full specification with components, state machine, config, dependencies, milestones
+
+## Building
+
+```bash
+cargo build             # debug build
+cargo run               # run (lists audio devices for now)
+```
+
+Requires system packages: `libasound2-dev`, `libopenblas-dev`
+BLAS include path is set in `.cargo/config.toml`.
+
+## Key Dependencies
+
+| Crate | Purpose |
+|-------|---------|
+| `cpal` 0.17 | Audio capture |
+| `rodio` 0.22 | Audio playback |
+| `rubato` 1.0 | Sinc resampling to 16kHz |
+| `whisper-rs` 0.15 | whisper.cpp bindings (+ openblas) |
+| `ort` 2.0.0-rc.12 | ONNX Runtime (wake word, VAD, TTS) |
+| `crossbeam-channel` 0.5 | Bounded channels between pipeline stages |
 
 ## Key Concepts
 
-- **Sessions are per-folder**: `claude -p --resume <id>` only works from the same cwd. The server must always set `cwd` to the project's folder.
-- **Projects** are folders under `/home/folk/Programs`. Each gets a session_id on first Claude invocation.
-- **Permission hooks**: Claude's `PermissionRequest` hook calls `permission-hook.sh`, which POSTs to port 8766, which forwards to connected WebSocket clients for approval.
-- HTTPS via `tailscale serve --bg http://localhost:8765` (required for phone mic access via MediaDevices API).
-
-## Running
-
-```bash
-./start.sh          # Start server (background, logs to server.log)
-./stop.sh           # Stop server
-tail -f server.log  # Watch logs
-```
-
-Requires: `uv`, `ffmpeg`, CUDA 12 libs, faster-whisper model downloaded to `models/`.
-
-## Dependencies
-
-Managed by uv. Key packages: `faster-whisper`, `websockets`, `numpy`.
+- **Sessions are per-folder**: `claude -p --resume <id>` only works from the same cwd
+- **Pipeline stages** connected by bounded crossbeam channels — never block the audio thread
+- **`AtomicU64` interrupt counter** for cancellation — all stages check expected value
+- **nb-whisper** normalizes Norwegian dialects to written standard (Bokmål)
+- **Models**: nb-whisper GGML on HuggingFace, openWakeWord ONNX, Silero VAD ONNX
 
 ## Style
 
-- Python 3.11+, async/await throughout
-- No frameworks beyond websockets library
-- JSON over WebSocket for all client-server communication
-- Keep it simple - no over-engineering
+- Rust 2024 edition
+- `anyhow` for errors, `tracing` for logging
+- Keep modules small and focused — no monolithic files
+- Prefer `try_send` / lock-free over `Arc<Mutex<>>` in audio paths

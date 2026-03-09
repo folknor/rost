@@ -1,0 +1,31 @@
+[package]
+name = "rost"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# Audio
+cpal = "0.17"
+rodio = "0.22"
+rubato = "1.0"
+hound = "3.5"
+libc = "0.2"
+audioadapter-buffers = "2"
+
+# ML inference
+ort = "2.0.0-rc.12"
+whisper-rs = { version = "0.15", features = ["openblas"] }
+
+# Concurrency
+crossbeam-channel = "0.5"
+tokio = { version = "1", features = ["full"] }
+
+# Config & serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+
+# Error handling & logging
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = "0.3"
