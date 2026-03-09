@@ -1,0 +1,33 @@
+[audio]
+sample_rate = 16000
+input_device = "default"
+output_device = "default"
+
+[wake_word]
+model = "hey_jarvis_v0.1"
+threshold = 0.5
+models_dir = "./models/wake_word"
+
+[vad]
+speech_threshold = 0.02
+silence_duration_ms = 600
+min_speech_duration_ms = 250
+
+[stt]
+model_path = "./models/stt/nb-whisper-small-q5_0.bin"
+language = "no"
+beam_size = 5
+
+[tts]
+engine = "piper"
+model = "no_NO-talessynth-medium"
+speaker_id = 0
+
+[claude]
+lobby_permission_mode = "plan"
+default_allowed_tools = ["Bash", "Read", "Edit", "Write", "Glob", "Grep"]
+timeout_seconds = 300
+
+[projects.røst]
+path = "/home/folk/Programs/røst"
+allowed_tools = ["Bash", "Read", "Edit", "Write", "Glob", "Grep"]

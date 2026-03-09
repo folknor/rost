@@ -86,6 +86,10 @@ fn main() -> Result<()> {
     let mut detector = wakeword::WakeWordDetector::new(&config.wake_word)
         .context("Failed to initialize wake word detector")?;
 
+    // Initialize STT transcriber (loads model + warmup)
+    let transcriber = stt::Transcriber::new(&config.stt.model_path)
+        .context("Failed to initialize STT transcriber")?;
+
     info!("Listening for wake word...");
     info!("Press Ctrl+C to exit");
 
@@ -106,16 +110,34 @@ fn main() -> Result<()> {
     let silence_limit = config.vad.silence_duration_ms / 16;
     let min_speech_samples = (config.vad.min_speech_duration_ms as f32 / 1000.0 * 16000.0) as usize;
 
+    // Pre-roll ring buffer: 500ms of audio before wake word detection
+    // Captures soft speech onsets that precede the VAD threshold crossing.
+    let pre_roll_samples = 16000 / 2; // 500ms at 16kHz
+    let mut pre_roll: std::collections::VecDeque<f32> = std::collections::VecDeque::with_capacity(pre_roll_samples);
+
+    let mut should_shutdown = false;
+
     loop {
         match audio_stream.recv() {
             Ok(chunk) => {
                 match state {
                     LoopState::Idle => {
+                        // Maintain pre-roll buffer (sliding window of recent audio)
+                        for &sample in &chunk {
+                            if pre_roll.len() >= pre_roll_samples {
+                                pre_roll.pop_front();
+                            }
+                            pre_roll.push_back(sample);
+                        }
+
                         match detector.process(&chunk) {
                             Ok(true) => {
                                 info!("Wake word detected! Listening...");
                                 state = LoopState::Listening;
+                                // Seed speech buffer with pre-roll to capture soft onsets
                                 speech_buffer.clear();
+                                speech_buffer.extend(pre_roll.iter());
+                                pre_roll.clear();
                                 silence_frames = 0;
                             }
                             Ok(false) => {}
@@ -127,7 +149,7 @@ fn main() -> Result<()> {
                     LoopState::Listening => {
                         speech_buffer.extend_from_slice(&chunk);
 
-                        // Simple energy-based VAD
+                        // Simple energy-based VAD (placeholder until Silero VAD)
                         let rms = (chunk.iter().map(|s| s * s).sum::<f32>()
                             / chunk.len() as f32)
                             .sqrt();
@@ -142,21 +164,57 @@ fn main() -> Result<()> {
                         if silence_frames >= silence_limit
                             && speech_buffer.len() >= min_speech_samples
                         {
+                            let duration = speech_buffer.len() as f32 / 16000.0;
                             info!(
-                                "Speech captured: {:.1}s ({} samples)",
-                                speech_buffer.len() as f32 / 16000.0,
+                                "Speech captured: {duration:.1}s ({} samples)",
                                 speech_buffer.len()
                             );
 
-                            // TODO: Run STT on speech_buffer
-                            // TODO: handle_utterance() with transcribed text
-                            // TODO: TTS response
+                            // Transcribe speech
+                            match transcriber.transcribe(&speech_buffer, &config.stt) {
+                                Ok(text) if text.is_empty() => {
+                                    info!("Transcription was empty, ignoring");
+                                }
+                                Ok(text) => {
+                                    info!("Transcribed: {text:?}");
 
-                            // For now, just log and go back to idle
-                            info!("(STT not yet wired — returning to idle)");
+                                    // Route through command matcher / Claude
+                                    match handle_utterance(
+                                        &text,
+                                        &config,
+                                        &mut app_state,
+                                        &project_names,
+                                        &claude_client,
+                                        &rt,
+                                        &state_path,
+                                    ) {
+                                        Ok((Some(response), shutdown)) => {
+                                            info!("Response: {response}");
+                                            // TODO: TTS playback of response
+                                            should_shutdown = shutdown;
+                                        }
+                                        Ok((None, shutdown)) => {
+                                            should_shutdown = shutdown;
+                                        }
+                                        Err(e) => {
+                                            error!("Error handling utterance: {e}");
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    error!("STT failed: {e}");
+                                }
+                            }
+
                             speech_buffer.clear();
                             detector.reset();
                             state = LoopState::Idle;
+
+                            if should_shutdown {
+                                info!("Shutting down...");
+                                break;
+                            }
+
                             info!("Listening for wake word...");
                         }
 
@@ -189,6 +247,7 @@ fn main() -> Result<()> {
 }
 
 /// Handle a transcribed utterance: match commands or send to Claude.
+/// Returns (optional response text, should_shutdown).
 fn handle_utterance(
     text: &str,
     config: &Config,
@@ -197,9 +256,7 @@ fn handle_utterance(
     claude_client: &claude::Claude,
     rt: &tokio::runtime::Runtime,
     state_path: &PathBuf,
-) -> Result<Option<String>> {
-    info!("Transcribed: {text:?}");
-
+) -> Result<(Option<String>, bool)> {
     let match_result = commands::match_command(text, config, project_names);
 
     match match_result {
@@ -209,9 +266,9 @@ fn handle_utterance(
                 app_state.save(state_path)?;
                 let msg = format!("Switched to {name}");
                 info!("{msg}");
-                Ok(Some(msg))
+                Ok((Some(msg), false))
             } else {
-                Ok(Some(format!("Unknown project: {name}")))
+                Ok((Some(format!("Unknown project: {name}")), false))
             }
         }
         MatchResult::NewSession => {
@@ -219,16 +276,16 @@ fn handle_utterance(
                 app_state.clear_session(&project);
                 app_state.save(state_path)?;
                 info!("Cleared session for {project}");
-                Ok(Some("Starting fresh session".to_string()))
+                Ok((Some("Starting fresh session".to_string()), false))
             } else {
-                Ok(Some("No active project".to_string()))
+                Ok((Some("No active project".to_string()), false))
             }
         }
         MatchResult::Lobby => {
             app_state.active_project = None;
             app_state.save(state_path)?;
             info!("Returned to lobby");
-            Ok(Some("Back in lobby".to_string()))
+            Ok((Some("Back in lobby".to_string()), false))
         }
         MatchResult::ListProjects => {
             let names = project_names.join(", ");
@@ -237,23 +294,21 @@ fn handle_utterance(
             } else {
                 format!("Projects: {names}")
             };
-            Ok(Some(msg))
+            Ok((Some(msg), false))
         }
         MatchResult::CurrentProject => {
             let msg = match &app_state.active_project {
                 Some(p) => format!("Active project: {p}"),
                 None => "No active project — in lobby mode".to_string(),
             };
-            Ok(Some(msg))
+            Ok((Some(msg), false))
         }
         MatchResult::Shutdown => {
             info!("Shutdown requested");
-            Ok(Some("Goodbye".to_string()))
-            // Caller should exit after TTS
+            Ok((Some("Goodbye".to_string()), true))
         }
         MatchResult::Run { command, response } => {
             info!("Running command: {command}");
-            // Substitute {project_path} in the command
             let cmd = if let Some(project_name) = &app_state.active_project {
                 if let Some(project_config) = config.projects.get(project_name) {
                     command.replace("{project_path}", &project_config.path)
@@ -285,7 +340,7 @@ fn handle_utterance(
                 }
             }
 
-            Ok(Some(response.unwrap_or_else(|| "Done".to_string())))
+            Ok((Some(response.unwrap_or_else(|| "Done".to_string())), false))
         }
         MatchResult::NoMatch => {
             // Send to Claude
@@ -304,11 +359,11 @@ fn handle_utterance(
             match response {
                 Ok(text) => {
                     app_state.save(state_path)?;
-                    Ok(Some(text))
+                    Ok((Some(text), false))
                 }
                 Err(e) => {
                     error!("Claude error: {e}");
-                    Ok(Some("Sorry, Claude encountered an error".to_string()))
+                    Ok((Some("Sorry, Claude encountered an error".to_string()), false))
                 }
             }
         }
