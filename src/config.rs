@@ -23,6 +23,16 @@ pub struct AudioConfig {
     pub input_device: String,
     #[serde(default = "default_str")]
     pub output_device: String,
+    /// Path to WAV file played on wake word detection
+    pub wake_sound: Option<String>,
+    /// Path to WAV file played on command failure / error
+    pub failure_sound: Option<String>,
+    /// Volume for TTS speech output (0.0–1.0)
+    #[serde(default = "default_volume")]
+    pub speech_volume: f32,
+    /// Volume for sound effects (wake, failure) (0.0–1.0)
+    #[serde(default = "default_volume")]
+    pub sound_volume: f32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -56,6 +66,7 @@ pub struct SttConfig {
 }
 
 #[derive(Debug, Deserialize)]
+#[allow(dead_code)]
 pub struct TtsConfig {
     #[serde(default = "default_tts_engine")]
     pub engine: String,
@@ -65,6 +76,7 @@ pub struct TtsConfig {
 }
 
 #[derive(Debug, Deserialize)]
+#[allow(dead_code)]
 pub struct ClaudeConfig {
     #[serde(default = "default_lobby_mode")]
     pub lobby_permission_mode: String,
@@ -91,6 +103,7 @@ pub struct CommandConfig {
     pub response: Option<String>,
 }
 
+fn default_volume() -> f32 { 1.0 }
 fn default_sample_rate() -> u32 { 16000 }
 fn default_str() -> String { "default".into() }
 fn default_wakeword_threshold() -> f32 { 0.5 }

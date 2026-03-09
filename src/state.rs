@@ -46,7 +46,7 @@ impl AppState {
         self.sessions.remove(project);
     }
 
-    /// Whether we're in project mode.
+    #[allow(dead_code)]
     pub fn in_project_mode(&self) -> bool {
         self.active_project.is_some()
     }

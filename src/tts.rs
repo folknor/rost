@@ -55,6 +55,7 @@ impl Tts {
             bail!("TTS model config not found at {config_path}");
         };
 
+        #[allow(clippy::cast_possible_truncation)]
         let sample_rate = model_config["audio"]["sample_rate"]
             .as_u64()
             .unwrap_or(22050) as u32;
@@ -62,15 +63,18 @@ impl Tts {
             .as_str()
             .unwrap_or("nb")
             .to_string();
-        let noise_scale = model_config["inference"]["noise_scale"]
-            .as_f64()
-            .unwrap_or(0.667) as f32;
-        let length_scale = model_config["inference"]["length_scale"]
-            .as_f64()
-            .unwrap_or(1.0) as f32;
-        let noise_w = model_config["inference"]["noise_w"]
-            .as_f64()
-            .unwrap_or(0.8) as f32;
+        #[allow(clippy::cast_possible_truncation)]
+        let (noise_scale, length_scale, noise_w) = (
+            model_config["inference"]["noise_scale"]
+                .as_f64()
+                .unwrap_or(0.667) as f32,
+            model_config["inference"]["length_scale"]
+                .as_f64()
+                .unwrap_or(1.0) as f32,
+            model_config["inference"]["noise_w"]
+                .as_f64()
+                .unwrap_or(0.8) as f32,
+        );
 
         // Load ONNX model
         info!("Loading TTS ONNX model from {}", model_path.display());
@@ -133,7 +137,8 @@ impl Tts {
             .iter()
             .map(|&s| {
                 let clamped = s.clamp(-1.0, 1.0);
-                (clamped * i16::MAX as f32) as i16
+                #[allow(clippy::cast_possible_truncation)]
+                { (clamped * i16::MAX as f32) as i16 }
             })
             .collect();
 
@@ -190,7 +195,7 @@ impl Tts {
             .as_array()
             .context("phoneme_ids not found in phonemize output")?
             .iter()
-            .filter_map(|v| v.as_i64())
+            .filter_map(serde_json::Value::as_i64)
             .collect();
 
         debug!(
@@ -221,6 +226,7 @@ impl Tts {
         .map_err(|e| anyhow::anyhow!("Failed to create TTS input tensor: {e}"))?;
 
         // Input lengths: [1]
+        #[allow(clippy::cast_possible_wrap)]
         let lengths_tensor = Tensor::from_array((
             [1usize],
             vec![n as i64].into_boxed_slice(),
@@ -349,14 +355,14 @@ fn clean_for_tts(text: &str) -> String {
 
         // Strip markdown links: [text](url) → text
         while let Some(start) = cleaned.find('[') {
-            if let Some(mid) = cleaned[start..].find("](") {
-                if let Some(end) = cleaned[start + mid..].find(')') {
-                    let link_text = &cleaned[start + 1..start + mid].to_string();
-                    let full_end = start + mid + end + 1;
-                    cleaned =
-                        format!("{}{}{}", &cleaned[..start], link_text, &cleaned[full_end..]);
-                    continue;
-                }
+            if let Some(mid) = cleaned[start..].find("](")
+                && let Some(end) = cleaned[start + mid..].find(')')
+            {
+                let link_text = &cleaned[start + 1..start + mid].to_string();
+                let full_end = start + mid + end + 1;
+                cleaned =
+                    format!("{}{}{}", &cleaned[..start], link_text, &cleaned[full_end..]);
+                continue;
             }
             break;
         }

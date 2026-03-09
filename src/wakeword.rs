@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use ort::session::Session;
 use ort::value::Tensor;
 use tracing::{debug, info};
@@ -43,7 +43,7 @@ fn load_session(path: &std::path::Path) -> Result<Session> {
         .map_err(|e| anyhow::anyhow!("Failed to set intra threads: {e}"))?;
     builder
         .commit_from_file(path)
-        .map_err(|e| anyhow::anyhow!("Failed to load ONNX model {:?}: {e}", path))
+        .map_err(|e| anyhow::anyhow!("Failed to load ONNX model {path:?}: {e}"))
 }
 
 impl WakeWordDetector {

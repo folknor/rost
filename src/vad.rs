@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use ort::session::Session;
 use ort::value::Tensor;
 use tracing::{debug, info};
@@ -173,7 +173,7 @@ impl SileroVad {
         Ok(prob)
     }
 
-    /// Whether we're currently in a speech segment.
+    #[allow(dead_code)]
     pub fn is_speaking(&self) -> bool {
         self.in_speech
     }

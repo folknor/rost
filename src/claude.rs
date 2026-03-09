@@ -14,6 +14,7 @@ struct StreamEvent {
     #[serde(rename = "type")]
     event_type: String,
     /// Present on "message" events
+    #[allow(dead_code)]
     message: Option<MessageEvent>,
     /// Present on "content_block_delta" events
     delta: Option<Delta>,
@@ -24,6 +25,7 @@ struct StreamEvent {
 }
 
 #[derive(Debug, Deserialize)]
+#[allow(dead_code)]
 struct MessageEvent {
     id: Option<String>,
     role: Option<String>,
@@ -32,6 +34,7 @@ struct MessageEvent {
 #[derive(Debug, Deserialize)]
 struct Delta {
     #[serde(rename = "type")]
+    #[allow(dead_code)]
     delta_type: Option<String>,
     text: Option<String>,
 }
@@ -50,6 +53,7 @@ impl Claude {
     /// - In project mode: uses `--resume`, `--allowedTools`, and sets cwd.
     ///
     /// Updates `state` with the session_id returned by Claude.
+    #[allow(dead_code)]
     pub async fn send(
         &self,
         text: &str,
@@ -165,8 +169,8 @@ impl Claude {
             // Check for interrupt between lines
             if crate::is_interrupted(expected) {
                 info!("Claude streaming interrupted");
-                let _ = child.kill();
-                let _ = child.wait();
+                drop(child.kill());
+                drop(child.wait());
                 bail!("Interrupted");
             }
 
@@ -191,34 +195,18 @@ impl Claude {
                 }
             };
 
-            if event.event_type == "content_block_delta" {
-                if let Some(delta) = &event.delta {
-                    if let Some(text) = &delta.text {
-                        full_text.push_str(text);
-                        for sentence in batcher.add(text) {
-                            on_sentence(&sentence);
-                        }
-                    }
-                }
-            }
-
-            if event.event_type == "result" {
-                if let Some(result_text) = &event.result {
-                    if !result_text.is_empty() {
-                        full_text = result_text.clone();
-                    }
-                }
-                if event.session_id.is_some() {
-                    session_id = event.session_id.clone();
-                }
-            }
+            Self::process_stream_event(
+                &event,
+                &mut full_text,
+                &mut session_id,
+                &mut batcher,
+                on_sentence,
+            );
         }
 
         // Flush remaining text from batcher as final sentence
-        if let Some(rest) = batcher.flush() {
-            if !crate::is_interrupted(expected) {
-                on_sentence(&rest);
-            }
+        if let Some(rest) = batcher.flush() && !crate::is_interrupted(expected) {
+            on_sentence(&rest);
         }
 
         // Wait for child to finish
@@ -251,10 +239,40 @@ impl Claude {
         Ok(full_text)
     }
 
+    /// Process a single stream event during streaming, accumulating text and
+    /// sending complete sentences to TTS.
+    fn process_stream_event(
+        event: &StreamEvent,
+        full_text: &mut String,
+        session_id: &mut Option<String>,
+        batcher: &mut crate::tts::SentenceBatcher,
+        on_sentence: &mut dyn FnMut(&str),
+    ) {
+        if event.event_type == "content_block_delta"
+            && let Some(delta) = &event.delta
+            && let Some(text) = &delta.text
+        {
+            full_text.push_str(text);
+            for sentence in batcher.add(text) {
+                on_sentence(&sentence);
+            }
+        }
+
+        if event.event_type == "result" {
+            if let Some(result_text) = &event.result && !result_text.is_empty() {
+                *full_text = result_text.clone();
+            }
+            if event.session_id.is_some() {
+                *session_id = event.session_id.clone();
+            }
+        }
+    }
+
     /// Parse line-by-line stream-json output from Claude.
     ///
     /// Extracts text content from assistant messages and the session_id
     /// from the final result event.
+    #[allow(dead_code)]
     fn parse_stream_response(
         &self,
         stdout: &str,
@@ -279,21 +297,18 @@ impl Claude {
             };
 
             // Collect text from content_block_delta events
-            if event.event_type == "content_block_delta" {
-                if let Some(delta) = &event.delta {
-                    if let Some(text) = &delta.text {
-                        response_text.push_str(text);
-                    }
-                }
+            if event.event_type == "content_block_delta"
+                && let Some(delta) = &event.delta
+                && let Some(text) = &delta.text
+            {
+                response_text.push_str(text);
             }
 
             // The final "result" event carries the full text and session_id
             if event.event_type == "result" {
-                if let Some(result_text) = &event.result {
+                if let Some(result_text) = &event.result && !result_text.is_empty() {
                     // Prefer the result field if present (it's the complete text)
-                    if !result_text.is_empty() {
-                        response_text = result_text.clone();
-                    }
+                    response_text = result_text.clone();
                 }
                 if event.session_id.is_some() {
                     session_id = event.session_id.clone();

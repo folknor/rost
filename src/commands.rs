@@ -1,4 +1,4 @@
-use crate::config::{CommandConfig, Config};
+use crate::config::Config;
 use tracing::info;
 
 /// Result of matching user speech against command patterns.
@@ -40,6 +40,7 @@ fn normalize(text: &str) -> String {
 }
 
 /// Simple Levenshtein distance for fuzzy matching.
+#[allow(clippy::needless_range_loop)]
 fn levenshtein(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
@@ -75,13 +76,11 @@ fn fuzzy_match_project<'a>(word: &str, project_names: &'a [String]) -> Option<&'
         let name_lower = name.to_lowercase();
         let dist = levenshtein(&word, &name_lower);
         let threshold = (name_lower.len() / 3).max(2);
-        if dist <= threshold {
-            if best.is_none() || dist < best.unwrap().1 {
-                best = Some((name, dist));
-            }
+        if dist <= threshold && best.is_none_or(|(_, d)| dist < d) {
+            best = Some((name, dist));
         }
     }
-    best.map(|(name, _)| name.as_ref())
+    best.map(|(name, _)| name)
 }
 
 /// Match transcribed text against built-in and user-defined commands.
@@ -138,15 +137,13 @@ pub fn match_command(text: &str, config: &Config, project_names: &[String]) -> M
     for cmd in &config.commands {
         for pattern in &cmd.patterns {
             let pattern_normalized = normalize(pattern);
-            if n.contains(&pattern_normalized) {
+            if n.contains(&pattern_normalized) && cmd.action == "run" {
                 info!(action = %cmd.action, "Command: user-defined");
-                if cmd.action == "run" {
-                    if let Some(run_cmd) = &cmd.run {
-                        return MatchResult::Run {
-                            command: run_cmd.clone(),
-                            response: cmd.response.clone(),
-                        };
-                    }
+                if let Some(run_cmd) = &cmd.run {
+                    return MatchResult::Run {
+                        command: run_cmd.clone(),
+                        response: cmd.response.clone(),
+                    };
                 }
             }
         }

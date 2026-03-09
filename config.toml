@@ -2,6 +2,10 @@
 sample_rate = 16000
 input_device = "default"
 output_device = "default"
+# wake_sound = "./sounds/wake.wav"       # played on wake word detection
+# failure_sound = "./sounds/failure.wav"  # played on STT/command errors
+speech_volume = 1.0                       # TTS speech volume (0.0–1.0)
+sound_volume = 1.0                        # sound effects volume (0.0–1.0)
 
 [wake_word]
 model = "hey_jarvis_v0.1"

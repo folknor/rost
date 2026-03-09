@@ -38,73 +38,41 @@ fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
     info!("Røst v2 starting...");
 
-    // Load config
-    let config_path = PathBuf::from("config.toml");
-    let config = if config_path.exists() {
-        let contents =
-            std::fs::read_to_string(&config_path).context("Failed to read config.toml")?;
-        toml::from_str::<Config>(&contents).context("Failed to parse config.toml")?
-    } else {
-        warn!("No config.toml found, using defaults");
-        toml::from_str::<Config>("").unwrap_or_else(|_| {
-            panic!("Cannot create default config — please create a config.toml");
-        })
-    };
+    let config = load_config()?;
     let config = Arc::new(config);
 
-    // Load state (for initial log message; pipeline worker loads its own copy)
-    let state_path = PathBuf::from("state.json");
-    let initial_state = AppState::load(&state_path).unwrap_or_else(|e| {
-        warn!("Failed to load state.json, starting fresh: {e}");
-        AppState::default()
-    });
-
-    // List audio devices
+    log_initial_state();
     audio::list_devices()?;
 
-    // Start audio capture
     let audio_stream =
         audio::AudioStream::start(&config.audio).context("Failed to start audio capture")?;
+    info!("Audio capture started");
 
-    info!("Audio capture started, entering main loop");
-    info!(
-        "Mode: {}",
-        match &initial_state.active_project {
-            Some(p) => format!("project ({p})"),
-            None => "lobby".to_string(),
-        }
-    );
-    drop(initial_state); // Pipeline worker owns the authoritative copy
-
-    // Initialize wake word detector (stays on main thread)
     let mut detector = wakeword::WakeWordDetector::new(&config.wake_word)
         .context("Failed to initialize wake word detector")?;
-
-    // Initialize Silero VAD (stays on main thread)
     let mut silero_vad = vad::SileroVad::new(&config.vad.model_path, &config.vad)
         .context("Failed to initialize Silero VAD")?;
 
-    // Initialize components that move to the worker thread
-    let transcriber =
-        stt::Transcriber::new(&config.stt.model_path).context("Failed to initialize STT")?;
-    let tts_engine = tts::Tts::new(&config.tts).context("Failed to initialize TTS engine")?;
-    let player =
-        playback::AudioPlayer::new().context("Failed to initialize audio playback")?;
+    let wake_sound = config
+        .audio
+        .wake_sound
+        .as_ref()
+        .map(|path| playback::SoundClip::load(path))
+        .transpose()
+        .context("Failed to load wake sound")?;
 
-    // Create pipeline (spawns worker thread)
-    let pipeline_handle = pipeline::Pipeline::new(
-        config.clone(),
-        state_path,
-        transcriber,
-        tts_engine,
-        player,
+    let main_player = playback::AudioPlayer::new(
+        &config.audio.output_device,
+        config.audio.speech_volume,
+        config.audio.sound_volume,
     )
-    .context("Failed to create pipeline")?;
+    .context("Failed to initialize main-thread audio playback")?;
 
-    // Graceful shutdown on Ctrl+C
+    let pipeline_handle = init_pipeline(&config)?;
+
     let shutdown_flag = Arc::new(AtomicBool::new(false));
     {
-        let flag = shutdown_flag.clone();
+        let flag = Arc::clone(&shutdown_flag);
         ctrlc::set_handler(move || {
             flag.store(true, Ordering::SeqCst);
         })
@@ -114,12 +82,93 @@ fn main() -> Result<()> {
     info!("Listening for wake word...");
     info!("Press Ctrl+C to exit");
 
-    // Main loop state
+    run_main_loop(
+        &audio_stream,
+        &pipeline_handle,
+        &shutdown_flag,
+        &mut detector,
+        &mut silero_vad,
+        &wake_sound,
+        &main_player,
+    );
+
+    audio_stream.stop();
+    info!("Røst v2 stopped.");
+    Ok(())
+}
+
+fn load_config() -> Result<Config> {
+    let config_path = PathBuf::from("config.toml");
+    if config_path.exists() {
+        let contents =
+            std::fs::read_to_string(&config_path).context("Failed to read config.toml")?;
+        toml::from_str::<Config>(&contents).context("Failed to parse config.toml")
+    } else {
+        warn!("No config.toml found, using defaults");
+        Ok(toml::from_str::<Config>("").unwrap_or_else(|_| {
+            panic!("Cannot create default config — please create a config.toml");
+        }))
+    }
+}
+
+fn log_initial_state() {
+    let state_path = PathBuf::from("state.json");
+    let initial_state = AppState::load(&state_path).unwrap_or_else(|e| {
+        warn!("Failed to load state.json, starting fresh: {e}");
+        AppState::default()
+    });
+    info!(
+        "Mode: {}",
+        match &initial_state.active_project {
+            Some(p) => format!("project ({p})"),
+            None => "lobby".to_string(),
+        }
+    );
+}
+
+fn init_pipeline(config: &Arc<Config>) -> Result<pipeline::Pipeline> {
+    let state_path = PathBuf::from("state.json");
+    let transcriber =
+        stt::Transcriber::new(&config.stt.model_path).context("Failed to initialize STT")?;
+    let tts_engine = tts::Tts::new(&config.tts).context("Failed to initialize TTS engine")?;
+    let player = playback::AudioPlayer::new(
+        &config.audio.output_device,
+        config.audio.speech_volume,
+        config.audio.sound_volume,
+    )
+    .context("Failed to initialize audio playback")?;
+    let failure_sound = config
+        .audio
+        .failure_sound
+        .as_ref()
+        .map(|path| playback::SoundClip::load(path))
+        .transpose()
+        .context("Failed to load failure sound")?;
+
+    pipeline::Pipeline::new(
+        Arc::clone(config),
+        state_path,
+        transcriber,
+        tts_engine,
+        player,
+        failure_sound,
+    )
+    .context("Failed to create pipeline")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_main_loop(
+    audio_stream: &audio::AudioStream,
+    pipeline_handle: &pipeline::Pipeline,
+    shutdown_flag: &AtomicBool,
+    detector: &mut wakeword::WakeWordDetector,
+    silero_vad: &mut vad::SileroVad,
+    wake_sound: &Option<playback::SoundClip>,
+    main_player: &playback::AudioPlayer,
+) {
     #[derive(Debug, PartialEq)]
     enum LoopState {
-        /// Passively listening for wake word
         Idle,
-        /// Wake word detected, capturing speech until silence
         Listening,
     }
 
@@ -127,14 +176,12 @@ fn main() -> Result<()> {
     let mut speech_buffer: Vec<f32> = Vec::new();
 
     loop {
-        // Check for Ctrl+C
         if shutdown_flag.load(Ordering::SeqCst) {
             info!("Ctrl+C received, shutting down...");
             pipeline_handle.send(pipeline::WorkerCommand::Shutdown);
             break;
         }
 
-        // Check for worker events
         if let Some(event) = pipeline_handle.try_recv_event() {
             match event {
                 pipeline::WorkerEvent::Idle => {
@@ -152,8 +199,10 @@ fn main() -> Result<()> {
                 LoopState::Idle => match detector.process(&chunk) {
                     Ok(true) => {
                         info!("Wake word detected! Listening...");
-                        // Interrupt any in-progress worker (cancels STT/Claude/TTS)
                         interrupt();
+                        if let Some(clip) = wake_sound {
+                            main_player.play_sound(clip);
+                        }
                         state = LoopState::Listening;
                         speech_buffer.clear();
                     }
@@ -165,7 +214,6 @@ fn main() -> Result<()> {
                 LoopState::Listening => {
                     speech_buffer.extend_from_slice(&chunk);
 
-                    // Silero VAD: neural speech/silence detection
                     let vad_result = silero_vad.process(&chunk);
                     let speech_ended = matches!(vad_result, Ok(Some(false)));
 
@@ -173,24 +221,11 @@ fn main() -> Result<()> {
                         warn!("VAD error: {e}");
                     }
 
-                    // End of speech: send to worker for processing
                     if speech_ended {
-                        let duration = speech_buffer.len() as f32 / 16000.0;
-                        info!("Speech ended: {duration:.1}s");
-
-                        // Send to worker — blocks briefly if worker is still
-                        // aborting from an interrupt (bounded(1) channel)
-                        pipeline_handle.send(pipeline::WorkerCommand::ProcessSpeech(
-                            std::mem::take(&mut speech_buffer),
-                        ));
-
-                        detector.reset();
-                        silero_vad.reset();
+                        send_speech(&mut speech_buffer, pipeline_handle, detector, silero_vad);
                         state = LoopState::Idle;
-                        info!("Listening for wake word...");
                     }
 
-                    // Safety: cap at 30 seconds of audio
                     if speech_buffer.len() > 16000 * 30 {
                         warn!("Speech buffer exceeded 30s, discarding");
                         speech_buffer.clear();
@@ -207,8 +242,22 @@ fn main() -> Result<()> {
             }
         }
     }
+}
 
-    audio_stream.stop();
-    info!("Røst v2 stopped.");
-    Ok(())
+fn send_speech(
+    speech_buffer: &mut Vec<f32>,
+    pipeline_handle: &pipeline::Pipeline,
+    detector: &mut wakeword::WakeWordDetector,
+    silero_vad: &mut vad::SileroVad,
+) {
+    let duration = speech_buffer.len() as f32 / 16000.0;
+    info!("Speech ended: {duration:.1}s");
+
+    pipeline_handle.send(pipeline::WorkerCommand::ProcessSpeech(
+        std::mem::take(speech_buffer),
+    ));
+
+    detector.reset();
+    silero_vad.reset();
+    info!("Listening for wake word...");
 }

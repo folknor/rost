@@ -10,7 +10,7 @@ use tracing::{debug, error, info, warn};
 use crate::claude::Claude;
 use crate::commands::{self, MatchResult};
 use crate::config::Config;
-use crate::playback::AudioPlayer;
+use crate::playback::{AudioPlayer, SoundClip};
 use crate::state::AppState;
 use crate::stt::Transcriber;
 use crate::tts::Tts;
@@ -29,6 +29,20 @@ pub enum WorkerEvent {
     Idle,
     /// Worker requests application shutdown (user said "shut down").
     RequestShutdown,
+}
+
+/// Bundles all worker-thread state into a single struct to reduce argument counts.
+struct WorkerCtx {
+    config: Arc<Config>,
+    state_path: PathBuf,
+    transcriber: Transcriber,
+    tts_engine: Tts,
+    player: AudioPlayer,
+    is_playing: Arc<AtomicBool>,
+    failure_sound: Option<SoundClip>,
+    claude_client: Claude,
+    app_state: AppState,
+    project_names: Vec<String>,
 }
 
 /// Multi-threaded pipeline coordinator.
@@ -58,25 +72,39 @@ impl Pipeline {
         transcriber: Transcriber,
         tts_engine: Tts,
         player: AudioPlayer,
+        failure_sound: Option<SoundClip>,
     ) -> anyhow::Result<Self> {
         let (cmd_tx, cmd_rx) = crossbeam_channel::bounded(1);
         let (event_tx, event_rx) = crossbeam_channel::bounded(8);
         let is_playing = Arc::new(AtomicBool::new(false));
-        let is_playing_worker = is_playing.clone();
+        let is_playing_worker = Arc::clone(&is_playing);
 
         let worker = std::thread::Builder::new()
             .name("pipeline-worker".into())
             .spawn(move || {
-                worker_loop(
-                    cmd_rx,
-                    event_tx,
+                let claude_client = Claude::new();
+                let app_state =
+                    AppState::load(&state_path).unwrap_or_else(|e| {
+                        warn!("Worker: failed to load state, starting fresh: {e}");
+                        AppState::default()
+                    });
+                let project_names: Vec<String> =
+                    config.projects.keys().cloned().collect();
+
+                let mut ctx = WorkerCtx {
                     config,
                     state_path,
                     transcriber,
                     tts_engine,
                     player,
-                    is_playing_worker,
-                );
+                    is_playing: is_playing_worker,
+                    failure_sound,
+                    claude_client,
+                    app_state,
+                    project_names,
+                };
+
+                worker_loop(cmd_rx, &event_tx, &mut ctx);
             })
             .context("Failed to spawn pipeline worker thread")?;
 
@@ -103,46 +131,22 @@ impl Pipeline {
 
 fn worker_loop(
     cmd_rx: Receiver<WorkerCommand>,
-    event_tx: Sender<WorkerEvent>,
-    config: Arc<Config>,
-    state_path: PathBuf,
-    transcriber: Transcriber,
-    mut tts_engine: Tts,
-    player: AudioPlayer,
-    is_playing: Arc<AtomicBool>,
+    event_tx: &Sender<WorkerEvent>,
+    ctx: &mut WorkerCtx,
 ) {
-    let claude_client = Claude::new();
-    let mut app_state = AppState::load(&state_path).unwrap_or_else(|e| {
-        warn!("Worker: failed to load state, starting fresh: {e}");
-        AppState::default()
-    });
-    let project_names: Vec<String> = config.projects.keys().cloned().collect();
-
     for cmd in cmd_rx {
         match cmd {
             WorkerCommand::ProcessSpeech(audio) => {
                 let expected = crate::INTERRUPT.load(Ordering::SeqCst);
 
-                let shutdown = process_speech(
-                    &audio,
-                    expected,
-                    &config,
-                    &mut app_state,
-                    &project_names,
-                    &claude_client,
-                    &transcriber,
-                    &mut tts_engine,
-                    &player,
-                    &is_playing,
-                    &state_path,
-                );
+                let shutdown = process_speech(&audio, expected, ctx);
 
-                is_playing.store(false, Ordering::Relaxed);
+                ctx.is_playing.store(false, Ordering::Relaxed);
 
                 if shutdown {
-                    let _ = event_tx.send(WorkerEvent::RequestShutdown);
+                    drop(event_tx.send(WorkerEvent::RequestShutdown));
                 } else {
-                    let _ = event_tx.send(WorkerEvent::Idle);
+                    drop(event_tx.send(WorkerEvent::Idle));
                 }
             }
             WorkerCommand::Shutdown => {
@@ -152,7 +156,7 @@ fn worker_loop(
     }
 
     // Save state on exit
-    if let Err(e) = app_state.save(&state_path) {
+    if let Err(e) = ctx.app_state.save(&ctx.state_path) {
         error!("Worker: failed to save state: {e}");
     }
 }
@@ -164,15 +168,7 @@ fn worker_loop(
 fn process_speech(
     audio: &[f32],
     expected: u64,
-    config: &Config,
-    app_state: &mut AppState,
-    project_names: &[String],
-    claude_client: &Claude,
-    transcriber: &Transcriber,
-    tts_engine: &mut Tts,
-    player: &AudioPlayer,
-    is_playing: &AtomicBool,
-    state_path: &std::path::Path,
+    ctx: &mut WorkerCtx,
 ) -> bool {
     // Check interrupt before STT
     if crate::is_interrupted(expected) {
@@ -184,7 +180,7 @@ fn process_speech(
     info!("Speech captured: {duration:.1}s ({} samples)", audio.len());
 
     // Transcribe
-    let text = match transcriber.transcribe(audio, &config.stt) {
+    let text = match ctx.transcriber.transcribe(audio, &ctx.config.stt) {
         Ok(t) if t.is_empty() => {
             info!("Transcription was empty, ignoring");
             return false;
@@ -195,6 +191,9 @@ fn process_speech(
         }
         Err(e) => {
             error!("STT failed: {e}");
+            if let Some(clip) = &ctx.failure_sound {
+                ctx.player.play_sound_blocking(clip);
+            }
             return false;
         }
     };
@@ -206,37 +205,37 @@ fn process_speech(
     }
 
     // Route through command matcher
-    let match_result = commands::match_command(&text, config, project_names);
+    let match_result = commands::match_command(&text, &ctx.config, &ctx.project_names);
 
     match match_result {
         MatchResult::NoMatch => {
             // Stream to Claude with sentence-by-sentence TTS
-            handle_claude_streaming(
-                &text,
-                expected,
-                config,
-                app_state,
-                claude_client,
-                tts_engine,
-                player,
-                is_playing,
-                state_path,
-            );
+            handle_claude_streaming(&text, expected, ctx);
             false
         }
         MatchResult::Shutdown => {
-            speak("Goodbye", tts_engine, player, is_playing, expected);
+            speak("Goodbye", &mut ctx.tts_engine, &ctx.player, &ctx.is_playing, expected);
             true
         }
         _ => {
-            let result =
-                handle_local_command(match_result, config, app_state, project_names, state_path);
+            let result = handle_local_command(
+                match_result,
+                &ctx.config,
+                &mut ctx.app_state,
+                &ctx.project_names,
+                &ctx.state_path,
+            );
             match result {
                 Ok(Some(response)) => {
-                    speak(&response, tts_engine, player, is_playing, expected);
+                    speak(&response, &mut ctx.tts_engine, &ctx.player, &ctx.is_playing, expected);
                 }
                 Ok(None) => {}
-                Err(e) => error!("Command error: {e}"),
+                Err(e) => {
+                    error!("Command error: {e}");
+                    if let Some(clip) = &ctx.failure_sound {
+                        ctx.player.play_sound_blocking(clip);
+                    }
+                }
             }
             false
         }
@@ -247,26 +246,20 @@ fn process_speech(
 fn handle_claude_streaming(
     text: &str,
     expected: u64,
-    config: &Config,
-    app_state: &mut AppState,
-    claude_client: &Claude,
-    tts_engine: &mut Tts,
-    player: &AudioPlayer,
-    is_playing: &AtomicBool,
-    state_path: &std::path::Path,
+    ctx: &mut WorkerCtx,
 ) {
-    let project_name = app_state.active_project.clone();
+    let project_name = ctx.app_state.active_project.clone();
     let project_info = project_name
         .as_ref()
-        .and_then(|name| config.projects.get(name).map(|cfg| (cfg, name.as_str())));
+        .and_then(|name| ctx.config.projects.get(name).map(|cfg| (cfg, name.as_str())));
 
-    let result = claude_client.send_streaming(
+    let result = ctx.claude_client.send_streaming(
         text,
         project_info,
-        app_state,
-        &config.claude,
+        &mut ctx.app_state,
+        &ctx.config.claude,
         &mut |sentence| {
-            speak(sentence, tts_engine, player, is_playing, expected);
+            speak(sentence, &mut ctx.tts_engine, &ctx.player, &ctx.is_playing, expected);
         },
         expected,
     );
@@ -274,7 +267,7 @@ fn handle_claude_streaming(
     match result {
         Ok(response) => {
             info!("Claude response: {response}");
-            if let Err(e) = app_state.save(state_path) {
+            if let Err(e) = ctx.app_state.save(&ctx.state_path) {
                 error!("Failed to save state: {e}");
             }
         }
@@ -286,9 +279,9 @@ fn handle_claude_streaming(
                 error!("Claude error: {e}");
                 speak(
                     "Sorry, Claude encountered an error",
-                    tts_engine,
-                    player,
-                    is_playing,
+                    &mut ctx.tts_engine,
+                    &ctx.player,
+                    &ctx.is_playing,
                     expected,
                 );
             }

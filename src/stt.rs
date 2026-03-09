@@ -89,7 +89,9 @@ impl Transcriber {
         params.set_print_realtime(false);
         params.set_print_timestamps(false);
 
-        let _ = state.full(params, &silence);
+        if let Err(e) = state.full(params, &silence) {
+            warn!("Whisper warmup inference failed: {e}");
+        }
         info!("Whisper warmup complete");
         Ok(())
     }
@@ -138,6 +140,7 @@ impl Transcriber {
 
         // audio_ctx optimization: only process mel frames covering actual audio length.
         // Each mel frame covers 160 samples (10ms at 16kHz). Cap at 1500 (30s max).
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let audio_ctx = ((n_samples / 160) as i32).min(1500);
         params.set_audio_ctx(audio_ctx);
 
@@ -249,7 +252,7 @@ fn remove_repetition_loops(text: &str) -> String {
                 j += n;
             }
 
-            if reps >= MAX_REPETITIONS + 1 {
+            if reps > MAX_REPETITIONS {
                 // Keep only the first occurrence
                 debug!(
                     "Repetition loop detected: {:?} x{reps}, keeping first",

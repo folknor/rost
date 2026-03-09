@@ -127,7 +127,7 @@ impl AudioStream {
                     .and_then(|mut devices| {
                         devices.find(|d| {
                             d.description()
-                                .map(|desc| format!("{}", desc).contains(device_name.as_ref() as &str))
+                                .map(|desc| format!("{desc}").contains(device_name.as_ref() as &str))
                                 .unwrap_or(false)
                         })
                     })
@@ -171,7 +171,7 @@ impl AudioStream {
             .spawn(move || {
                 process_audio_thread(
                     raw_receiver,
-                    sender,
+                    &sender,
                     device_sample_rate,
                     target_rate,
                     needs_resample,
@@ -181,63 +181,13 @@ impl AudioStream {
 
         let channels = device_channels;
 
-        // Build the input stream based on the device's sample format
-        let stream = match sample_format {
-            SampleFormat::F32 => {
-                let tx = raw_sender;
-                device.build_input_stream(
-                    &stream_config,
-                    move |data: &[f32], _info| {
-                        let mono = to_mono(data, channels);
-                        if let Err(TrySendError::Full(_)) = tx.try_send(mono) {
-                            // Drop frame rather than blocking the audio thread
-                            debug!("Audio channel full, dropping frame");
-                        }
-                    },
-                    move |err| {
-                        error!("Audio input stream error: {}", err);
-                    },
-                    None,
-                )?
-            }
-            SampleFormat::I16 => {
-                let tx = raw_sender;
-                device.build_input_stream(
-                    &stream_config,
-                    move |data: &[i16], _info| {
-                        let f32_data = i16_to_f32(data);
-                        let mono = to_mono(&f32_data, channels);
-                        if let Err(TrySendError::Full(_)) = tx.try_send(mono) {
-                            debug!("Audio channel full, dropping frame");
-                        }
-                    },
-                    move |err| {
-                        error!("Audio input stream error: {}", err);
-                    },
-                    None,
-                )?
-            }
-            SampleFormat::U16 => {
-                let tx = raw_sender;
-                device.build_input_stream(
-                    &stream_config,
-                    move |data: &[u16], _info| {
-                        let f32_data = u16_to_f32(data);
-                        let mono = to_mono(&f32_data, channels);
-                        if let Err(TrySendError::Full(_)) = tx.try_send(mono) {
-                            debug!("Audio channel full, dropping frame");
-                        }
-                    },
-                    move |err| {
-                        error!("Audio input stream error: {}", err);
-                    },
-                    None,
-                )?
-            }
-            other => {
-                bail!("Unsupported sample format: {:?}", other);
-            }
-        };
+        let stream = build_input_stream(
+            &device,
+            &stream_config,
+            sample_format,
+            channels,
+            raw_sender,
+        )?;
 
         stream.play().context("Failed to start audio stream")?;
 
@@ -267,6 +217,7 @@ impl AudioStream {
     /// Call this before resuming wake word detection after a long blocking
     /// operation (STT, Claude, TTS) to avoid processing stale audio that
     /// includes our own speaker output.
+    #[allow(dead_code)]
     pub fn drain(&self) -> usize {
         let mut count = 0;
         while self.receiver.try_recv().is_ok() {
@@ -283,11 +234,79 @@ impl AudioStream {
     }
 }
 
+/// Build the cpal input stream for the given sample format.
+/// Converts samples to mono f32 and sends them via `try_send` so the
+/// audio callback never blocks.
+fn build_input_stream(
+    device: &cpal::Device,
+    stream_config: &StreamConfig,
+    sample_format: SampleFormat,
+    channels: u16,
+    raw_sender: Sender<Vec<f32>>,
+) -> Result<cpal::Stream> {
+    let stream = match sample_format {
+        SampleFormat::F32 => {
+            let tx = raw_sender;
+            device.build_input_stream(
+                stream_config,
+                move |data: &[f32], _info| {
+                    let mono = to_mono(data, channels);
+                    if let Err(TrySendError::Full(_)) = tx.try_send(mono) {
+                        debug!("Audio channel full, dropping frame");
+                    }
+                },
+                move |err| {
+                    error!("Audio input stream error: {}", err);
+                },
+                None,
+            )?
+        }
+        SampleFormat::I16 => {
+            let tx = raw_sender;
+            device.build_input_stream(
+                stream_config,
+                move |data: &[i16], _info| {
+                    let f32_data = i16_to_f32(data);
+                    let mono = to_mono(&f32_data, channels);
+                    if let Err(TrySendError::Full(_)) = tx.try_send(mono) {
+                        debug!("Audio channel full, dropping frame");
+                    }
+                },
+                move |err| {
+                    error!("Audio input stream error: {}", err);
+                },
+                None,
+            )?
+        }
+        SampleFormat::U16 => {
+            let tx = raw_sender;
+            device.build_input_stream(
+                stream_config,
+                move |data: &[u16], _info| {
+                    let f32_data = u16_to_f32(data);
+                    let mono = to_mono(&f32_data, channels);
+                    if let Err(TrySendError::Full(_)) = tx.try_send(mono) {
+                        debug!("Audio channel full, dropping frame");
+                    }
+                },
+                move |err| {
+                    error!("Audio input stream error: {}", err);
+                },
+                None,
+            )?
+        }
+        other => {
+            bail!("Unsupported sample format: {other:?}");
+        }
+    };
+    Ok(stream)
+}
+
 /// Processing thread: receives raw mono chunks, resamples if needed,
 /// and sends 16kHz chunks to the output channel.
 fn process_audio_thread(
     input: Receiver<Vec<f32>>,
-    output: Sender<Vec<f32>>,
+    output: &Sender<Vec<f32>>,
     source_rate: u32,
     target_rate: u32,
     needs_resample: bool,
@@ -332,10 +351,8 @@ fn process_audio_thread(
 
             match resampler.process(&input_chunk) {
                 Ok(resampled) => {
-                    if !resampled.is_empty() {
-                        if output.send(resampled).is_err() {
-                            return; // Receiver dropped
-                        }
+                    if !resampled.is_empty() && output.send(resampled).is_err() {
+                        return; // Receiver dropped
                     }
                 }
                 Err(e) => {
