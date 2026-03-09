@@ -11,6 +11,7 @@ mod config;
 mod resample;
 mod state;
 mod stt;
+mod wakeword;
 
 use commands::MatchResult;
 use config::Config;
@@ -81,32 +82,94 @@ fn main() -> Result<()> {
         .context("Failed to create tokio runtime")?;
     let claude_client = claude::Claude::new();
 
-    // Main loop: accumulate audio, process wake word, STT, dispatch
-    // For now, this is a simplified loop that reads audio and prints levels.
-    // Wake word detection will be added once ONNX models are downloaded.
-    info!("Listening... (wake word detection not yet implemented)");
+    // Initialize wake word detector
+    let mut detector = wakeword::WakeWordDetector::new(&config.wake_word)
+        .context("Failed to initialize wake word detector")?;
+
+    info!("Listening for wake word...");
     info!("Press Ctrl+C to exit");
 
-    // Accumulate audio for level monitoring
-    let mut frame_count: u64 = 0;
+    // Main loop state
+    #[derive(Debug, PartialEq)]
+    enum LoopState {
+        /// Passively listening for wake word
+        Idle,
+        /// Wake word detected, capturing speech until silence
+        Listening,
+    }
+
+    let mut state = LoopState::Idle;
+    let mut speech_buffer: Vec<f32> = Vec::new();
+    let mut silence_frames: u32 = 0;
+    let silence_threshold = config.vad.speech_threshold;
+    // How many consecutive quiet chunks = silence (each chunk ~16ms at 256 samples/16kHz)
+    let silence_limit = config.vad.silence_duration_ms / 16;
+    let min_speech_samples = (config.vad.min_speech_duration_ms as f32 / 1000.0 * 16000.0) as usize;
+
     loop {
         match audio_stream.recv() {
             Ok(chunk) => {
-                frame_count += 1;
+                match state {
+                    LoopState::Idle => {
+                        match detector.process(&chunk) {
+                            Ok(true) => {
+                                info!("Wake word detected! Listening...");
+                                state = LoopState::Listening;
+                                speech_buffer.clear();
+                                silence_frames = 0;
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                warn!("Wake word error: {e}");
+                            }
+                        }
+                    }
+                    LoopState::Listening => {
+                        speech_buffer.extend_from_slice(&chunk);
 
-                // Print audio level every ~1 second (assuming ~62 chunks/sec at 256 samples/chunk)
-                if frame_count % 62 == 0 {
-                    let rms = (chunk.iter().map(|s| s * s).sum::<f32>() / chunk.len() as f32).sqrt();
-                    let db = 20.0 * rms.max(1e-10).log10();
-                    info!("Audio level: {db:.1} dB RMS ({} samples)", chunk.len());
+                        // Simple energy-based VAD
+                        let rms = (chunk.iter().map(|s| s * s).sum::<f32>()
+                            / chunk.len() as f32)
+                            .sqrt();
+
+                        if rms < silence_threshold {
+                            silence_frames += 1;
+                        } else {
+                            silence_frames = 0;
+                        }
+
+                        // End of speech: enough silence after minimum speech duration
+                        if silence_frames >= silence_limit
+                            && speech_buffer.len() >= min_speech_samples
+                        {
+                            info!(
+                                "Speech captured: {:.1}s ({} samples)",
+                                speech_buffer.len() as f32 / 16000.0,
+                                speech_buffer.len()
+                            );
+
+                            // TODO: Run STT on speech_buffer
+                            // TODO: handle_utterance() with transcribed text
+                            // TODO: TTS response
+
+                            // For now, just log and go back to idle
+                            info!("(STT not yet wired — returning to idle)");
+                            speech_buffer.clear();
+                            detector.reset();
+                            state = LoopState::Idle;
+                            info!("Listening for wake word...");
+                        }
+
+                        // Safety: cap at 30 seconds of audio
+                        if speech_buffer.len() > 16000 * 30 {
+                            warn!("Speech buffer exceeded 30s, discarding");
+                            speech_buffer.clear();
+                            detector.reset();
+                            state = LoopState::Idle;
+                            info!("Listening for wake word...");
+                        }
+                    }
                 }
-
-                // TODO: Feed to wake word detector
-                // TODO: When wake word detected:
-                //   1. Accumulate audio with VAD
-                //   2. On silence: run STT
-                //   3. Match command or send to Claude
-                //   4. TTS response
             }
             Err(e) => {
                 error!("Audio stream error: {e}");

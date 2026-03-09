@@ -1232,6 +1232,7 @@ dependencies = [
  "crossbeam-channel",
  "hound",
  "libc",
+ "ndarray",
  "ort",
  "rodio",
  "rubato",

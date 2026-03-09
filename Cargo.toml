@@ -13,7 +13,8 @@ libc = "0.2"
 audioadapter-buffers = "2"
 
 # ML inference
-ort = "2.0.0-rc.12"
+ort = { version = "2.0.0-rc.12", features = ["ndarray"] }
+ndarray = "0.17"
 whisper-rs = { version = "0.15", features = ["openblas"] }
 
 # Concurrency

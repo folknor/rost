@@ -58,12 +58,13 @@ Status: **Done**
 
 ## Milestone 1: Audio Pipeline + Wake Word
 - [ ] Download nb-whisper-small q5_0 model
-- [ ] Download openWakeWord ONNX models (melspectrogram + embedding + hey_jarvis)
+- [x] Download openWakeWord ONNX models (melspectrogram + embedding + hey_jarvis)
 - [x] cpal mic capture → bounded crossbeam channel → 16kHz mono PCM
 - [x] Resample via rubato if device ≠ 16kHz
-- [ ] Load openWakeWord ONNX models via ort
-- [ ] Run wake word inference on 80ms audio frames
-- [ ] Print "Wake word detected!" on trigger
+- [x] Load openWakeWord ONNX models via ort
+- [x] Run wake word inference on 80ms audio frames (3-stage pipeline)
+- [x] Wire into main loop and test with real mic
+- [x] Print "Wake word detected!" on trigger
 
 ## Milestone 2: Speech Capture + STT
 - [ ] After wake word: VAD for speech boundary detection
@@ -91,6 +92,11 @@ Status: **Done**
 - [ ] Permission hooks (voice approval)
 - [ ] Project management voice commands
 - [ ] config.toml support
+- [ ] Configurable microphone input device in config.toml (device name/id selection)
+- [ ] Configurable audio output device in config.toml (device name/id selection)
+- [ ] Configurable wake sound (plays on wake word detection, file path in config.toml)
+- [ ] Configurable failure sound (plays on command match failure / misunderstanding)
+- [ ] Configurable volume for speech output and sound effects (separate levels in config.toml)
 - [ ] Interruption (wake word during TTS cancels playback)
 - [ ] Streaming TTS (start speaking before Claude finishes)
 - [ ] Error recovery (mic disconnect, Claude timeout)
