@@ -412,11 +412,20 @@ For watching sessions live on plantasjen desktop.
    - Record audio, send bytes
    - Show response text
 
-4. **Iterate** (TODO)
+4. **Iterate**
    - [x] Add STT approval step
-   - [ ] Add multiple projects
-   - [ ] Add config file
+   - [x] Add multiple projects (projects.json, CRUD via WebSocket)
+   - [x] Add config file (projects.json)
    - [x] Add permission approval from phone (hooks)
+   - [ ] Build & test Android app (Kotlin, native notifications)
+   - [ ] Fix web UI "Transcribing..." hang (reported but not debugged)
+   - [ ] Make server URL configurable in Android app (hardcoded to plantasjen)
+   - [ ] Notify phone when Claude is done / ready for input
+   - [ ] TTS response readback on phone
+   - [ ] Image/screenshot input from phone
+   - [ ] Auth (currently relies on Tailscale network only)
+   - [ ] Handle long-running Claude commands (timeout/async)
+   - [ ] Interrupt Claude mid-response
 
 ---
 
