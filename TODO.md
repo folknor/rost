@@ -88,6 +88,18 @@ Status: **Done**
 - [x] rodio 0.22 playback via MixerDeviceSink + Player
 - [x] Mute wake word during playback (hangover 300ms)
 
+## Known Shortcuts / Technical Debt
+
+These are shortcuts taken during initial wiring that need to be addressed:
+
+- [ ] **Replace energy-based VAD with Silero VAD** — current RMS threshold is an anti-pattern (triggers on any loud noise). Use Silero VAD v5 ONNX via `ort` (already have the runtime) or whisper-rs built-in VAD. See research: hoover, whisper-cpp-plus-rs.
+- [ ] **Replace Piper CLI subprocess with native ONNX TTS** — current approach shells out to piper binary (~200ms overhead per call). Spec marks this as "fallback only". Options: sherpa-rs (confirmed Norwegian support + Rust FFI), or run Piper ONNX directly via `ort`.
+- [ ] **Drain audio channel before resuming wake word** — after STT/Claude/TTS (which can block 5-10+ seconds), stale audio including our own TTS output sits in the crossbeam channel. Wake word detector processes it and may false-trigger. Must drain channel before returning to Idle.
+- [ ] **Strip wake word from pre-roll buffer** — the 500ms pre-roll captures "hey jarvis" itself, which gets fed to whisper and contaminates transcription. Either trim the pre-roll to exclude wake word audio, or start capturing only after wake word detection (losing soft onset benefit).
+- [ ] **Multi-threaded pipeline** — spec describes separate audio/processing/STT threads connected by bounded crossbeam channels. Current implementation blocks the entire main loop on STT → Claude → TTS → playback sequentially. No concurrency.
+- [ ] **Sentence batching + streaming TTS** — entire Claude response is synthesized at once. Should batch at sentence boundaries and start speaking while Claude is still generating. The ai-mate pattern: parse stream-json events, extract partial text, feed to TTS incrementally.
+- [ ] **Graceful Ctrl+C handling** — process just dies on signal. State may not be saved. Need signal handler that saves state.json and cleanly shuts down audio streams.
+
 ## Milestone 5: Polish
 - [ ] Permission hooks (voice approval)
 - [x] Project management voice commands (switch, lobby, list, current, shutdown)
