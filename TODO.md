@@ -57,7 +57,7 @@ Status: **Done**
 - [x] System deps: `libasound2-dev`, `libopenblas-dev`
 
 ## Milestone 1: Audio Pipeline + Wake Word
-- [ ] Download nb-whisper-small q5_0 model
+- [x] Download nb-whisper-small q5_0 model
 - [x] Download openWakeWord ONNX models (melspectrogram + embedding + hey_jarvis)
 - [x] cpal mic capture → bounded crossbeam channel → 16kHz mono PCM
 - [x] Resample via rubato if device ≠ 16kHz
@@ -67,31 +67,31 @@ Status: **Done**
 - [x] Print "Wake word detected!" on trigger
 
 ## Milestone 2: Speech Capture + STT
-- [ ] After wake word: VAD for speech boundary detection
-- [ ] Pre-roll buffer (500ms) to capture soft onsets
-- [ ] Capture audio until silence detected
+- [x] After wake word: energy-based VAD for speech boundary detection (Silero upgrade later)
+- [x] Pre-roll buffer (500ms) to capture soft onsets
+- [x] Capture audio until silence detected
 - [x] whisper-rs integration with warmup, audio_ctx optimization, hallucination filtering
-- [ ] Feed captured audio to whisper-rs with nb-whisper model
-- [ ] Print transcribed Norwegian text
+- [x] Feed captured audio to whisper-rs with nb-whisper model
+- [x] Print transcribed Norwegian text
 
 ## Milestone 3: Claude Integration
 - [x] Shell out to `claude -p` with transcribed text
 - [x] Parse stream-json response
 - [x] Session management (resume, project switching)
 - [x] Lobby vs project mode
-- [ ] Wire into main loop
+- [x] Wire into main loop
 
 ## Milestone 4: TTS + Audio Out
-- [ ] TTS engine (Piper or Kokoro via native ONNX)
-- [ ] Text cleaning (strip markdown)
+- [x] TTS engine (Piper CLI with Norwegian voice no_NO-talesyntese-medium)
+- [x] Text cleaning (strip markdown, code blocks, links, bullets, punctuation)
 - [ ] Sentence batching for natural speech
-- [ ] rodio playback
-- [ ] Mute wake word during playback (hangover 300ms)
+- [x] rodio 0.22 playback via MixerDeviceSink + Player
+- [x] Mute wake word during playback (hangover 300ms)
 
 ## Milestone 5: Polish
 - [ ] Permission hooks (voice approval)
-- [ ] Project management voice commands
-- [ ] config.toml support
+- [x] Project management voice commands (switch, lobby, list, current, shutdown)
+- [x] config.toml support
 - [ ] Configurable microphone input device in config.toml (device name/id selection)
 - [ ] Configurable audio output device in config.toml (device name/id selection)
 - [ ] Configurable wake sound (plays on wake word detection, file path in config.toml)

@@ -57,7 +57,7 @@ pub struct SttConfig {
 pub struct TtsConfig {
     #[serde(default = "default_tts_engine")]
     pub engine: String,
-    pub model: String,
+    pub model_path: String,
     #[serde(default)]
     pub speaker_id: u32,
 }

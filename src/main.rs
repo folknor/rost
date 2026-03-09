@@ -8,9 +8,11 @@ mod audio;
 mod claude;
 mod commands;
 mod config;
+mod playback;
 mod resample;
 mod state;
 mod stt;
+mod tts;
 mod wakeword;
 
 use commands::MatchResult;
@@ -89,6 +91,14 @@ fn main() -> Result<()> {
     // Initialize STT transcriber (loads model + warmup)
     let transcriber = stt::Transcriber::new(&config.stt.model_path)
         .context("Failed to initialize STT transcriber")?;
+
+    // Initialize TTS engine
+    let tts_engine = tts::Tts::new(&config.tts)
+        .context("Failed to initialize TTS engine")?;
+
+    // Initialize audio playback
+    let player = playback::AudioPlayer::new()
+        .context("Failed to initialize audio playback")?;
 
     info!("Listening for wake word...");
     info!("Press Ctrl+C to exit");
@@ -190,7 +200,25 @@ fn main() -> Result<()> {
                                     ) {
                                         Ok((Some(response), shutdown)) => {
                                             info!("Response: {response}");
-                                            // TODO: TTS playback of response
+                                            // Synthesize and play response
+                                            match tts_engine.synthesize(&response) {
+                                                Ok(samples) if !samples.is_empty() => {
+                                                    player.play_blocking(
+                                                        &samples,
+                                                        tts_engine.sample_rate(),
+                                                    );
+                                                    // 300ms hangover after playback —
+                                                    // prevents speaker output from
+                                                    // triggering wake word detection.
+                                                    std::thread::sleep(
+                                                        std::time::Duration::from_millis(300),
+                                                    );
+                                                }
+                                                Ok(_) => {}
+                                                Err(e) => {
+                                                    warn!("TTS failed: {e}");
+                                                }
+                                            }
                                             should_shutdown = shutdown;
                                         }
                                         Ok((None, shutdown)) => {
