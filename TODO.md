@@ -93,7 +93,7 @@ Status: **Done**
 These are shortcuts taken during initial wiring that need to be addressed:
 
 - [x] **Replace energy-based VAD with Silero VAD** — ~~current RMS threshold is an anti-pattern~~ Replaced with Silero VAD v5 ONNX via `ort`. 512-sample frames, LSTM hidden state, speech probability 0.0–1.0.
-- [ ] **Replace Piper CLI subprocess with native ONNX TTS** — current approach shells out to piper binary (~200ms overhead per call). Spec marks this as "fallback only". Options: sherpa-rs (confirmed Norwegian support + Rust FFI), or run Piper ONNX directly via `ort`. Requires espeak-ng for phonemization.
+- [x] **Replace Piper CLI subprocess with native ONNX TTS** — ~~shells out to piper binary (~200ms overhead per call)~~ Now uses `piper_phonemize` binary (~11ms) for phonemization + ONNX VITS model inference via `ort` (~90ms for 2.5s audio). Model stays loaded in memory. Total latency ~100ms vs ~200ms before.
 - [x] **Drain audio channel before resuming wake word** — ~~stale audio including TTS output would false-trigger~~ `AudioStream::drain()` clears the channel before returning to Idle. (No longer needed with multi-threaded pipeline — main thread consumes audio continuously.)
 - [x] **Strip wake word from pre-roll buffer** — ~~pre-roll captured "hey jarvis"~~ Removed pre-roll seeding entirely. Speech buffer starts fresh after wake word detection.
 - [x] **Multi-threaded pipeline** — ~~blocks the entire main loop on STT → Claude → TTS → playback sequentially~~ Dedicated worker thread handles STT → Claude → TTS → playback via bounded(1) crossbeam channel. Main thread runs wake word + VAD continuously. AtomicU64 interrupt counter cancels in-progress work when new wake word detected. Wake word detection active during playback enables interruption.

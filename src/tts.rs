@@ -1,62 +1,107 @@
 use anyhow::{Context, Result, bail};
+use ort::session::Session;
+use ort::value::Tensor;
 use std::io::Write;
 use std::process::{Command, Stdio};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 use crate::config::TtsConfig;
 
-/// Text-to-speech engine backed by Piper CLI.
+/// Text-to-speech engine using native ONNX inference via `ort`.
 ///
-/// Piper outputs raw 16-bit signed PCM at the model's sample rate (typically 22050 Hz).
-/// We return the raw samples along with the sample rate for playback.
+/// Phonemization is handled by the bundled `piper_phonemize` binary (~20ms
+/// subprocess overhead). The VITS ONNX model stays loaded in memory for
+/// zero-cost inference after the first call.
+///
+/// This replaces the previous approach of shelling out to the full `piper`
+/// binary (~200ms overhead per call including model loading).
 pub struct Tts {
-    piper_path: String,
-    model_path: String,
+    session: Session,
+    phonemize_bin: String,
     espeak_data_path: String,
-    speaker_id: u32,
+    language: String,
     sample_rate: u32,
+    noise_scale: f32,
+    length_scale: f32,
+    noise_w: f32,
 }
 
 impl Tts {
     pub fn new(config: &TtsConfig) -> Result<Self> {
-        // Resolve paths relative to the binary
         let bin_dir = std::path::Path::new("./bin");
-        let piper_path = bin_dir.join("piper");
+        let phonemize_bin = bin_dir.join("piper_phonemize");
         let espeak_data_path = bin_dir.join("espeak-ng-data");
         let model_path = std::path::Path::new(&config.model_path);
 
-        if !piper_path.exists() {
-            bail!("Piper binary not found at {}", piper_path.display());
+        if !phonemize_bin.exists() {
+            bail!(
+                "piper_phonemize binary not found at {}",
+                phonemize_bin.display()
+            );
         }
         if !model_path.exists() {
             bail!("TTS model not found at {}", model_path.display());
         }
 
-        // Read sample rate from model config JSON
+        // Read model config JSON for sample rate, language, and inference params
         let config_path = format!("{}.json", config.model_path);
-        let sample_rate = if std::path::Path::new(&config_path).exists() {
-            let json: serde_json::Value = serde_json::from_str(
+        let model_config: serde_json::Value = if std::path::Path::new(&config_path).exists() {
+            serde_json::from_str(
                 &std::fs::read_to_string(&config_path)
                     .context("Failed to read TTS model config")?,
             )
-            .context("Failed to parse TTS model config")?;
-            json["audio"]["sample_rate"].as_u64().unwrap_or(22050) as u32
+            .context("Failed to parse TTS model config")?
         } else {
-            22050
+            bail!("TTS model config not found at {config_path}");
         };
+
+        let sample_rate = model_config["audio"]["sample_rate"]
+            .as_u64()
+            .unwrap_or(22050) as u32;
+        let language = model_config["espeak"]["voice"]
+            .as_str()
+            .unwrap_or("nb")
+            .to_string();
+        let noise_scale = model_config["inference"]["noise_scale"]
+            .as_f64()
+            .unwrap_or(0.667) as f32;
+        let length_scale = model_config["inference"]["length_scale"]
+            .as_f64()
+            .unwrap_or(1.0) as f32;
+        let noise_w = model_config["inference"]["noise_w"]
+            .as_f64()
+            .unwrap_or(0.8) as f32;
+
+        // Load ONNX model
+        info!("Loading TTS ONNX model from {}", model_path.display());
+        let mut builder = Session::builder()
+            .map_err(|e| anyhow::anyhow!("Failed to create TTS session builder: {e}"))?;
+        builder = builder
+            .with_intra_threads(4)
+            .map_err(|e| anyhow::anyhow!("Failed to set TTS intra threads: {e}"))?;
+        let session = builder
+            .commit_from_file(model_path)
+            .map_err(|e| anyhow::anyhow!("Failed to load TTS ONNX model: {e}"))?;
 
         info!(
             sample_rate,
+            language,
+            noise_scale,
+            length_scale,
+            noise_w,
             model = %model_path.display(),
-            "TTS engine initialized (Piper CLI)"
+            "TTS engine initialized (native ONNX)"
         );
 
         Ok(Self {
-            piper_path: piper_path.to_string_lossy().into_owned(),
-            model_path: config.model_path.clone(),
+            session,
+            phonemize_bin: phonemize_bin.to_string_lossy().into_owned(),
             espeak_data_path: espeak_data_path.to_string_lossy().into_owned(),
-            speaker_id: config.speaker_id,
+            language,
             sample_rate,
+            noise_scale,
+            length_scale,
+            noise_w,
         })
     }
 
@@ -66,7 +111,7 @@ impl Tts {
     }
 
     /// Synthesize text to raw i16 PCM samples at the model's sample rate.
-    pub fn synthesize(&self, text: &str) -> Result<Vec<i16>> {
+    pub fn synthesize(&mut self, text: &str) -> Result<Vec<i16>> {
         let cleaned = clean_for_tts(text);
         if cleaned.is_empty() {
             return Ok(Vec::new());
@@ -74,49 +119,22 @@ impl Tts {
 
         debug!(text = %cleaned, "Synthesizing TTS");
 
-        // Piper needs LD_LIBRARY_PATH set to find its bundled libs
-        let bin_dir = std::path::Path::new(&self.piper_path)
-            .parent()
-            .unwrap_or(std::path::Path::new("."));
-
-        let mut child = Command::new(&self.piper_path)
-            .arg("--model")
-            .arg(&self.model_path)
-            .arg("--speaker")
-            .arg(self.speaker_id.to_string())
-            .arg("--output_raw")
-            .arg("--espeak_data")
-            .arg(&self.espeak_data_path)
-            .arg("--quiet")
-            .env("LD_LIBRARY_PATH", bin_dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("Failed to spawn piper process")?;
-
-        // Write text to stdin
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(cleaned.as_bytes())
-                .context("Failed to write to piper stdin")?;
-            // stdin is dropped here, closing the pipe
+        // Step 1: Phonemize via piper_phonemize binary
+        let phoneme_ids = self.phonemize(&cleaned)?;
+        if phoneme_ids.is_empty() {
+            return Ok(Vec::new());
         }
 
-        let output = child
-            .wait_with_output()
-            .context("Failed to wait for piper process")?;
+        // Step 2: Run ONNX inference
+        let audio = self.infer(&phoneme_ids)?;
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            bail!("Piper TTS failed: {stderr}");
-        }
-
-        // Output is raw 16-bit signed LE PCM
-        let samples: Vec<i16> = output
-            .stdout
-            .chunks_exact(2)
-            .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
+        // Step 3: Convert f32 [-1, 1] to i16
+        let samples: Vec<i16> = audio
+            .iter()
+            .map(|&s| {
+                let clamped = s.clamp(-1.0, 1.0);
+                (clamped * i16::MAX as f32) as i16
+            })
             .collect();
 
         debug!(
@@ -126,6 +144,109 @@ impl Tts {
         );
 
         Ok(samples)
+    }
+
+    /// Convert text to phoneme IDs using the bundled piper_phonemize binary.
+    ///
+    /// Returns a Vec<i64> of phoneme IDs including BOS/EOS tokens and
+    /// inter-phoneme padding, ready for direct ONNX model input.
+    fn phonemize(&self, text: &str) -> Result<Vec<i64>> {
+        let bin_dir = std::path::Path::new(&self.phonemize_bin)
+            .parent()
+            .unwrap_or(std::path::Path::new("."));
+
+        let mut child = Command::new(&self.phonemize_bin)
+            .arg("-l")
+            .arg(&self.language)
+            .arg("--espeak_data")
+            .arg(&self.espeak_data_path)
+            .env("LD_LIBRARY_PATH", bin_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("Failed to spawn piper_phonemize")?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(text.as_bytes())
+                .context("Failed to write to piper_phonemize stdin")?;
+        }
+
+        let output = child
+            .wait_with_output()
+            .context("Failed to wait for piper_phonemize")?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!("piper_phonemize failed: {stderr}");
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let json: serde_json::Value =
+            serde_json::from_str(stdout.trim()).context("Failed to parse phonemize output")?;
+
+        let ids: Vec<i64> = json["phoneme_ids"]
+            .as_array()
+            .context("phoneme_ids not found in phonemize output")?
+            .iter()
+            .filter_map(|v| v.as_i64())
+            .collect();
+
+        debug!(
+            phoneme_count = ids.len(),
+            "Phonemization complete"
+        );
+
+        Ok(ids)
+    }
+
+    /// Run VITS ONNX model inference on phoneme IDs.
+    ///
+    /// Input tensors:
+    /// - `input`: i64 [1, N] — phoneme IDs
+    /// - `input_lengths`: i64 [1] — number of phoneme IDs
+    /// - `scales`: f32 [3] — [noise_scale, length_scale, noise_w]
+    ///
+    /// Output tensor:
+    /// - `output`: f32 [1, T, 1, D] — raw audio samples (flattened)
+    fn infer(&mut self, phoneme_ids: &[i64]) -> Result<Vec<f32>> {
+        let n = phoneme_ids.len();
+
+        // Input: phoneme IDs [1, N]
+        let input_tensor = Tensor::from_array((
+            [1usize, n],
+            phoneme_ids.to_vec().into_boxed_slice(),
+        ))
+        .map_err(|e| anyhow::anyhow!("Failed to create TTS input tensor: {e}"))?;
+
+        // Input lengths: [1]
+        let lengths_tensor = Tensor::from_array((
+            [1usize],
+            vec![n as i64].into_boxed_slice(),
+        ))
+        .map_err(|e| anyhow::anyhow!("Failed to create TTS lengths tensor: {e}"))?;
+
+        // Scales: [3] — noise_scale, length_scale, noise_w
+        let scales_tensor = Tensor::from_array((
+            [3usize],
+            vec![self.noise_scale, self.length_scale, self.noise_w].into_boxed_slice(),
+        ))
+        .map_err(|e| anyhow::anyhow!("Failed to create TTS scales tensor: {e}"))?;
+
+        let outputs = self
+            .session
+            .run(ort::inputs![input_tensor, lengths_tensor, scales_tensor])
+            .map_err(|e| anyhow::anyhow!("TTS ONNX inference failed: {e}"))?;
+
+        // Output: f32 [1, T, 1, D] — flatten to 1D audio
+        let output_view = outputs[0]
+            .try_extract_array::<f32>()
+            .map_err(|e| anyhow::anyhow!("Failed to extract TTS audio output: {e}"))?;
+
+        let audio: Vec<f32> = output_view.iter().copied().collect();
+
+        Ok(audio)
     }
 }
 
@@ -232,7 +353,8 @@ fn clean_for_tts(text: &str) -> String {
                 if let Some(end) = cleaned[start + mid..].find(')') {
                     let link_text = &cleaned[start + 1..start + mid].to_string();
                     let full_end = start + mid + end + 1;
-                    cleaned = format!("{}{}{}", &cleaned[..start], link_text, &cleaned[full_end..]);
+                    cleaned =
+                        format!("{}{}{}", &cleaned[..start], link_text, &cleaned[full_end..]);
                     continue;
                 }
             }
@@ -247,16 +369,13 @@ fn clean_for_tts(text: &str) -> String {
             cleaned = cleaned[2..].to_string();
         }
         // Numbered list: "1. " etc
-        if let Some(rest) = cleaned
-            .find(". ")
-            .and_then(|i| {
-                if i <= 3 && cleaned[..i].chars().all(|c| c.is_ascii_digit()) {
-                    Some(&cleaned[i + 2..])
-                } else {
-                    None
-                }
-            })
-        {
+        if let Some(rest) = cleaned.find(". ").and_then(|i| {
+            if i <= 3 && cleaned[..i].chars().all(|c| c.is_ascii_digit()) {
+                Some(&cleaned[i + 2..])
+            } else {
+                None
+            }
+        }) {
             cleaned = rest.to_string();
         }
 
