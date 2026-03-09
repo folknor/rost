@@ -41,7 +41,7 @@ fn normalize(text: &str) -> String {
 
 /// Simple Levenshtein distance for fuzzy matching.
 #[allow(clippy::needless_range_loop)]
-fn levenshtein(a: &str, b: &str) -> usize {
+pub(crate) fn levenshtein(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
     let (m, n) = (a.len(), b.len());

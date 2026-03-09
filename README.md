@@ -1,134 +1,195 @@
-# Røst
+# Røst v2
 
-Voice interface for Claude Code. Speak into your phone, get responses from Claude.
+Always-on voice assistant: wake word → Norwegian STT → Claude Code → TTS → speaker.
 
-```
-Phone → WebSocket → STT (faster-whisper) → Claude -p → Response → Phone
-```
-
-## Requirements
-
-- Python 3.11+
-- NVIDIA GPU with CUDA 12 (for faster-whisper)
-- ffmpeg
-- Tailscale (for phone access)
-
-## Setup
-
-```bash
-# Install dependencies
-uv sync
-
-# Download STT models (first run)
-uv run python -c "
-from main import get_whisper_model
-get_whisper_model()
-"
-
-# Set up Tailscale operator (one-time, enables serve without sudo)
-sudo tailscale set --operator=$USER
-```
-
-## Usage
-
-```bash
-# Start the server
-uv run python main.py
-
-# Expose via Tailscale HTTPS (required for phone mic access)
-tailscale serve --bg http://localhost:8765
-
-# Access from phone
-# https://<your-machine>.tail-net.ts.net
-```
+Single Rust binary. CPU-only (no CUDA). Runs on a desktop (5900X, 32GB RAM).
 
 ## How it works
 
-1. Open the web UI on your phone
-2. Hold the "Record" button and speak
-3. Release to get transcription
-4. Tap "Send to Claude" to approve
-5. See Claude's response
-
-## Files
-
 ```
-main.py              # WebSocket server + STT + Claude integration
-web/index.html       # Mobile web UI
-permission-hook.sh   # Hook script for permission approval from phone
-test_client.py       # CLI test client
-test_stt.py          # STT model benchmarks
-models/              # Symlink to model storage
+mic → wake word (ONNX) → VAD (Silero) → STT (nb-whisper) → Claude Code → TTS (Piper ONNX) → speaker
 ```
 
-## Permission Approval from Phone
+1. Listens for "Hey Jarvis" wake word via openWakeWord ONNX models
+2. Captures speech until Silero VAD detects silence
+3. Transcribes Norwegian speech with nb-whisper (normalizes dialects to Bokmål)
+4. Routes to local commands (project switching, shutdown) or streams to Claude Code
+5. Synthesizes response with Piper VITS Norwegian voice, sentence-by-sentence while Claude is still generating
+6. Interrupts on new wake word — cancels in-progress STT/Claude/TTS within one sentence boundary
 
-To approve/deny Claude's tool usage from your phone in real-time:
+## Building
 
-1. Copy the hook config to your project:
-   ```bash
-   cp -r example-config/.claude /path/to/your/project/
-   ```
+```bash
+# System dependencies (Ubuntu/Debian)
+sudo apt install libasound2-dev libopenblas-dev
 
-2. Edit the path in `.claude/settings.json` if needed:
-   ```json
-   {
-     "hooks": {
-       "PermissionRequest": [{
-         "matcher": "",
-         "hooks": [{
-           "type": "command",
-           "command": "/home/folk/Programs/røst/permission-hook.sh"
-         }]
-       }]
-     }
-   }
-   ```
+# Build
+cargo build --release
+```
 
-3. When Claude needs permission, your phone will vibrate and show the request.
-   Tap "Allow" or "Deny" to respond.
+## Models
 
-The hook communicates with Røst on port 8766 (separate from WebSocket on 8765).
+Download these before running:
+
+| Model | Purpose | Path |
+|-------|---------|------|
+| nb-whisper-small q5_0 | Norwegian STT | `models/stt/nb-whisper-small-q5_0.bin` |
+| openWakeWord melspectrogram | Wake word stage 1 | `models/wake_word/melspectrogram.onnx` |
+| openWakeWord embedding | Wake word stage 2 | `models/wake_word/embedding_model.onnx` |
+| hey_jarvis_v0.1 | Wake word classifier | `models/wake_word/hey_jarvis_v0.1.onnx` |
+| Silero VAD v5 | Voice activity detection | `models/vad/silero_vad.onnx` |
+| Piper talesyntese-medium | Norwegian TTS | `models/tts/no_NO-talesyntese-medium.onnx` |
+
+Also requires `bin/piper_phonemize` and `bin/espeak-ng-data/` for TTS phonemization.
+
+See `TODO.md` for download URLs.
 
 ## Configuration
 
-Edit `main.py` to change:
+All configuration is in `config.toml`. Run with `cargo run` from the project directory.
 
-```python
-PROJECT = {
-    "name": "default",
-    "path": Path.home() / "Projects",  # Working directory for Claude
-    "allowed_tools": ["Bash", "Read", "Edit", "Write", "Glob", "Grep"],
-}
+### Audio devices
+
+```toml
+[audio]
+input_device = "default"   # microphone
+output_device = "default"  # speaker
 ```
 
-## Testing
+Set to `"default"` to use system defaults, or a **substring** of the device name. Device descriptions are logged at startup:
 
-```bash
-# Test WebSocket connection
-uv run python test_client.py ping
-
-# Test audio transcription
-uv run python test_client.py audio recording.mp3
-
-# Test Claude integration
-uv run python test_client.py text "What is 2+2?"
-
-# Benchmark STT models
-uv run python test_stt.py --whisper recording.mp3
+```
+Default input: "HDA Intel PCH: ALC1220 Analog" (48000 Hz, 2 ch, F32)
+Default output: "HDA Intel PCH: ALC1220 Analog"
 ```
 
-## Performance
+To select a specific device, use any unique part of the name:
 
-STT benchmarks on RTX 3080:
+```toml
+input_device = "USB Audio"
+output_device = "ALC1220"
+```
 
-| Model | Speed | Notes |
-|-------|-------|-------|
-| faster-whisper/small | 75-95x realtime | Best balance |
-| faster-whisper/medium | 46-52x | Slightly better quality |
-| faster-whisper/large-v3 | 28-34x | Highest accuracy |
-| vosk/small | 20-25x | CPU-only, misses technical terms |
-| vosk/large | 6-8x | CPU-only |
+### Volume
+
+```toml
+[audio]
+speech_volume = 1.0   # TTS speech output (0.0–1.0)
+sound_volume = 1.0    # sound effects: wake sound, failure sound (0.0–1.0)
+```
+
+Volume is applied as sample multiplication before playback. `1.0` is full volume, `0.5` is half, `0.0` is mute.
+
+### Sound effects
+
+```toml
+[audio]
+wake_sound = "./sounds/wake.wav"         # played when wake word is detected
+failure_sound = "./sounds/failure.wav"   # played on STT failure or command error
+```
+
+Both are optional — omit the line to disable.
+
+**Supported formats:** WAV, MP3, OGG (Vorbis), FLAC, MP4/AAC. Files are decoded at startup and held in memory, so keep them short (a few seconds max).
+
+The wake sound plays **non-blocking** on the main thread so it doesn't delay speech capture. The failure sound plays **blocking** on the worker thread.
+
+### Wake word
+
+```toml
+[wake_word]
+model = "hey_jarvis_v0.1"
+threshold = 0.5
+models_dir = "./models/wake_word"
+```
+
+The threshold controls sensitivity (0.0–1.0). Lower = more sensitive but more false positives.
+
+### STT
+
+```toml
+[stt]
+model_path = "./models/stt/nb-whisper-small-q5_0.bin"
+language = "no"
+beam_size = 5
+```
+
+### TTS
+
+```toml
+[tts]
+model_path = "./models/tts/no_NO-talesyntese-medium.onnx"
+```
+
+Uses `piper_phonemize` for phonemization (~11ms) and ONNX Runtime for VITS inference (~90ms for 2.5s of audio).
+
+### Claude
+
+```toml
+[claude]
+lobby_permission_mode = "plan"
+default_allowed_tools = ["Bash", "Read", "Edit", "Write", "Glob", "Grep"]
+timeout_seconds = 300
+```
+
+### Projects
+
+```toml
+[projects.myproject]
+path = "/home/user/projects/myproject"
+allowed_tools = ["Bash", "Read", "Edit", "Write", "Glob", "Grep"]
+```
+
+Switch projects by voice: "switch to myproject". Each project gets its own Claude session with `--resume`.
+
+## Voice commands
+
+- **"switch to \<project\>"** — activate a project (fuzzy matched)
+- **"new session"** — clear the current project's Claude session
+- **"go to lobby" / "lobby mode"** — deactivate project, enter lobby (no tools)
+- **"list projects"** — speak configured project names
+- **"current project"** — speak the active project name
+- **"shut down" / "goodbye"** — stop Røst
+
+Anything else is sent to Claude Code.
+
+## Speech-to-code preprocessing
+
+Before transcribed speech reaches Claude, Røst automatically resolves spoken references against the actual project on disk. This happens in two layers:
+
+**Filename resolution** — spoken file and folder names are matched against the project tree:
+
+| You say | Claude receives |
+|---------|----------------|
+| "read TODO" | `read ./TODO.md` |
+| "open cargo toml" | `open ./Cargo.toml` |
+| "edit main dot rs" | `edit ./src/main.rs` |
+| "read the foobar markdown research document" | `read ./research/foobar.md` |
+
+Resolution works in four phases (most confident first): explicit dot patterns ("X dot Y"), adjacent words as dotted filenames ("cargo toml"), scored multi-signal matching (combining directory names, natural language extensions like "markdown" → `.md`, and fuzzy stem matching), and unique stem fallback ("TODO" → `TODO.md` when unambiguous).
+
+**Project context injection** — every prompt to Claude is prefixed with:
+
+```
+[Project: pnpm (node), cargo (rust)]
+[Scripts: build, test, lint, dev, type-check]
+[Project files: src/, research/, Cargo.toml, package.json, ...]
+```
+
+This tells Claude which package manager to use (so it runs `pnpm test`, not `npm test`), what scripts/tasks are available, and what files exist. Toolchain detection checks lock files (`pnpm-lock.yaml`, `Cargo.lock`, `uv.lock`, etc.) and scripts are extracted from `package.json`, `Makefile`, and `justfile`.
+
+## Architecture
+
+Two threads connected by a bounded(1) crossbeam channel:
+
+- **Main thread**: audio capture → wake word detection → VAD → speech capture
+- **Worker thread**: STT → command routing → Claude streaming → sentence-by-sentence TTS → playback
+
+An `AtomicU64` interrupt counter enables cancellation: saying the wake word during playback bumps the counter, and all pipeline stages check it between operations.
+
+## v1
+
+The old Python prototype (WebSocket server, phone UI, faster-whisper) is archived in `v1/`.
 
 ## License
 

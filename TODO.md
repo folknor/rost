@@ -101,7 +101,7 @@ These are shortcuts taken during initial wiring that need to be addressed:
 - [x] **Graceful Ctrl+C handling** — ~~process just dies on signal~~ `ctrlc` crate sets shutdown flag, main loop checks it and saves state before exiting.
 
 ## Milestone 5: Polish
-- [ ] Permission hooks (voice approval)
+- [ ] Permission hooks (voice approval) — Claude Code invokes hooks on permission prompts. Options: (a) voice-based approve/deny (needs separate mic/STT in hook process, conflicts with main audio capture), (b) phone approval (already scaffolded in `dd2da2c`), (c) notification sound + auto-allow for allowlisted tools. Decision deferred.
 - [x] Project management voice commands (switch, lobby, list, current, shutdown)
 - [x] config.toml support
 - [x] Configurable microphone input device in config.toml (substring match on device description)

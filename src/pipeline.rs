@@ -10,7 +10,9 @@ use tracing::{debug, error, info, warn};
 use crate::claude::Claude;
 use crate::commands::{self, MatchResult};
 use crate::config::Config;
+use crate::filenames::FilenameResolver;
 use crate::playback::{AudioPlayer, SoundClip};
+use crate::project_context;
 use crate::state::AppState;
 use crate::stt::Transcriber;
 use crate::tts::Tts;
@@ -243,6 +245,9 @@ fn process_speech(
 }
 
 /// Stream a Claude response with sentence-by-sentence TTS.
+///
+/// Before sending to Claude, resolves spoken filename references against
+/// the project's actual files and prepends a file listing for context.
 fn handle_claude_streaming(
     text: &str,
     expected: u64,
@@ -253,8 +258,22 @@ fn handle_claude_streaming(
         .as_ref()
         .and_then(|name| ctx.config.projects.get(name).map(|cfg| (cfg, name.as_str())));
 
+    // Resolve spoken filenames and inject project context
+    let enriched_text = if let Some((project_config, _)) = project_info {
+        let root = std::path::Path::new(&project_config.path);
+        let resolver = FilenameResolver::scan(root);
+        let resolved = resolver.resolve_in_text(text);
+        let context = project_context::build_context(root, &resolver);
+        if resolved != text {
+            info!(original = text, resolved = %resolved, "Resolved filenames in speech");
+        }
+        format!("{context}{resolved}")
+    } else {
+        text.to_string()
+    };
+
     let result = ctx.claude_client.send_streaming(
-        text,
+        &enriched_text,
         project_info,
         &mut ctx.app_state,
         &ctx.config.claude,
