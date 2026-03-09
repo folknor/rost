@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 mod audio;
 mod claude;
@@ -13,6 +13,7 @@ mod resample;
 mod state;
 mod stt;
 mod tts;
+mod vad;
 mod wakeword;
 
 use commands::MatchResult;
@@ -88,6 +89,10 @@ fn main() -> Result<()> {
     let mut detector = wakeword::WakeWordDetector::new(&config.wake_word)
         .context("Failed to initialize wake word detector")?;
 
+    // Initialize Silero VAD
+    let mut silero_vad = vad::SileroVad::new(&config.vad.model_path, &config.vad)
+        .context("Failed to initialize Silero VAD")?;
+
     // Initialize STT transcriber (loads model + warmup)
     let transcriber = stt::Transcriber::new(&config.stt.model_path)
         .context("Failed to initialize STT transcriber")?;
@@ -99,6 +104,16 @@ fn main() -> Result<()> {
     // Initialize audio playback
     let player = playback::AudioPlayer::new()
         .context("Failed to initialize audio playback")?;
+
+    // Graceful shutdown on Ctrl+C
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    {
+        let flag = shutdown_flag.clone();
+        ctrlc::set_handler(move || {
+            flag.store(true, Ordering::SeqCst);
+        })
+        .context("Failed to set Ctrl+C handler")?;
+    }
 
     info!("Listening for wake word...");
     info!("Press Ctrl+C to exit");
@@ -114,41 +129,28 @@ fn main() -> Result<()> {
 
     let mut state = LoopState::Idle;
     let mut speech_buffer: Vec<f32> = Vec::new();
-    let mut silence_frames: u32 = 0;
-    let silence_threshold = config.vad.speech_threshold;
-    // How many consecutive quiet chunks = silence (each chunk ~16ms at 256 samples/16kHz)
-    let silence_limit = config.vad.silence_duration_ms / 16;
-    let min_speech_samples = (config.vad.min_speech_duration_ms as f32 / 1000.0 * 16000.0) as usize;
-
-    // Pre-roll ring buffer: 500ms of audio before wake word detection
-    // Captures soft speech onsets that precede the VAD threshold crossing.
-    let pre_roll_samples = 16000 / 2; // 500ms at 16kHz
-    let mut pre_roll: std::collections::VecDeque<f32> = std::collections::VecDeque::with_capacity(pre_roll_samples);
 
     let mut should_shutdown = false;
 
     loop {
+        // Check for Ctrl+C
+        if shutdown_flag.load(Ordering::SeqCst) {
+            info!("Ctrl+C received, shutting down...");
+            break;
+        }
+
         match audio_stream.recv() {
             Ok(chunk) => {
                 match state {
                     LoopState::Idle => {
-                        // Maintain pre-roll buffer (sliding window of recent audio)
-                        for &sample in &chunk {
-                            if pre_roll.len() >= pre_roll_samples {
-                                pre_roll.pop_front();
-                            }
-                            pre_roll.push_back(sample);
-                        }
-
                         match detector.process(&chunk) {
                             Ok(true) => {
                                 info!("Wake word detected! Listening...");
                                 state = LoopState::Listening;
-                                // Seed speech buffer with pre-roll to capture soft onsets
+                                // Start fresh — don't seed with pre-roll because it
+                                // contains the wake word itself ("hey jarvis"), which
+                                // would contaminate the STT transcription.
                                 speech_buffer.clear();
-                                speech_buffer.extend(pre_roll.iter());
-                                pre_roll.clear();
-                                silence_frames = 0;
                             }
                             Ok(false) => {}
                             Err(e) => {
@@ -159,21 +161,16 @@ fn main() -> Result<()> {
                     LoopState::Listening => {
                         speech_buffer.extend_from_slice(&chunk);
 
-                        // Simple energy-based VAD (placeholder until Silero VAD)
-                        let rms = (chunk.iter().map(|s| s * s).sum::<f32>()
-                            / chunk.len() as f32)
-                            .sqrt();
+                        // Silero VAD: neural speech/silence detection
+                        let vad_result = silero_vad.process(&chunk);
+                        let speech_ended = matches!(vad_result, Ok(Some(false)));
 
-                        if rms < silence_threshold {
-                            silence_frames += 1;
-                        } else {
-                            silence_frames = 0;
+                        if let Err(e) = vad_result {
+                            warn!("VAD error: {e}");
                         }
 
-                        // End of speech: enough silence after minimum speech duration
-                        if silence_frames >= silence_limit
-                            && speech_buffer.len() >= min_speech_samples
-                        {
+                        // End of speech: Silero VAD detected silence after speech
+                        if speech_ended {
                             let duration = speech_buffer.len() as f32 / 16000.0;
                             info!(
                                 "Speech captured: {duration:.1}s ({} samples)",
@@ -236,11 +233,22 @@ fn main() -> Result<()> {
 
                             speech_buffer.clear();
                             detector.reset();
+                            silero_vad.reset();
                             state = LoopState::Idle;
 
                             if should_shutdown {
                                 info!("Shutting down...");
                                 break;
+                            }
+
+                            // Drain stale audio from the channel.
+                            // During STT + Claude + TTS (potentially 5-10+ seconds),
+                            // audio chunks accumulated in the bounded channel — including
+                            // our own TTS playback captured by the mic. Processing these
+                            // stale chunks would cause false wake word triggers.
+                            let drained = audio_stream.drain();
+                            if drained > 0 {
+                                debug!("Drained {drained} stale audio chunks");
                             }
 
                             info!("Listening for wake word...");
@@ -251,6 +259,7 @@ fn main() -> Result<()> {
                             warn!("Speech buffer exceeded 30s, discarding");
                             speech_buffer.clear();
                             detector.reset();
+                            silero_vad.reset();
                             state = LoopState::Idle;
                             info!("Listening for wake word...");
                         }

@@ -28,7 +28,7 @@ pub struct AudioConfig {
 #[derive(Debug, Deserialize)]
 pub struct WakeWordConfig {
     pub model: String,
-    #[serde(default = "default_threshold")]
+    #[serde(default = "default_wakeword_threshold")]
     pub threshold: f32,
     #[serde(default = "default_models_dir")]
     pub models_dir: String,
@@ -36,7 +36,9 @@ pub struct WakeWordConfig {
 
 #[derive(Debug, Deserialize)]
 pub struct VadConfig {
-    #[serde(default = "default_threshold")]
+    #[serde(default = "default_vad_model")]
+    pub model_path: String,
+    #[serde(default = "default_vad_threshold")]
     pub speech_threshold: f32,
     #[serde(default = "default_silence_ms")]
     pub silence_duration_ms: u32,
@@ -91,8 +93,10 @@ pub struct CommandConfig {
 
 fn default_sample_rate() -> u32 { 16000 }
 fn default_str() -> String { "default".into() }
-fn default_threshold() -> f32 { 0.5 }
+fn default_wakeword_threshold() -> f32 { 0.5 }
 fn default_models_dir() -> String { "./models/wake_word".into() }
+fn default_vad_model() -> String { "./models/vad/silero_vad.onnx".into() }
+fn default_vad_threshold() -> f32 { 0.5 }
 fn default_silence_ms() -> u32 { 600 }
 fn default_min_speech_ms() -> u32 { 250 }
 fn default_language() -> String { "no".into() }

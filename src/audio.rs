@@ -261,6 +261,20 @@ impl AudioStream {
             .context("Audio channel closed unexpectedly")
     }
 
+    /// Drain all pending audio chunks from the channel, discarding them.
+    /// Returns the number of chunks drained.
+    ///
+    /// Call this before resuming wake word detection after a long blocking
+    /// operation (STT, Claude, TTS) to avoid processing stale audio that
+    /// includes our own speaker output.
+    pub fn drain(&self) -> usize {
+        let mut count = 0;
+        while self.receiver.try_recv().is_ok() {
+            count += 1;
+        }
+        count
+    }
+
     /// Stop capturing audio by consuming the stream.
     pub fn stop(self) {
         // Dropping self._stream stops capture.
