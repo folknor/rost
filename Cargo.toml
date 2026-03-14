@@ -42,7 +42,6 @@ too_many_lines = "deny"
 cpal = "0.17"
 rodio = "0.22"
 rubato = "1.0"
-hound = "3.5"
 libc = "0.2"
 audioadapter-buffers = "2"
 
@@ -50,6 +49,7 @@ audioadapter-buffers = "2"
 ort = { version = "2.0.0-rc.12", features = ["ndarray"] }
 ndarray = "0.17"
 whisper-rs = { version = "0.16", features = ["openblas"] }
+espeak-rs = { version = "0.1.9", default-features = false }
 
 # Concurrency
 crossbeam-channel = "0.5"

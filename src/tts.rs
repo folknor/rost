@@ -1,25 +1,54 @@
 use anyhow::{Context, Result, bail};
 use ort::session::Session;
 use ort::value::Tensor;
-use std::io::Write;
-use std::process::{Command, Stdio};
+use serde::Deserialize;
+use std::collections::HashMap;
 use tracing::{debug, info};
 
 use crate::config::TtsConfig;
 
-/// Text-to-speech engine using native ONNX inference via `ort`.
+/// Phoneme ID map from the Piper model config JSON.
+/// Maps individual IPA characters to one or more integer IDs.
+#[derive(Deserialize)]
+struct PiperModelConfig {
+    audio: PiperAudioConfig,
+    espeak: PiperEspeakConfig,
+    inference: PiperInferenceConfig,
+    phoneme_id_map: HashMap<char, Vec<i64>>,
+}
+
+#[derive(Deserialize)]
+struct PiperAudioConfig {
+    sample_rate: u32,
+}
+
+#[derive(Deserialize)]
+struct PiperEspeakConfig {
+    voice: String,
+}
+
+#[derive(Deserialize)]
+struct PiperInferenceConfig {
+    noise_scale: f32,
+    length_scale: f32,
+    noise_w: f32,
+}
+
+const BOS: char = '^';
+const EOS: char = '$';
+const PAD: char = '_';
+
+/// Text-to-speech engine using espeak-ng phonemization + ONNX VITS inference.
 ///
-/// Phonemization is handled by the bundled `piper_phonemize` binary (~20ms
-/// subprocess overhead). The VITS ONNX model stays loaded in memory for
-/// zero-cost inference after the first call.
-///
-/// This replaces the previous approach of shelling out to the full `piper`
-/// binary (~200ms overhead per call including model loading).
+/// Phonemization uses `espeak-rs` (compiled espeak-ng, no external binaries).
+/// The VITS ONNX model stays loaded in memory for fast inference.
 pub struct Tts {
     session: Session,
-    phonemize_bin: String,
-    espeak_data_path: String,
     language: String,
+    phoneme_id_map: HashMap<char, Vec<i64>>,
+    pad_id: i64,
+    bos_id: i64,
+    eos_id: i64,
     sample_rate: u32,
     noise_scale: f32,
     length_scale: f32,
@@ -28,53 +57,35 @@ pub struct Tts {
 
 impl Tts {
     pub fn new(config: &TtsConfig) -> Result<Self> {
-        let bin_dir = std::path::Path::new("./bin");
-        let phonemize_bin = bin_dir.join("piper_phonemize");
-        let espeak_data_path = bin_dir.join("espeak-ng-data");
         let model_path = std::path::Path::new(&config.model_path);
-
-        if !phonemize_bin.exists() {
-            bail!(
-                "piper_phonemize binary not found at {}",
-                phonemize_bin.display()
-            );
-        }
         if !model_path.exists() {
             bail!("TTS model not found at {}", model_path.display());
         }
 
-        // Read model config JSON for sample rate, language, and inference params
+        // Read model config JSON
         let config_path = format!("{}.json", config.model_path);
-        let model_config: serde_json::Value = if std::path::Path::new(&config_path).exists() {
-            serde_json::from_str(
-                &std::fs::read_to_string(&config_path)
-                    .context("Failed to read TTS model config")?,
-            )
-            .context("Failed to parse TTS model config")?
-        } else {
-            bail!("TTS model config not found at {config_path}");
-        };
+        let model_config: PiperModelConfig = serde_json::from_str(
+            &std::fs::read_to_string(&config_path)
+                .with_context(|| format!("Failed to read TTS model config at {config_path}"))?,
+        )
+        .context("Failed to parse TTS model config")?;
 
-        #[allow(clippy::cast_possible_truncation)]
-        let sample_rate = model_config["audio"]["sample_rate"]
-            .as_u64()
-            .unwrap_or(22050) as u32;
-        let language = model_config["espeak"]["voice"]
-            .as_str()
-            .unwrap_or("nb")
-            .to_string();
-        #[allow(clippy::cast_possible_truncation)]
-        let (noise_scale, length_scale, noise_w) = (
-            model_config["inference"]["noise_scale"]
-                .as_f64()
-                .unwrap_or(0.667) as f32,
-            model_config["inference"]["length_scale"]
-                .as_f64()
-                .unwrap_or(1.0) as f32,
-            model_config["inference"]["noise_w"]
-                .as_f64()
-                .unwrap_or(0.8) as f32,
-        );
+        // Extract special token IDs from the phoneme map
+        let pad_id = model_config.phoneme_id_map.get(&PAD)
+            .and_then(|v| v.first().copied())
+            .context("PAD token '_' not found in phoneme_id_map")?;
+        let bos_id = model_config.phoneme_id_map.get(&BOS)
+            .and_then(|v| v.first().copied())
+            .context("BOS token '^' not found in phoneme_id_map")?;
+        let eos_id = model_config.phoneme_id_map.get(&EOS)
+            .and_then(|v| v.first().copied())
+            .context("EOS token '$' not found in phoneme_id_map")?;
+
+        let sample_rate = model_config.audio.sample_rate;
+        let language = model_config.espeak.voice.clone();
+        let noise_scale = model_config.inference.noise_scale;
+        let length_scale = model_config.inference.length_scale;
+        let noise_w = model_config.inference.noise_w;
 
         // Load ONNX model
         info!("Loading TTS ONNX model from {}", model_path.display());
@@ -93,15 +104,18 @@ impl Tts {
             noise_scale,
             length_scale,
             noise_w,
+            phonemes = model_config.phoneme_id_map.len(),
             model = %model_path.display(),
-            "TTS engine initialized (native ONNX)"
+            "TTS engine initialized (espeak-ng + ONNX)"
         );
 
         Ok(Self {
             session,
-            phonemize_bin: phonemize_bin.to_string_lossy().into_owned(),
-            espeak_data_path: espeak_data_path.to_string_lossy().into_owned(),
             language,
+            phoneme_id_map: model_config.phoneme_id_map,
+            pad_id,
+            bos_id,
+            eos_id,
             sample_rate,
             noise_scale,
             length_scale,
@@ -123,7 +137,7 @@ impl Tts {
 
         debug!(text = %cleaned, "Synthesizing TTS");
 
-        // Step 1: Phonemize via piper_phonemize binary
+        // Step 1: Phonemize via espeak-ng
         let phoneme_ids = self.phonemize(&cleaned)?;
         if phoneme_ids.is_empty() {
             return Ok(Vec::new());
@@ -151,55 +165,40 @@ impl Tts {
         Ok(samples)
     }
 
-    /// Convert text to phoneme IDs using the bundled piper_phonemize binary.
+    /// Convert text to phoneme IDs via espeak-ng.
     ///
-    /// Returns a Vec<i64> of phoneme IDs including BOS/EOS tokens and
-    /// inter-phoneme padding, ready for direct ONNX model input.
+    /// Uses espeak-rs to get IPA phonemes, then maps each character to
+    /// integer IDs via the model's `phoneme_id_map`. Inserts BOS/EOS
+    /// tokens and inter-phoneme PAD, matching Piper's expected input format.
     fn phonemize(&self, text: &str) -> Result<Vec<i64>> {
-        let bin_dir = std::path::Path::new(&self.phonemize_bin)
-            .parent()
-            .unwrap_or(std::path::Path::new("."));
+        let phoneme_sentences = espeak_rs::text_to_phonemes(
+            text,
+            &self.language,
+            None,  // no phoneme separator
+            true,  // remove language switch flags
+            false, // keep stress markers
+        )
+        .map_err(|e| anyhow::anyhow!("espeak-ng phonemization failed: {e}"))?;
 
-        let mut child = Command::new(&self.phonemize_bin)
-            .arg("-l")
-            .arg(&self.language)
-            .arg("--espeak_data")
-            .arg(&self.espeak_data_path)
-            .env("LD_LIBRARY_PATH", bin_dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("Failed to spawn piper_phonemize")?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(text.as_bytes())
-                .context("Failed to write to piper_phonemize stdin")?;
+        let phonemes = phoneme_sentences.join(" ");
+        if phonemes.is_empty() {
+            return Ok(Vec::new());
         }
 
-        let output = child
-            .wait_with_output()
-            .context("Failed to wait for piper_phonemize")?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            bail!("piper_phonemize failed: {stderr}");
+        // Convert IPA phoneme chars → model phoneme IDs with PAD interleaving
+        let mut ids: Vec<i64> = Vec::with_capacity((phonemes.len() + 1) * 2);
+        ids.push(self.bos_id);
+        for ch in phonemes.chars() {
+            if let Some(mapped) = self.phoneme_id_map.get(&ch) {
+                ids.push(mapped[0]);
+                ids.push(self.pad_id);
+            }
         }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let json: serde_json::Value =
-            serde_json::from_str(stdout.trim()).context("Failed to parse phonemize output")?;
-
-        let ids: Vec<i64> = json["phoneme_ids"]
-            .as_array()
-            .context("phoneme_ids not found in phonemize output")?
-            .iter()
-            .filter_map(serde_json::Value::as_i64)
-            .collect();
+        ids.push(self.eos_id);
 
         debug!(
             phoneme_count = ids.len(),
+            ipa = %phonemes,
             "Phonemization complete"
         );
 

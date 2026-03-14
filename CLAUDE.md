@@ -15,7 +15,7 @@ cpal mic → [crossbeam bounded(64)] → Wake Word (ONNX/ort)
                                      nb-whisper STT (whisper-rs + openblas)
                                           │
                                           ▼
-rodio playback ← TTS (ONNX) ← claude -p
+rodio playback ← TTS (espeak-ng + ONNX) ← claude -p
 ```
 
 See `SPEC.md` for full architecture, component details, and build plan.
@@ -44,8 +44,9 @@ BLAS include path is set in `.cargo/config.toml`.
 | `cpal` 0.17 | Audio capture |
 | `rodio` 0.22 | Audio playback |
 | `rubato` 1.0 | Sinc resampling to 16kHz |
-| `whisper-rs` 0.15 | whisper.cpp bindings (+ openblas) |
+| `whisper-rs` 0.16 | whisper.cpp bindings (+ openblas) |
 | `ort` 2.0.0-rc.12 | ONNX Runtime (wake word, VAD, TTS) |
+| `espeak-rs` 0.1.9 | espeak-ng phonemization for TTS (compiled from source) |
 | `crossbeam-channel` 0.5 | Bounded channels between pipeline stages |
 
 ## Key Concepts

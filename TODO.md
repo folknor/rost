@@ -84,7 +84,7 @@ Status: **Done**
 ## Milestone 4: TTS + Audio Out
 - [x] TTS engine (Piper CLI with Norwegian voice no_NO-talesyntese-medium)
 - [x] Text cleaning (strip markdown, code blocks, links, bullets, punctuation)
-- [ ] Sentence batching for natural speech
+- [x] Sentence batching for natural speech
 - [x] rodio 0.22 playback via MixerDeviceSink + Player
 - [x] Mute wake word during playback (hangover 300ms)
 
@@ -93,7 +93,7 @@ Status: **Done**
 These are shortcuts taken during initial wiring that need to be addressed:
 
 - [x] **Replace energy-based VAD with Silero VAD** — ~~current RMS threshold is an anti-pattern~~ Replaced with Silero VAD v5 ONNX via `ort`. 512-sample frames, LSTM hidden state, speech probability 0.0–1.0.
-- [x] **Replace Piper CLI subprocess with native ONNX TTS** — ~~shells out to piper binary (~200ms overhead per call)~~ Now uses `piper_phonemize` binary (~11ms) for phonemization + ONNX VITS model inference via `ort` (~90ms for 2.5s audio). Model stays loaded in memory. Total latency ~100ms vs ~200ms before.
+- [x] **Replace Piper CLI subprocess with native ONNX TTS** — ~~shells out to piper binary (~200ms overhead per call)~~ Now uses `espeak-rs` (compiled espeak-ng, no external binaries) for phonemization + ONNX VITS model inference via `ort`. Model and phoneme map stay loaded in memory. Cross-platform (Linux + Windows).
 - [x] **Drain audio channel before resuming wake word** — ~~stale audio including TTS output would false-trigger~~ `AudioStream::drain()` clears the channel before returning to Idle. (No longer needed with multi-threaded pipeline — main thread consumes audio continuously.)
 - [x] **Strip wake word from pre-roll buffer** — ~~pre-roll captured "hey jarvis"~~ Removed pre-roll seeding entirely. Speech buffer starts fresh after wake word detection.
 - [x] **Multi-threaded pipeline** — ~~blocks the entire main loop on STT → Claude → TTS → playback sequentially~~ Dedicated worker thread handles STT → Claude → TTS → playback via bounded(1) crossbeam channel. Main thread runs wake word + VAD continuously. AtomicU64 interrupt counter cancels in-progress work when new wake word detected. Wake word detection active during playback enables interruption.
