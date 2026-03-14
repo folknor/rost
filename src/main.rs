@@ -113,8 +113,11 @@ fn load_config() -> Result<Config> {
     }
 }
 
+/// Path to the persistent state file.
+const STATE_PATH: &str = "state.json";
+
 fn log_initial_state() {
-    let state_path = PathBuf::from("state.json");
+    let state_path = PathBuf::from(STATE_PATH);
     let initial_state = AppState::load(&state_path).unwrap_or_else(|e| {
         warn!("Failed to load state.json, starting fresh: {e}");
         AppState::default()
@@ -129,7 +132,7 @@ fn log_initial_state() {
 }
 
 fn init_pipeline(config: &Arc<Config>) -> Result<pipeline::Pipeline> {
-    let state_path = PathBuf::from("state.json");
+    let state_path = PathBuf::from(STATE_PATH);
     let transcriber =
         stt::Transcriber::new(&config.stt.model_path).context("Failed to initialize STT")?;
     let tts_engine = tts::Tts::new(&config.tts).context("Failed to initialize TTS engine")?;

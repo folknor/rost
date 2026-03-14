@@ -61,10 +61,6 @@ pub struct Pipeline {
     cmd_tx: Sender<WorkerCommand>,
     event_rx: Receiver<WorkerEvent>,
     _worker: JoinHandle<()>,
-    /// True when the worker is playing TTS audio.
-    /// Exposed for future use (e.g., wake-word-during-playback interruption).
-    #[allow(dead_code)]
-    is_playing: Arc<AtomicBool>,
 }
 
 impl Pipeline {
@@ -79,7 +75,6 @@ impl Pipeline {
         let (cmd_tx, cmd_rx) = crossbeam_channel::bounded(1);
         let (event_tx, event_rx) = crossbeam_channel::bounded(8);
         let is_playing = Arc::new(AtomicBool::new(false));
-        let is_playing_worker = Arc::clone(&is_playing);
 
         let worker = std::thread::Builder::new()
             .name("pipeline-worker".into())
@@ -99,7 +94,7 @@ impl Pipeline {
                     transcriber,
                     tts_engine,
                     player,
-                    is_playing: is_playing_worker,
+                    is_playing,
                     failure_sound,
                     claude_client,
                     app_state,
@@ -114,7 +109,6 @@ impl Pipeline {
             cmd_tx,
             event_rx,
             _worker: worker,
-            is_playing,
         })
     }
 

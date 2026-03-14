@@ -85,7 +85,6 @@ impl SileroVad {
     /// silence frames), or `None` if no transition occurred.
     pub fn process(&mut self, audio: &[f32]) -> Result<Option<bool>> {
         self.audio_accumulator.extend_from_slice(audio);
-        let mut result = None;
 
         while self.audio_accumulator.len() >= FRAME_SAMPLES {
             let frame: Vec<f32> = self.audio_accumulator.drain(..FRAME_SAMPLES).collect();
@@ -98,31 +97,29 @@ impl SileroVad {
                 if !self.in_speech {
                     self.in_speech = true;
                     debug!(prob, "VAD: speech started");
-                    result = Some(true);
+                    return Ok(Some(true));
                 }
-            } else {
-                if self.in_speech {
-                    self.silence_frames += 1;
+            } else if self.in_speech {
+                self.silence_frames += 1;
 
-                    // Only end speech if we've had enough speech AND enough silence
-                    if self.silence_frames >= self.silence_frame_limit
-                        && self.speech_frames >= self.min_speech_frames
-                    {
-                        self.in_speech = false;
-                        debug!(
-                            prob,
-                            speech_frames = self.speech_frames,
-                            "VAD: speech ended"
-                        );
-                        result = Some(false);
-                        self.speech_frames = 0;
-                        self.silence_frames = 0;
-                    }
+                // Only end speech if we've had enough speech AND enough silence
+                if self.silence_frames >= self.silence_frame_limit
+                    && self.speech_frames >= self.min_speech_frames
+                {
+                    self.in_speech = false;
+                    debug!(
+                        prob,
+                        speech_frames = self.speech_frames,
+                        "VAD: speech ended"
+                    );
+                    self.speech_frames = 0;
+                    self.silence_frames = 0;
+                    return Ok(Some(false));
                 }
             }
         }
 
-        Ok(result)
+        Ok(None)
     }
 
     /// Run Silero VAD inference on a single 512-sample frame.
@@ -171,11 +168,6 @@ impl SileroVad {
         self.c = c_view.iter().copied().collect();
 
         Ok(prob)
-    }
-
-    #[allow(dead_code)]
-    pub fn is_speaking(&self) -> bool {
-        self.in_speech
     }
 
     /// Reset all state (call after processing a segment or on errors).

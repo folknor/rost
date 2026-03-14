@@ -53,7 +53,6 @@ whisper-rs = { version = "0.15", features = ["openblas"] }
 
 # Concurrency
 crossbeam-channel = "0.5"
-tokio = { version = "1", features = ["full"] }
 
 # Config & serialization
 serde = { version = "1", features = ["derive"] }

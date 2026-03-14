@@ -275,13 +275,19 @@ impl SentenceBatcher {
     pub fn add(&mut self, text: &str) -> Vec<String> {
         self.buffer.push_str(text);
         let mut sentences = Vec::new();
+        let mut search_from = 0;
 
-        while let Some(pos) = find_sentence_end(&self.buffer) {
-            let sentence = self.buffer[..pos].trim().to_string();
-            self.buffer = self.buffer[pos..].to_string();
+        while let Some(pos) = find_sentence_end(&self.buffer[search_from..]) {
+            let abs_pos = search_from + pos;
+            let sentence = self.buffer[search_from..abs_pos].trim().to_string();
             if !sentence.is_empty() {
                 sentences.push(sentence);
             }
+            search_from = abs_pos;
+        }
+
+        if search_from > 0 {
+            self.buffer.drain(..search_from);
         }
 
         sentences
@@ -300,20 +306,22 @@ impl SentenceBatcher {
 }
 
 /// Find the end of the first complete sentence in text.
-/// Returns position after the sentence-ending punctuation (`.`, `!`, `?`).
-/// Requires at least 10 characters before the boundary to avoid splitting
-/// on abbreviations like "e.g." or "Mr.".
+/// Returns the byte position after the sentence-ending punctuation (`.`, `!`, `?`).
+/// Requires at least 10 characters (not bytes) before the boundary to avoid
+/// splitting on abbreviations like "e.g." or "Mr.".
 fn find_sentence_end(text: &str) -> Option<usize> {
-    let bytes = text.as_bytes();
-    for i in 0..bytes.len().saturating_sub(1) {
-        let c = bytes[i];
-        let next = bytes[i + 1];
-        if (c == b'.' || c == b'!' || c == b'?')
-            && (next == b' ' || next == b'\n')
-            && i >= 10
+    let mut prev_byte_idx = 0;
+    let mut prev_char = '\0';
+
+    for (char_count, (byte_idx, ch)) in text.char_indices().enumerate() {
+        if char_count > 0 && (prev_char == '.' || prev_char == '!' || prev_char == '?')
+            && (ch == ' ' || ch == '\n')
+            && char_count >= 11 // at least 10 chars before the punctuation
         {
-            return Some(i + 1);
+            return Some(prev_byte_idx + prev_char.len_utf8());
         }
+        prev_byte_idx = byte_idx;
+        prev_char = ch;
     }
     None
 }

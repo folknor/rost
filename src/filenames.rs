@@ -322,11 +322,11 @@ impl FilenameResolver {
         }
 
         // Extension match
-        if let Some((ext, idx)) = ext_clue {
-            if *ext == file.ext {
-                score += 2;
-                matched.push(*idx);
-            }
+        if let Some((ext, idx)) = ext_clue
+            && *ext == file.ext
+        {
+            score += 2;
+            matched.push(*idx);
         }
 
         matched.sort_unstable();
@@ -342,7 +342,7 @@ fn strip_punct(s: &str) -> String {
 }
 
 fn is_noise_word(word: &str) -> bool {
-    NOISE_WORDS.contains(&word.as_ref())
+    NOISE_WORDS.contains(&word)
 }
 
 /// Check if a word is a natural language extension name.

@@ -18,14 +18,25 @@ where
     {
         use std::os::unix::io::AsRawFd;
 
+        /// Drop guard that restores stderr even if the closure panics.
+        struct RestoreStderr(i32);
+        impl Drop for RestoreStderr {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::dup2(self.0, 2);
+                    libc::close(self.0);
+                }
+            }
+        }
+
         let devnull = std::fs::File::open("/dev/null").ok();
-        let saved_stderr = devnull.as_ref().and_then(|_| {
+        let guard = devnull.as_ref().and_then(|_| {
             // SAFETY: dup is safe on a valid fd
             let saved = unsafe { libc::dup(2) };
             if saved >= 0 { Some(saved) } else { None }
-        });
+        }).map(RestoreStderr);
 
-        if let (Some(devnull), Some(_)) = (&devnull, &saved_stderr) {
+        if let (Some(devnull), Some(_)) = (&devnull, &guard) {
             unsafe {
                 libc::dup2(devnull.as_raw_fd(), 2);
             }
@@ -33,13 +44,7 @@ where
 
         let result = f();
 
-        if let Some(saved) = saved_stderr {
-            unsafe {
-                libc::dup2(saved, 2);
-                libc::close(saved);
-            }
-        }
-
+        drop(guard);
         result
     }
 
@@ -127,7 +132,7 @@ impl AudioStream {
                     .and_then(|mut devices| {
                         devices.find(|d| {
                             d.description()
-                                .map(|desc| format!("{desc}").contains(device_name.as_ref() as &str))
+                                .map(|desc| desc.to_string().contains(device_name.as_str()))
                                 .unwrap_or(false)
                         })
                     })
@@ -217,6 +222,7 @@ impl AudioStream {
     /// Call this before resuming wake word detection after a long blocking
     /// operation (STT, Claude, TTS) to avoid processing stale audio that
     /// includes our own speaker output.
+    /// Currently unused — kept for potential error recovery (mic disconnect, etc.)
     #[allow(dead_code)]
     pub fn drain(&self) -> usize {
         let mut count = 0;

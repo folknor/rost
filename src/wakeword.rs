@@ -1,6 +1,6 @@
 use anyhow::{Result, bail};
 use ort::session::Session;
-use ort::value::Tensor;
+use ort::value::{Tensor, ValueType};
 use tracing::{debug, info};
 
 use crate::config::WakeWordConfig;
@@ -60,9 +60,17 @@ impl WakeWordDetector {
         let embedding_model = load_session(&embed_path)?;
         let classifier = load_session(&classifier_path)?;
 
-        // Read classifier input shape [1, N, 96] to get N.
-        // Most openWakeWord classifiers use 16 embedding frames.
-        let classifier_window = 16;
+        // Derive classifier window from the model's input shape [1, N, 96].
+        let classifier_window = classifier
+            .inputs()
+            .first()
+            .and_then(|input| match input.dtype() {
+                ValueType::Tensor { shape, .. } => {
+                    shape.get(1).and_then(|&d| usize::try_from(d).ok())
+                }
+                _ => None,
+            })
+            .unwrap_or(16); // fallback: standard openWakeWord classifiers use 16
 
         info!(
             classifier_window,

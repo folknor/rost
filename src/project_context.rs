@@ -293,10 +293,10 @@ fn extract_justfile_recipes(path: &Path) -> Vec<String> {
         // Recipe lines look like: recipe_name arg1 arg2:
         if let Some(before_colon) = line.split(':').next() {
             // First word is the recipe name
-            if let Some(name) = before_colon.split_whitespace().next() {
-                if !name.contains('=') && !name.contains('$') {
-                    recipes.push(name.to_string());
-                }
+            if let Some(name) = before_colon.split_whitespace().next()
+                && !name.contains('=') && !name.contains('$')
+            {
+                recipes.push(name.to_string());
             }
         }
     }

@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use core::num::NonZero;
 use cpal::traits::{DeviceTrait, HostTrait};
 use rodio::buffer::SamplesBuffer;
-use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player};
+use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player, Source};
 use tracing::{debug, info};
 
 /// Pre-loaded sound clip (WAV decoded to f32 samples).
@@ -73,7 +73,7 @@ impl AudioPlayer {
                 .context("Failed to enumerate output devices")?
                 .find(|d| {
                     d.description()
-                        .map(|desc| format!("{desc}").contains(output_device))
+                        .map(|desc| desc.to_string().contains(output_device))
                         .unwrap_or(false)
                 })
                 .with_context(|| format!("Output device not found: {output_device}"))?;
@@ -102,17 +102,13 @@ impl AudioPlayer {
         let duration = samples.len() as f32 / sample_rate as f32;
         debug!(duration_s = duration, sample_rate, "Playing audio");
 
-        // Convert i16 to f32 and apply volume
-        let vol = self.speech_volume;
+        // Convert i16 to f32
         let f32_samples: Vec<f32> = samples
             .iter()
-            .map(|&s| (s as f32 / i16::MAX as f32) * vol)
+            .map(|&s| s as f32 / i16::MAX as f32)
             .collect();
 
-        let channels = NonZero::new(1).expect("1 is nonzero");
-        let rate = NonZero::new(sample_rate).expect("sample rate is nonzero");
-        let source = SamplesBuffer::new(channels, rate, f32_samples);
-
+        let source = mono_source(f32_samples, sample_rate).amplify(self.speech_volume);
         let player = Player::connect_new(self.sink.mixer());
         player.append(source);
         player.sleep_until_end();
@@ -125,13 +121,8 @@ impl AudioPlayer {
             return;
         }
 
-        let vol = self.sound_volume;
-        let samples: Vec<f32> = clip.samples.iter().map(|&s| s * vol).collect();
-
-        let channels = NonZero::new(1).expect("1 is nonzero");
-        let rate = NonZero::new(clip.sample_rate).expect("sample rate is nonzero");
-        let source = SamplesBuffer::new(channels, rate, samples);
-
+        let source = mono_source(clip.samples.clone(), clip.sample_rate)
+            .amplify(self.sound_volume);
         let player = Player::connect_new(self.sink.mixer());
         player.append(source);
         player.sleep_until_end();
@@ -144,15 +135,17 @@ impl AudioPlayer {
             return;
         }
 
-        let vol = self.sound_volume;
-        let samples: Vec<f32> = clip.samples.iter().map(|&s| s * vol).collect();
-
-        let channels = NonZero::new(1).expect("1 is nonzero");
-        let rate = NonZero::new(clip.sample_rate).expect("sample rate is nonzero");
-        let source = SamplesBuffer::new(channels, rate, samples);
-
+        let source = mono_source(clip.samples.clone(), clip.sample_rate)
+            .amplify(self.sound_volume);
         let player = Player::connect_new(self.sink.mixer());
         player.append(source);
         player.detach(); // Don't block — fire and forget
     }
+}
+
+/// Create a mono SamplesBuffer from f32 samples at the given sample rate.
+fn mono_source(samples: Vec<f32>, sample_rate: u32) -> SamplesBuffer {
+    let channels = NonZero::new(1).expect("1 is nonzero");
+    let rate = NonZero::new(sample_rate).expect("sample rate is nonzero");
+    SamplesBuffer::new(channels, rate, samples)
 }
