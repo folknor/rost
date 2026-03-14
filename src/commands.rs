@@ -16,8 +16,9 @@ pub enum MatchResult {
     CurrentProject,
     /// Shut down the assistant
     Shutdown,
-    /// Run a shell command (from user-defined commands)
-    Run { command: String, response: Option<String> },
+    /// Run a shell command (from user-defined commands).
+    /// `text` is the transcribed speech with the trigger pattern stripped.
+    Run { command: String, response: Option<String>, text: String },
     /// No command matched — forward to Claude
     NoMatch,
 }
@@ -137,13 +138,23 @@ pub fn match_command(text: &str, config: &Config, project_names: &[String]) -> M
     for cmd in &config.commands {
         for pattern in &cmd.patterns {
             let pattern_normalized = normalize(pattern);
-            if n.contains(&pattern_normalized) && cmd.action == "run" {
-                info!(action = %cmd.action, "Command: user-defined");
-                if let Some(run_cmd) = &cmd.run {
-                    return MatchResult::Run {
-                        command: run_cmd.clone(),
-                        response: cmd.response.clone(),
-                    };
+            if let Some(pos) = n.find(&pattern_normalized) {
+                if cmd.action == "run" {
+                    info!(action = %cmd.action, "Command: user-defined");
+                    if let Some(run_cmd) = &cmd.run {
+                        // Extract text with the trigger pattern removed
+                        let remaining = format!(
+                            "{} {}",
+                            &n[..pos],
+                            &n[pos + pattern_normalized.len()..]
+                        );
+                        let remaining = remaining.trim().to_string();
+                        return MatchResult::Run {
+                            command: run_cmd.clone(),
+                            response: cmd.response.clone(),
+                            text: remaining,
+                        };
+                    }
                 }
             }
         }

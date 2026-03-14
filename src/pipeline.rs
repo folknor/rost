@@ -381,7 +381,7 @@ fn handle_local_command(
             };
             Ok(Some(msg))
         }
-        MatchResult::Run { command, response } => {
+        MatchResult::Run { command, response, text } => {
             info!("Running command: {command}");
             let cmd = if let Some(project_name) = &app_state.active_project {
                 if let Some(project_config) = config.projects.get(project_name) {
@@ -392,6 +392,7 @@ fn handle_local_command(
             } else {
                 command.clone()
             };
+            let cmd = cmd.replace("{text}", &text);
 
             let output = std::process::Command::new("sh")
                 .arg("-c")
