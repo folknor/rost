@@ -11,11 +11,13 @@ mic → wake word (ONNX) → VAD (Silero) → STT (nb-whisper) → Claude Code �
 ```
 
 1. Listens for "Hey Jarvis" wake word via openWakeWord ONNX models
-2. Captures speech until Silero VAD detects silence
+2. Captures speech until Silero VAD detects silence (3s default), or a **submit word** is spoken
 3. Transcribes Norwegian speech with nb-whisper (normalizes dialects to Bokmål)
-4. Routes to local commands (project switching, shutdown) or streams to Claude Code
+4. Routes to local commands (project switching, shutdown, dictation) or streams to Claude Code
 5. Synthesizes response with Piper VITS Norwegian voice, sentence-by-sentence while Claude is still generating
 6. Interrupts on new wake word — cancels in-progress STT/Claude/TTS within one sentence boundary
+
+A **cancel word** can discard captured speech mid-sentence and return to idle.
 
 ## Building
 
@@ -39,8 +41,6 @@ Download these before running:
 | hey_jarvis_v0.1 | Wake word classifier | `models/wake_word/hey_jarvis_v0.1.onnx` |
 | Silero VAD v5 | Voice activity detection | `models/vad/silero_vad.onnx` |
 | Piper talesyntese-medium | Norwegian TTS | `models/tts/no_NO-talesyntese-medium.onnx` |
-
-Also requires `bin/piper_phonemize` and `bin/espeak-ng-data/` for TTS phonemization.
 
 See `TODO.md` for download URLs.
 
@@ -105,6 +105,54 @@ models_dir = "./models/wake_word"
 
 The threshold controls sensitivity (0.0–1.0). Lower = more sensitive but more false positives.
 
+### Submit word (optional)
+
+Detected during listening to immediately submit speech to STT, skipping the silence timeout:
+
+```toml
+[submit_word]
+model = "thank_you"
+threshold = 0.5
+models_dir = "./models/wake_word"
+```
+
+### Cancel word (optional)
+
+Detected during listening to discard captured speech and return to idle:
+
+```toml
+[cancel_word]
+model = "never_mind"
+threshold = 0.5
+models_dir = "./models/wake_word"
+```
+
+### Custom word enrollment
+
+Instead of training an openWakeWord classifier (requires Python + PyTorch), you can enroll custom words by recording a few samples. This uses DTW on the same neural embeddings the wake word detector already extracts — no training needed.
+
+**Enroll a word** (records 5 samples by default):
+
+```bash
+cargo run -- enroll --name submit --samples 5
+```
+
+You'll be prompted to press Enter, then say the word. VAD detects when you stop speaking. Embeddings are saved to `enrollments/submit.json`.
+
+**Test detection** in real time:
+
+```bash
+cargo run -- detect --name submit --threshold 0.4 --verbose
+```
+
+Listens on mic and prints detections. Use `--verbose` to see continuous DTW distances — this helps you pick the right threshold. Lower threshold = more sensitive.
+
+**Tips:**
+- Record in the same environment you'll use (same mic, same room)
+- Speak naturally — vary your pace slightly across samples
+- Start with `--verbose` to observe distance values: your word should produce distances well below the threshold, while other speech stays above it
+- 5 samples is usually enough; add more if detection is unreliable
+
 ### STT
 
 ```toml
@@ -121,7 +169,7 @@ beam_size = 5
 model_path = "./models/tts/no_NO-talesyntese-medium.onnx"
 ```
 
-Uses `piper_phonemize` for phonemization (~11ms) and ONNX Runtime for VITS inference (~90ms for 2.5s of audio).
+Uses `espeak-rs` (compiled from source) for phonemization and ONNX Runtime for VITS inference.
 
 The voice language is auto-detected from the model's `.onnx.json` sidecar — to switch language, just point at a different model.
 
@@ -188,6 +236,26 @@ Switch projects by voice: "switch to myproject". Each project gets its own Claud
 - **"shut down" / "goodbye"** — stop Røst
 
 Anything else is sent to Claude Code.
+
+### Custom commands
+
+User-defined commands can run shell commands. The `{text}` variable contains the transcribed speech with the trigger pattern removed:
+
+```toml
+# Dictation — type words into the focused window
+[[commands]]
+patterns = ["type this"]
+action = "run"
+run = "wtype -- '{text}'"
+
+# Type and press Enter (submit to a chat/prompt)
+[[commands]]
+patterns = ["enter this"]
+action = "run"
+run = "wtype -- '{text}' && wtype -k Return"
+```
+
+So "hey jarvis, **type this** the quick brown fox" types "the quick brown fox" into whatever window is focused (Wayland, via `wtype`).
 
 ## Speech-to-code preprocessing
 

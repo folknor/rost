@@ -14,6 +14,9 @@ models
 *.webm
 recordings/
 
+# Enrollment data (user-specific embedding templates)
+enrollments/
+
 # Logs
 *.log
 

@@ -60,6 +60,19 @@ pub struct VadConfig {
     pub min_speech_duration_ms: u32,
 }
 
+impl VadConfig {
+    /// VAD config tuned for enrollment: shorter silence window since we're
+    /// recording isolated words, not continuous speech.
+    pub fn for_enrollment() -> Self {
+        Self {
+            model_path: default_vad_model(),
+            speech_threshold: default_vad_threshold(),
+            silence_duration_ms: 600,
+            min_speech_duration_ms: 200,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct SttConfig {
     pub model_path: String,

@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -8,6 +9,10 @@ mod audio;
 mod claude;
 mod commands;
 mod config;
+mod detect;
+mod dtw;
+mod embedding;
+mod enroll;
 mod filenames;
 mod pipeline;
 mod playback;
@@ -21,6 +26,44 @@ mod wakeword;
 
 use config::Config;
 use state::AppState;
+
+#[derive(Parser)]
+#[command(name = "rost", about = "Røst — voice home assistant")]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Record samples and enroll a custom wake/submit/cancel word
+    Enroll {
+        /// Name for this word (e.g. "wake", "submit", "cancel")
+        #[arg(short, long)]
+        name: String,
+        /// Number of samples to record
+        #[arg(short, long, default_value_t = 5)]
+        samples: usize,
+        /// Path to the wake word models directory (for mel + embedding ONNX)
+        #[arg(long, default_value = "./models/wake_word")]
+        models_dir: String,
+    },
+    /// Listen and detect a previously enrolled word in real time
+    Detect {
+        /// Name of the enrolled word to detect
+        #[arg(short, long)]
+        name: String,
+        /// Detection threshold (lower = more sensitive)
+        #[arg(short, long, default_value_t = 0.4)]
+        threshold: f32,
+        /// Path to the wake word models directory (for mel + embedding ONNX)
+        #[arg(long, default_value = "./models/wake_word")]
+        models_dir: String,
+        /// Print continuous distance values
+        #[arg(short, long)]
+        verbose: bool,
+    },
+}
 
 /// Global interrupt counter — all pipeline stages check this for cancellation.
 /// Incrementing it signals all stages to abort their current work.
@@ -38,9 +81,37 @@ fn is_interrupted(expected: u64) -> bool {
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
-    info!("Røst v2 starting...");
+
+    let cli = Cli::parse();
 
     let config = load_config()?;
+
+    // Dispatch subcommands
+    match cli.command {
+        Some(Command::Enroll { name, samples, models_dir }) => {
+            return enroll::run(
+                &name,
+                samples,
+                std::path::Path::new(&models_dir),
+                &config.vad.model_path,
+                &config.audio,
+            );
+        }
+        Some(Command::Detect { name, threshold, models_dir, verbose }) => {
+            return detect::run(
+                &name,
+                threshold,
+                std::path::Path::new(&models_dir),
+                &config.audio,
+                verbose,
+            );
+        }
+        None => {}
+    }
+
+    // Default: run the voice assistant
+    info!("Røst v2 starting...");
+
     let config = Arc::new(config);
 
     log_initial_state();
