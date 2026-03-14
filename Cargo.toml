@@ -49,7 +49,7 @@ audioadapter-buffers = "2"
 # ML inference
 ort = { version = "2.0.0-rc.12", features = ["ndarray"] }
 ndarray = "0.17"
-whisper-rs = { version = "0.15", features = ["openblas"] }
+whisper-rs = { version = "0.16", features = ["openblas"] }
 
 # Concurrency
 crossbeam-channel = "0.5"
