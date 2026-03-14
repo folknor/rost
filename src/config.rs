@@ -5,8 +5,8 @@ use std::collections::HashMap;
 pub struct Config {
     pub audio: AudioConfig,
     pub wake_word: WakeWordConfig,
-    /// Optional stop word — detected during listening to immediately submit speech.
-    pub stop_word: Option<WakeWordConfig>,
+    /// Optional submit word — detected during listening to immediately submit speech.
+    pub submit_word: Option<WakeWordConfig>,
     pub vad: VadConfig,
     pub stt: SttConfig,
     pub tts: TtsConfig,
