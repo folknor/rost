@@ -2,7 +2,7 @@
 /target
 
 # Models (large binary files)
-models/
+models
 *.bin
 *.onnx
 *.gguf
