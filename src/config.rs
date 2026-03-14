@@ -7,6 +7,8 @@ pub struct Config {
     pub wake_word: WakeWordConfig,
     /// Optional submit word — detected during listening to immediately submit speech.
     pub submit_word: Option<WakeWordConfig>,
+    /// Optional cancel word — detected during listening to discard speech and return to idle.
+    pub cancel_word: Option<WakeWordConfig>,
     pub vad: VadConfig,
     pub stt: SttConfig,
     pub tts: TtsConfig,

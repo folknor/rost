@@ -57,7 +57,13 @@ fn main() -> Result<()> {
         .as_ref()
         .map(|cfg| wakeword::WakeWordDetector::new(cfg))
         .transpose()
-        .context("Failed to initialize stop word detector")?;
+        .context("Failed to initialize submit word detector")?;
+    let mut cancel_detector = config
+        .cancel_word
+        .as_ref()
+        .map(|cfg| wakeword::WakeWordDetector::new(cfg))
+        .transpose()
+        .context("Failed to initialize cancel word detector")?;
     let mut silero_vad = vad::SileroVad::new(&config.vad.model_path, &config.vad)
         .context("Failed to initialize Silero VAD")?;
 
@@ -96,6 +102,7 @@ fn main() -> Result<()> {
         &shutdown_flag,
         &mut detector,
         &mut submit_detector,
+        &mut cancel_detector,
         &mut silero_vad,
         &wake_sound,
         &main_player,
@@ -175,6 +182,7 @@ fn run_main_loop(
     shutdown_flag: &AtomicBool,
     detector: &mut wakeword::WakeWordDetector,
     submit_detector: &mut Option<wakeword::WakeWordDetector>,
+    cancel_detector: &mut Option<wakeword::WakeWordDetector>,
     silero_vad: &mut vad::SileroVad,
     wake_sound: &Option<playback::SoundClip>,
     main_player: &playback::AudioPlayer,
@@ -227,7 +235,7 @@ fn run_main_loop(
                 LoopState::Listening => {
                     speech_buffer.extend_from_slice(&chunk);
 
-                    // Check stop word — immediately submit speech
+                    // Check submit word — immediately submit speech
                     if let Some(d) = submit_detector.as_mut() {
                         match d.process(&chunk) {
                             Ok(true) => {
@@ -237,12 +245,34 @@ fn run_main_loop(
                                     pipeline_handle,
                                     detector,
                                     submit_detector.as_mut(),
+                                    cancel_detector.as_mut(),
                                     silero_vad,
                                 );
                                 state = LoopState::Idle;
                                 continue;
                             }
                             Err(e) => warn!("Submit word error: {e}"),
+                            _ => {}
+                        }
+                    }
+
+                    // Check cancel word — discard speech and return to idle
+                    if let Some(d) = cancel_detector.as_mut() {
+                        match d.process(&chunk) {
+                            Ok(true) => {
+                                info!("Cancel word detected, discarding speech");
+                                speech_buffer.clear();
+                                detector.reset();
+                                if let Some(d) = submit_detector.as_mut() {
+                                    d.reset();
+                                }
+                                d.reset();
+                                silero_vad.reset();
+                                state = LoopState::Idle;
+                                info!("Listening for wake word...");
+                                continue;
+                            }
+                            Err(e) => warn!("Cancel word error: {e}"),
                             _ => {}
                         }
                     }
@@ -260,6 +290,7 @@ fn run_main_loop(
                             pipeline_handle,
                             detector,
                             submit_detector.as_mut(),
+                            cancel_detector.as_mut(),
                             silero_vad,
                         );
                         state = LoopState::Idle;
@@ -270,6 +301,9 @@ fn run_main_loop(
                         speech_buffer.clear();
                         detector.reset();
                         if let Some(d) = submit_detector.as_mut() {
+                            d.reset();
+                        }
+                        if let Some(d) = cancel_detector.as_mut() {
                             d.reset();
                         }
                         silero_vad.reset();
@@ -291,6 +325,7 @@ fn send_speech(
     pipeline_handle: &pipeline::Pipeline,
     detector: &mut wakeword::WakeWordDetector,
     submit_detector: Option<&mut wakeword::WakeWordDetector>,
+    cancel_detector: Option<&mut wakeword::WakeWordDetector>,
     silero_vad: &mut vad::SileroVad,
 ) {
     let duration = speech_buffer.len() as f32 / 16000.0;
@@ -302,6 +337,9 @@ fn send_speech(
 
     detector.reset();
     if let Some(d) = submit_detector {
+        d.reset();
+    }
+    if let Some(d) = cancel_detector {
         d.reset();
     }
     silero_vad.reset();
