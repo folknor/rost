@@ -10,11 +10,15 @@ cpal mic → [crossbeam bounded(64)] → Wake Word (ONNX/ort)
                                           │ wake word detected
                                           ▼
                                      VAD + Capture
-                                          │ silence detected
+                                          │ silence / submit word / cancel word
                                           ▼
                                      nb-whisper STT (whisper-rs + openblas)
                                           │
                                           ▼
+                                     Command matching
+                                          │
+                                     ┌────┴────┐
+                                     ▼         ▼
 rodio playback ← TTS (espeak-ng + ONNX) ← claude -p
 ```
 
@@ -30,8 +34,10 @@ See `SPEC.md` for full architecture, component details, and build plan.
 ## Building
 
 ```bash
-cargo build             # debug build
-cargo run               # run (lists audio devices for now)
+cargo build                              # debug build
+cargo run                                # run the voice assistant
+cargo run -- enroll --name submit        # enroll a custom word
+cargo run -- detect --name submit        # test detection of enrolled word
 ```
 
 Requires system packages: `libasound2-dev`, `libopenblas-dev`
@@ -48,6 +54,7 @@ BLAS include path is set in `.cargo/config.toml`.
 | `ort` 2.0.0-rc.12 | ONNX Runtime (wake word, VAD, TTS) |
 | `espeak-rs` 0.1.9 | espeak-ng phonemization for TTS (compiled from source) |
 | `crossbeam-channel` 0.5 | Bounded channels between pipeline stages |
+| `clap` 4 | CLI subcommands (enroll, detect) |
 
 ## Key Concepts
 
@@ -56,6 +63,10 @@ BLAS include path is set in `.cargo/config.toml`.
 - **`AtomicU64` interrupt counter** for cancellation — all stages check expected value
 - **nb-whisper** normalizes Norwegian dialects to written standard (Bokmål)
 - **Models**: nb-whisper GGML on HuggingFace, openWakeWord ONNX, Silero VAD ONNX
+- **Submit/cancel words** (optional): openWakeWord detectors that end listening early or discard speech
+- **Custom word enrollment**: record samples → extract embeddings → DTW matching (no ML training)
+- **`EmbeddingExtractor`** in `embedding.rs`: reusable mel+embedding pipeline (stages 1-2 of openWakeWord), shared by `WakeWordDetector` and enrollment/detection CLI
+- **User-defined commands** support `{text}` substitution for dictation via `wtype`
 
 ## Style
 
