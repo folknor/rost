@@ -5,6 +5,8 @@ use std::collections::HashMap;
 pub struct Config {
     pub audio: AudioConfig,
     pub wake_word: WakeWordConfig,
+    /// Optional stop word — detected during listening to immediately submit speech.
+    pub stop_word: Option<WakeWordConfig>,
     pub vad: VadConfig,
     pub stt: SttConfig,
     pub tts: TtsConfig,
@@ -110,7 +112,7 @@ fn default_wakeword_threshold() -> f32 { 0.5 }
 fn default_models_dir() -> String { "./models/wake_word".into() }
 fn default_vad_model() -> String { "./models/vad/silero_vad.onnx".into() }
 fn default_vad_threshold() -> f32 { 0.5 }
-fn default_silence_ms() -> u32 { 600 }
+fn default_silence_ms() -> u32 { 3000 }
 fn default_min_speech_ms() -> u32 { 250 }
 fn default_language() -> String { "no".into() }
 fn default_beam_size() -> i32 { 5 }
