@@ -21,8 +21,6 @@ pub struct Config {
 
 #[derive(Debug, Deserialize)]
 pub struct AudioConfig {
-    #[serde(default = "default_sample_rate")]
-    pub sample_rate: u32,
     #[serde(default = "default_str")]
     pub input_device: String,
     #[serde(default = "default_str")]
@@ -97,8 +95,6 @@ pub struct TtsConfig {
 pub struct ClaudeConfig {
     #[serde(default = "default_lobby_mode")]
     pub lobby_permission_mode: String,
-    #[serde(default = "default_allowed_tools")]
-    pub default_allowed_tools: Vec<String>,
     #[serde(default = "default_timeout")]
     pub timeout_seconds: u64,
 }
@@ -121,7 +117,6 @@ pub struct CommandConfig {
 }
 
 fn default_volume() -> f32 { 1.0 }
-fn default_sample_rate() -> u32 { 16000 }
 fn default_str() -> String { "default".into() }
 fn default_wakeword_threshold() -> f32 { 0.5 }
 fn default_models_dir() -> String { "./models/wake_word".into() }
@@ -132,9 +127,9 @@ fn default_min_speech_ms() -> u32 { 250 }
 fn default_language() -> String { "no".into() }
 fn default_beam_size() -> i32 { 5 }
 fn default_tts_engine() -> String { "piper".into() }
-fn default_lobby_mode() -> String { "plan".into() }
-fn default_timeout() -> u64 { 300 }
 fn default_allowed_tools() -> Vec<String> {
     vec!["Bash", "Read", "Edit", "Write", "Glob", "Grep"]
         .into_iter().map(String::from).collect()
 }
+fn default_lobby_mode() -> String { "plan".into() }
+fn default_timeout() -> u64 { 300 }

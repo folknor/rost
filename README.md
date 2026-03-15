@@ -237,7 +237,6 @@ Quality levels: `low` (fastest, smallest), `medium` (recommended), `high` (best 
 ```toml
 [claude]
 lobby_permission_mode = "plan"
-default_allowed_tools = ["Bash", "Read", "Edit", "Write", "Glob", "Grep"]
 timeout_seconds = 300
 ```
 

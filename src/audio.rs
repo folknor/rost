@@ -7,6 +7,9 @@ use tracing::{debug, error, info, warn};
 use crate::config::AudioConfig;
 use crate::resample::AudioResampler;
 
+/// Target sample rate for the entire pipeline (VAD, wake word, STT all require 16kHz).
+const TARGET_SAMPLE_RATE: u32 = 16000;
+
 /// Suppress ALSA stderr noise during device enumeration.
 /// ALSA prints warnings about missing configs to stderr; this silences them
 /// by redirecting fd 2 to /dev/null temporarily.
@@ -161,7 +164,7 @@ impl AudioStream {
         let (sender, receiver): (Sender<Vec<f32>>, Receiver<Vec<f32>>) =
             crossbeam_channel::bounded(64);
 
-        let needs_resample = device_sample_rate != config.sample_rate;
+        let needs_resample = device_sample_rate != TARGET_SAMPLE_RATE;
 
         // Build a processing pipeline that runs on a separate thread.
         // The audio callback sends raw f32 mono chunks via try_send.
@@ -170,7 +173,7 @@ impl AudioStream {
             crossbeam_channel::bounded(64);
 
         // Spawn processing thread for resampling
-        let target_rate = config.sample_rate;
+        let target_rate = TARGET_SAMPLE_RATE;
         std::thread::Builder::new()
             .name("audio-resample".into())
             .spawn(move || {
@@ -198,7 +201,7 @@ impl AudioStream {
 
         info!(
             device_sample_rate,
-            target_rate = config.sample_rate,
+            target_rate = TARGET_SAMPLE_RATE,
             needs_resample,
             "Audio capture started"
         );

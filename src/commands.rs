@@ -32,12 +32,32 @@ const FILLER_WORDS: &[&str] = &[
 
 /// Normalize text for matching: lowercase, strip filler words, collapse whitespace.
 fn normalize(text: &str) -> String {
-    let mut s = text.to_lowercase();
-    for filler in FILLER_WORDS {
-        s = s.replace(filler, " ");
+    let s = text.to_lowercase();
+    let words: Vec<&str> = s.split_whitespace().collect();
+
+    // Remove filler words/phrases by matching whole words only
+    let mut result_words: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let mut matched = false;
+        // Try multi-word fillers first (longest match)
+        for filler in FILLER_WORDS {
+            let filler_words: Vec<&str> = filler.split_whitespace().collect();
+            if i + filler_words.len() <= words.len()
+                && words[i..i + filler_words.len()] == filler_words[..]
+            {
+                i += filler_words.len();
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            result_words.push(words[i]);
+            i += 1;
+        }
     }
-    // Collapse whitespace
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+
+    result_words.join(" ")
 }
 
 /// Simple Levenshtein distance for fuzzy matching.
@@ -175,6 +195,16 @@ mod tests {
     fn test_normalize() {
         assert_eq!(normalize("Could you please switch to Røst"), "switch to røst");
         assert_eq!(normalize("uh um like deploy"), "deploy");
+    }
+
+    #[test]
+    fn test_normalize_preserves_substrings() {
+        // "um" inside "summary" should not be stripped
+        assert_eq!(normalize("summary of project"), "summary of project");
+        // "eh" inside "rehab" should not be stripped
+        assert_eq!(normalize("unlikely rehab"), "unlikely rehab");
+        // "just" as a standalone word should be stripped
+        assert_eq!(normalize("just deploy it"), "deploy it");
     }
 
     #[test]

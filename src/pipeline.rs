@@ -405,17 +405,19 @@ fn handle_local_command(
                     if !stdout.is_empty() {
                         info!("Command output: {stdout}");
                     }
-                    if !out.status.success() {
+                    if out.status.success() {
+                        Ok(Some(response.unwrap_or_else(|| "Done".to_string())))
+                    } else {
                         let stderr = String::from_utf8_lossy(&out.stderr);
                         warn!("Command failed: {stderr}");
+                        Ok(Some("Command failed".to_string()))
                     }
                 }
                 Err(e) => {
                     error!("Failed to run command: {e}");
+                    Ok(Some("Failed to run command".to_string()))
                 }
             }
-
-            Ok(Some(response.unwrap_or_else(|| "Done".to_string())))
         }
         // Shutdown and NoMatch are handled by the caller
         MatchResult::Shutdown | MatchResult::NoMatch => Ok(None),
