@@ -22,14 +22,11 @@ cpal mic → [crossbeam bounded(64)] → Wake Word (ONNX/ort)
 rodio playback ← TTS (espeak-ng + ONNX) ← claude -p
 ```
 
-See `SPEC.md` for full architecture, component details, and build plan.
-
 ## Project Layout
 
 - **src/** — Rust source (the v2 project)
 - **research/** — Analysis of 15 Rust voice/STT projects, `SUMMARY.md` has consolidated findings
 - **v1/** — Old Python prototype (WebSocket server, phone UI, faster-whisper). Archived, not actively developed.
-- **SPEC.md** — Full specification with components, state machine, config, dependencies, milestones
 
 ## Building
 

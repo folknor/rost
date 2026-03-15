@@ -33,16 +33,41 @@ cargo build --release
 
 Download these before running:
 
-| Model | Purpose | Path |
-|-------|---------|------|
-| nb-whisper-small q5_0 | Norwegian STT | `models/stt/nb-whisper-small-q5_0.bin` |
-| openWakeWord melspectrogram | Wake word stage 1 | `models/wake_word/melspectrogram.onnx` |
-| openWakeWord embedding | Wake word stage 2 | `models/wake_word/embedding_model.onnx` |
-| hey_jarvis_v0.1 | Wake word classifier | `models/wake_word/hey_jarvis_v0.1.onnx` |
-| Silero VAD v5 | Voice activity detection | `models/vad/silero_vad.onnx` |
-| Piper talesyntese-medium | Norwegian TTS | `models/tts/no_NO-talesyntese-medium.onnx` |
+```bash
+mkdir -p models/{stt,wake_word,vad,tts}
 
-See `TODO.md` for download URLs.
+# STT — nb-whisper-small q5_0 (~200MB)
+wget -O models/stt/nb-whisper-small-q5_0.bin \
+  https://huggingface.co/NbAiLab/nb-whisper-small/resolve/main/ggml-model-q5_0.bin
+
+# Wake word — openWakeWord base models (required for all wake words)
+wget -P models/wake_word/ \
+  https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/melspectrogram.onnx \
+  https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/embedding_model.onnx
+
+# Wake word — classifier (pick one or more)
+wget -P models/wake_word/ \
+  https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/hey_jarvis_v0.1.onnx
+
+# VAD — Silero VAD v5
+wget -O models/vad/silero_vad.onnx \
+  https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/silero_vad.onnx
+
+# TTS — Piper Norwegian voice
+wget -P models/tts/ \
+  https://huggingface.co/rhasspy/piper-voices/resolve/main/no/no_NO/talesyntese/medium/no_NO-talesyntese-medium.onnx \
+  https://huggingface.co/rhasspy/piper-voices/resolve/main/no/no_NO/talesyntese/medium/no_NO-talesyntese-medium.onnx.json
+```
+
+Other nb-whisper models (larger = more accurate, slower):
+
+| Model | Size | URL |
+|-------|------|-----|
+| nb-whisper-small q5_0 | ~200MB | `NbAiLab/nb-whisper-small/ggml-model-q5_0.bin` |
+| nb-whisper-medium q5_0 | ~500MB | `NbAiLab/nb-whisper-medium/ggml-model-q5_0.bin` |
+| nb-whisper-large q5_0 | ~1.1GB | `NbAiLab/nb-whisper-large/ggml-model-q5_0.bin` |
+
+Other wake word classifiers: [community collection](https://github.com/fwartner/home-assistant-wakewords-collection/tree/main/en/) (100+ words, .onnx + .tflite).
 
 ## Configuration
 
