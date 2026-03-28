@@ -4,6 +4,9 @@ Always-on voice assistant: wake word → Norwegian STT → Claude Code → TTS �
 
 Single Rust binary. CPU-only (no CUDA). Runs on a desktop (5900X, 32GB RAM).
 
+Built with LLMs. See [LLM.md](LLM.md).
+
+
 ## How it works
 
 ```
