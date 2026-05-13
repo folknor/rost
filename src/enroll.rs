@@ -9,10 +9,20 @@ use crate::config::AudioConfig;
 use crate::embedding::{EmbeddingExtractor, EMBEDDING_DIM};
 use crate::vad::SileroVad;
 
+/// Current on-disk format version. Bump when changing the schema in an
+/// incompatible way; older files without `version` default to 1.
+pub const ENROLLMENT_FORMAT_VERSION: u32 = 1;
+
+fn default_format_version() -> u32 {
+    1
+}
+
 /// Persisted enrollment data: a set of embedding sequences for a named word.
 /// Uses `Vec<Vec<Vec<f32>>>` for serde compatibility (arrays > 32 aren't auto-supported).
 #[derive(Debug, Serialize, Deserialize)]
 pub struct EnrollmentData {
+    #[serde(default = "default_format_version")]
+    pub version: u32,
     pub name: String,
     pub samples: Vec<Vec<Vec<f32>>>,
 }
@@ -24,7 +34,11 @@ impl EnrollmentData {
             .into_iter()
             .map(|seq| seq.into_iter().map(|emb| emb.to_vec()).collect())
             .collect();
-        Self { name, samples }
+        Self {
+            version: ENROLLMENT_FORMAT_VERSION,
+            name,
+            samples,
+        }
     }
 
     /// Convert to the typed array format for DTW matching.
@@ -51,7 +65,8 @@ impl EnrollmentData {
             .with_context(|| format!("Failed to parse enrollment file: {path:?}"))
     }
 
-    /// Save enrollment data to a JSON file.
+    /// Save enrollment data to a JSON file. Writes atomically via a `.tmp`
+    /// sibling + rename so a crash mid-write can't corrupt the existing file.
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -59,8 +74,18 @@ impl EnrollmentData {
         }
         let json = serde_json::to_string_pretty(self)
             .context("Failed to serialize enrollment data")?;
-        std::fs::write(path, json)
-            .with_context(|| format!("Failed to write enrollment file: {path:?}"))
+        let tmp = match path.file_name() {
+            Some(name) => {
+                let mut tmp_name = name.to_os_string();
+                tmp_name.push(".tmp");
+                path.with_file_name(tmp_name)
+            }
+            None => anyhow::bail!("enrollment path has no filename: {path:?}"),
+        };
+        std::fs::write(&tmp, json)
+            .with_context(|| format!("Failed to write enrollment tmp file: {tmp:?}"))?;
+        std::fs::rename(&tmp, path)
+            .with_context(|| format!("Failed to rename enrollment file into place: {path:?}"))
     }
 }
 

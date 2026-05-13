@@ -12,10 +12,17 @@ fn cosine_distance(a: &[f32; EMBEDDING_DIM], b: &[f32; EMBEDDING_DIM]) -> f32 {
         norm_b += b[i] * b[i];
     }
     let denom = norm_a.sqrt() * norm_b.sqrt();
-    if denom < 1e-10 {
+    if !denom.is_finite() || denom < 1e-10 {
+        // Zero-vector or non-finite input: treat as orthogonal. Returning NaN
+        // would propagate through the cost matrix and silently kill detection
+        // (every `best_dist < threshold` comparison becomes false).
         return 1.0;
     }
-    1.0 - (dot / denom)
+    let sim = dot / denom;
+    if !sim.is_finite() {
+        return 1.0;
+    }
+    1.0 - sim
 }
 
 /// Compute the DTW distance between two sequences of embeddings.
@@ -50,8 +57,11 @@ pub fn dtw_distance(
         }
     }
 
-    // Normalize by path length (Manhattan distance from (0,0) to (n-1,m-1) + 1)
-    let path_len = (n + m - 1) as f32;
+    // Normalize by max(n, m), the minimum possible diagonal-heavy path length.
+    // Using n + m - 1 (the longest possible path) under-weights diagonal
+    // matches and makes distances incomparable across different (n, m) pairs,
+    // which detect.rs relies on when sweeping query window sizes.
+    let path_len = n.max(m) as f32;
     cost[n - 1][m - 1] / path_len
 }
 

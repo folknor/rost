@@ -397,6 +397,7 @@ fn collect_entries(
         Err(_) => return,
     };
 
+    let root_canon = std::fs::canonicalize(root).ok();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         if name.starts_with('.') || SKIP_DIRS.contains(&name.as_str()) {
@@ -404,6 +405,23 @@ fn collect_entries(
         }
 
         let path = entry.path();
+
+        // Refuse symlinks (and any path whose canonical form escapes `root`).
+        // Without this a symlinked dir under the project pulls arbitrary
+        // file paths into the Claude context window.
+        if let Ok(ft) = entry.file_type()
+            && ft.is_symlink()
+        {
+            continue;
+        }
+        if let Some(root_canon) = root_canon.as_ref() {
+            match std::fs::canonicalize(&path) {
+                Ok(canon) if !canon.starts_with(root_canon) => continue,
+                Err(_) => continue,
+                _ => {}
+            }
+        }
+
         let rel = path.strip_prefix(root).unwrap_or(&path);
         let rel_str = rel.to_string_lossy().to_string();
 

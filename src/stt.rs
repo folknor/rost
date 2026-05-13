@@ -49,14 +49,17 @@ const MAX_REPETITIONS: usize = 2;
 /// Speech-to-text transcriber backed by whisper-rs (whisper.cpp).
 pub struct Transcriber {
     ctx: WhisperContext,
+    warmup_language: String,
 }
 
 impl Transcriber {
     /// Load a GGML whisper model and warm up the inference engine.
     ///
     /// Runs a 1-second silent audio segment through inference at startup so the
-    /// first real transcription doesn't pay cold-start costs.
-    pub fn new(model_path: &str) -> Result<Self> {
+    /// first real transcription doesn't pay cold-start costs. The warmup uses
+    /// the same language as later transcription so it actually primes the path
+    /// that will run in production.
+    pub fn new(model_path: &str, warmup_language: &str) -> Result<Self> {
         // Suppress whisper.cpp / GGML log noise before loading the model
         whisper_rs::install_logging_hooks();
 
@@ -65,7 +68,10 @@ impl Transcriber {
             .context("Failed to load whisper model")?;
         info!("Whisper model loaded");
 
-        let transcriber = Self { ctx };
+        let transcriber = Self {
+            ctx,
+            warmup_language: warmup_language.to_string(),
+        };
         transcriber.warmup()?;
 
         Ok(transcriber)
@@ -81,7 +87,7 @@ impl Transcriber {
             .context("Failed to create whisper state for warmup")?;
 
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-        params.set_language(Some("en"));
+        params.set_language(Some(&self.warmup_language));
         params.set_no_context(true);
         params.set_single_segment(true);
         params.set_print_special(false);

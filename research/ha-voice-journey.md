@@ -1,11 +1,11 @@
-# Home Assistant Local Voice Journey — Lessons for Røst
+# Home Assistant Local Voice Journey - Lessons for Røst
 
 Source: [My Journey to a Reliable and Enjoyable Locally-Hosted Voice Assistant](https://community.home-assistant.io/t/my-journey-to-a-reliable-and-enjoyable-locally-hosted-voice-assistant/944860)
 Author: skye-harris (NickM-27)
 
 A comprehensive write-up of building a reliable, fully local voice assistant on
 Home Assistant. GPU-accelerated, multi-satellite, with custom wake word, web
-search tools, camera vision, and music playback — all locally hosted.
+search tools, camera vision, and music playback - all locally hosted.
 
 ---
 
@@ -37,17 +37,17 @@ search tools, camera vision, and music playback — all locally hosted.
 
 ## STT: Nvidia Parakeet V2
 
-- ~0.3s inference via ONNX/OpenVINO — much faster than Whisper
+- ~0.3s inference via ONNX/OpenVINO - much faster than Whisper
 - Used through Wyoming ONNX ASR integration
 - CPU fallback: Rhasspy Faster Whisper with Parakeet V2 (slower)
 - **Røst relevance**: We use nb-whisper for Norwegian dialect normalization, so
-  can't directly swap — but worth checking if Parakeet has Norwegian support or
+  can't directly swap - but worth checking if Parakeet has Norwegian support or
   fine-tunes
 
 ## TTS: Kokoro vs Piper
 
 - Kokoro handles multiple voices/tones, correctly reads currency, phone numbers,
-  addresses — Piper struggles with all of these
+  addresses - Piper struggles with all of these
 - **Røst relevance**: We currently use espeak-ng + ONNX (Piper-style). Kokoro
   could be a quality upgrade if ONNX models become available for Norwegian
 
@@ -64,7 +64,7 @@ Two related projects:
 - Training: synthetic samples via Piper, SpecAugment augmentation
 - Detection: consistent prediction across multiple 30ms windows
 - Pre-trained models at esphome/micro-wake-word-models
-- **Not ONNX** — uses TFLite. Training custom words is "advanced users only"
+- **Not ONNX** - uses TFLite. Training custom words is "advanced users only"
 
 ### TaterTotterson/microWakeWord-Trainer-Nvidia-Docker
 - GitHub: https://github.com/TaterTotterson/microWakeWord-Trainer-Nvidia-Docker
@@ -102,7 +102,7 @@ Modular tool system that gives the LLM capabilities beyond device control:
 Each tool is independently configurable. 2-hour caching layer reduces API usage.
 
 **Røst relevance**: We could define a similar tool registry for Claude. Currently
-we just pipe text to `claude -p` — adding structured tool definitions would let
+we just pipe text to `claude -p` - adding structured tool definitions would let
 Claude call home automation, web search, etc.
 
 ## LLM Bridge: hass_local_openai_llm
@@ -121,7 +121,7 @@ Connects HA to any OpenAI-compatible API (llama.cpp, vLLM, LM Studio, Ollama):
 
 ## Trigger Scripts & Action Definitions
 
-The most architecturally interesting part — how voice commands map to actions.
+The most architecturally interesting part - how voice commands map to actions.
 
 ### Pattern: Sentence Triggers with Slots
 
@@ -197,7 +197,7 @@ Maps spoken words to library-compatible search terms before querying Music Assis
 1. **Sentence triggers** with named slots for structured extraction
 2. **Variable maps** to resolve context (which satellite → which speaker)
 3. **Conditional sequences** branch on trigger ID (play vs stop)
-4. **AI task bridge** — LLM summarizes raw data for TTS-friendly output
+4. **AI task bridge** - LLM summarizes raw data for TTS-friendly output
 5. **Response variables** capture action outputs for chaining
 
 ## Prompt Engineering
@@ -225,7 +225,7 @@ We should build a similar structured prompt for `claude -p`:
 
 ## Model Selection & Quantization
 
-- Default Ollama models use low quantization (Q4_K) — unreliable
+- Default Ollama models use low quantization (Q4_K) - unreliable
 - Q6_K_XL or Q8_0 from HuggingFace dramatically better
 - Recommended: GPT-OSS:20B MXFP4, Qwen3.5-35B-A3B, Qwen3-VL:8B (vision)
 - Context window: 8K minimum, more entities = more context needed
@@ -256,23 +256,23 @@ entity lists.
 ## Lessons for Røst
 
 ### Immediately actionable
-1. **Structured prompt for Claude** — sections per capability, garbled input
+1. **Structured prompt for Claude** - sections per capability, garbled input
    handling, TTS-friendly output format
-2. **Command/action registry** — define trigger patterns with slots, map to
+2. **Command/action registry** - define trigger patterns with slots, map to
    actions (inspired by HA sentence triggers)
-3. **Satellite→device mapping** — if we support multiple mics/speakers, map
+3. **Satellite→device mapping** - if we support multiple mics/speakers, map
    which mic heard the command to the nearest speaker
 
 ### Worth investigating
-4. **Kokoro TTS** — quality upgrade over espeak-ng/Piper for Norwegian?
-5. **Parakeet V2** — faster than Whisper, check Norwegian support
-6. **Vision integration** — camera frame → Claude vision for "what do you see?"
-7. **AI task bridge** — use LLM to summarize structured data before TTS
+4. **Kokoro TTS** - quality upgrade over espeak-ng/Piper for Norwegian?
+5. **Parakeet V2** - faster than Whisper, check Norwegian support
+6. **Vision integration** - camera frame → Claude vision for "what do you see?"
+7. **AI task bridge** - use LLM to summarize structured data before TTS
 
 ### Architecture patterns to adopt
-8. **Slot extraction from transcription** — parse "{command} {argument}" patterns
+8. **Slot extraction from transcription** - parse "{command} {argument}" patterns
    before sending to Claude (saves tokens, enables local-only commands)
-9. **Response caching** — cache frequent queries (weather, device state) to
+9. **Response caching** - cache frequent queries (weather, device state) to
    reduce API calls
-10. **Tool definitions** — give Claude structured tools (web search, HA control,
+10. **Tool definitions** - give Claude structured tools (web search, HA control,
     calendar) rather than free-form text

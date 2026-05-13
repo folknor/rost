@@ -186,16 +186,16 @@ fn main() -> Result<()> {
 
 fn load_config() -> Result<Config> {
     let config_path = PathBuf::from("config.toml");
-    if config_path.exists() {
-        let contents =
-            std::fs::read_to_string(&config_path).context("Failed to read config.toml")?;
-        toml::from_str::<Config>(&contents).context("Failed to parse config.toml")
-    } else {
-        warn!("No config.toml found, using defaults");
-        Ok(toml::from_str::<Config>("").unwrap_or_else(|_| {
-            panic!("Cannot create default config - please create a config.toml");
-        }))
+    if !config_path.exists() {
+        anyhow::bail!(
+            "config.toml not found in the current directory.\n\
+             Create one (see README) and rerun. Required sections include \
+             [audio], [wake_word], [vad], [stt], [tts], and [claude]."
+        );
     }
+    let contents =
+        std::fs::read_to_string(&config_path).context("Failed to read config.toml")?;
+    toml::from_str::<Config>(&contents).context("Failed to parse config.toml")
 }
 
 /// Path to the persistent state file.
@@ -219,7 +219,8 @@ fn log_initial_state() {
 fn init_pipeline(config: &Arc<Config>) -> Result<pipeline::Pipeline> {
     let state_path = PathBuf::from(STATE_PATH);
     let transcriber =
-        stt::Transcriber::new(&config.stt.model_path).context("Failed to initialize STT")?;
+        stt::Transcriber::new(&config.stt.model_path, &config.stt.language)
+            .context("Failed to initialize STT")?;
     let tts_engine = tts::Tts::new(&config.tts).context("Failed to initialize TTS engine")?;
     let player = playback::AudioPlayer::new(
         &config.audio.output_device,
@@ -402,9 +403,14 @@ fn send_speech(
     let duration = speech_buffer.len() as f32 / 16000.0;
     info!("Speech ended: {duration:.1}s");
 
-    pipeline_handle.send(pipeline::WorkerCommand::ProcessSpeech(
-        std::mem::take(speech_buffer),
-    ));
+    let buffer = std::mem::take(speech_buffer);
+    if !pipeline_handle.try_send(pipeline::WorkerCommand::ProcessSpeech(buffer)) {
+        // Worker is still processing the previous utterance. Drop this one
+        // rather than blocking the audio/wake-word loop. Bumping the interrupt
+        // counter would cancel in-progress work, but the user simply spoke
+        // again before the previous response finished - leave that running.
+        tracing::warn!("Pipeline worker busy, dropping speech");
+    }
 
     detector.reset();
     if let Some(d) = submit_detector {

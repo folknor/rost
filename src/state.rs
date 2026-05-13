@@ -24,10 +24,20 @@ impl AppState {
         }
     }
 
-    /// Save state to file.
+    /// Save state to file. Writes atomically via a `.tmp` sibling + rename so a
+    /// crash mid-write cannot leave a truncated `state.json` on disk.
     pub fn save(&self, path: &Path) -> Result<()> {
         let contents = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, contents)?;
+        let tmp = match path.file_name() {
+            Some(name) => {
+                let mut tmp_name = name.to_os_string();
+                tmp_name.push(".tmp");
+                path.with_file_name(tmp_name)
+            }
+            None => return Err(anyhow::anyhow!("state path has no filename: {path:?}")),
+        };
+        std::fs::write(&tmp, contents)?;
+        std::fs::rename(&tmp, path)?;
         Ok(())
     }
 

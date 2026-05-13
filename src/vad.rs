@@ -1,6 +1,7 @@
 use anyhow::Result;
 use ort::session::Session;
 use ort::value::Tensor;
+use std::collections::VecDeque;
 use tracing::{debug, info};
 
 use crate::config::VadConfig;
@@ -36,6 +37,9 @@ pub struct SileroVad {
     in_speech: bool,
     silence_frames: u32,
     speech_frames: u32,
+    /// Transitions detected within a single `process()` call are queued here
+    /// so callers that consume one transition per call do not miss any.
+    pending: VecDeque<bool>,
 }
 
 impl SileroVad {
@@ -52,10 +56,10 @@ impl SileroVad {
             .commit_from_file(model_path)
             .map_err(|e| anyhow::anyhow!("Failed to load Silero VAD model: {e}"))?;
 
-        // silence_duration_ms / 32ms per frame
-        let silence_frame_limit = config.silence_duration_ms / 32;
-        // min_speech_duration_ms / 32ms per frame
-        let min_speech_frames = config.min_speech_duration_ms / 32;
+        // silence_duration_ms / 32ms per frame (min 1 so small ms values still
+        // require an actual silent frame instead of ending speech immediately)
+        let silence_frame_limit = (config.silence_duration_ms / 32).max(1);
+        let min_speech_frames = (config.min_speech_duration_ms / 32).max(1);
 
         info!(
             speech_threshold = config.speech_threshold,
@@ -75,6 +79,7 @@ impl SileroVad {
             in_speech: false,
             silence_frames: 0,
             speech_frames: 0,
+            pending: VecDeque::new(),
         })
     }
 
@@ -84,6 +89,14 @@ impl SileroVad {
     /// `Some(false)` when speech just ended (transition to silence after enough
     /// silence frames), or `None` if no transition occurred.
     pub fn process(&mut self, audio: &[f32]) -> Result<Option<bool>> {
+        // Drain any transition queued from a previous multi-frame call first
+        // so callers that consume one transition per call never miss one.
+        if let Some(t) = self.pending.pop_front() {
+            // Still feed the new audio so we don't fall behind.
+            self.audio_accumulator.extend_from_slice(audio);
+            return Ok(Some(t));
+        }
+
         self.audio_accumulator.extend_from_slice(audio);
 
         while self.audio_accumulator.len() >= FRAME_SAMPLES {
@@ -97,7 +110,7 @@ impl SileroVad {
                 if !self.in_speech {
                     self.in_speech = true;
                     debug!(prob, "VAD: speech started");
-                    return Ok(Some(true));
+                    self.pending.push_back(true);
                 }
             } else if self.in_speech {
                 self.silence_frames += 1;
@@ -114,12 +127,12 @@ impl SileroVad {
                     );
                     self.speech_frames = 0;
                     self.silence_frames = 0;
-                    return Ok(Some(false));
+                    self.pending.push_back(false);
                 }
             }
         }
 
-        Ok(None)
+        Ok(self.pending.pop_front())
     }
 
     /// Run Silero VAD inference on a single 512-sample frame.
@@ -178,5 +191,6 @@ impl SileroVad {
         self.in_speech = false;
         self.silence_frames = 0;
         self.speech_frames = 0;
+        self.pending.clear();
     }
 }

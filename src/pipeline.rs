@@ -112,10 +112,26 @@ impl Pipeline {
         })
     }
 
-    /// Send a command to the worker. Blocks if worker is busy (bounded(1)).
+    /// Send a command to the worker, blocking if the queue is full.
+    /// Use this for shutdown where blocking is fine and the message must land.
     pub fn send(&self, cmd: WorkerCommand) {
         if let Err(e) = self.cmd_tx.send(cmd) {
             error!("Failed to send command to pipeline worker: {e}");
+        }
+    }
+
+    /// Non-blocking send. Returns `true` if the worker accepted the command,
+    /// `false` if the queue was full (worker still busy with previous work)
+    /// or disconnected. The audio/main loop uses this so a still-busy worker
+    /// can't stall wake-word processing.
+    pub fn try_send(&self, cmd: WorkerCommand) -> bool {
+        match self.cmd_tx.try_send(cmd) {
+            Ok(()) => true,
+            Err(crossbeam_channel::TrySendError::Full(_)) => false,
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                error!("Pipeline worker disconnected");
+                false
+            }
         }
     }
 
@@ -123,6 +139,22 @@ impl Pipeline {
     pub fn try_recv_event(&self) -> Option<WorkerEvent> {
         self.event_rx.try_recv().ok()
     }
+}
+
+/// POSIX-shell single-quote escaping. Wraps the value in single quotes and
+/// escapes any embedded single quote as `'\''`. Safe to splice into `sh -c`.
+fn shell_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
 }
 
 fn worker_loop(
@@ -188,7 +220,7 @@ fn process_speech(
         Err(e) => {
             error!("STT failed: {e}");
             if let Some(clip) = &ctx.failure_sound {
-                ctx.player.play_sound_blocking(clip);
+                ctx.player.play_sound_blocking(clip, expected);
             }
             return false;
         }
@@ -229,7 +261,7 @@ fn process_speech(
                 Err(e) => {
                     error!("Command error: {e}");
                     if let Some(clip) = &ctx.failure_sound {
-                        ctx.player.play_sound_blocking(clip);
+                        ctx.player.play_sound_blocking(clip, expected);
                     }
                 }
             }
@@ -317,10 +349,20 @@ fn speak(
     match tts_engine.synthesize(text) {
         Ok(samples) if !samples.is_empty() => {
             is_playing.store(true, Ordering::Relaxed);
-            player.play_blocking(&samples, tts_engine.sample_rate());
+            let finished = player.play_blocking(&samples, tts_engine.sample_rate(), expected);
             is_playing.store(false, Ordering::Relaxed);
-            // Short hangover after playback to let echoes settle
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            // Short hangover after natural playback so the mic doesn't pick up
+            // a trailing echo of the speaker, but skip it on interrupt - the
+            // user is trying to talk over us and shouldn't be made to wait.
+            if finished {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+                while std::time::Instant::now() < deadline {
+                    if crate::is_interrupted(expected) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
         }
         Ok(_) => {}
         Err(e) => {
@@ -385,14 +427,14 @@ fn handle_local_command(
             info!("Running command: {command}");
             let cmd = if let Some(project_name) = &app_state.active_project {
                 if let Some(project_config) = config.projects.get(project_name) {
-                    command.replace("{project_path}", &project_config.path)
+                    command.replace("{project_path}", &shell_quote(&project_config.path))
                 } else {
                     command.clone()
                 }
             } else {
                 command.clone()
             };
-            let cmd = cmd.replace("{text}", &text);
+            let cmd = cmd.replace("{text}", &shell_quote(&text));
 
             let output = std::process::Command::new("sh")
                 .arg("-c")

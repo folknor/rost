@@ -83,6 +83,7 @@ impl WakeWordDetector {
                     debug!(confidence, "Wake word detected!");
                     detected = true;
                     self.reset();
+                    break;
                 }
             }
         }

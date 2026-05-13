@@ -185,13 +185,27 @@ impl Tts {
             return Ok(Vec::new());
         }
 
-        // Convert IPA phoneme chars → model phoneme IDs with PAD interleaving
+        // Convert IPA phoneme chars → model phoneme IDs with PAD interleaving.
+        // Some phoneme chars legitimately map to multiple IDs (e.g. diphthongs
+        // in eSpeak-based Piper models), so all mapped IDs must be kept.
+        // Unmapped chars (including the space separator) get a PAD inserted so
+        // word boundaries are preserved even when the model has no token for
+        // a specific glyph; we also warn so missing entries are visible.
         let mut ids: Vec<i64> = Vec::with_capacity((phonemes.len() + 1) * 2);
         ids.push(self.bos_id);
+        let mut warned_unmapped: std::collections::HashSet<char> =
+            std::collections::HashSet::new();
         for ch in phonemes.chars() {
             if let Some(mapped) = self.phoneme_id_map.get(&ch) {
-                ids.push(mapped[0]);
+                ids.extend_from_slice(mapped);
                 ids.push(self.pad_id);
+            } else {
+                // Preserve boundary, but warn once per unknown char so we
+                // notice missing mappings without spamming.
+                ids.push(self.pad_id);
+                if warned_unmapped.insert(ch) {
+                    tracing::warn!(ch = %ch, codepoint = format!("U+{:04X}", ch as u32), "TTS phoneme not in id map");
+                }
             }
         }
         ids.push(self.eos_id);

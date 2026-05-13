@@ -158,7 +158,7 @@ pub fn match_command(text: &str, config: &Config, project_names: &[String]) -> M
     for cmd in &config.commands {
         for pattern in &cmd.patterns {
             let pattern_normalized = normalize(pattern);
-            if let Some(pos) = n.find(&pattern_normalized)
+            if let Some(pos) = find_whole_word(n, &pattern_normalized)
                 && cmd.action == "run"
             {
                 info!(action = %cmd.action, "Command: user-defined");
@@ -185,6 +185,36 @@ pub fn match_command(text: &str, config: &Config, project_names: &[String]) -> M
 
 fn contains_any(text: &str, patterns: &[&str]) -> bool {
     patterns.iter().any(|p| text.contains(p))
+}
+
+/// Find `pattern` in `text` with whole-word matching: the char preceding the
+/// match must be absent or non-alphanumeric, and same for the char following.
+/// Prevents `"to"` matching inside `"tomorrow"`.
+fn find_whole_word(text: &str, pattern: &str) -> Option<usize> {
+    if pattern.is_empty() {
+        return None;
+    }
+    let mut search_start = 0;
+    while let Some(rel) = text[search_start..].find(pattern) {
+        let pos = search_start + rel;
+        let end = pos + pattern.len();
+        let before_ok = text[..pos]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let after_ok = text[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if before_ok && after_ok {
+            return Some(pos);
+        }
+        // Advance past this byte and try again. Step by char width so we keep
+        // landing on UTF-8 boundaries.
+        let step = text[pos..].chars().next().map(char::len_utf8).unwrap_or(1);
+        search_start = pos + step;
+    }
+    None
 }
 
 #[cfg(test)]

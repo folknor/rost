@@ -155,8 +155,11 @@ impl Claude {
 
     fn spawn(mut cmd: std::process::Command) -> Result<std::process::Child> {
         info!(?cmd, "Spawning claude process (streaming)");
+        // stderr is inherited rather than piped to avoid a deadlock: if claude
+        // writes more than the pipe buffer (~64KB) to stderr before we read it,
+        // it would block writing while we block on stdout/wait().
         cmd.stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
             .spawn()
             .context("Failed to spawn claude CLI - is it installed and on PATH?")
     }
@@ -217,18 +220,9 @@ impl Claude {
     fn finish_child(child: &mut std::process::Child) {
         match child.wait() {
             Ok(status) if !status.success() => {
-                let stderr_output = child
-                    .stderr
-                    .take()
-                    .and_then(|mut s| {
-                        let mut buf = String::new();
-                        std::io::Read::read_to_string(&mut s, &mut buf).ok()?;
-                        Some(buf)
-                    })
-                    .unwrap_or_default();
-                if !stderr_output.is_empty() {
-                    warn!("claude stderr: {stderr_output}");
-                }
+                // stderr is inherited, so its content has already been printed
+                // to our terminal. Just note that the subprocess failed.
+                warn!("claude exited with non-success status: {status}");
             }
             Err(e) => warn!("Failed to wait for claude process: {e}"),
             _ => {}

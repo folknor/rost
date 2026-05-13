@@ -93,10 +93,11 @@ impl AudioPlayer {
     }
 
     /// Play raw i16 PCM samples at the given sample rate (mono).
-    /// Blocks until playback is complete. Applies speech volume.
-    pub fn play_blocking(&self, samples: &[i16], sample_rate: u32) {
+    /// Blocks until playback is complete or the interrupt counter changes.
+    /// Returns `true` if playback finished normally, `false` if interrupted.
+    pub fn play_blocking(&self, samples: &[i16], sample_rate: u32, expected: u64) -> bool {
         if samples.is_empty() {
-            return;
+            return true;
         }
 
         let duration = samples.len() as f32 / sample_rate as f32;
@@ -111,21 +112,21 @@ impl AudioPlayer {
         let source = mono_source(f32_samples, sample_rate).amplify(self.speech_volume);
         let player = Player::connect_new(self.sink.mixer());
         player.append(source);
-        player.sleep_until_end();
+        wait_or_interrupt(&player, expected)
     }
 
-    /// Play a pre-loaded sound clip. Blocks until playback is complete.
-    /// Applies sound effect volume.
-    pub fn play_sound_blocking(&self, clip: &SoundClip) {
+    /// Play a pre-loaded sound clip. Blocks until playback is complete
+    /// or the interrupt counter changes. Returns `true` if it finished normally.
+    pub fn play_sound_blocking(&self, clip: &SoundClip, expected: u64) -> bool {
         if clip.samples.is_empty() {
-            return;
+            return true;
         }
 
         let source = mono_source(clip.samples.clone(), clip.sample_rate)
             .amplify(self.sound_volume);
         let player = Player::connect_new(self.sink.mixer());
         player.append(source);
-        player.sleep_until_end();
+        wait_or_interrupt(&player, expected)
     }
 
     /// Play a pre-loaded sound clip without blocking.
@@ -148,4 +149,23 @@ fn mono_source(samples: Vec<f32>, sample_rate: u32) -> SamplesBuffer {
     let channels = NonZero::new(1).expect("1 is nonzero");
     let rate = NonZero::new(sample_rate).expect("sample rate is nonzero");
     SamplesBuffer::new(channels, rate, samples)
+}
+
+/// Block until the player has drained, or until the interrupt counter
+/// no longer matches `expected`. On interrupt, the player is stopped so
+/// the queued audio is dropped instead of finishing.
+///
+/// Returns `true` on natural completion, `false` if interrupted.
+fn wait_or_interrupt(player: &Player, expected: u64) -> bool {
+    use std::time::Duration;
+    loop {
+        if player.empty() {
+            return true;
+        }
+        if crate::is_interrupted(expected) {
+            player.stop();
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
