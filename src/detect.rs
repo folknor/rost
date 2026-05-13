@@ -21,7 +21,7 @@ pub fn run(
     let enrollment = EnrollmentData::load(&path)?;
     let templates = enrollment.to_arrays();
 
-    let template_lengths: Vec<usize> = templates.iter().map(|s| s.len()).collect();
+    let template_lengths: Vec<usize> = templates.iter().map(Vec::len).collect();
     let min_len = template_lengths.iter().copied().min().unwrap_or(1);
     let max_len = template_lengths.iter().copied().max().unwrap_or(1);
 
@@ -81,12 +81,12 @@ pub fn run(
                     }
                 }
 
-                if verbose && check_counter % 4 == 0 {
+                if verbose && check_counter.is_multiple_of(4) {
                     println!("  distance: {best_dist:.4}");
                 }
 
                 if best_dist < threshold && last_detection.elapsed() >= refractory_period {
-                    println!(">>> DETECTED '{}' (distance: {best_dist:.4})", name);
+                    println!(">>> DETECTED '{name}' (distance: {best_dist:.4})");
                     last_detection = Instant::now();
                     window.clear();
                     extractor.reset();

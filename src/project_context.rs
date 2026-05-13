@@ -317,7 +317,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
 
-        // Both files exist — pnpm should win (checked first)
+        // Both files exist - pnpm should win (checked first)
         fs::write(root.join("pnpm-lock.yaml"), "").expect("write");
         fs::write(root.join("package-lock.json"), "").expect("write");
 

@@ -19,7 +19,7 @@ pub enum MatchResult {
     /// Run a shell command (from user-defined commands).
     /// `text` is the transcribed speech with the trigger pattern stripped.
     Run { command: String, response: Option<String>, text: String },
-    /// No command matched — forward to Claude
+    /// No command matched - forward to Claude
     NoMatch,
 }
 
@@ -91,7 +91,7 @@ fn fuzzy_match_project<'a>(word: &str, project_names: &'a [String]) -> Option<&'
             return Some(name);
         }
     }
-    // Levenshtein fallback — allow distance up to 30% of name length (min 2)
+    // Levenshtein fallback - allow distance up to 30% of name length (min 2)
     let mut best: Option<(&str, usize)> = None;
     for name in project_names {
         let name_lower = name.to_lowercase();
@@ -158,23 +158,23 @@ pub fn match_command(text: &str, config: &Config, project_names: &[String]) -> M
     for cmd in &config.commands {
         for pattern in &cmd.patterns {
             let pattern_normalized = normalize(pattern);
-            if let Some(pos) = n.find(&pattern_normalized) {
-                if cmd.action == "run" {
-                    info!(action = %cmd.action, "Command: user-defined");
-                    if let Some(run_cmd) = &cmd.run {
-                        // Extract text with the trigger pattern removed
-                        let remaining = format!(
-                            "{} {}",
-                            &n[..pos],
-                            &n[pos + pattern_normalized.len()..]
-                        );
-                        let remaining = remaining.trim().to_string();
-                        return MatchResult::Run {
-                            command: run_cmd.clone(),
-                            response: cmd.response.clone(),
-                            text: remaining,
-                        };
-                    }
+            if let Some(pos) = n.find(&pattern_normalized)
+                && cmd.action == "run"
+            {
+                info!(action = %cmd.action, "Command: user-defined");
+                if let Some(run_cmd) = &cmd.run {
+                    // Extract text with the trigger pattern removed
+                    let remaining = format!(
+                        "{} {}",
+                        &n[..pos],
+                        &n[pos + pattern_normalized.len()..]
+                    );
+                    let remaining = remaining.trim().to_string();
+                    return MatchResult::Run {
+                        command: run_cmd.clone(),
+                        response: cmd.response.clone(),
+                        text: remaining,
+                    };
                 }
             }
         }

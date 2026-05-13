@@ -1,6 +1,9 @@
 # Rust
 /target
 
+# Claude Code local state
+.claude/
+
 # Models (large binary files)
 models
 *.bin

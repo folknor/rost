@@ -32,7 +32,7 @@ fn main() {
         .as_array()
         .expect("No phoneme_ids array")
         .iter()
-        .filter_map(|v| v.as_i64())
+        .filter_map(serde_json::Value::as_i64)
         .collect();
     println!("Phonemize: {:?} ({} IDs)", t0.elapsed(), ids.len());
 
@@ -51,8 +51,11 @@ fn main() {
     let n = ids.len();
     let input =
         Tensor::from_array(([1usize, n], ids.into_boxed_slice())).expect("Failed to create input");
-    let lengths = Tensor::from_array(([1usize], vec![n as i64].into_boxed_slice()))
-        .expect("Failed to create lengths");
+    let lengths = Tensor::from_array((
+        [1usize],
+        vec![i64::try_from(n).expect("phoneme count overflows i64")].into_boxed_slice(),
+    ))
+    .expect("Failed to create lengths");
     let scales = Tensor::from_array(([3usize], vec![0.667f32, 1.0, 0.8].into_boxed_slice()))
         .expect("Failed to create scales");
 
@@ -71,7 +74,7 @@ fn main() {
     );
 
     let max_val = samples.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
-    println!("Max amplitude: {:.4}", max_val);
+    println!("Max amplitude: {max_val:.4}");
     assert!(max_val > 0.01, "Audio output is silent!");
     println!("Total: {:?}", t0.elapsed());
 }

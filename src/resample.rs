@@ -100,6 +100,7 @@ impl AudioResampler {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap)]
 mod tests {
     use super::*;
 
@@ -127,7 +128,7 @@ mod tests {
         let samples = output.unwrap();
         // Output should be all near-zero
         for s in &samples {
-            assert!(s.abs() < 1e-6, "Expected silence, got {}", s);
+            assert!(s.abs() < 1e-6, "Expected silence, got {s}");
         }
     }
 
@@ -145,8 +146,7 @@ mod tests {
         // Allow some tolerance
         assert!(
             (output.len() as i64 - expected_len as i64).unsigned_abs() <= 5,
-            "Expected ~{} output frames, got {}",
-            expected_len,
+            "Expected ~{expected_len} output frames, got {}",
             output.len()
         );
     }

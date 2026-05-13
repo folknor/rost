@@ -28,7 +28,7 @@ use config::Config;
 use state::AppState;
 
 #[derive(Parser)]
-#[command(name = "rost", about = "Røst — voice home assistant")]
+#[command(name = "rost", about = "Røst - voice home assistant")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -65,7 +65,7 @@ enum Command {
     },
 }
 
-/// Global interrupt counter — all pipeline stages check this for cancellation.
+/// Global interrupt counter - all pipeline stages check this for cancellation.
 /// Incrementing it signals all stages to abort their current work.
 static INTERRUPT: AtomicU64 = AtomicU64::new(0);
 
@@ -126,13 +126,13 @@ fn main() -> Result<()> {
     let mut submit_detector = config
         .submit_word
         .as_ref()
-        .map(|cfg| wakeword::WakeWordDetector::new(cfg))
+        .map(wakeword::WakeWordDetector::new)
         .transpose()
         .context("Failed to initialize submit word detector")?;
     let mut cancel_detector = config
         .cancel_word
         .as_ref()
-        .map(|cfg| wakeword::WakeWordDetector::new(cfg))
+        .map(wakeword::WakeWordDetector::new)
         .transpose()
         .context("Failed to initialize cancel word detector")?;
     let mut silero_vad = vad::SileroVad::new(&config.vad.model_path, &config.vad)
@@ -193,7 +193,7 @@ fn load_config() -> Result<Config> {
     } else {
         warn!("No config.toml found, using defaults");
         Ok(toml::from_str::<Config>("").unwrap_or_else(|_| {
-            panic!("Cannot create default config — please create a config.toml");
+            panic!("Cannot create default config - please create a config.toml");
         }))
     }
 }
@@ -246,7 +246,7 @@ fn init_pipeline(config: &Arc<Config>) -> Result<pipeline::Pipeline> {
     .context("Failed to create pipeline")
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::cognitive_complexity, clippy::too_many_lines)]
 fn run_main_loop(
     audio_stream: &audio::AudioStream,
     pipeline_handle: &pipeline::Pipeline,
@@ -306,7 +306,7 @@ fn run_main_loop(
                 LoopState::Listening => {
                     speech_buffer.extend_from_slice(&chunk);
 
-                    // Check submit word — immediately submit speech
+                    // Check submit word - immediately submit speech
                     if let Some(d) = submit_detector.as_mut() {
                         match d.process(&chunk) {
                             Ok(true) => {
@@ -327,7 +327,7 @@ fn run_main_loop(
                         }
                     }
 
-                    // Check cancel word — discard speech and return to idle
+                    // Check cancel word - discard speech and return to idle
                     if let Some(d) = cancel_detector.as_mut() {
                         match d.process(&chunk) {
                             Ok(true) => {

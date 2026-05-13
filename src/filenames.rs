@@ -171,7 +171,7 @@ impl FilenameResolver {
             if used[i] || used[i + 1] {
                 continue;
             }
-            // Skip noise words — "the toml" shouldn't match
+            // Skip noise words - "the toml" shouldn't match
             if is_noise_word(&words[i]) || is_noise_word(&words[i + 1]) {
                 continue;
             }

@@ -139,7 +139,7 @@ impl AudioPlayer {
             .amplify(self.sound_volume);
         let player = Player::connect_new(self.sink.mixer());
         player.append(source);
-        player.detach(); // Don't block — fire and forget
+        player.detach(); // Don't block - fire and forget
     }
 }
 

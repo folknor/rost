@@ -123,7 +123,7 @@ impl SileroVad {
     }
 
     /// Run Silero VAD inference on a single 512-sample frame.
-    /// Returns speech probability 0.0–1.0.
+    /// Returns speech probability 0.0-1.0.
     fn infer_frame(&mut self, frame: &[f32]) -> Result<f32> {
         // Input: [1, 512]
         let input_tensor =

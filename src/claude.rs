@@ -21,7 +21,7 @@ struct StreamEvent {
     delta: Option<Delta>,
     /// Present on "result" events (final)
     result: Option<String>,
-    /// Session ID — present on the final "result" event
+    /// Session ID - present on the final "result" event
     session_id: Option<String>,
 }
 
@@ -158,7 +158,7 @@ impl Claude {
         cmd.stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
-            .context("Failed to spawn claude CLI — is it installed and on PATH?")
+            .context("Failed to spawn claude CLI - is it installed and on PATH?")
     }
 
     fn read_stream(

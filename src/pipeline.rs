@@ -377,7 +377,7 @@ fn handle_local_command(
         MatchResult::CurrentProject => {
             let msg = match &app_state.active_project {
                 Some(p) => format!("Active project: {p}"),
-                None => "No active project — in lobby mode".to_string(),
+                None => "No active project - in lobby mode".to_string(),
             };
             Ok(Some(msg))
         }

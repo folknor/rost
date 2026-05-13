@@ -5,9 +5,9 @@ use std::collections::HashMap;
 pub struct Config {
     pub audio: AudioConfig,
     pub wake_word: WakeWordConfig,
-    /// Optional submit word — detected during listening to immediately submit speech.
+    /// Optional submit word - detected during listening to immediately submit speech.
     pub submit_word: Option<WakeWordConfig>,
-    /// Optional cancel word — detected during listening to discard speech and return to idle.
+    /// Optional cancel word - detected during listening to discard speech and return to idle.
     pub cancel_word: Option<WakeWordConfig>,
     pub vad: VadConfig,
     pub stt: SttConfig,
@@ -29,10 +29,10 @@ pub struct AudioConfig {
     pub wake_sound: Option<String>,
     /// Path to WAV file played on command failure / error
     pub failure_sound: Option<String>,
-    /// Volume for TTS speech output (0.0–1.0)
+    /// Volume for TTS speech output (0.0-1.0)
     #[serde(default = "default_volume")]
     pub speech_volume: f32,
-    /// Volume for sound effects (wake, failure) (0.0–1.0)
+    /// Volume for sound effects (wake, failure) (0.0-1.0)
     #[serde(default = "default_volume")]
     pub sound_volume: f32,
 }

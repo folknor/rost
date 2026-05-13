@@ -208,12 +208,12 @@ impl Tts {
     /// Run VITS ONNX model inference on phoneme IDs.
     ///
     /// Input tensors:
-    /// - `input`: i64 [1, N] — phoneme IDs
-    /// - `input_lengths`: i64 [1] — number of phoneme IDs
-    /// - `scales`: f32 [3] — [noise_scale, length_scale, noise_w]
+    /// - `input`: i64 [1, N] - phoneme IDs
+    /// - `input_lengths`: i64 [1] - number of phoneme IDs
+    /// - `scales`: f32 [3] - [noise_scale, length_scale, noise_w]
     ///
     /// Output tensor:
-    /// - `output`: f32 [1, T, 1, D] — raw audio samples (flattened)
+    /// - `output`: f32 [1, T, 1, D] - raw audio samples (flattened)
     fn infer(&mut self, phoneme_ids: &[i64]) -> Result<Vec<f32>> {
         let n = phoneme_ids.len();
 
@@ -232,7 +232,7 @@ impl Tts {
         ))
         .map_err(|e| anyhow::anyhow!("Failed to create TTS lengths tensor: {e}"))?;
 
-        // Scales: [3] — noise_scale, length_scale, noise_w
+        // Scales: [3] - noise_scale, length_scale, noise_w
         let scales_tensor = Tensor::from_array((
             [3usize],
             vec![self.noise_scale, self.length_scale, self.noise_w].into_boxed_slice(),
@@ -244,7 +244,7 @@ impl Tts {
             .run(ort::inputs![input_tensor, lengths_tensor, scales_tensor])
             .map_err(|e| anyhow::anyhow!("TTS ONNX inference failed: {e}"))?;
 
-        // Output: f32 [1, T, 1, D] — flatten to 1D audio
+        // Output: f32 [1, T, 1, D] - flatten to 1D audio
         let output_view = outputs[0]
             .try_extract_array::<f32>()
             .map_err(|e| anyhow::anyhow!("Failed to extract TTS audio output: {e}"))?;

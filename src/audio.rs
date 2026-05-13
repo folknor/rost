@@ -113,7 +113,7 @@ fn u16_to_f32(samples: &[u16]) -> Vec<f32> {
 pub struct AudioStream {
     /// Receives 16kHz mono f32 audio chunks
     receiver: Receiver<Vec<f32>>,
-    /// Keep the cpal stream alive — dropping it stops capture
+    /// Keep the cpal stream alive - dropping it stops capture
     _stream: cpal::Stream,
 }
 
@@ -225,7 +225,7 @@ impl AudioStream {
     /// Call this before resuming wake word detection after a long blocking
     /// operation (STT, Claude, TTS) to avoid processing stale audio that
     /// includes our own speaker output.
-    /// Currently unused — kept for potential error recovery (mic disconnect, etc.)
+    /// Currently unused - kept for potential error recovery (mic disconnect, etc.)
     #[allow(dead_code)]
     pub fn drain(&self) -> usize {
         let mut count = 0;

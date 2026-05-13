@@ -41,9 +41,9 @@ too_many_lines = "deny"
 # Audio
 cpal = "0.17"
 rodio = "0.22"
-rubato = "1.0"
-libc = "0.2"
-audioadapter-buffers = "2"
+rubato = "2.0.0"
+libc = "0.2.186"
+audioadapter-buffers = "3.0.0"
 
 # ML inference
 ort = { version = "2.0.0-rc.12", features = ["ndarray"] }
@@ -57,7 +57,7 @@ crossbeam-channel = "0.5"
 # Config & serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "1"
+toml = "1.1.2"
 
 # Error handling & logging
 anyhow = "1"
@@ -66,7 +66,7 @@ tracing-subscriber = "0.3"
 
 # Signal handling
 ctrlc = "3"
-clap = { version = "4.6.0", features = ["derive"] }
+clap = { version = "4.6.1", features = ["derive"] }
 
 [dev-dependencies]
 tempfile = "3"
