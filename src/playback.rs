@@ -3,7 +3,7 @@ use core::num::NonZero;
 use cpal::traits::{DeviceTrait, HostTrait};
 use rodio::buffer::SamplesBuffer;
 use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player, Source};
-use tracing::{debug, info};
+use tracing::info;
 
 /// Pre-loaded sound clip (WAV decoded to f32 samples).
 pub struct SoundClip {
@@ -56,13 +56,12 @@ impl SoundClip {
 /// samples (speech) and pre-loaded sound clips (effects).
 pub struct AudioPlayer {
     sink: MixerDeviceSink,
-    speech_volume: f32,
     sound_volume: f32,
 }
 
 impl AudioPlayer {
     /// Create a new player, optionally targeting a named output device.
-    pub fn new(output_device: &str, speech_volume: f32, sound_volume: f32) -> Result<Self> {
+    pub fn new(output_device: &str, sound_volume: f32) -> Result<Self> {
         let sink = if output_device == "default" {
             DeviceSinkBuilder::open_default_sink()
                 .context("Failed to open default audio output device")?
@@ -84,49 +83,8 @@ impl AudioPlayer {
                 .context("Failed to open output device stream")?
         };
 
-        info!(speech_volume, sound_volume, "Audio playback initialized");
-        Ok(Self {
-            sink,
-            speech_volume,
-            sound_volume,
-        })
-    }
-
-    /// Play raw i16 PCM samples at the given sample rate (mono).
-    /// Blocks until playback is complete or the interrupt counter changes.
-    /// Returns `true` if playback finished normally, `false` if interrupted.
-    pub fn play_blocking(&self, samples: &[i16], sample_rate: u32, expected: u64) -> bool {
-        if samples.is_empty() {
-            return true;
-        }
-
-        let duration = samples.len() as f32 / sample_rate as f32;
-        debug!(duration_s = duration, sample_rate, "Playing audio");
-
-        // Convert i16 to f32
-        let f32_samples: Vec<f32> = samples
-            .iter()
-            .map(|&s| s as f32 / i16::MAX as f32)
-            .collect();
-
-        let source = mono_source(f32_samples, sample_rate).amplify(self.speech_volume);
-        let player = Player::connect_new(self.sink.mixer());
-        player.append(source);
-        wait_or_interrupt(&player, expected)
-    }
-
-    /// Play a pre-loaded sound clip. Blocks until playback is complete
-    /// or the interrupt counter changes. Returns `true` if it finished normally.
-    pub fn play_sound_blocking(&self, clip: &SoundClip, expected: u64) -> bool {
-        if clip.samples.is_empty() {
-            return true;
-        }
-
-        let source = mono_source(clip.samples.clone(), clip.sample_rate)
-            .amplify(self.sound_volume);
-        let player = Player::connect_new(self.sink.mixer());
-        player.append(source);
-        wait_or_interrupt(&player, expected)
+        info!(sound_volume, "Audio playback initialized");
+        Ok(Self { sink, sound_volume })
     }
 
     /// Play a pre-loaded sound clip without blocking.
@@ -151,21 +109,3 @@ fn mono_source(samples: Vec<f32>, sample_rate: u32) -> SamplesBuffer {
     SamplesBuffer::new(channels, rate, samples)
 }
 
-/// Block until the player has drained, or until the interrupt counter
-/// no longer matches `expected`. On interrupt, the player is stopped so
-/// the queued audio is dropped instead of finishing.
-///
-/// Returns `true` on natural completion, `false` if interrupted.
-fn wait_or_interrupt(player: &Player, expected: u64) -> bool {
-    use std::time::Duration;
-    loop {
-        if player.empty() {
-            return true;
-        }
-        if crate::is_interrupted(expected) {
-            player.stop();
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}

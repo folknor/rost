@@ -1,5 +1,4 @@
 use serde::Deserialize;
-use std::collections::HashMap;
 
 #[derive(Debug, Deserialize)]
 pub struct Config {
@@ -11,12 +10,6 @@ pub struct Config {
     pub cancel_word: Option<WakeWordConfig>,
     pub vad: VadConfig,
     pub stt: SttConfig,
-    pub tts: TtsConfig,
-    pub claude: ClaudeConfig,
-    #[serde(default)]
-    pub projects: HashMap<String, ProjectConfig>,
-    #[serde(default)]
-    pub commands: Vec<CommandConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -27,12 +20,7 @@ pub struct AudioConfig {
     pub output_device: String,
     /// Path to WAV file played on wake word detection
     pub wake_sound: Option<String>,
-    /// Path to WAV file played on command failure / error
-    pub failure_sound: Option<String>,
-    /// Volume for TTS speech output (0.0-1.0)
-    #[serde(default = "default_volume")]
-    pub speech_volume: f32,
-    /// Volume for sound effects (wake, failure) (0.0-1.0)
+    /// Volume for sound effects (wake) (0.0-1.0)
     #[serde(default = "default_volume")]
     pub sound_volume: f32,
 }
@@ -80,42 +68,6 @@ pub struct SttConfig {
     pub beam_size: i32,
 }
 
-#[derive(Debug, Deserialize)]
-#[allow(dead_code)]
-pub struct TtsConfig {
-    #[serde(default = "default_tts_engine")]
-    pub engine: String,
-    pub model_path: String,
-    #[serde(default)]
-    pub speaker_id: u32,
-}
-
-#[derive(Debug, Deserialize)]
-#[allow(dead_code)]
-pub struct ClaudeConfig {
-    #[serde(default = "default_lobby_mode")]
-    pub lobby_permission_mode: String,
-    #[serde(default = "default_timeout")]
-    pub timeout_seconds: u64,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ProjectConfig {
-    pub path: String,
-    #[serde(default = "default_allowed_tools")]
-    pub allowed_tools: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct CommandConfig {
-    pub patterns: Vec<String>,
-    pub action: String,
-    /// Shell command to run (for action = "run")
-    pub run: Option<String>,
-    /// TTS response after running
-    pub response: Option<String>,
-}
-
 fn default_volume() -> f32 { 1.0 }
 fn default_str() -> String { "default".into() }
 fn default_wakeword_threshold() -> f32 { 0.5 }
@@ -126,10 +78,3 @@ fn default_silence_ms() -> u32 { 3000 }
 fn default_min_speech_ms() -> u32 { 250 }
 fn default_language() -> String { "no".into() }
 fn default_beam_size() -> i32 { 5 }
-fn default_tts_engine() -> String { "piper".into() }
-fn default_allowed_tools() -> Vec<String> {
-    vec!["Bash", "Read", "Edit", "Write", "Glob", "Grep"]
-        .into_iter().map(String::from).collect()
-}
-fn default_lobby_mode() -> String { "plan".into() }
-fn default_timeout() -> u64 { 300 }

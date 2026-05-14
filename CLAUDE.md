@@ -1,6 +1,6 @@
-# Røst v2 - Voice Home Assistant (Rust)
+# Røst v2 - Voice-to-Keystrokes Dictation (Rust)
 
-Always-on wake word → Norwegian dialect STT → Claude Code → TTS → speaker.
+Always-on wake word → Norwegian dialect STT → `ydotool` types into the focused window.
 Single Rust binary. CPU-only (5900X, 32GB RAM). No Python. No CUDA.
 
 ## Rules
@@ -75,11 +75,7 @@ cpal mic → [crossbeam bounded(64)] → Wake Word (ONNX/ort)
                                      nb-whisper STT (whisper-rs + openblas)
                                           │
                                           ▼
-                                     Command matching
-                                          │
-                                     ┌────┴────┐
-                                     ▼         ▼
-rodio playback ← TTS (espeak-ng + ONNX) ← claude -p
+                                     ydotool type → focused window
 ```
 
 ## Project Layout
@@ -97,8 +93,9 @@ cargo run -- enroll --name submit        # enroll a custom word
 cargo run -- detect --name submit        # test detection of enrolled word
 ```
 
-Requires system packages: `libasound2-dev`, `libopenblas-dev`
+Requires system packages: `libasound2-dev`, `libopenblas-dev`, `ydotool`.
 BLAS include path is set in `.cargo/config.toml`.
+Runtime requires `ydotoold` running and the user in the `input` group (or some other path to `/dev/uinput`).
 
 ## Key Dependencies
 
@@ -108,14 +105,12 @@ BLAS include path is set in `.cargo/config.toml`.
 | `rodio` 0.22 | Audio playback |
 | `rubato` 1.0 | Sinc resampling to 16kHz |
 | `whisper-rs` 0.16 | whisper.cpp bindings (+ openblas) |
-| `ort` 2.0.0-rc.12 | ONNX Runtime (wake word, VAD, TTS) |
-| `espeak-rs` 0.1.9 | espeak-ng phonemization for TTS (compiled from source) |
+| `ort` 2.0.0-rc.12 | ONNX Runtime (wake word, VAD) |
 | `crossbeam-channel` 0.5 | Bounded channels between pipeline stages |
 | `clap` 4 | CLI subcommands (enroll, detect) |
 
 ## Key Concepts
 
-- **Sessions are per-folder**: `claude -p --resume <id>` only works from the same cwd
 - **Pipeline stages** connected by bounded crossbeam channels - never block the audio thread
 - **`AtomicU64` interrupt counter** for cancellation - all stages check expected value
 - **nb-whisper** normalizes Norwegian dialects to written standard (Bokmål)
@@ -123,7 +118,7 @@ BLAS include path is set in `.cargo/config.toml`.
 - **Submit/cancel words** (optional): openWakeWord detectors that end listening early or discard speech
 - **Custom word enrollment**: record samples → extract embeddings → DTW matching (no ML training)
 - **`EmbeddingExtractor`** in `embedding.rs`: reusable mel+embedding pipeline (stages 1-2 of openWakeWord), shared by `WakeWordDetector` and enrollment/detection CLI
-- **User-defined commands** support `{text}` substitution for dictation via `wtype`
+- **Output**: transcribed text is typed into whatever window has focus via `ydotool type`
 
 ## Style
 

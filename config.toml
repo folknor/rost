@@ -3,9 +3,7 @@ sample_rate = 16000
 input_device = "default"
 output_device = "default"
 # wake_sound = "./sounds/wake.wav"       # played on wake word detection
-# failure_sound = "./sounds/failure.wav"  # played on STT/command errors
-speech_volume = 1.0                       # TTS speech volume (0.0-1.0)
-sound_volume = 1.0                        # sound effects volume (0.0-1.0)
+sound_volume = 1.0                       # sound effects volume (0.0-1.0)
 
 [wake_word]
 model = "hey_jarvis_v0.1"
@@ -22,17 +20,3 @@ min_speech_duration_ms = 250
 model_path = "./models/stt/nb-whisper-small-q5_0.bin"
 language = "no"
 beam_size = 5
-
-[tts]
-engine = "piper"
-model_path = "./models/tts/no_NO-talesyntese-medium.onnx"
-speaker_id = 0
-
-[claude]
-lobby_permission_mode = "plan"
-default_allowed_tools = ["Bash", "Read", "Edit", "Write", "Glob", "Grep"]
-timeout_seconds = 300
-
-[projects.røst]
-path = "/home/folk/Programs/røst"
-allowed_tools = ["Bash", "Read", "Edit", "Write", "Glob", "Grep"]

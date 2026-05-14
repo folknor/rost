@@ -6,29 +6,23 @@ use std::sync::Arc;
 use tracing::{debug, error, info, warn};
 
 mod audio;
-mod claude;
-mod commands;
 mod config;
 mod detect;
 mod dtw;
 mod embedding;
 mod enroll;
-mod filenames;
 mod pipeline;
 mod playback;
-mod project_context;
 mod resample;
-mod state;
 mod stt;
-mod tts;
 mod vad;
 mod wakeword;
+mod ydotool;
 
 use config::Config;
-use state::AppState;
 
 #[derive(Parser)]
-#[command(name = "rost", about = "Røst - voice home assistant")]
+#[command(name = "rost", about = "Røst - voice-to-keystrokes dictation")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -86,7 +80,6 @@ fn main() -> Result<()> {
 
     let config = load_config()?;
 
-    // Dispatch subcommands
     match cli.command {
         Some(Command::Enroll { name, samples, models_dir }) => {
             return enroll::run(
@@ -109,12 +102,10 @@ fn main() -> Result<()> {
         None => {}
     }
 
-    // Default: run the voice assistant
     info!("Røst v2 starting...");
 
     let config = Arc::new(config);
 
-    log_initial_state();
     audio::list_devices()?;
 
     let audio_stream =
@@ -148,7 +139,6 @@ fn main() -> Result<()> {
 
     let main_player = playback::AudioPlayer::new(
         &config.audio.output_device,
-        config.audio.speech_volume,
         config.audio.sound_volume,
     )
     .context("Failed to initialize main-thread audio playback")?;
@@ -189,8 +179,8 @@ fn load_config() -> Result<Config> {
     if !config_path.exists() {
         anyhow::bail!(
             "config.toml not found in the current directory.\n\
-             Create one (see README) and rerun. Required sections include \
-             [audio], [wake_word], [vad], [stt], [tts], and [claude]."
+             Create one (see README) and rerun. Required sections: \
+             [audio], [wake_word], [vad], [stt]."
         );
     }
     let contents =
@@ -198,53 +188,12 @@ fn load_config() -> Result<Config> {
     toml::from_str::<Config>(&contents).context("Failed to parse config.toml")
 }
 
-/// Path to the persistent state file.
-const STATE_PATH: &str = "state.json";
-
-fn log_initial_state() {
-    let state_path = PathBuf::from(STATE_PATH);
-    let initial_state = AppState::load(&state_path).unwrap_or_else(|e| {
-        warn!("Failed to load state.json, starting fresh: {e}");
-        AppState::default()
-    });
-    info!(
-        "Mode: {}",
-        match &initial_state.active_project {
-            Some(p) => format!("project ({p})"),
-            None => "lobby".to_string(),
-        }
-    );
-}
-
 fn init_pipeline(config: &Arc<Config>) -> Result<pipeline::Pipeline> {
-    let state_path = PathBuf::from(STATE_PATH);
     let transcriber =
         stt::Transcriber::new(&config.stt.model_path, &config.stt.language)
             .context("Failed to initialize STT")?;
-    let tts_engine = tts::Tts::new(&config.tts).context("Failed to initialize TTS engine")?;
-    let player = playback::AudioPlayer::new(
-        &config.audio.output_device,
-        config.audio.speech_volume,
-        config.audio.sound_volume,
-    )
-    .context("Failed to initialize audio playback")?;
-    let failure_sound = config
-        .audio
-        .failure_sound
-        .as_ref()
-        .map(|path| playback::SoundClip::load(path))
-        .transpose()
-        .context("Failed to load failure sound")?;
 
-    pipeline::Pipeline::new(
-        Arc::clone(config),
-        state_path,
-        transcriber,
-        tts_engine,
-        player,
-        failure_sound,
-    )
-    .context("Failed to create pipeline")
+    pipeline::Pipeline::new(Arc::clone(config), transcriber).context("Failed to create pipeline")
 }
 
 #[allow(clippy::too_many_arguments, clippy::cognitive_complexity, clippy::too_many_lines)]
@@ -280,10 +229,6 @@ fn run_main_loop(
                 pipeline::WorkerEvent::Idle => {
                     debug!("Worker is idle");
                 }
-                pipeline::WorkerEvent::RequestShutdown => {
-                    info!("Shutdown requested by voice command");
-                    break;
-                }
             }
         }
 
@@ -307,7 +252,6 @@ fn run_main_loop(
                 LoopState::Listening => {
                     speech_buffer.extend_from_slice(&chunk);
 
-                    // Check submit word - immediately submit speech
                     if let Some(d) = submit_detector.as_mut() {
                         match d.process(&chunk) {
                             Ok(true) => {
@@ -328,7 +272,6 @@ fn run_main_loop(
                         }
                     }
 
-                    // Check cancel word - discard speech and return to idle
                     if let Some(d) = cancel_detector.as_mut() {
                         match d.process(&chunk) {
                             Ok(true) => {
@@ -405,10 +348,6 @@ fn send_speech(
 
     let buffer = std::mem::take(speech_buffer);
     if !pipeline_handle.try_send(pipeline::WorkerCommand::ProcessSpeech(buffer)) {
-        // Worker is still processing the previous utterance. Drop this one
-        // rather than blocking the audio/wake-word loop. Bumping the interrupt
-        // counter would cancel in-progress work, but the user simply spoke
-        // again before the previous response finished - leave that running.
         tracing::warn!("Pipeline worker busy, dropping speech");
     }
 

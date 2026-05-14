@@ -49,7 +49,6 @@ audioadapter-buffers = "3.0.0"
 ort = { version = "2.0.0-rc.12", features = ["ndarray"] }
 ndarray = "0.17"
 whisper-rs = { version = "0.16", features = ["openblas"] }
-espeak-rs = { version = "0.1.9", default-features = false }
 
 # Concurrency
 crossbeam-channel = "0.5"
