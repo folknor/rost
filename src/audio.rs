@@ -2,6 +2,10 @@ use anyhow::{Context, Result, bail};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
 use crossbeam_channel::{Receiver, Sender, TrySendError};
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::PathBuf;
+use std::sync::Mutex;
 use tracing::{debug, error, info, warn};
 
 use crate::config::AudioConfig;
@@ -123,29 +127,59 @@ impl AudioStream {
     pub fn start(config: &AudioConfig) -> Result<Self> {
         let host = suppress_alsa_stderr(cpal::default_host);
 
-        let device = if &config.input_device == "default" {
-            host.default_input_device()
-                .context("No default input device available")?
+        let (device, supported_config) = if &config.input_device == "default" {
+            let device = host
+                .default_input_device()
+                .context("No default input device available")?;
+            let cfg = device
+                .default_input_config()
+                .context("Failed to get default input config")?;
+            (device, cfg)
         } else {
-            // Try to find the named device
-            let device_name = &config.input_device;
-            suppress_alsa_stderr(|| {
-                host.input_devices()
-                    .ok()
-                    .and_then(|mut devices| {
-                        devices.find(|d| {
-                            d.description()
-                                .map(|desc| desc.to_string().contains(device_name.as_str()))
-                                .unwrap_or(false)
-                        })
-                    })
-            })
-            .context("Could not find specified input device")?
+            // ALSA exposes many "hints" whose descriptions all contain the card
+            // name (sysdefault, front, plughw, dsnoop, usbstream, ...). Most are
+            // not openable for capture. Walk every match and pick the first one
+            // whose default_input_config() actually succeeds.
+            let needle = config.input_device.clone();
+            let picked = suppress_alsa_stderr(|| {
+                let devices = host.input_devices().ok()?;
+                let mut tried: Vec<String> = Vec::new();
+                let mut chosen: Option<(cpal::Device, cpal::SupportedStreamConfig)> = None;
+                for d in devices {
+                    let desc = match d.description() {
+                        Ok(desc) => desc.to_string(),
+                        Err(_) => continue,
+                    };
+                    if !desc.contains(needle.as_str()) {
+                        continue;
+                    }
+                    match d.default_input_config() {
+                        Ok(cfg) => {
+                            info!(device = %desc, "Selected input device");
+                            chosen = Some((d, cfg));
+                            break;
+                        }
+                        Err(e) => {
+                            tried.push(format!("{desc} ({e})"));
+                        }
+                    }
+                }
+                if chosen.is_none() && !tried.is_empty() {
+                    warn!(
+                        "No openable input device matched '{}'. Tried: {}",
+                        needle,
+                        tried.join("; ")
+                    );
+                }
+                chosen
+            });
+            picked.with_context(|| {
+                format!(
+                    "Could not find an openable input device matching '{}'",
+                    config.input_device
+                )
+            })?
         };
-
-        let supported_config = device
-            .default_input_config()
-            .context("Failed to get default input config")?;
 
         let device_sample_rate = supported_config.sample_rate();
         let device_channels = supported_config.channels();
@@ -311,6 +345,107 @@ fn build_input_stream(
     Ok(stream)
 }
 
+/// Open a WAV file for dumping the post-resample 16kHz mono stream if
+/// `ROST_DUMP_WAV` is set. Writes a standard PCM-16 WAV header up front
+/// and rewrites the size fields on drop. Returns None if the env var is
+/// unset or the file cannot be opened.
+struct WavDump {
+    writer: Mutex<BufWriter<File>>,
+    samples_written: Mutex<u32>,
+    path: PathBuf,
+}
+
+impl WavDump {
+    fn from_env() -> Option<Self> {
+        let path = std::env::var_os("ROST_DUMP_WAV")?;
+        let path = PathBuf::from(path);
+        let file = match File::create(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                warn!("ROST_DUMP_WAV set but could not open {:?}: {}", path, e);
+                return None;
+            }
+        };
+        let mut writer = BufWriter::new(file);
+        // Placeholder WAV header for 16kHz, mono, PCM-16. Sizes get fixed on drop.
+        let header = wav_header(0, 16_000);
+        if writer.write_all(&header).is_err() {
+            return None;
+        }
+        info!("Dumping post-resample audio to {:?}", path);
+        Some(Self {
+            writer: Mutex::new(writer),
+            samples_written: Mutex::new(0),
+            path,
+        })
+    }
+
+    fn write_samples(&self, samples: &[f32]) {
+        let Ok(mut w) = self.writer.lock() else { return };
+        let Ok(mut count) = self.samples_written.lock() else { return };
+        for &s in samples {
+            let scaled = (s.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round();
+            #[allow(clippy::cast_possible_truncation)]
+            let pcm = scaled.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+            if w.write_all(&pcm.to_le_bytes()).is_err() {
+                return;
+            }
+        }
+        let added = u32::try_from(samples.len()).unwrap_or(u32::MAX);
+        *count = count.saturating_add(added);
+    }
+}
+
+impl Drop for WavDump {
+    fn drop(&mut self) {
+        let Ok(mut w) = self.writer.lock() else { return };
+        let Ok(count) = self.samples_written.lock() else { return };
+        if w.flush().is_err() {
+            return;
+        }
+        let Ok(file) = w.get_mut().try_clone() else { return };
+        drop(w);
+        let mut file = file;
+        use std::io::Seek;
+        let header = wav_header(*count, 16_000);
+        if file.rewind().is_err() {
+            return;
+        }
+        if file.write_all(&header).is_err() {
+            return;
+        }
+        if file.flush().is_err() {
+            return;
+        }
+        info!("Closed WAV dump {:?} ({} samples)", self.path, *count);
+    }
+}
+
+fn wav_header(num_samples: u32, sample_rate: u32) -> [u8; 44] {
+    let channels: u16 = 1;
+    let bits: u16 = 16;
+    let byte_rate = sample_rate * u32::from(channels) * u32::from(bits) / 8;
+    let block_align = channels * bits / 8;
+    let data_size = num_samples.saturating_mul(u32::from(block_align));
+    let riff_size = 36u32.saturating_add(data_size);
+
+    let mut h = [0u8; 44];
+    h[0..4].copy_from_slice(b"RIFF");
+    h[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    h[8..12].copy_from_slice(b"WAVE");
+    h[12..16].copy_from_slice(b"fmt ");
+    h[16..20].copy_from_slice(&16u32.to_le_bytes());
+    h[20..22].copy_from_slice(&1u16.to_le_bytes()); // PCM
+    h[22..24].copy_from_slice(&channels.to_le_bytes());
+    h[24..28].copy_from_slice(&sample_rate.to_le_bytes());
+    h[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+    h[32..34].copy_from_slice(&block_align.to_le_bytes());
+    h[34..36].copy_from_slice(&bits.to_le_bytes());
+    h[36..40].copy_from_slice(b"data");
+    h[40..44].copy_from_slice(&data_size.to_le_bytes());
+    h
+}
+
 /// Processing thread: receives raw mono chunks, resamples if needed,
 /// and sends 16kHz chunks to the output channel.
 fn process_audio_thread(
@@ -320,10 +455,14 @@ fn process_audio_thread(
     target_rate: u32,
     needs_resample: bool,
 ) {
+    let dump = WavDump::from_env();
     if !needs_resample {
         // Pass through directly
         debug!("Audio processing: passthrough mode (no resampling needed)");
         for chunk in input {
+            if let Some(d) = dump.as_ref() {
+                d.write_samples(&chunk);
+            }
             if output.send(chunk).is_err() {
                 break; // Receiver dropped
             }
@@ -360,8 +499,13 @@ fn process_audio_thread(
 
             match resampler.process(&input_chunk) {
                 Ok(resampled) => {
-                    if !resampled.is_empty() && output.send(resampled).is_err() {
-                        return; // Receiver dropped
+                    if !resampled.is_empty() {
+                        if let Some(d) = dump.as_ref() {
+                            d.write_samples(&resampled);
+                        }
+                        if output.send(resampled).is_err() {
+                            return; // Receiver dropped
+                        }
                     }
                 }
                 Err(e) => {

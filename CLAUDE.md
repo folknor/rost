@@ -93,6 +93,18 @@ cargo run -- enroll --name submit        # enroll a custom word
 cargo run -- detect --name submit        # test detection of enrolled word
 ```
 
+## Debugging the audio pipeline
+
+When the wake word doesn't fire or STT looks off, work from the bottom of the pipeline up.
+
+`ROST_DUMP_WAV=path/to/dump.wav cargo run` writes the post-resample 16kHz mono PCM-16 stream to a WAV file (sized correctly on graceful Ctrl+C shutdown). Open it in any player to verify the audio actually fed into the models is clean, full-amplitude, and not chipmunked or muffled. This is the single most useful sanity check - confirms mic selection, channel mixdown, and resampler in one go.
+
+`cargo run -- transcribe ./dump.wav` runs that WAV through the loaded whisper model and prints the transcription. Useful when you suspect STT is misbehaving (or to confirm you really said what you think you said). The Norwegian nb-whisper model will romanize English phonetically (English "Hey Jarvis" → "Hei Jarvis") - that's not a bug, just the language model doing its job.
+
+`cargo run -- probe-wakeword ./dump.wav` feeds the WAV through the wake-word pipeline and prints per-classification confidences. Anything >0.01 is logged with its index. Use it to confirm the wake-word model sees the configured phrase in the recording. A clean utterance should peak >0.9; if you see flat noise (max <0.05), the pipeline is broken upstream of the classifier (mel scaling, embedding step, channel layout).
+
+The main loop also logs a `Wake word diag` line every 3 seconds at info level with `max_confidence`, `max_audio_peak`, and `classifications` for the window - quick way to see whether audio is reaching the detector and how close it's getting to threshold.
+
 Requires system packages: `libasound2-dev`, `libopenblas-dev`, `ydotool`.
 BLAS include path is set in `.cargo/config.toml`.
 Runtime requires `ydotoold` running and the user in the `input` group (or some other path to `/dev/uinput`).

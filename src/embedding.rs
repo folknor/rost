@@ -68,14 +68,18 @@ impl EmbeddingExtractor {
         while self.audio_accumulator.len() >= FRAME_SAMPLES {
             let frame: Vec<f32> = self.audio_accumulator.drain(..FRAME_SAMPLES).collect();
 
-            let mel_frame = self.compute_mel(&frame)?;
-            self.push_mel_frame(&mel_frame);
-            self.mel_frames_since_embed += 1;
+            let mel_chunk = self.compute_mel(&frame)?;
+            // mel ONNX returns multiple mel frames per call (5 frames per
+            // 1280-sample window). We need to count actual frames, not calls,
+            // so MEL_STEP slides at the right cadence (~128ms).
+            let n_frames_added = mel_chunk.len() / MEL_BINS;
+            self.push_mel_frame(&mel_chunk);
+            self.mel_frames_since_embed += n_frames_added;
 
-            if self.mel_frames_since_embed >= MEL_STEP
+            while self.mel_frames_since_embed >= MEL_STEP
                 && self.mel_buffer.len() >= MEL_WINDOW * MEL_BINS
             {
-                self.mel_frames_since_embed = 0;
+                self.mel_frames_since_embed -= MEL_STEP;
                 let embedding = self.compute_embedding()?;
                 embeddings.push(embedding);
             }

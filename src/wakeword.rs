@@ -1,7 +1,7 @@
 use anyhow::{Result, bail};
 use ort::session::Session;
 use ort::value::{Tensor, ValueType};
-use tracing::{debug, info};
+use tracing::info;
 
 use crate::config::WakeWordConfig;
 use crate::embedding::{EmbeddingExtractor, EMBEDDING_DIM};
@@ -18,6 +18,11 @@ pub struct WakeWordDetector {
     threshold: f32,
     embedding_buffer: Vec<f32>,
     embeddings_count: usize,
+    /// Diagnostics: rolling stats since last info log.
+    diag_max_conf: f32,
+    diag_max_abs_audio: f32,
+    diag_classifications: u32,
+    diag_last_log: std::time::Instant,
 }
 
 fn load_session(path: &std::path::Path) -> Result<Session> {
@@ -65,12 +70,21 @@ impl WakeWordDetector {
             threshold: config.threshold,
             embedding_buffer: Vec::with_capacity(classifier_window * EMBEDDING_DIM),
             embeddings_count: 0,
+            diag_max_conf: 0.0,
+            diag_max_abs_audio: 0.0,
+            diag_classifications: 0,
+            diag_last_log: std::time::Instant::now(),
         })
     }
 
     /// Feed audio samples (16kHz mono f32) and check for wake word.
     /// Returns `true` if detected.
     pub fn process(&mut self, audio: &[f32]) -> Result<bool> {
+        let peak = audio.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        if peak > self.diag_max_abs_audio {
+            self.diag_max_abs_audio = peak;
+        }
+
         let new_embeddings = self.extractor.process(audio)?;
         let mut detected = false;
 
@@ -79,8 +93,12 @@ impl WakeWordDetector {
 
             if self.embeddings_count >= self.classifier_window {
                 let confidence = self.classify()?;
+                self.diag_classifications += 1;
+                if confidence > self.diag_max_conf {
+                    self.diag_max_conf = confidence;
+                }
                 if confidence >= self.threshold {
-                    debug!(confidence, "Wake word detected!");
+                    info!(confidence, "Wake word detected!");
                     detected = true;
                     self.reset();
                     break;
@@ -88,7 +106,35 @@ impl WakeWordDetector {
             }
         }
 
+        if self.diag_last_log.elapsed() >= std::time::Duration::from_secs(3) {
+            info!(
+                max_confidence = self.diag_max_conf,
+                max_audio_peak = self.diag_max_abs_audio,
+                classifications = self.diag_classifications,
+                threshold = self.threshold,
+                "Wake word diag (3s window)"
+            );
+            self.diag_max_conf = 0.0;
+            self.diag_max_abs_audio = 0.0;
+            self.diag_classifications = 0;
+            self.diag_last_log = std::time::Instant::now();
+        }
+
         Ok(detected)
+    }
+
+    /// Feed audio and return every classifier confidence produced, without
+    /// resetting on detection. For offline analysis only.
+    pub fn probe(&mut self, audio: &[f32]) -> Result<Vec<f32>> {
+        let new_embeddings = self.extractor.process(audio)?;
+        let mut confidences = Vec::new();
+        for emb in &new_embeddings {
+            self.push_embedding(emb);
+            if self.embeddings_count >= self.classifier_window {
+                confidences.push(self.classify()?);
+            }
+        }
+        Ok(confidences)
     }
 
     pub fn reset(&mut self) {

@@ -42,6 +42,15 @@ enum Command {
         #[arg(long, default_value = "./models/wake_word")]
         models_dir: String,
     },
+    /// Transcribe a 16kHz mono PCM-16 WAV file through whisper (debugging)
+    Transcribe {
+        /// Path to the WAV file (e.g. dump.wav from ROST_DUMP_WAV)
+        path: PathBuf,
+    },
+    /// Feed a WAV through the wake word pipeline and print per-classification scores
+    ProbeWakeword {
+        path: PathBuf,
+    },
     /// Listen and detect a previously enrolled word in real time
     Detect {
         /// Name of the enrolled word to detect
@@ -74,7 +83,9 @@ fn is_interrupted(expected: u64) -> bool {
 }
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt::init();
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,ort=warn"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
 
     let cli = Cli::parse();
 
@@ -89,6 +100,12 @@ fn main() -> Result<()> {
                 &config.vad.model_path,
                 &config.audio,
             );
+        }
+        Some(Command::Transcribe { path }) => {
+            return run_transcribe(&path, &config);
+        }
+        Some(Command::ProbeWakeword { path }) => {
+            return run_probe_wakeword(&path, &config);
         }
         Some(Command::Detect { name, threshold, models_dir, verbose }) => {
             return detect::run(
@@ -172,6 +189,111 @@ fn main() -> Result<()> {
     audio_stream.stop();
     info!("Røst v2 stopped.");
     Ok(())
+}
+
+fn run_probe_wakeword(path: &std::path::Path, config: &Config) -> Result<()> {
+    let samples = read_wav_pcm16_mono_16k(path)?;
+    info!(
+        path = ?path,
+        samples = samples.len(),
+        seconds = samples.len() as f32 / 16_000.0,
+        "Loaded WAV"
+    );
+    let mut detector = wakeword::WakeWordDetector::new(&config.wake_word)?;
+    let confidences = detector.probe(&samples)?;
+    let n = confidences.len();
+    let max_c = confidences.iter().copied().fold(0.0f32, f32::max);
+    let avg_c = if n > 0 {
+        confidences.iter().sum::<f32>() / n as f32
+    } else {
+        0.0
+    };
+    info!("Probed {n} classifications, max={max_c:.4}, avg={avg_c:.4}");
+    // Print every confidence with its approximate time offset.
+    // Each classification slides ~MEL_STEP*16ms after the window fills.
+    for (i, c) in confidences.iter().enumerate() {
+        if *c > 0.01 {
+            println!("  [{i:4}] confidence = {c:.4}");
+        }
+    }
+    println!("MAX confidence: {max_c:.4}");
+    Ok(())
+}
+
+fn run_transcribe(path: &std::path::Path, config: &Config) -> Result<()> {
+    let samples = read_wav_pcm16_mono_16k(path)?;
+    info!(
+        path = ?path,
+        samples = samples.len(),
+        seconds = samples.len() as f32 / 16_000.0,
+        "Loaded WAV"
+    );
+    let transcriber = stt::Transcriber::new(&config.stt.model_path, &config.stt.language)?;
+    let text = transcriber.transcribe(&samples, &config.stt)?;
+    info!("Transcription: {text:?}");
+    println!("{text}");
+    Ok(())
+}
+
+/// Read a 16kHz mono PCM-16 WAV file into f32 samples in [-1.0, 1.0].
+fn read_wav_pcm16_mono_16k(path: &std::path::Path) -> Result<Vec<f32>> {
+    let bytes = std::fs::read(path).with_context(|| format!("Failed to read {path:?}"))?;
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        anyhow::bail!("Not a RIFF/WAVE file: {path:?}");
+    }
+    // Walk chunks looking for fmt and data.
+    let mut pos = 12usize;
+    let mut channels: u16 = 0;
+    let mut sample_rate: u32 = 0;
+    let mut bits_per_sample: u16 = 0;
+    let mut data: &[u8] = &[];
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        let body_start = pos + 8;
+        let body_end = body_start.saturating_add(size).min(bytes.len());
+        let body = &bytes[body_start..body_end];
+        match id {
+            b"fmt " => {
+                if body.len() < 16 {
+                    anyhow::bail!("fmt chunk too small");
+                }
+                let audio_format = u16::from_le_bytes([body[0], body[1]]);
+                if audio_format != 1 {
+                    anyhow::bail!("Only PCM (fmt 1) supported, got {audio_format}");
+                }
+                channels = u16::from_le_bytes([body[2], body[3]]);
+                sample_rate =
+                    u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+                bits_per_sample = u16::from_le_bytes([body[14], body[15]]);
+            }
+            b"data" => {
+                data = body;
+            }
+            _ => {}
+        }
+        pos = body_start + size + (size & 1);
+    }
+    if channels != 1 {
+        anyhow::bail!("Expected mono, got {channels} channels");
+    }
+    if sample_rate != 16_000 {
+        warn!("Expected 16kHz, got {sample_rate} Hz; transcribing anyway");
+    }
+    if bits_per_sample != 16 {
+        anyhow::bail!("Expected 16-bit PCM, got {bits_per_sample}");
+    }
+    let mut samples = Vec::with_capacity(data.len() / 2);
+    for pair in data.chunks_exact(2) {
+        let s = i16::from_le_bytes([pair[0], pair[1]]);
+        samples.push(f32::from(s) / f32::from(i16::MAX));
+    }
+    Ok(samples)
 }
 
 fn load_config() -> Result<Config> {
