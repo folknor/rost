@@ -9,11 +9,15 @@ use crate::config::VadConfig;
 /// Frame size in samples: 512 at 16kHz = 32ms per frame.
 const FRAME_SAMPLES: usize = 512;
 
-/// Silero VAD hidden/cell state dimensions: [2, 1, 128].
+/// Silero VAD v5 combined LSTM state dimensions: [2, 1, 128].
+/// One tensor replaces the v4 (h, c) pair.
 const STATE_DIM_0: usize = 2;
 const STATE_DIM_1: usize = 1;
 const STATE_DIM_2: usize = 128;
 const STATE_SIZE: usize = STATE_DIM_0 * STATE_DIM_1 * STATE_DIM_2;
+
+/// Sample rate the VAD model is configured for, passed as int64 scalar.
+const VAD_SAMPLE_RATE: i64 = 16_000;
 
 /// Silero VAD v5 voice activity detector via ONNX Runtime.
 ///
@@ -21,10 +25,8 @@ const STATE_SIZE: usize = STATE_DIM_0 * STATE_DIM_1 * STATE_DIM_2;
 /// Maintains LSTM hidden/cell state between frames for temporal context.
 pub struct SileroVad {
     session: Session,
-    /// LSTM hidden state, carried between frames
-    h: Vec<f32>,
-    /// LSTM cell state, carried between frames
-    c: Vec<f32>,
+    /// Silero v5 combined LSTM state [2, 1, 128], carried between frames.
+    state: Vec<f32>,
     /// Accumulator for incoming audio until we have a full frame
     audio_accumulator: Vec<f32>,
     /// Speech threshold (probability above = speech)
@@ -56,6 +58,7 @@ impl SileroVad {
             .commit_from_file(model_path)
             .map_err(|e| anyhow::anyhow!("Failed to load Silero VAD model: {e}"))?;
 
+
         // silence_duration_ms / 32ms per frame (min 1 so small ms values still
         // require an actual silent frame instead of ending speech immediately)
         let silence_frame_limit = (config.silence_duration_ms / 32).max(1);
@@ -70,8 +73,7 @@ impl SileroVad {
 
         Ok(Self {
             session,
-            h: vec![0.0; STATE_SIZE],
-            c: vec![0.0; STATE_SIZE],
+            state: vec![0.0; STATE_SIZE],
             audio_accumulator: Vec::with_capacity(FRAME_SAMPLES),
             speech_threshold: config.speech_threshold,
             silence_frame_limit,
@@ -137,56 +139,49 @@ impl SileroVad {
 
     /// Run Silero VAD inference on a single 512-sample frame.
     /// Returns speech probability 0.0-1.0.
+    ///
+    /// Silero v5 signature: inputs (input f32 [1, T], state f32 [2, 1, 128],
+    /// sr i64 scalar) -> outputs (probability f32 [1, 1], stateN f32 [2, 1, 128]).
     fn infer_frame(&mut self, frame: &[f32]) -> Result<f32> {
-        // Input: [1, 512]
         let input_tensor =
             Tensor::from_array(([1usize, FRAME_SAMPLES], frame.to_vec().into_boxed_slice()))
                 .map_err(|e| anyhow::anyhow!("Failed to create VAD input tensor: {e}"))?;
 
-        // Hidden state: [2, 1, 128]
-        let h_tensor = Tensor::from_array((
+        let state_tensor = Tensor::from_array((
             [STATE_DIM_0, STATE_DIM_1, STATE_DIM_2],
-            self.h.clone().into_boxed_slice(),
+            self.state.clone().into_boxed_slice(),
         ))
-        .map_err(|e| anyhow::anyhow!("Failed to create VAD h tensor: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("Failed to create VAD state tensor: {e}"))?;
 
-        // Cell state: [2, 1, 128]
-        let c_tensor = Tensor::from_array((
-            [STATE_DIM_0, STATE_DIM_1, STATE_DIM_2],
-            self.c.clone().into_boxed_slice(),
-        ))
-        .map_err(|e| anyhow::anyhow!("Failed to create VAD c tensor: {e}"))?;
+        let sr_tensor =
+            Tensor::from_array(([1usize], vec![VAD_SAMPLE_RATE].into_boxed_slice()))
+                .map_err(|e| anyhow::anyhow!("Failed to create VAD sr tensor: {e}"))?;
 
-        // Silero VAD expects inputs in order: input, h, c
         let outputs = self
             .session
-            .run(ort::inputs![input_tensor, h_tensor, c_tensor])
+            .run(ort::inputs![
+                "input" => input_tensor,
+                "state" => state_tensor,
+                "sr" => sr_tensor,
+            ])
             .map_err(|e| anyhow::anyhow!("Silero VAD inference failed: {e}"))?;
 
-        // Output order: probability [1], h_out [2,1,128], c_out [2,1,128]
         let prob_view = outputs[0]
             .try_extract_array::<f32>()
             .map_err(|e| anyhow::anyhow!("Failed to extract VAD probability: {e}"))?;
         let prob = prob_view.iter().copied().next().unwrap_or(0.0);
 
-        // Update hidden state
-        let h_view = outputs[1]
+        let state_view = outputs[1]
             .try_extract_array::<f32>()
-            .map_err(|e| anyhow::anyhow!("Failed to extract VAD h state: {e}"))?;
-        self.h = h_view.iter().copied().collect();
-
-        let c_view = outputs[2]
-            .try_extract_array::<f32>()
-            .map_err(|e| anyhow::anyhow!("Failed to extract VAD c state: {e}"))?;
-        self.c = c_view.iter().copied().collect();
+            .map_err(|e| anyhow::anyhow!("Failed to extract VAD state: {e}"))?;
+        self.state = state_view.iter().copied().collect();
 
         Ok(prob)
     }
 
     /// Reset all state (call after processing a segment or on errors).
     pub fn reset(&mut self) {
-        self.h.fill(0.0);
-        self.c.fill(0.0);
+        self.state.fill(0.0);
         self.audio_accumulator.clear();
         self.in_speech = false;
         self.silence_frames = 0;
