@@ -51,6 +51,10 @@ enum Command {
     ProbeWakeword {
         path: PathBuf,
     },
+    /// Feed a WAV through the Silero VAD and print per-frame speech probabilities
+    ProbeVad {
+        path: PathBuf,
+    },
     /// Listen and detect a previously enrolled word in real time
     Detect {
         /// Name of the enrolled word to detect
@@ -106,6 +110,9 @@ fn main() -> Result<()> {
         }
         Some(Command::ProbeWakeword { path }) => {
             return run_probe_wakeword(&path, &config);
+        }
+        Some(Command::ProbeVad { path }) => {
+            return run_probe_vad(&path, &config);
         }
         Some(Command::Detect { name, threshold, models_dir, verbose }) => {
             return detect::run(
@@ -188,6 +195,49 @@ fn main() -> Result<()> {
 
     audio_stream.stop();
     info!("Røst v2 stopped.");
+    Ok(())
+}
+
+fn run_probe_vad(path: &std::path::Path, config: &Config) -> Result<()> {
+    {
+        let mut v = vad::SileroVad::new(&config.vad.model_path, &config.vad)?;
+        v.synthetic_probe()?;
+    }
+    let samples = read_wav_pcm16_mono_16k(path)?;
+    let global_peak = samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+    let global_rms =
+        (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
+    info!(
+        path = ?path,
+        samples = samples.len(),
+        global_peak,
+        global_rms,
+        "Loaded WAV"
+    );
+    let mut vad = vad::SileroVad::new(&config.vad.model_path, &config.vad)?;
+    let probs = vad.probe(&samples)?;
+    let n = probs.len();
+    let max = probs.iter().copied().fold(0.0f32, f32::max);
+    let min = probs.iter().copied().fold(1.0f32, f32::min);
+    let avg = if n > 0 {
+        probs.iter().sum::<f32>() / n as f32
+    } else {
+        0.0
+    };
+    let max_idx = probs
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map_or(0, |(i, _)| i);
+    let max_t = max_idx as f32 * 512.0 / 16_000.0;
+    info!("VAD frames={n} max={max:.4}@t={max_t:.2}s min={min:.4} avg={avg:.4}");
+    // Show ALL high-ish frames
+    for (i, &p) in probs.iter().enumerate() {
+        if p > 0.05 {
+            let t = i as f32 * 512.0 / 16_000.0;
+            println!("  [{i:4}] t={t:.2}s prob={p:.4}");
+        }
+    }
     Ok(())
 }
 
