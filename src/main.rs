@@ -339,8 +339,9 @@ fn read_wav_pcm16_mono_16k(path: &std::path::Path) -> Result<Vec<f32>> {
         anyhow::bail!("Expected 16-bit PCM, got {bits_per_sample}");
     }
     let mut samples = Vec::with_capacity(data.len() / 2);
-    for pair in data.chunks_exact(2) {
-        let s = i16::from_le_bytes([pair[0], pair[1]]);
+    let (pairs, _rest) = data.as_chunks::<2>();
+    for pair in pairs {
+        let s = i16::from_le_bytes(*pair);
         samples.push(f32::from(s) / f32::from(i16::MAX));
     }
     Ok(samples)

@@ -2,7 +2,7 @@ use anyhow::Result;
 use ort::session::Session;
 use ort::value::Tensor;
 use std::collections::VecDeque;
-use tracing::{debug, info};
+use tracing::info;
 
 use crate::config::VadConfig;
 
@@ -137,7 +137,7 @@ impl SileroVad {
 
                 if !self.in_speech {
                     self.in_speech = true;
-                    debug!(prob, "VAD: speech started");
+                    info!(prob, "VAD: speech started");
                     self.pending.push_back(true);
                 }
             } else if self.in_speech {
@@ -148,9 +148,11 @@ impl SileroVad {
                     && self.speech_frames >= self.min_speech_frames
                 {
                     self.in_speech = false;
-                    debug!(
+                    info!(
                         prob,
                         speech_frames = self.speech_frames,
+                        silence_frames = self.silence_frames,
+                        silence_frame_limit = self.silence_frame_limit,
                         "VAD: speech ended"
                     );
                     self.speech_frames = 0;

@@ -22,7 +22,7 @@ impl AudioResampler {
 
         let params = SincInterpolationParameters {
             sinc_len: 256,
-            f_cutoff: 0.95,
+            f_cutoff: Some(0.95),
             oversampling_factor: 128,
             interpolation: SincInterpolationType::Cubic,
             window: WindowFunction::BlackmanHarris2,

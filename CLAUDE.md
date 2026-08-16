@@ -48,6 +48,7 @@ Agent coordination rules:
 
 Use `brokkr` (not `cargo`) for check/test/clippy. By default output is filtered to changed files and capped at 20 diagnostics per phase.
 
+- `brokkr run` - replaces cargo run
 - `brokkr check` - gremlins + clippy + all tests (changed-files scope)
 - `brokkr check --all` - show every diagnostic, no cap, no scope filter
 - `brokkr check -p <crate>` - scope to one package (e.g. `-p rtsk`, `-p app`, `-p squeeze`)
@@ -84,15 +85,6 @@ cpal mic → [crossbeam bounded(64)] → Wake Word (ONNX/ort)
 - **research/** - Analysis of 15 Rust voice/STT projects, `SUMMARY.md` has consolidated findings
 - **v1/** - Old Python prototype (WebSocket server, phone UI, faster-whisper). Archived, not actively developed.
 
-## Building
-
-```bash
-cargo build                              # debug build
-cargo run                                # run the voice assistant
-cargo run -- enroll --name submit        # enroll a custom word
-cargo run -- detect --name submit        # test detection of enrolled word
-```
-
 ## Debugging the audio pipeline
 
 When the wake word doesn't fire or STT looks off, work from the bottom of the pipeline up.
@@ -110,18 +102,6 @@ The main loop also logs a `Wake word diag` line every 3 seconds at info level wi
 Requires system packages: `libasound2-dev`, `libopenblas-dev`, `ydotool`.
 BLAS include path is set in `.cargo/config.toml`.
 Runtime requires `ydotoold` running and the user in the `input` group (or some other path to `/dev/uinput`).
-
-## Key Dependencies
-
-| Crate | Purpose |
-|-------|---------|
-| `cpal` 0.17 | Audio capture |
-| `rodio` 0.22 | Audio playback |
-| `rubato` 1.0 | Sinc resampling to 16kHz |
-| `whisper-rs` 0.16 | whisper.cpp bindings (+ openblas) |
-| `ort` 2.0.0-rc.12 | ONNX Runtime (wake word, VAD) |
-| `crossbeam-channel` 0.5 | Bounded channels between pipeline stages |
-| `clap` 4 | CLI subcommands (enroll, detect) |
 
 ## Key Concepts
 

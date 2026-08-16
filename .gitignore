@@ -1,8 +1,12 @@
 # Rust
-/target
+target
+.brokkr
 
 # Claude Code local state
-.claude/
+.claude
+.codex
+.agents
+.plans
 
 # Models (large binary files)
 models
@@ -19,6 +23,9 @@ recordings/
 
 # Enrollment data (user-specific embedding templates)
 enrollments/
+
+# Local helper scripts
+scripts/
 
 # Logs
 *.log

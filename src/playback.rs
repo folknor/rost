@@ -1,6 +1,9 @@
 use anyhow::{Context, Result};
 use core::num::NonZero;
-use cpal::traits::{DeviceTrait, HostTrait};
+// Device enumeration here must go through rodio's own cpal (0.17): the crate
+// links two cpal versions, and rodio's sink builder only accepts its own Device.
+use rodio::cpal;
+use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::buffer::SamplesBuffer;
 use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player, Source};
 use tracing::info;

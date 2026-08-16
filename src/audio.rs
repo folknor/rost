@@ -225,7 +225,7 @@ impl AudioStream {
 
         let stream = build_input_stream(
             &device,
-            &stream_config,
+            stream_config,
             sample_format,
             channels,
             raw_sender,
@@ -282,7 +282,7 @@ impl AudioStream {
 /// audio callback never blocks.
 fn build_input_stream(
     device: &cpal::Device,
-    stream_config: &StreamConfig,
+    stream_config: StreamConfig,
     sample_format: SampleFormat,
     channels: u16,
     raw_sender: Sender<Vec<f32>>,
