@@ -19,19 +19,10 @@ models
 *.wav
 *.m4a
 *.webm
-recordings/
+recordings
 
-# Enrollment data (user-specific embedding templates)
-enrollments/
-
-# Local helper scripts
-scripts/
-
-# Logs
+# Other
+enrollments
+scripts
 *.log
-
-# Python (v1 legacy)
-__pycache__/
-*.py[oc]
-.venv
-*.egg-info
+research
