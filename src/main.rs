@@ -151,8 +151,6 @@ fn main() -> Result<()> {
 
     info!("Røst v2 starting...");
 
-    let config = Arc::new(config);
-
     audio::list_devices()?;
 
     let mut audio_stream =
@@ -287,8 +285,8 @@ fn run_transcribe(path: &std::path::Path, config: &Config) -> Result<()> {
         seconds = samples.len() as f32 / 16_000.0,
         "Loaded WAV"
     );
-    let transcriber = stt::Transcriber::new(&config.stt.model_path, &config.stt.language)?;
-    let text = transcriber.transcribe(&samples, &config.stt)?;
+    let transcriber = stt::Transcriber::new(&config.stt)?;
+    let text = transcriber.transcribe(&samples)?;
     info!("Transcription: {text:?}");
     println!("{text}");
     Ok(())
@@ -297,13 +295,13 @@ fn run_transcribe(path: &std::path::Path, config: &Config) -> Result<()> {
 fn run_probe_dictation(path: &std::path::Path, config: &Config) -> Result<()> {
     let samples = read_wav_pcm16_mono_16k(path)?;
     let mut listener = Listener::new(config)?;
-    let transcriber = stt::Transcriber::new(&config.stt.model_path, &config.stt.language)?;
+    let transcriber = stt::Transcriber::new(&config.stt)?;
 
     let mut texts = Vec::new();
     let mut report = |event: Event, at: f32| {
         let mut transcribe = |audio: &[f32]| {
             if !audio.is_empty() {
-                let text = pipeline::transcribe(audio, config, &transcriber);
+                let text = pipeline::transcribe(audio, &transcriber);
                 println!("           {:.2}s: {text:?}", audio.len() as f32 / 16_000.0);
                 texts.push(text);
             }
@@ -420,11 +418,10 @@ fn load_config() -> Result<Config> {
     toml::from_str::<Config>(&contents).context("Failed to parse config.toml")
 }
 
-fn init_pipeline(config: &Arc<Config>) -> Result<pipeline::Pipeline> {
-    let transcriber = stt::Transcriber::new(&config.stt.model_path, &config.stt.language)
-        .context("Failed to initialize STT")?;
+fn init_pipeline(config: &Config) -> Result<pipeline::Pipeline> {
+    let transcriber = stt::Transcriber::new(&config.stt).context("Failed to initialize STT")?;
 
-    pipeline::Pipeline::new(Arc::clone(config), transcriber).context("Failed to create pipeline")
+    pipeline::Pipeline::new(transcriber).context("Failed to create pipeline")
 }
 
 /// The first Ctrl+C asks the main loop to stop, waking it if it is parked. The

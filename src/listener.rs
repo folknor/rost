@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::config::Config;
 use crate::dictation::{Dictation, Piece};
@@ -113,6 +113,9 @@ impl<'a> Listener<'a> {
             });
         }
         let reason = if heard.submit {
+            if !dictation.remove_last_word() {
+                info!("No clear pause before the submit word, so it may be typed too");
+            }
             "submit word"
         } else {
             match end {

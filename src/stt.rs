@@ -71,90 +71,88 @@ const NGRAM_SIZE: usize = 3;
 /// Maximum consecutive repetitions before truncating.
 const MAX_REPETITIONS: usize = 2;
 
+/// Letters and digits per second of audio that nobody says. The fastest clips
+/// behind `AUDIO_CTX_MARGIN` had about 16.
+const MAX_LETTERS_PER_SECOND: usize = 20;
+
 /// Speech-to-text transcriber backed by whisper-rs (whisper.cpp).
 pub struct Transcriber {
     ctx: WhisperContext,
-    warmup_language: String,
+    config: SttConfig,
 }
 
 impl Transcriber {
-    /// Load a GGML whisper model and warm up the inference engine.
+    /// Load a GGML whisper model and try it on a second of silence.
     ///
-    /// Runs a 1-second silent audio segment through inference at startup so the
-    /// first real transcription doesn't pay cold-start costs. The warmup uses
-    /// the same language as later transcription so it actually primes the path
-    /// that will run in production.
-    pub fn new(model_path: &str, warmup_language: &str) -> Result<Self> {
+    /// That runs the same code with the same settings as a short dictation. If
+    /// it fails, røst does not start, and what is only set up once is ready
+    /// for the first dictation.
+    pub fn new(config: &SttConfig) -> Result<Self> {
         // Suppress whisper.cpp / GGML log noise before loading the model
         whisper_rs::install_logging_hooks();
 
+        let model_path = &config.model_path;
         info!("Loading whisper model from {model_path}");
         let ctx = WhisperContext::new_with_params(model_path, WhisperContextParameters::default())
             .context("Failed to load whisper model")?;
-        info!("Whisper model loaded");
-
         let transcriber = Self {
             ctx,
-            warmup_language: warmup_language.to_string(),
+            config: config.clone(),
         };
-        transcriber.warmup()?;
 
-        Ok(transcriber)
-    }
-
-    /// Run inference on 1 second of silence to warm up the model (JIT, caches, etc.).
-    fn warmup(&self) -> Result<()> {
         info!("Warming up whisper model with 1s of silence");
-        let silence = vec![0.0f32; 16000]; // 1 second at 16kHz
-        let mut state = self
-            .ctx
-            .create_state()
-            .context("Failed to create whisper state for warmup")?;
-
-        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-        params.set_language(Some(&self.warmup_language));
-        params.set_no_context(true);
-        params.set_single_segment(true);
-        params.set_print_special(false);
-        params.set_print_progress(false);
-        params.set_print_realtime(false);
-        params.set_print_timestamps(false);
-
-        if let Err(e) = state.full(params, &silence) {
-            warn!("Whisper warmup inference failed: {e}");
-        }
-        info!("Whisper warmup complete");
-        Ok(())
+        let silence = vec![0.0f32; 16_000];
+        transcriber
+            .decode(&silence, audio_ctx_for(silence.len()))
+            .context("The whisper model does not work")?;
+        info!("Whisper model ready");
+        Ok(transcriber)
     }
 
     /// Transcribe 16kHz mono f32 audio samples to text.
     ///
     /// Shortens the encoder context to fit the audio, filters hallucinations and
     /// removes repetition loops.
-    pub fn transcribe(&self, audio: &[f32], config: &SttConfig) -> Result<String> {
+    ///
+    /// In a short clip whisper can repeat what was said until there is more
+    /// text than fits in the time. Such a clip is decoded once more with the
+    /// full context. Fewer repeats are left alone: they cannot be told from
+    /// something said several times, as "Hei, Jarvis. Hei, Jarvis." often is.
+    pub fn transcribe(&self, audio: &[f32]) -> Result<String> {
         if audio.is_empty() {
             return Ok(String::new());
         }
 
+        let audio_ctx = audio_ctx_for(audio.len());
+        let mut text = self.decode(audio, audio_ctx)?;
+        if audio_ctx < MAX_AUDIO_CTX && is_impossibly_long(&text, audio.len()) {
+            warn!("More text than fits in the audio, transcribing it again");
+            match self.decode(audio, MAX_AUDIO_CTX) {
+                Ok(second) => text = better_of(text, second, audio.len()),
+                Err(e) => warn!("The second transcription failed: {e:#}"),
+            }
+        }
+
+        let text = remove_repetition_loops(&text);
+        debug!("Transcribed: {text:?}");
+        Ok(text)
+    }
+
+    /// Run whisper once and return the text of the segments that pass the filters.
+    fn decode(&self, audio: &[f32], audio_ctx: usize) -> Result<String> {
         let mut state = self
             .ctx
             .create_state()
             .context("Failed to create whisper state")?;
-
-        let params = self.build_params(audio.len(), config);
-
         state
-            .full(params, audio)
+            .full(self.build_params(audio_ctx), audio)
             .context("Whisper inference failed")?;
-
-        let text = self.extract_and_filter(&state);
-        debug!("Transcribed: {text:?}");
-
-        Ok(text)
+        Ok(extract_and_filter(&state))
     }
 
     /// Build whisper inference parameters with all optimizations applied.
-    fn build_params<'a>(&self, n_samples: usize, config: &'a SttConfig) -> FullParams<'a, 'a> {
+    fn build_params(&self, audio_ctx: usize) -> FullParams<'_, '_> {
+        let config = &self.config;
         let strategy = if config.beam_size > 1 {
             SamplingStrategy::BeamSearch {
                 beam_size: config.beam_size,
@@ -170,7 +168,7 @@ impl Transcriber {
         params.set_language(Some(&config.language));
 
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        params.set_audio_ctx(audio_ctx_for(n_samples) as i32);
+        params.set_audio_ctx(audio_ctx as i32);
 
         // Prevent cross-segment hallucination contamination
         params.set_no_context(true);
@@ -186,50 +184,65 @@ impl Transcriber {
 
         params
     }
+}
 
-    /// Extract text from whisper segments, applying hallucination and quality filters.
-    fn extract_and_filter(&self, state: &whisper_rs::WhisperState) -> String {
-        let n_segments = state.full_n_segments();
-        let mut segments: Vec<String> = Vec::new();
+/// Extract text from whisper segments, applying hallucination and quality filters.
+fn extract_and_filter(state: &whisper_rs::WhisperState) -> String {
+    let n_segments = state.full_n_segments();
+    let mut segments: Vec<String> = Vec::new();
 
-        for i in 0..n_segments {
-            let Some(segment) = state.get_segment(i) else {
-                continue;
-            };
+    for i in 0..n_segments {
+        let Some(segment) = state.get_segment(i) else {
+            continue;
+        };
 
-            // Skip segments with high non-speech probability
-            let no_speech_prob = segment.no_speech_probability();
-            if no_speech_prob > NO_SPEECH_PROB_THRESHOLD {
-                debug!("Skipping segment {i}: no_speech_prob={no_speech_prob:.3}");
-                continue;
-            }
-
-            let text = match segment.to_str_lossy() {
-                Ok(cow) => cow.to_string(),
-                Err(e) => {
-                    warn!("Failed to decode segment {i} text: {e}");
-                    continue;
-                }
-            };
-
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-
-            // Filter known hallucination phrases
-            if is_hallucination(trimmed) {
-                debug!("Filtered hallucination segment {i}: {trimmed:?}");
-                continue;
-            }
-
-            segments.push(trimmed.to_string());
+        // Skip segments with high non-speech probability
+        let no_speech_prob = segment.no_speech_probability();
+        if no_speech_prob > NO_SPEECH_PROB_THRESHOLD {
+            debug!("Skipping segment {i}: no_speech_prob={no_speech_prob:.3}");
+            continue;
         }
 
-        let joined = segments.join(" ");
-        let cleaned = remove_repetition_loops(&joined);
-        cleaned.trim().to_string()
+        let text = match segment.to_str_lossy() {
+            Ok(cow) => cow.to_string(),
+            Err(e) => {
+                warn!("Failed to decode segment {i} text: {e}");
+                continue;
+            }
+        };
+
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        // Filter known hallucination phrases
+        if is_hallucination(trimmed) {
+            debug!("Filtered hallucination segment {i}: {trimmed:?}");
+            continue;
+        }
+
+        segments.push(trimmed.to_string());
     }
+
+    segments.join(" ")
+}
+
+/// Whether a text has more letters and digits than can be said in a clip.
+fn is_impossibly_long(text: &str, n_samples: usize) -> bool {
+    letters(text) * 16_000 > MAX_LETTERS_PER_SECOND * n_samples
+}
+
+fn letters(text: &str) -> usize {
+    text.chars().filter(|c| c.is_alphanumeric()).count()
+}
+
+/// Choose between an impossibly long text and a second attempt. If that is also
+/// impossible, both are probably loops, and the shorter has less of it.
+fn better_of(first: String, second: String, n_samples: usize) -> String {
+    let better = !second.is_empty()
+        && (!is_impossibly_long(&second, n_samples) || letters(&second) < letters(&first));
+    if better { second } else { first }
 }
 
 /// Encoder context for a clip: enough to cover it, plus `AUDIO_CTX_MARGIN`.
@@ -258,7 +271,8 @@ fn is_hallucination(text: &str) -> bool {
 /// Detect and remove repetition loops in transcribed text.
 ///
 /// Finds 3+ consecutive identical N-gram sequences and keeps only the first occurrence.
-/// Works with word-level N-grams of size `NGRAM_SIZE`.
+/// Works with word-level N-grams of size `NGRAM_SIZE` and up. Shorter phrases and
+/// fewer repeats are often really said, so they are left alone.
 fn remove_repetition_loops(text: &str) -> String {
     let words: Vec<&str> = text.split_whitespace().collect();
     if words.len() < NGRAM_SIZE * MAX_REPETITIONS {
@@ -319,6 +333,26 @@ mod tests {
         // whisper.cpp rejects more than the model's full context
         assert_eq!(audio_ctx_for(30 * 16_000), MAX_AUDIO_CTX);
         assert_eq!(audio_ctx_for(60 * 16_000), MAX_AUDIO_CTX);
+    }
+
+    #[test]
+    fn text_that_does_not_fit_in_the_audio_is_impossible() {
+        let looped = "Ble godtatt.ble godtatt.ble godtatt.ble godtatt.";
+        assert!(is_impossibly_long(looped, 16_000));
+        assert!(!is_impossibly_long("Ble godtatt.", 16_000));
+        // Really said twice in 3s.
+        assert!(!is_impossibly_long("Hei, Jarvis. Hei, Jarvis.", 3 * 16_000));
+        assert!(!is_impossibly_long("", 0));
+    }
+
+    #[test]
+    fn a_second_attempt_must_be_an_improvement() {
+        let long = |n: usize| "a".repeat(n);
+        let choose = |first: usize, second: usize| better_of(long(first), long(second), 16_000);
+        assert_eq!(choose(70, 10).len(), 10);
+        assert_eq!(choose(70, 50).len(), 50);
+        assert_eq!(choose(50, 70).len(), 50);
+        assert_eq!(choose(70, 0).len(), 70);
     }
 
     #[test]

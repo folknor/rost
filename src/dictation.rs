@@ -19,6 +19,14 @@ const MIN_PIECE_FRAMES: usize = 10 * 16_000 / FRAME_SAMPLES;
 /// occur inside words.
 const MIN_PAUSE_FRAMES: usize = 3;
 
+/// The fewest quiet frames (320ms) that set the submit word apart from what was
+/// said before it. A phrase like "Hey Jarvis" can have a pause of 260ms inside.
+const MIN_WORD_GAP: usize = 10;
+
+/// The submit word begins at most this long (2s) before it is heard, since that
+/// is how much audio an openWakeWord classifier looks at.
+const MAX_WORD_FRAMES: usize = 2 * 16_000 / FRAME_SAMPLES;
+
 /// A piece of a dictation that is still going on.
 pub struct Piece {
     pub audio: Vec<f32>,
@@ -32,6 +40,7 @@ pub struct Piece {
 /// so a long dictation is cut into pieces that fit, at pauses if there are any.
 pub struct Dictation {
     endpointer: Endpointer,
+    speech_threshold: f32,
     /// Frames with a lower probability than this are taken to be silence.
     /// Between this and the speech threshold it can be either.
     quiet_below: f32,
@@ -39,6 +48,9 @@ pub struct Dictation {
     /// frames. `None` where the VAD failed.
     audio: Vec<f32>,
     probabilities: Vec<Option<f32>>,
+    /// Quiet frames just before those. The start of the dictation counts as a
+    /// long pause.
+    quiet_before: usize,
 }
 
 impl Dictation {
@@ -46,10 +58,12 @@ impl Dictation {
         let threshold = config.speech_threshold;
         Self {
             endpointer: Endpointer::new(config, MAX_SECONDS),
+            speech_threshold: threshold,
             // Silero's own code also ends speech 0.15 below where it starts.
             quiet_below: (threshold - 0.15).max(threshold / 2.0),
             audio: Vec::new(),
             probabilities: Vec::new(),
+            quiet_before: MIN_WORD_GAP,
         }
     }
 
@@ -73,11 +87,59 @@ impl Dictation {
         }
         let pause = self.longest_pause();
         let at = pause.unwrap_or_else(|| self.least_speechlike());
+        let quiet = self.probabilities[..at]
+            .iter()
+            .rev()
+            .take_while(|&&p| self.is_quiet(p))
+            .count();
+        self.quiet_before = quiet;
         self.probabilities.drain(..at);
         Some(Piece {
             audio: self.audio.drain(..at * FRAME_SAMPLES).collect(),
             forced: pause.is_none(),
         })
+    }
+
+    /// Remove the submit word, which has just been heard, from the end.
+    ///
+    /// Its score says only roughly where it ends, so it is taken to be all that
+    /// was said after the last clear pause. Without such a pause, or if that is
+    /// too long for one word, nothing is removed and this returns `false`:
+    /// typing the word is better than losing what was dictated. The same goes
+    /// for the rare word that `cut` has already divided.
+    pub fn remove_last_word(&mut self) -> bool {
+        let Some(start) = self.last_word_start() else {
+            return false;
+        };
+        self.probabilities.truncate(start);
+        self.audio.truncate(start * FRAME_SAMPLES);
+        true
+    }
+
+    /// `None` also if there is no speech after the last clear pause. A softly
+    /// spoken word may look like that, and what comes before was dictated.
+    fn last_word_start(&self) -> Option<usize> {
+        let mut start = self.probabilities.len();
+        let mut gap = 0;
+        let mut has_speech = false;
+        for (i, &p) in self.probabilities.iter().enumerate().rev() {
+            if self.is_quiet(p) {
+                gap += 1;
+            } else {
+                gap = 0;
+                start = i;
+                has_speech |= p.is_some_and(|p| p >= self.speech_threshold);
+            }
+            if gap == MIN_WORD_GAP {
+                break;
+            }
+        }
+        if gap == start {
+            // Quiet all the way back to the last cut.
+            gap += self.quiet_before;
+        }
+        let short_enough = self.probabilities.len() - start <= MAX_WORD_FRAMES;
+        (has_speech && gap >= MIN_WORD_GAP && short_enough).then_some(start)
     }
 
     /// End the dictation. Returns the audio not yet cut off, with `tail` (less
@@ -205,6 +267,69 @@ mod tests {
         let mut dictation = dictation();
         feed(&mut dictation, &[QUIET, None, QUIET]);
         assert_eq!(dictation.finish(&[]).len(), 3 * FRAME_SAMPLES);
+    }
+
+    /// How many frames are left of these after removing the submit word.
+    fn left_of(parts: &[(Option<f32>, usize)]) -> Option<usize> {
+        let mut dictation = dictation();
+        let frames: Vec<_> = parts
+            .iter()
+            .flat_map(|&(p, n)| std::iter::repeat_n(p, n))
+            .collect();
+        feed(&mut dictation, &frames);
+        let removed = dictation.remove_last_word();
+        removed.then_some(dictation.audio.len() / FRAME_SAMPLES)
+    }
+
+    #[test]
+    fn the_submit_word_is_what_follows_the_last_clear_pause() {
+        let said = [(SPEECH, 50), (QUIET, 10)];
+        let left = |word: &[(Option<f32>, usize)]| left_of(&[&said, word].concat());
+        assert_eq!(left(&[(SPEECH, 30)]), Some(60));
+        // Heard a little after it ended, with a breath or a fault in between.
+        assert_eq!(left(&[(SPEECH, 30), (QUIET, 8), (None, 1)]), Some(60));
+        assert_eq!(left(&[(SPEECH, 30), (QUIET, 8), (Some(0.4), 1)]), Some(60));
+        // A short pause can be inside the word.
+        assert_eq!(left(&[(SPEECH, 12), (QUIET, 8), (SPEECH, 20)]), Some(60));
+        // Too long for one word.
+        assert_eq!(left(&[(SPEECH, 62)]), Some(60));
+        assert_eq!(left(&[(SPEECH, 63)]), None);
+    }
+
+    #[test]
+    fn without_a_clear_pause_the_submit_word_stays() {
+        assert_eq!(left_of(&[(SPEECH, 50), (QUIET, 9), (SPEECH, 30)]), None);
+        assert_eq!(left_of(&[(SPEECH, 50), (None, 20), (SPEECH, 30)]), None);
+        assert_eq!(left_of(&[(QUIET, 20)]), None);
+        // A word too soft for the VAD, after something dictated.
+        let soft = [(SPEECH, 20), (QUIET, 10), (Some(0.4), 20)];
+        assert_eq!(left_of(&soft), None);
+    }
+
+    #[test]
+    fn the_submit_word_can_be_all_there_is() {
+        assert_eq!(left_of(&[(SPEECH, 30)]), Some(0));
+        assert_eq!(left_of(&[(QUIET, 5), (SPEECH, 30)]), Some(5));
+    }
+
+    #[test]
+    fn a_pause_that_was_cut_in_two_still_counts() {
+        let word_after = |pause: usize| {
+            let mut probabilities = vec![SPEECH; PIECE_FRAMES + 10];
+            probabilities[PIECE_FRAMES - 20 - pause..PIECE_FRAMES - 20].fill(QUIET);
+            let mut dictation = dictation();
+            assert_eq!(feed(&mut dictation, &probabilities).len(), 1);
+            dictation.remove_last_word()
+        };
+        assert!(word_after(10));
+        assert!(!word_after(9));
+
+        // Cut in the middle of speech.
+        let mut dictation = dictation();
+        let mut probabilities = vec![SPEECH; PIECE_FRAMES];
+        probabilities[PIECE_FRAMES - 30] = Some(0.6);
+        assert!(feed(&mut dictation, &probabilities)[0].forced);
+        assert!(!dictation.remove_last_word());
     }
 
     #[test]

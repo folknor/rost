@@ -136,6 +136,8 @@ threshold = 0.5
 models_dir = "./models/wake_word"
 ```
 
+Pause briefly (about 0.3 s) before the submit word, so that it is not typed along with the text. Whatever you say after the last such pause is taken to be the submit word, if it began less than 2 s before the word was recognized. Without a pause røst cannot tell where the word begins, and types it too.
+
 ### Cancel word (optional)
 
 Detected during listening to discard captured speech and return to idle:

@@ -65,7 +65,7 @@ impl VadConfig {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct SttConfig {
     pub model_path: String,
     #[serde(default = "default_language")]

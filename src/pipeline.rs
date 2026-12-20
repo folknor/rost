@@ -1,10 +1,7 @@
-use std::sync::Arc;
-
 use anyhow::Context;
 use crossbeam_channel::{Receiver, Sender};
 use tracing::{debug, error, info};
 
-use crate::config::Config;
 use crate::stt::Transcriber;
 use crate::ydotool;
 
@@ -33,11 +30,11 @@ pub struct Pipeline {
 }
 
 impl Pipeline {
-    pub fn new(config: Arc<Config>, transcriber: Transcriber) -> anyhow::Result<Self> {
+    pub fn new(transcriber: Transcriber) -> anyhow::Result<Self> {
         let (jobs, job_rx) = crossbeam_channel::bounded(QUEUE_LEN);
         std::thread::Builder::new()
             .name("pipeline-worker".into())
-            .spawn(move || worker_loop(&job_rx, &config, &transcriber))
+            .spawn(move || worker_loop(&job_rx, &transcriber))
             .context("Failed to spawn pipeline worker thread")?;
         Ok(Self { jobs })
     }
@@ -49,7 +46,7 @@ impl Pipeline {
     }
 }
 
-fn worker_loop(jobs: &Receiver<Job>, config: &Config, transcriber: &Transcriber) {
+fn worker_loop(jobs: &Receiver<Job>, transcriber: &Transcriber) {
     let mut dictation = 0;
     let mut texts = Vec::new();
     for job in jobs {
@@ -62,7 +59,7 @@ fn worker_loop(jobs: &Receiver<Job>, config: &Config, transcriber: &Transcriber)
             continue;
         }
         if !job.audio.is_empty() {
-            texts.push(transcribe(&job.audio, config, transcriber));
+            texts.push(transcribe(&job.audio, transcriber));
         }
         if !job.last {
             continue;
@@ -75,16 +72,16 @@ fn worker_loop(jobs: &Receiver<Job>, config: &Config, transcriber: &Transcriber)
             // The last chance to take the text back.
             debug!("Interrupted before typing");
         } else if let Err(e) = ydotool::type_text(&text) {
-            error!("ydotool failed: {e}");
+            error!("Failed to type the dictation: {e:#}");
         }
     }
 }
 
 /// `None` if whisper failed.
-pub fn transcribe(audio: &[f32], config: &Config, transcriber: &Transcriber) -> Option<String> {
+pub fn transcribe(audio: &[f32], transcriber: &Transcriber) -> Option<String> {
     let duration = audio.len() as f32 / 16000.0;
     info!("Transcribing {duration:.1}s");
-    match transcriber.transcribe(audio, &config.stt) {
+    match transcriber.transcribe(audio) {
         Ok(text) => {
             info!("Transcribed: {text:?}");
             Some(text)
