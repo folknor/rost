@@ -86,6 +86,29 @@ impl Shape {
         self.part() / LINE
     }
 
+    fn write_head(self, part: &mut [f32], lane: usize, key: &[f32], value: &[f32]) {
+        let (keys, values) = part.split_at_mut(self.values());
+        let to = &mut values[lane * self.padded..][..self.width];
+        if self.format == Format::F32 {
+            if self.lanes == 1 {
+                keys.copy_from_slice(key);
+            } else {
+                for (to, &from) in keys[lane..].iter_mut().step_by(self.lanes).zip(key) {
+                    *to = from;
+                }
+            }
+            to.copy_from_slice(value);
+        } else {
+            // Only the scalar layout keeps rounded values as floats.
+            for (to, &from) in keys.iter_mut().zip(key) {
+                *to = self.keep(from);
+            }
+            for (to, &from) in to.iter_mut().zip(value) {
+                *to = self.keep(from);
+            }
+        }
+    }
+
     /// What a value becomes when it is stored.
     fn keep(self, x: f32) -> f32 {
         match self.format {
@@ -325,7 +348,39 @@ impl KeyValues {
         self.prepared = len;
     }
 
+    pub(crate) fn panel(&self) -> Self {
+        Self::new(self.isa, self.heads(), self.state(), LINE)
+    }
+
+    /// Each row of a step can have different descendants. Keep its heads in
+    /// the scalar layout for direct access, even when the prefix is packed.
+    pub(crate) fn step_table(&self, beams: usize) -> Self {
+        Self::new(
+            Isa::new(Level::Scalar).expect("scalar"),
+            self.heads(),
+            self.state(),
+            beams,
+        )
+    }
+
+    /// Promote a surviving row from a step table into the packed prefix.
+    pub(crate) fn append_row(&mut self, table: &Self, row: usize) {
+        let end = self.len + 1;
+        {
+            let part = self.parts(self.len, 1).next().expect("one row");
+            let PartData::Floats(data) = part.data else {
+                unreachable!("text caches use f32")
+            };
+            for (head, to) in data.chunks_exact_mut(part.shape.part()).enumerate() {
+                let (key, value) = table.row(head, row);
+                part.shape.write_head(to, part.first, key, value);
+            }
+        }
+        self.finish(end);
+    }
+
     /// The key and the value of one position in one head, as the scalar kernels keep them.
+    #[inline(always)]
     pub(super) fn row(&self, head: usize, position: usize) -> (&[f32], &[f32]) {
         assert!(position < self.len && self.shape.lanes == 1);
         let Data::Floats(data) = &self.data else {
@@ -390,12 +445,7 @@ impl Part<'_> {
     /// `rows` is laid out as for [`KeyValues::store`].
     pub fn write(self, rows: Rows<'_>) {
         let shape = self.shape;
-        let Shape {
-            width,
-            padded,
-            lanes,
-            ..
-        } = shape;
+        let Shape { width, padded, .. } = shape;
         assert_eq!(rows.width(), 2 * shape.state());
         assert_eq!(rows.count(), self.count());
         let mut data = self.data;
@@ -405,14 +455,7 @@ impl Part<'_> {
             match &mut data {
                 PartData::Floats(data) => {
                     for (part, (key, value)) in data.chunks_exact_mut(shape.part()).zip(heads) {
-                        let (keys, values) = part.split_at_mut(shape.values());
-                        for (to, &from) in keys[lane..].iter_mut().step_by(lanes).zip(key) {
-                            *to = shape.keep(from);
-                        }
-                        let to = &mut values[lane * padded..][..width];
-                        for (to, &from) in to.iter_mut().zip(value) {
-                            *to = shape.keep(from);
-                        }
+                        shape.write_head(part, lane, key, value);
                     }
                 }
                 PartData::Halves(data) => {
@@ -434,36 +477,116 @@ impl Part<'_> {
     }
 }
 
-/// Consecutive queries that look at the same keys and values.
+/// Consecutive queries over a cache. A branching run also has a path per query.
 #[derive(Clone, Copy, Debug)]
 pub struct Run<'a> {
     pub source: &'a KeyValues,
     /// How many rows of queries.
     pub queries: usize,
-    pub seen: Seen,
+    pub seen: Seen<'a>,
 }
 
 /// The positions a query looks at.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Seen {
+#[derive(Clone, Copy, Debug)]
+pub enum Seen<'a> {
     /// The first so many, for every query.
     First(usize),
     /// Those up to and including its own: query `i` of the run is at position `before + i`.
     Causal { before: usize },
+    /// A shared prefix and a path per query. The run's source holds the newest rows.
+    Branches(Branches<'a>),
 }
 
-impl Run<'_> {
+/// What precedes the newest rows of a branching step. Each path selects one
+/// panel per complete block and then one row per recent position, including
+/// the newest table, which the projection is still writing.
+#[derive(Clone, Copy, Debug)]
+pub struct Branches<'a> {
+    pub(super) prefix: &'a KeyValues,
+    pub(super) panels: &'a [Vec<KeyValues>],
+    past: &'a [KeyValues],
+    paths: &'a [Vec<usize>],
+}
+
+impl<'a> Branches<'a> {
+    pub(crate) fn new(
+        prefix: &'a KeyValues,
+        panels: &'a [Vec<KeyValues>],
+        past: &'a [KeyValues],
+        paths: &'a [Vec<usize>],
+    ) -> Self {
+        Self {
+            prefix,
+            panels,
+            past,
+            paths,
+        }
+    }
+
+    pub(super) fn len(self) -> usize {
+        self.prefix.len() + self.panels.len() * LINE + self.past.len() + 1
+    }
+
+    pub(super) fn check(self, current: &KeyValues, count: usize) {
+        assert_eq!(count, self.paths.len());
+        assert_eq!(current.state(), self.prefix.state());
+        assert_eq!(current.heads(), self.prefix.heads());
+        assert_eq!(current.isa().level(), Level::Scalar);
+        assert!(!self.prefix.is_empty());
+    }
+
+    #[inline(always)]
+    pub(super) fn panel(self, query: usize, block: usize) -> &'a KeyValues {
+        &self.panels[block][self.paths[query][block]]
+    }
+
+    /// Key and value of one head, at position `i` after the prefix.
+    #[inline(always)]
+    pub(super) fn row(
+        self,
+        current: &'a KeyValues,
+        head: usize,
+        query: usize,
+        i: usize,
+    ) -> (&'a [f32], &'a [f32]) {
+        if i < self.panels.len() * LINE {
+            return self.panel(query, i / LINE).row(head, i % LINE);
+        }
+        let i = i - self.panels.len() * LINE;
+        let table = self.past.get(i).unwrap_or(current);
+        table.row(head, self.paths[query][self.panels.len() + i])
+    }
+}
+
+impl<'a> Run<'a> {
+    pub(super) fn prefix(&self) -> &'a KeyValues {
+        match self.seen {
+            Seen::Branches(b) => b.prefix,
+            _ => self.source,
+        }
+    }
+
+    pub(super) fn row(&self, head: usize, query: usize, position: usize) -> (&'a [f32], &'a [f32]) {
+        if let Seen::Branches(b) = self.seen
+            && position >= b.prefix.len()
+        {
+            return b.row(self.source, head, query, position - b.prefix.len());
+        }
+        self.prefix().row(head, position)
+    }
+
     /// How many positions query `i` of the run looks at.
     pub fn seen(&self, i: usize) -> usize {
         match self.seen {
             Seen::First(count) => count,
+            Seen::Branches(b) => b.len(),
             // Too large a number must stay one, so that it is refused and does not wrap.
             Seen::Causal { before } => before.saturating_add(i).saturating_add(1),
         }
     }
 
     /// The part of `runs` for `count` query rows from `first` on.
-    pub(super) fn slice<'a>(runs: &[Run<'a>], first: usize, count: usize) -> Vec<Run<'a>> {
+    pub(super) fn slice(runs: &[Run<'a>], first: usize, count: usize) -> Vec<Run<'a>> {
         let mut start = 0;
         let mut some = Vec::new();
         for run in runs {
@@ -475,6 +598,10 @@ impl Run<'_> {
                     queries: end - start - skip,
                     seen: match run.seen {
                         Seen::First(count) => Seen::First(count),
+                        Seen::Branches(b) => Seen::Branches(Branches {
+                            paths: &b.paths[skip..end - start],
+                            ..b
+                        }),
                         Seen::Causal { before } => Seen::Causal {
                             before: before + skip,
                         },

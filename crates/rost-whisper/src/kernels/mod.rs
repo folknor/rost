@@ -34,10 +34,11 @@ pub(crate) use window::Window;
 use std::num::NonZeroUsize;
 
 pub use isa::{Isa, Level};
-pub use key_values::{Format, KeyValues, Run, Seen};
+pub use key_values::{Branches, Format, KeyValues, Run, Seen};
 pub use matrix::Matrix;
 pub use q5_0::{BLOCK as Q5_0_BLOCK, BLOCK_BYTES as Q5_0_BLOCK_BYTES, dequantize, f16_to_f32};
 
+pub(crate) use buffer::LINE as PANEL;
 pub(crate) use key_values::Part;
 
 use crate::error::Result;
@@ -249,11 +250,15 @@ impl Compute {
             .fold(0usize, |sum, run| sum.saturating_add(run.queries));
         assert_eq!(total, queries.count(), "runs do not cover the queries");
         // So that the threads can divide the rows of all runs by heads.
-        let heads = runs.first().map(|run| run.source.heads());
+        let heads = runs.first().map(|run| run.prefix().heads());
         for run in runs {
-            assert_eq!(run.source.isa(), self.isa, "cache made for another CPU");
-            assert_eq!(run.source.state(), queries.width());
-            assert_eq!(Some(run.source.heads()), heads);
+            assert_eq!(run.prefix().isa(), self.isa, "cache made for another CPU");
+            assert_eq!(run.prefix().state(), queries.width());
+            assert_eq!(Some(run.prefix().heads()), heads);
+            if let Seen::Branches(branches) = run.seen {
+                branches.check(run.source, run.queries);
+                continue;
+            }
             let most = run.most_seen();
             assert!(
                 (1..=run.source.len()).contains(&most) && run.seen(0) > 0,
@@ -270,32 +275,58 @@ impl Compute {
             return;
         }
         // Queries that look at the same positions go over them together.
-        let mut groups: Vec<(usize, usize, &KeyValues, usize)> = Vec::new();
+        let mut groups: Vec<(usize, Run<'_>)> = Vec::new();
         let mut row = 0;
         for run in runs {
+            if let Seen::Branches(_) = run.seen {
+                groups.push((row, *run));
+                row += run.queries;
+                continue;
+            }
             for i in 0..run.queries {
+                let seen = run.seen(i);
                 match groups.last_mut() {
-                    Some((_, count, source, seen))
-                        if std::ptr::eq(*source, run.source) && *seen == run.seen(i) =>
+                    Some((_, last))
+                        if std::ptr::eq(last.source, run.source)
+                            && matches!(last.seen, Seen::First(n) if n == seen) =>
                     {
-                        *count += 1;
+                        last.queries += 1;
                     }
-                    _ => groups.push((row, 1, run.source, run.seen(i))),
+                    _ => groups.push((
+                        row,
+                        Run {
+                            source: run.source,
+                            queries: 1,
+                            seen: Seen::First(seen),
+                        },
+                    )),
                 }
                 row += 1;
             }
         }
         let state = queries.width();
-        let width = state / runs[0].source.heads();
+        let width = state / runs[0].prefix().heads();
         let tile = (queries.count(), width);
         self.pool.for_each_tile(out, state, tile, &|_, col, out| {
             let queries = queries.columns(col, width);
-            for &(first, count, source, seen) in &groups {
+            for &(first, run) in &groups {
+                let (count, source, seen) = (run.queries, run.prefix(), run.seen(0));
                 let (scores, result) = vector::attention_scratch(source, count, seen);
                 buffer::with_floats((scores + result) * buffer::LINE, |scratch| {
                     let (scratch, _) = scratch.as_chunks_mut();
                     let queries = queries.slice(first, count);
-                    vector::attention(self.isa, queries, source, col / width, seen, scratch);
+                    if let Seen::Branches(branches) = run.seen {
+                        vector::branches(
+                            self.isa,
+                            queries,
+                            branches,
+                            run.source,
+                            col / width,
+                            scratch,
+                        );
+                    } else {
+                        vector::attention(self.isa, queries, source, col / width, seen, scratch);
+                    }
                     for i in 0..count {
                         let found = scratch[scores + i..].iter().step_by(count).flatten();
                         for (out, &found) in out.row(first + i).iter_mut().zip(found) {

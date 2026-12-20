@@ -9,7 +9,7 @@
 //! multiplied with all of them at once, so there are no sums across a vector.
 
 use super::buffer::{Half, LINE, Line};
-use super::key_values::{KeyValues, Lines};
+use super::key_values::{Branches, KeyValues, Lines};
 use super::matrix::{Group, Matrix, Packed};
 use super::products::InputBlock;
 use super::q5_0::BLOCK;
@@ -80,6 +80,12 @@ entry! {
     /// [`attention_scratch`] gives.
     attention => attention_body(
         queries: Rows<'_>, source: &KeyValues, head: usize, seen: usize, scratch: &mut [[f32; LINE]]
+    )
+}
+entry! {
+    /// As for `attention`, with one suffix path per query after a common prefix.
+    branches => branches_body(
+        queries: Rows<'_>, branches: Branches<'_>, current: &KeyValues, head: usize, scratch: &mut [[f32; LINE]]
     )
 }
 entry! {
@@ -589,13 +595,41 @@ fn attention_body<S: Simd>(
 ) {
     // The format is settled here, so the loops below have no choice to make.
     match source.lines() {
-        Lines::Floats(lines) => attention_in(s, queries, source, lines, head, seen, scratch),
-        Lines::Halves(lines) => attention_in(s, queries, source, lines, head, seen, scratch),
+        Lines::Floats(lines) => attention_in(s, queries, source, lines, head, seen, None, scratch),
+        Lines::Halves(lines) => attention_in(s, queries, source, lines, head, seen, None, scratch),
     }
 }
 
-/// [`attention_body`] for the `lines` of `source`.
 #[inline(always)]
+fn branches_body<S: Simd>(
+    s: S,
+    queries: Rows<'_>,
+    branches: Branches<'_>,
+    current: &KeyValues,
+    head: usize,
+    scratch: &mut [[f32; LINE]],
+) {
+    let prefix = branches.prefix;
+    let Lines::Floats(lines) = prefix.lines() else {
+        unreachable!("text caches use f32")
+    };
+    attention_in(
+        s,
+        queries,
+        prefix,
+        lines,
+        head,
+        prefix.len(),
+        Some((branches, current)),
+        scratch,
+    );
+}
+
+/// Score the packed positions together. Fill the remaining scores from each path
+/// before softmax, then continue the weighted sum in position order. A separate
+/// normalization for each piece would make rounding depend on the other beams.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn attention_in<S: Simd, U: Unit>(
     s: S,
     queries: Rows<'_>,
@@ -603,18 +637,23 @@ fn attention_in<S: Simd, U: Unit>(
     lines_of: &[U],
     head: usize,
     seen: usize,
+    suffix: Option<(Branches<'_>, &KeyValues)>,
     scratch: &mut [[f32; LINE]],
 ) {
+    let total = match suffix {
+        Some((branches, _)) => branches.len(),
+        None => seen,
+    };
     let count = queries.count();
     assert!((1..=source.len()).contains(&seen));
-    let (scores, sums) = scratch.split_at_mut(attention_scratch(source, count, seen).0);
+    let (scores, sums) = scratch.split_at_mut(attention_scratch(source, count, total).0);
     // At most a few thousand, so the conversion is exact.
     #[allow(clippy::cast_precision_loss)]
     let scale = 1.0 / (queries.width() as f32).sqrt();
     // The last panel can have positions that are not seen. They get scores, which nothing reads.
-    let lines = seen.div_ceil(LINE);
+    let lines = total.div_ceil(LINE);
     let tile = &mut sums[..count];
-    for line in 0..lines {
+    for line in 0..seen.div_ceil(LINE) {
         tile.fill([0.0; LINE]);
         let keys = &lines_of[source.line(head, line * LINE)..][..source.width()];
         float_tiles(s, queries, Panel::dense(keys), tile);
@@ -624,10 +663,123 @@ fn attention_in<S: Simd, U: Unit>(
     }
     let scores = scores.as_flattened_mut();
     let stride = lines * LINE;
-    for scores in scores.chunks_exact_mut(stride) {
-        softmax_body(s, &mut scores[..seen], scale);
+    let mut recent = seen;
+    if let Some((branches, _)) = suffix {
+        for block in 0..branches.panels.len() {
+            let mut first = 0;
+            while first < count {
+                let (panel, end) = panel_group(branches, block, first, count);
+                let Lines::Floats(data) = panel.lines() else {
+                    unreachable!()
+                };
+                let keys = &data[panel.line(head, 0)..][..source.width()];
+                let local = &mut tile[..end - first];
+                local.fill([0.; LINE]);
+                float_tiles(
+                    s,
+                    queries.slice(first, end - first),
+                    Panel::dense(keys),
+                    local,
+                );
+                for (i, t) in local.iter().enumerate() {
+                    let at = (first + i) * stride + recent;
+                    scores[at..][..LINE].copy_from_slice(t);
+                }
+                first = end;
+            }
+            recent += LINE;
+        }
+    }
+    for (i, scores) in scores.chunks_exact_mut(stride).enumerate() {
+        if let Some((branches, current)) = suffix {
+            let query = queries.row(i);
+            for (j, score) in scores[recent..total].iter_mut().enumerate() {
+                let (key, _) = branches.row(current, head, i, recent - seen + j);
+                let mut dot = 0.0;
+                for (&q, &k) in query.iter().zip(key) {
+                    dot = s.mul_add_scalar(q, k, dot);
+                }
+                *score = dot;
+            }
+        }
+        softmax_body(s, &mut scores[..total], scale);
     }
     sum_values(s, scores, stride, source, lines_of, head, seen, sums);
+    if let Some((branches, current)) = suffix {
+        sum_panels(
+            s,
+            branches,
+            head,
+            Rows::new(scores, count, total, stride),
+            sums,
+        );
+        for (i, scores) in scores.chunks_exact(stride).enumerate() {
+            for (j, &weight) in scores[recent..total].iter().enumerate() {
+                let (_, value) = branches.row(current, head, i, recent - seen + j);
+                for (sum, value) in sums[i..].iter_mut().step_by(count).zip(value.chunks(LINE)) {
+                    let (chunks, tail) = value.as_chunks::<8>();
+                    for (sum, chunk) in sum.as_chunks_mut().0.iter_mut().zip(chunks) {
+                        s.store(s.mul_add(s.splat(weight), s.load(chunk), s.load(sum)), sum);
+                    }
+                    for (sum, &x) in sum[chunks.len() * 8..].iter_mut().zip(tail) {
+                        *sum = s.mul_add_scalar(weight, x, *sum);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Continue the sums in order, one packed block per ancestry group.
+#[inline(always)]
+fn sum_panels<S: Simd>(
+    s: S,
+    branches: Branches<'_>,
+    head: usize,
+    scores: Rows<'_>,
+    sums: &mut [[f32; LINE]],
+) {
+    let count = scores.count();
+    for block in 0..branches.panels.len() {
+        let mut first = 0;
+        while first < count {
+            let (panel, end) = panel_group(branches, block, first, count);
+            let Lines::Floats(data) = panel.lines() else {
+                unreachable!()
+            };
+            let weights = scores
+                .slice(first, end - first)
+                .columns(branches.prefix.len() + block * LINE, LINE);
+            let step = panel.padded_width() / LINE;
+            for (strip, out) in sums.chunks_exact_mut(count).enumerate() {
+                let values = Panel {
+                    data: &data[panel.line(head, 0) + panel.width() + strip..],
+                    depth: LINE,
+                    step,
+                    segments: 1,
+                    stride: 0,
+                };
+                float_tiles(s, weights, values, &mut out[first..end]);
+            }
+            first = end;
+        }
+    }
+}
+
+/// Adjacent paths through this panel can use one product tile.
+#[inline(always)]
+fn panel_group(
+    branches: Branches<'_>,
+    block: usize,
+    first: usize,
+    count: usize,
+) -> (&KeyValues, usize) {
+    let panel = branches.panel(first, block);
+    let mut end = first + 1;
+    while end < count && std::ptr::eq(branches.panel(end, block), panel) {
+        end += 1;
+    }
+    (panel, end)
 }
 
 /// The sums of the values of `seen` positions, weighted with `scores`, which has `stride` of them for

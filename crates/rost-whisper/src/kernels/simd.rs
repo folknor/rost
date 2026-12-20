@@ -35,6 +35,8 @@ pub trait Simd: Copy {
     fn max(self, a: Self::F, b: Self::F) -> Self::F;
     /// `a * b + c`, rounded once or twice.
     fn mul_add(self, a: Self::F, b: Self::F, c: Self::F) -> Self::F;
+    /// One lane, with the same rounding as `mul_add`.
+    fn mul_add_scalar(self, a: f32, b: f32, c: f32) -> f32;
     /// To the nearest whole number.
     fn round(self, x: Self::F) -> Self::F;
     /// Zero where `a < b`, and `x` elsewhere, also if `a` is not a number.
@@ -234,6 +236,11 @@ mod x86 {
         }
 
         #[inline(always)]
+        fn mul_add_scalar(self, a: f32, b: f32, c: f32) -> f32 {
+            a * b + c
+        }
+
+        #[inline(always)]
         fn power_of_two(self, n: __m256) -> __m256 {
             let (low, high) = halves(cpu!(_mm256_cvtps_epi32(n)));
             let half = |n| cpu!(_mm_slli_epi32::<23>(_mm_add_epi32(n, _mm_set1_epi32(127))));
@@ -342,6 +349,11 @@ mod x86 {
         #[inline(always)]
         fn mul_add(self, a: __m256, b: __m256, c: __m256) -> __m256 {
             cpu!(_mm256_fmadd_ps(a, b, c))
+        }
+
+        #[inline(always)]
+        fn mul_add_scalar(self, a: f32, b: f32, c: f32) -> f32 {
+            a.mul_add(b, c)
         }
 
         #[inline(always)]

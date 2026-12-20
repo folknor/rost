@@ -396,6 +396,101 @@ fn check_attention(heads: usize, state: usize, count: usize, len: usize) {
     }
 }
 
+/// The same history must give the same bits as one contiguous cache, wherever
+/// the prefix ends. A wide run is cut into different blocks by the two pools.
+#[test]
+fn shared_histories_match_independent_caches_bit_for_bit() {
+    use crate::beams::BeamCache;
+    fn write<'a>(cache: &'a mut BeamCache, rows: Rows<'_>) -> Run<'a> {
+        let (mut tail, seen) = cache.layer(0);
+        let mut first = 0;
+        for part in tail.parts(rows.count()) {
+            let n = part.count();
+            part.write(rows.slice(first, n));
+            first += n;
+        }
+        Run {
+            source: tail.finish(rows.count()),
+            queries: rows.count(),
+            seen,
+        }
+    }
+    for isa in Isa::all() {
+        let one = compute(isa, 1);
+        let many = compute(isa, 4);
+        for (heads, width, beams, shared, depth) in [
+            (2, 64, 5, 399, 1),
+            (3, 19, 5, 15, 18),
+            (2, 64, 5, 64, 3),
+            (1, 1, 2, 1, 1),
+            (2, 9, 33, 17, 37),
+            (2, 64, 5, 3, 128),
+            (2, 64, 5, 3, 95),
+        ] {
+            let state = heads * width;
+            let stride = state * 2;
+            let queries = noise(state * beams, 43);
+            let queries = Rows::dense(&queries, state);
+            let common = noise(stride * shared, 44);
+            let mut cache = BeamCache::new(isa, beams, 1, heads, state, shared + depth);
+            cache.reset();
+            write(&mut cache, Rows::dense(&common, stride));
+            cache.commit(shared);
+            let suffix = noise(stride * beams * depth, 45);
+            let mut histories = vec![common];
+            let mut got = vec![0.; state * beams];
+            for (i, rows) in suffix.chunks_exact(stride * beams).enumerate() {
+                // Keep two lineages alive across many panels, with siblings
+                // sometimes adjacent and sometimes separated by other beams.
+                let parents: Vec<_> = (0..beams)
+                    .map(|b| match i {
+                        0 => 0,
+                        // Beam 0 and beam 1 keep distinct histories until the late collapse.
+                        96 => 1,
+                        _ if i.is_multiple_of(3) => b % 2,
+                        _ if b < 2 => 1 - b,
+                        _ => b,
+                    })
+                    .collect();
+                cache.begin(&parents);
+                histories = parents
+                    .iter()
+                    .zip(rows.chunks_exact(stride))
+                    .map(|(&p, row)| {
+                        let mut history = histories[p].clone();
+                        history.extend_from_slice(row);
+                        history
+                    })
+                    .collect();
+                let run = write(&mut cache, Rows::dense(rows, stride));
+                if i + 1 == depth {
+                    one.attention(queries, &[run], &mut got);
+                    let mut parallel = vec![0.; got.len()];
+                    many.attention(queries, &[run], &mut parallel);
+                    assert_eq!(bits(&got), bits(&parallel));
+                }
+                cache.commit(1);
+            }
+            for (i, history) in histories.iter().enumerate() {
+                let mut cache = KeyValues::new(isa, heads, state, shared + depth);
+                cache.store(0, Rows::dense(history, stride));
+                let run = Run {
+                    source: &cache,
+                    queries: 1,
+                    seen: Seen::First(cache.len()),
+                };
+                let mut expected = vec![0.0; state];
+                one.attention(queries.slice(i, 1), &[run], &mut expected);
+                assert_eq!(
+                    bits(&got[i * state..][..state]),
+                    bits(&expected),
+                    "{isa:?}, beam {i}, prefix {shared}"
+                );
+            }
+        }
+    }
+}
+
 /// Keys and values in 16 bits give what `f32` ones holding the same rounded values give, to the bit,
 /// and the scalar kernels agree as they do for `f32`.
 #[test]

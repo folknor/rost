@@ -79,38 +79,13 @@ the caches.
 dictation, and retries and live re-runs pay one fused pass. **Risk** low; the test
 `the_next_window_leaves_nothing_of_the_last` and the reference comparison carry over.
 
-## PERF-005 - Every beam reads its own copy of a nearly always shared prefix: a shared-prefix self-attention cache
-
-Reported by the decoder hunter as a rewrite of `beams.rs` and the self-attention grouping.
-
-**Bottleneck.** `BeamCache` gives each beam a contiguous slot and copies differing positions when beams fork.
-`attend` groups by `(source pointer, seen)`, so 5 beams are 5 groups of one query, each streaming its whole
-`len x 2 x state` slot. Beams at width 5 share all but their last few tokens, and the prompt is shared by
-construction, so about 80 % of self-attention bytes are one prefix read five times: about 150 MB a step for
-medium at 150 tokens, more than half the weight traffic, growing with text length (self K/V is about 20 MB per
-beam at 100 tokens). One query per group also runs `float_tiles` with `T = 1`, each key line feeding one FMA
-pair, the worst shape for the Xeon's load ports.
-
-**Redesign.** Positions where all live beams have the same row id (`rows` tracks this exactly) live in one
-shared `KeyValues` per layer; each beam owns a short suffix. Attention per layer is one group for the prefix
-with all 5 queries (`T = 5`, read once) plus one tiny group per suffix, merged with a running max and sum
-(flash-decoding). Split points are fixed by position, so the result stays thread-independent. Forking copies
-nothing; when every beam's first suffix rows agree they move into the prefix (or an index advances, with
-suffixes as ring buffers and the prefix append-only). Store self K/V as bf16 too (`Format::Bf16` exists).
-
-**Payoff.** About 4 to 5x less self-attention traffic at beam 5 and better arithmetic intensity on the
-prefix; estimated a 20 to 35 % step-time cut for medium on long texts, more for large. Width-1 decodes neither
-gain nor lose. **Risk.** The new summation order changes bits, not accuracy. The cache invariants (no
-half-written step, `reset` after an abandoned step) must be rebuilt; the `beams.rs` tests describe the
-behaviour to keep.
-
 ## PERF-006 - Width-1 decodes run alone at the worst efficiency: decode a batch of independent streams
 
 Reported by the decoder hunter as the big rewrite that unlocks the next wins, and by the whole-pass hunter as
 batched fallbacks (medium value, local).
 
 **Bottleneck.** The decoder assumes one search: every live text has the same length (`BeamCache::len`,
-`Seen::Causal { before }` shared, one positional row per step), the same audio (one `cross`), and one owner
+one positional row per step), the same audio (one `cross`), and one owner
 (`TokenModel` is `&mut` for the search). So every decode runs alone, and a width-1 decode (every fallback
 temperature, `Search::Greedy`, every `recovery::retry` piece) streams about 290 MB of weights and logits
 matrix for one row, where 5 rows would cost little more. The fallback ladder (0.2 to 1.0) is sequential, so a
@@ -119,8 +94,8 @@ bad window can cost up to 5 extra decodes. The whole-pass hunter's worst case fo
 included, though a half needing fallback is unlikely to pass `credible` (`avg_logprob >= -0.5` is stricter
 than the fallback threshold of -1.0).
 
-**Redesign.** `Decoder::step` takes rows from several streams, each with its own position, self cache (or
-PERF-005's tree) and cross K/V reference; weights are read once for all rows, and cross attention runs one
+**Redesign.** `Decoder::step` takes rows from several streams, each with its own position,
+`BeamCache` and cross K/V reference. Weights are read once for all rows, and cross attention runs one
 group per distinct audio, as `attend` already groups by source. The search becomes independent `Search`
 state machines that submit rows and get logits back, with a driver loop. The kernels already promise a value
 is computed the same way whichever other rows are in the call, so a stream's result is bit-identical alone or
@@ -203,8 +178,8 @@ local).
 heads on 6 threads, even; medium 16 heads leaves the last round two thirds busy, 89 %; large 20 heads, 83 %.
 
 **Redesign.** Split-K, flash-decoding: cut positions into chunks whose size is a function of P only, say 256;
-each (head, chunk) task makes a partial max, sum and weighted V, merged in fixed order. Enough tasks for any
-thread count, thread-independent, the same machinery as PERF-005. **Payoff** about 10 % of attention wall time.
+each (head, chunk) task makes a partial max, sum and weighted V, merged in fixed order. The result must be the
+same at every thread count. **Payoff** about 10 % of attention wall time.
 
 ## PERF-009 - About ten pool hand-offs per decoder layer: one parallel region per step
 
@@ -280,9 +255,8 @@ Reported by the decoder and the whole-pass hunters, medium, local.
 
 `decode_window` calls `model.prefill(&prompt, ..)` before each temperature. The prompt's K/V depends only on the
 prompt and this window's audio, both unchanged. With a vocabulary prompt of up to about 223 tokens that is a
-full batched pass through every layer per temperature. Keep the committed prompt rows and their row ids and
-reset the beams to them: a checkpoint and restore in `BeamCache`, which the decoder owns. With the prompt in
-PERF-005's shared prefix it is free.
+full batched pass through every layer per temperature. Keep the prompt length and its rows
+in the shared prefix. Restore each layer to that length and discard the beam paths before the next retry.
 
 ## PERF-013 - The context margin is a direct multiplier on the encoder
 

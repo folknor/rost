@@ -6,7 +6,7 @@ use crate::beams::BeamCache;
 use crate::cancel::Cancel;
 use crate::encoder::EncoderState;
 use crate::error::Result;
-use crate::kernels::{Compute, Epilogue, Format, KeyValues, Rows, Seen};
+use crate::kernels::{Compute, Epilogue, Format, KeyValues, Rows};
 use crate::model::DecoderWeights;
 use crate::token_model::TokenModel;
 use activations::Activations;
@@ -177,12 +177,13 @@ impl<'a> Decoder<'a> {
         }
         for (i, (layer, cross)) in weights.layers.iter().zip(&*cross).enumerate() {
             cancel.check()?;
+            let (tail, seen) = text.layer(i);
             activations.self_attention(
                 compute,
                 &layer.self_attention_norm,
                 &layer.self_attention,
-                text.tails(i),
-                Seen::Causal { before },
+                vec![tail],
+                seen,
             );
             activations.cross_attention(
                 compute,

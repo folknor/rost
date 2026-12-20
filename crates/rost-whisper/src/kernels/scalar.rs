@@ -110,13 +110,13 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 }
 
 pub(super) fn attention(pool: &Pool, queries: Rows<'_>, runs: &[Run<'_>], out: &mut [f32]) {
-    let rows: Vec<(&Run<'_>, usize)> = runs
+    let rows: Vec<_> = runs
         .iter()
-        .flat_map(|run| (0..run.queries).map(move |i| (run, run.seen(i))))
+        .flat_map(|run| (0..run.queries).map(move |i| (run, i, run.seen(i))))
         .collect();
     pool.for_each_chunk(out, queries.width(), &|i, out| {
-        let (run, seen) = rows[i];
-        let heads = run.source.heads();
+        let (run, index, seen) = rows[i];
+        let heads = run.prefix().heads();
         let width = queries.width() / heads;
         // At most a few thousand, so the conversion is exact.
         #[allow(clippy::cast_precision_loss)]
@@ -125,12 +125,12 @@ pub(super) fn attention(pool: &Pool, queries: Rows<'_>, runs: &[Run<'_>], out: &
         for (head, out) in out.chunks_exact_mut(width).enumerate() {
             let query = &query[head * width..][..width];
             let mut scores: Vec<f32> = (0..seen)
-                .map(|at| dot(query, run.source.row(head, at).0) * scale)
+                .map(|at| dot(query, run.row(head, index, at).0) * scale)
                 .collect();
             softmax(&mut scores);
             out.fill(0.0);
             for (at, score) in scores.iter().enumerate() {
-                for (out, value) in out.iter_mut().zip(run.source.row(head, at).1) {
+                for (out, value) in out.iter_mut().zip(run.row(head, index, at).1) {
                     *out += score * value;
                 }
             }
