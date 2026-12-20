@@ -4,7 +4,8 @@ use crate::error::{Error, Result};
 ///
 /// It is a question the engine asks, rather than a flag it owns, so that any source of
 /// interruption fits: a flag, a counter compared with an expected value, a deadline. It is asked
-/// at least once per encoder layer and once per decoded token, from the calling thread.
+/// at least once per encoder layer and once per pass through the decoder, from the calling thread. A
+/// pass takes a whole prompt, or one more token of every text.
 ///
 /// A transcription can still succeed just before the caller interrupts it, so a caller that must
 /// not act on an interrupted transcription checks once more when it returns.

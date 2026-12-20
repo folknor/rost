@@ -1,10 +1,18 @@
 //! The audio encoder.
 
+pub(crate) mod activations;
+#[cfg(test)]
+pub(crate) mod reference;
+
+use activations::Activations;
+
+use crate::FRAMES_PER_POSITION;
+use crate::beams::Tail;
 use crate::cancel::Cancel;
 use crate::error::Result;
-use crate::kernels::Compute;
+use crate::kernels::{Compute, Epilogue, KeyValues, Rows, Seen};
 use crate::mel::Mel;
-use crate::model::EncoderWeights;
+use crate::model::{CONV_KERNEL, EncoderWeights};
 
 /// The encoded window, and buffers to reuse for the next one.
 #[derive(Debug, Default)]
@@ -13,6 +21,13 @@ pub struct EncoderState {
     pub positions: usize,
     /// `[positions][state]`
     pub output: Vec<f32>,
+    /// The mel frames, with a row of zeros at both ends.
+    frames: Vec<f32>,
+    /// What the first convolution makes of them, also between rows of zeros.
+    convolved: Vec<f32>,
+    activations: Activations,
+    /// The keys and values of one layer at a time.
+    keys_values: Option<KeyValues>,
 }
 
 /// Encodes `positions` positions of `mel`, starting at mel frame `first_frame`, into `state`.
@@ -22,6 +37,9 @@ pub struct EncoderState {
 /// output after its GELU. The second moves two rows at a time, which leaves exactly `positions`.
 ///
 /// On an error `state` holds no window: `positions` is 0.
+///
+/// Panics if `positions` is 0 or more than the model's audio context, or if the model wants another
+/// number of mel bins.
 pub fn encode(
     weights: &EncoderWeights,
     compute: &Compute,
@@ -32,11 +50,181 @@ pub fn encode(
     cancel: Cancel<'_>,
 ) -> Result<()> {
     state.positions = 0;
+    let width = weights.norm.gain.len();
+    let bins = mel.bins();
+    let most = weights.positions.len() / width;
+    assert!(
+        (1..=most).contains(&positions),
+        "{positions} positions, where the model takes 1 to {most}"
+    );
+    assert_eq!(weights.conv1.weight.cols(), CONV_KERNEL * bins, "mel bins");
     cancel.check()?;
-    todo!(
-        "encode {positions} positions from frame {first_frame} of {} through {} layers on {} threads",
-        mel.audio_frames(),
-        weights.layers.len(),
-        compute.threads()
-    )
+
+    let frames = FRAMES_PER_POSITION * positions;
+    mel.copy_window(first_frame, between_zeros(&mut state.frames, frames, bins));
+    compute.linear(
+        &weights.conv1,
+        Rows::new(&state.frames, frames, CONV_KERNEL * bins, bins),
+        between_zeros(&mut state.convolved, frames, width),
+        Epilogue::Gelu,
+    );
+    let rows = state.activations.start(positions * width);
+    let stride = FRAMES_PER_POSITION * width;
+    compute.linear(
+        &weights.conv2,
+        Rows::new(&state.convolved, positions, CONV_KERNEL * width, stride),
+        rows,
+        Epilogue::Gelu,
+    );
+    for (x, position) in rows.iter_mut().zip(&weights.positions) {
+        *x += position;
+    }
+
+    let fits = |cache: &KeyValues| {
+        cache.isa() == compute.isa()
+            && cache.heads() == weights.heads
+            && cache.state() == width
+            && cache.capacity() >= positions
+    };
+    let mut keys_values = state
+        .keys_values
+        .take()
+        .filter(fits)
+        .unwrap_or_else(|| KeyValues::new(compute.isa(), weights.heads, width, positions));
+    for layer in &weights.layers {
+        cancel.check()?;
+        state.activations.self_attention(
+            compute,
+            &layer.attention_norm,
+            &layer.attention,
+            vec![Tail::replacing(&mut keys_values)],
+            Seen::First(positions),
+        );
+        state
+            .activations
+            .feed_forward(compute, &layer.feed_forward_norm, &layer.feed_forward);
+    }
+    state.keys_values = Some(keys_values);
+
+    state.output.resize(positions * width, 0.0);
+    state
+        .activations
+        .finish(compute, &weights.norm, &mut state.output);
+    state.positions = positions;
+    Ok(())
+}
+
+/// Makes `buffer` hold `count` rows between two rows of zeros, and returns the ones between, which
+/// hold whatever was there before.
+fn between_zeros(buffer: &mut Vec<f32>, count: usize, width: usize) -> &mut [f32] {
+    buffer.resize((count + 2) * width, 0.0);
+    let (before, rest) = buffer.split_at_mut(width);
+    let (rows, after) = rest.split_at_mut(count * width);
+    before.fill(0.0);
+    after.fill(0.0);
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::reference::{self, AUDIO_CONTEXT, BINS, Format, STATE, Tiny, compute};
+    use super::*;
+    use crate::error::Error;
+
+    /// 15 frames of sound, then silence.
+    fn mel() -> Mel {
+        Mel::new(BINS, 14, -1.25, reference::noise(15 * BINS, 77))
+    }
+
+    fn encoded(
+        tiny: &Tiny,
+        compute: &Compute,
+        first: usize,
+        positions: usize,
+        state: &mut EncoderState,
+    ) {
+        let cancel = Cancel::never();
+        encode(
+            &tiny.encoder,
+            compute,
+            &mel(),
+            first,
+            positions,
+            state,
+            cancel,
+        )
+        .expect("not cancelled");
+        assert_eq!(state.positions, positions);
+        assert_eq!(state.output.len(), positions * STATE);
+    }
+
+    #[test]
+    fn windows_of_any_length_match_the_reference() {
+        let compute = compute(3);
+        for (format, tolerance) in Format::WITH_TOLERANCE {
+            let tiny = Tiny::new(compute.isa(), format);
+            // One state for all, so that nothing of a longer window may leak into a shorter one.
+            let mut state = EncoderState::default();
+            let windows = [(0, AUDIO_CONTEXT), (0, 5), (4, 7), (13, 3), (0, 1), (99, 2)];
+            for (first, positions) in windows {
+                encoded(&tiny, &compute, first, positions, &mut state);
+                let expected = tiny.encode(&mel(), first, positions);
+                reference::assert_close(&state.output, &expected, tolerance);
+            }
+        }
+    }
+
+    #[test]
+    fn the_threads_do_not_change_a_bit() {
+        for (format, _) in Format::WITH_TOLERANCE {
+            let run = |threads| {
+                let compute = compute(threads);
+                let mut state = EncoderState::default();
+                encoded(
+                    &Tiny::new(compute.isa(), format),
+                    &compute,
+                    2,
+                    9,
+                    &mut state,
+                );
+                reference::bits(&state.output)
+            };
+            assert_eq!(run(1), run(5));
+        }
+    }
+
+    #[test]
+    fn a_cancelled_window_is_no_window() {
+        let compute = compute(2);
+        let tiny = Tiny::new(compute.isa(), Format::F32);
+        let mut state = EncoderState::default();
+        encoded(&tiny, &compute, 0, 6, &mut state);
+        let expected = reference::bits(&state.output);
+        let mut stops = 0;
+        loop {
+            let asked = Cell::new(0);
+            let stop = || asked.replace(asked.get() + 1) == stops;
+            let cancel = Cancel::when(&stop);
+            let result = encode(&tiny.encoder, &compute, &mel(), 3, 4, &mut state, cancel);
+            if result.is_ok() {
+                break;
+            }
+            assert!(matches!(result, Err(Error::Cancelled)));
+            assert_eq!(state.positions, 0);
+            encoded(&tiny, &compute, 0, 6, &mut state);
+            assert_eq!(reference::bits(&state.output), expected);
+            stops += 1;
+        }
+        assert!(stops >= tiny.encoder.layers.len());
+    }
+
+    #[test]
+    #[should_panic(expected = "13 positions")]
+    fn more_positions_than_the_model_has_are_refused() {
+        let compute = compute(1);
+        let tiny = Tiny::new(compute.isa(), Format::F32);
+        encoded(&tiny, &compute, 0, 13, &mut EncoderState::default());
+    }
 }

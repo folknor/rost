@@ -14,8 +14,8 @@ use crate::kernels::{Isa, KeyValues, Rows};
 /// - they copy only the positions where the two slots differ. Texts usually share all but their
 ///   last few tokens.
 ///
-/// One step is [`Self::begin`], then a [`Self::store`] for every live text in every layer, then
-/// [`Self::commit`]. If it is abandoned half way, [`Self::reset`] has to come next.
+/// One step is [`Self::begin`], then for every layer a [`Tail::write`] to each of [`Self::tails`],
+/// then [`Self::commit`]. If it is abandoned half way, [`Self::reset`] has to come next.
 #[derive(Debug)]
 pub struct BeamCache {
     /// `[slot][layer]`
@@ -138,16 +138,30 @@ impl BeamCache {
         }
     }
 
-    /// What a live text has in one layer: the complete positions, and those this step has stored.
+    /// What a live text has in one layer: the complete positions, and those this step has written.
     pub fn get(&self, text: usize, layer: usize) -> &KeyValues {
         &self.slots[self.live[text]][layer]
     }
 
-    /// Stores the rows this step adds to a live text in one layer, laid out as for
-    /// [`KeyValues::store`]. Complete positions cannot be written, since other texts may share them.
-    pub fn store(&mut self, text: usize, layer: usize, rows: Rows<'_>) {
-        assert!(self.stepping, "no step to store for");
-        self.slots[self.live[text]][layer].store(self.len, rows);
+    /// Where the rows that this step adds in one layer go, for each live text in order.
+    ///
+    /// Panics if the step has already written any of them.
+    pub fn tails(&mut self, layer: usize) -> Vec<Tail<'_>> {
+        assert!(self.stepping, "no step to write for");
+        // The texts can be in any order over the slots.
+        let mut slots: Vec<_> = self.slots.iter_mut().map(Some).collect();
+        self.live
+            .iter()
+            .map(|&slot| {
+                let layers = slots[slot].take().expect("a slot for each text");
+                let cache = &mut layers[layer];
+                assert_eq!(cache.len(), self.len, "this step has already written here");
+                Tail {
+                    cache,
+                    first: self.len,
+                }
+            })
+            .collect()
     }
 
     /// Ends a step in which every layer of every live text got `added` positions.
@@ -163,6 +177,29 @@ impl BeamCache {
         }
         self.len = len;
         self.stepping = false;
+    }
+}
+
+/// The end of a cache, where new positions go.
+///
+/// It can be written once, and only that gives access to the cache. So positions that were complete
+/// before cannot change, and attention sees the new ones as they will stay.
+#[derive(Debug)]
+pub struct Tail<'a> {
+    cache: &'a mut KeyValues,
+    first: usize,
+}
+
+impl<'a> Tail<'a> {
+    /// For new contents, in place of all that `cache` holds.
+    pub fn replacing(cache: &'a mut KeyValues) -> Self {
+        Self { cache, first: 0 }
+    }
+
+    /// Adds `rows`, laid out as for [`KeyValues::store`], and returns the whole cache.
+    pub fn write(self, rows: Rows<'_>) -> &'a KeyValues {
+        self.cache.store(self.first, rows);
+        self.cache
     }
 }
 
@@ -189,7 +226,8 @@ mod tests {
             cache.reset();
             for layer in 0..LAYERS {
                 let rows: Vec<f32> = prompt.iter().flat_map(|&t| row(layer, t)).collect();
-                cache.store(0, layer, Rows::dense(&rows, 4));
+                let tail = cache.tails(layer).swap_remove(0);
+                tail.write(Rows::dense(&rows, 4));
             }
             cache.commit(prompt.len());
             Self {
@@ -201,11 +239,8 @@ mod tests {
 
         fn step(&mut self, parents: &[usize], tokens: &[u8]) {
             self.cache.begin(parents);
-            for (text, &token) in tokens.iter().enumerate() {
-                for layer in 0..LAYERS {
-                    let row = row(layer, token);
-                    self.cache.store(text, layer, Rows::dense(&row, 4));
-                }
+            for layer in 0..LAYERS {
+                write(&mut self.cache, layer, tokens);
             }
             self.cache.commit(1);
             self.texts = parents
@@ -247,6 +282,13 @@ mod tests {
         [value(layer, token); 4]
     }
 
+    /// Adds one position to the first texts, as many as there are `tokens`.
+    fn write(cache: &mut BeamCache, layer: usize, tokens: &[u8]) {
+        for (tail, &token) in cache.tails(layer).into_iter().zip(tokens) {
+            tail.write(Rows::dense(&row(layer, token), 4));
+        }
+    }
+
     #[test]
     fn texts_keep_their_own_history() {
         let mut t = Checked::new(3, &[1, 2]);
@@ -266,17 +308,26 @@ mod tests {
         t.step(&[0, 0], &[4, 5]);
         // One layer of one text is written, then the step is given up.
         t.cache.begin(&[1, 1]);
-        t.cache.store(0, 0, Rows::dense(&row(0, 99), 4));
+        write(&mut t.cache, 0, &[99]);
         t.cache.reset();
         assert!(t.cache.get(0, 0).is_empty());
         for layer in 0..LAYERS {
-            t.cache.store(0, layer, Rows::dense(&row(layer, 7), 4));
+            write(&mut t.cache, layer, &[7]);
         }
         t.cache.commit(1);
         t.texts = vec![vec![7]];
         t.check();
         t.step(&[0, 0], &[8, 9]);
         t.step(&[1, 0], &[10, 11]);
+    }
+
+    #[test]
+    #[should_panic(expected = "already written")]
+    fn rows_that_were_written_stay() {
+        let mut t = Checked::new(2, &[1]);
+        t.cache.begin(&[0]);
+        write(&mut t.cache, 1, &[2]);
+        write(&mut t.cache, 1, &[3]);
     }
 
     #[test]
