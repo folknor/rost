@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
+use rost_whisper::kernels::Format;
 use rost_whisper::{
     AudioContext, Cancel, EngineOptions, Language, SAMPLES_PER_FRAME, Search, TranscribeOptions,
 };
@@ -50,6 +51,8 @@ enum Engine {
     #[value(name = "whisper.cpp")]
     WhisperCpp,
     Rost,
+    /// Røst with bfloat16 audio caches
+    RostBf16,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -73,7 +76,8 @@ pub fn run(args: &Args) -> Result<()> {
     let samples = wav::read(&args.recording)?;
     let outcome = match args.engine {
         Engine::WhisperCpp => whisper_cpp(args, &samples)?,
-        Engine::Rost => rost(args, &samples)?,
+        Engine::Rost => rost(args, &samples, Format::F32)?,
+        Engine::RostBf16 => rost(args, &samples, Format::Bf16)?,
     };
     let text = outcome.texts.first().context("no passes")?;
     // Every pass starts afresh with fixed seeds, so there is no reason for it to differ.
@@ -109,9 +113,10 @@ fn audio_context(samples: &[f32], full: usize) -> Result<usize> {
     Ok(CONTEXT.positions(samples.len().div_ceil(SAMPLES_PER_FRAME), full)?)
 }
 
-fn rost(args: &Args, samples: &[f32]) -> Result<Outcome> {
+fn rost(args: &Args, samples: &[f32], audio_cache: Format) -> Result<Outcome> {
     let start = Instant::now();
     let options = EngineOptions {
+        audio_cache,
         threads: Some(NonZeroUsize::from(args.threads)),
         ..EngineOptions::default()
     };

@@ -53,21 +53,17 @@ a US layout, so some punctuation comes out wrong on a Norwegian one. Read from t
 Find out which version or patch is installed where røst runs, and what arrives in the window. If the
 letters are lost, røst needs another way to type, and the README is wrong either way.
 
-## F120. Cross-attention reads the keys and values of the whole audio at every decoder step
+## F120. Settle the speed and text tradeoff of bf16 audio caches on the Xeon
 
-With the small model and a full window that is 110 MB of `f32` over the twelve layers (medium: 295 MB),
-read once per step for all beams together, next to about as much in weights. The kernels now have
-`Format::Bf16` (`KeyValues::with_format`), which keeps them in 16 bits, widened exactly with a mask and
-a shift that AVX without F16C can do. Nothing uses it yet. What is left:
+Time `rost,rost-bf16` on kdbrain at beams 1 and 5 for small and medium. Compare the corresponding
+`attention-audio-{small,medium}-beam{1,5}-{f32,bf16}` kernel cases on AVX, using `kernel_us`.
+The f32 default stays until both the speed and text tradeoff are settled.
 
-- `Decoder::next_window` in `crates/rost-whisper/src/decoder.rs` builds the audio caches with
-  `KeyValues::new`; it should use `with_format(..., Format::Bf16)`.
-- Check that the text does not change for the worse, small and medium, beam 1 and 5, against `f32`.
-  The rounding is to 8 significant bits, against whisper.cpp's 11 in `f16`.
-- Time it on the Xeon at beams 1 and 5. By rough rooflines beam 5 is near the point where the extra
-  instructions cost what the halved reads save; beam 1 should gain clearly. A kernel case in
-  `crates/rost-bench` with the audio caches of all layers, so that they do not fit in the caches,
-  would show it.
+On bygg with fallback off, the medium texts on `dump.wav` matched at both beam widths. Small differed
+at both. At beam 1 bf16 recovered a final "Hei, Jarvis." that f32 omitted. At beam 5 bf16 omitted the
+final "Hei, Jarvis." that f32 heard. The stored transcribe invocation is
+`207892950ab2471897d7dee7ebcea25d`. Check whether the small-model changes matter on representative
+speech before switching the default.
 
 ## F190. Check the remaining omissions against independent speech
 

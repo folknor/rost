@@ -3,8 +3,9 @@ use super::buffer::{Buffer, Half, LINE, Line, from_half, to_half};
 use super::isa::{Isa, Level};
 
 /// How a cache keeps its keys and values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Format {
+    #[default]
     F32,
     /// Rounded to the upper 16 bits of their `f32`, bfloat16, to halve what attention reads. The
     /// vector kernels keep them so, and widen them back exactly as they read; the scalar kernels keep

@@ -9,7 +9,7 @@ use crate::decoder::Decoder;
 use crate::decoding::{self, DecodedWindow, TOO_SHORT, Window, decode_window};
 use crate::encoder::{EncoderState, encode};
 use crate::error::Result;
-use crate::kernels::{Compute, Isa};
+use crate::kernels::{Compute, Format, Isa};
 use crate::loader;
 use crate::mel::{Mel, log_mel};
 use crate::model::Model;
@@ -27,6 +27,8 @@ pub struct EngineOptions {
     pub threads: Option<NonZeroUsize>,
     pub encoder_weights: WeightFormat,
     pub decoder_weights: WeightFormat,
+    /// Storage for decoder cross-attention keys and values. Defaults to [`Format::F32`].
+    pub audio_cache: Format,
 }
 
 /// The form the weight matrices are kept in. Which one is faster depends on the CPU, and can differ
@@ -47,6 +49,7 @@ pub enum WeightFormat {
 pub struct Engine {
     model: Model,
     compute: Compute,
+    audio_cache: Format,
 }
 
 impl Engine {
@@ -55,7 +58,11 @@ impl Engine {
         let threads = options.threads.unwrap_or_else(physical_cores);
         let compute = Compute::new(isa, threads)?;
         let model = loader::load(path, isa, options.encoder_weights, options.decoder_weights)?;
-        Ok(Self { model, compute })
+        Ok(Self {
+            model,
+            compute,
+            audio_cache: options.audio_cache,
+        })
     }
 
     pub fn model(&self) -> &Model {
@@ -84,7 +91,11 @@ impl Engine {
         options: &TranscribeOptions,
         cancel: Cancel<'_>,
     ) -> Result<Transcript> {
-        let Self { model, compute } = self;
+        let Self {
+            model,
+            compute,
+            audio_cache,
+        } = self;
         let full = model.dims.audio_context;
         options.validate()?;
         cancel.check()?;
@@ -109,7 +120,14 @@ impl Engine {
             let ready = match decoder.take() {
                 None => {
                     let beams = options.search.width();
-                    Decoder::new(&model.decoder, compute, &audio, beams, cancel)?
+                    Decoder::with_audio_cache(
+                        &model.decoder,
+                        compute,
+                        &audio,
+                        beams,
+                        *audio_cache,
+                        cancel,
+                    )?
                 }
                 Some(used) => Decoder::next_window(used, &audio, cancel)?,
             };
@@ -300,6 +318,7 @@ mod tests {
         let threads = NonZeroUsize::new(threads).expect("not zero");
         Engine {
             model: sample_model(),
+            audio_cache: Format::F32,
             compute: Compute::new(Isa::detect(), threads).expect("threads"),
         }
     }
@@ -329,7 +348,11 @@ mod tests {
         samples: &[f32],
         options: &TranscribeOptions,
     ) -> Transcript {
-        let Engine { model, compute } = engine;
+        let Engine {
+            model,
+            compute,
+            audio_cache,
+        } = engine;
         let cancel = Cancel::never();
         let mel = log_mel(&model.mel_filters, compute, samples, cancel).expect("a spectrogram");
         let full = model.dims.audio_context;
@@ -346,7 +369,14 @@ mod tests {
                 &mut audio,
                 cancel,
             )?;
-            let mut decoder = Decoder::new(&model.decoder, compute, &audio, 2, cancel)?;
+            let mut decoder = Decoder::with_audio_cache(
+                &model.decoder,
+                compute,
+                &audio,
+                2,
+                *audio_cache,
+                cancel,
+            )?;
             let isa = compute.isa();
             decode_window(&mut decoder, &model.vocab, isa, options, window, cancel)
         })

@@ -5,7 +5,7 @@ use crate::cancel::Cancel;
 use crate::encoder::EncoderState;
 use crate::encoder::activations::Activations;
 use crate::error::Result;
-use crate::kernels::{Compute, Epilogue, KeyValues, Rows, Seen};
+use crate::kernels::{Compute, Epilogue, Format, KeyValues, Rows, Seen};
 use crate::model::DecoderWeights;
 use crate::token_model::TokenModel;
 
@@ -19,6 +19,7 @@ pub struct Decoder<'a> {
     /// The keys and values of the audio, per layer. Every beam reads the same ones, and they stay
     /// when a window is decoded again at another temperature.
     cross: Vec<KeyValues>,
+    audio_cache: Format,
     /// The keys and values of the text so far.
     text: BeamCache,
     activations: Activations,
@@ -40,6 +41,18 @@ impl<'a> Decoder<'a> {
         max_beams: usize,
         cancel: Cancel<'_>,
     ) -> Result<Self> {
+        Self::with_audio_cache(weights, compute, audio, max_beams, Format::F32, cancel)
+    }
+
+    /// Like [`Self::new`], with a storage format for the audio of this and later windows.
+    pub fn with_audio_cache(
+        weights: &'a DecoderWeights,
+        compute: &'a Compute,
+        audio: &EncoderState,
+        max_beams: usize,
+        audio_cache: Format,
+        cancel: Cancel<'_>,
+    ) -> Result<Self> {
         let state = weights.norm.gain.len();
         let text = BeamCache::new(
             compute.isa(),
@@ -53,6 +66,7 @@ impl<'a> Decoder<'a> {
             weights,
             compute,
             cross: Vec::new(),
+            audio_cache,
             text,
             activations: Activations::default(),
             logits: Vec::new(),
@@ -81,7 +95,7 @@ impl<'a> Decoder<'a> {
         }
         let (isa, heads) = (self.compute.isa(), self.weights.heads);
         self.cross.resize_with(self.weights.layers.len(), || {
-            KeyValues::new(isa, heads, state, positions)
+            KeyValues::with_format(isa, heads, state, positions, self.audio_cache)
         });
         let audio = Rows::dense(&audio.output, state);
         for (layer, cross) in self.weights.layers.iter().zip(&mut self.cross) {

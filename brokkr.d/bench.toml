@@ -20,6 +20,8 @@ capture_env = ["OPENBLAS*", "GGML*", "WHISPER*"]
 #
 #   brokkr bench --rounds 6 --versus engine transcribe --engine whisper.cpp,rost
 #
+# Compare audio cache storage using --versus engine and --engine rost,rost-bf16.
+#
 # One engine before and after a change:
 #
 #   brokkr bench --rounds 6 --commit OLD --commit NEW transcribe --engine rost
@@ -46,7 +48,7 @@ description = "Load a speech-to-text model and transcribe a recording several ti
 version = 1
 target = "rost-bench"
 profile = "release"
-params.engine = { choices = ["whisper.cpp", "rost"], required = true, help = "the engine to run" }
+params.engine = { choices = ["whisper.cpp", "rost", "rost-bf16"], required = true, help = "the engine to run" }
 params.model = { from = "data.models", default = "nb-whisper-small-q5_0", help = "the model" }
 params.recording = { from = "data.recordings", default = "dump", help = "the speech to transcribe" }
 params.beam = { integer = "u16", min = 1, default = "5", help = "beams to search with; 1 is greedy decoding" }
@@ -78,6 +80,10 @@ params.threads = { integer = "u16", min = 1, default = "1", help = "threads to c
 file = "models/stt/nb-whisper-small-q5_0.bin"
 xxhash = "d01e8407d8270fb3d474e9775954e6e6"
 
+[data.models.nb-whisper-medium-q5_0]
+file = "models/stt/nb-whisper-medium-q5_0.bin"
+xxhash = "aca06d52318b541abab57e6adf4ee32c"
+
 # 24 seconds: "Hey Jarvis" several times, and some other speech.
 [data.recordings.dump]
 file = "dump.wav"
@@ -94,6 +100,15 @@ logits-one-q5_0 = { count = 1500 }
 attention-encoder = { count = 10 }
 attention-text = { count = 100000 }
 attention-audio = { count = 3000 }
+# One repeat walks every decoder layer, with a full audio window in each cache.
+attention-audio-small-beam1-f32 = { count = 32 }
+attention-audio-small-beam1-bf16 = { count = 32 }
+attention-audio-small-beam5-f32 = { count = 32 }
+attention-audio-small-beam5-bf16 = { count = 32 }
+attention-audio-medium-beam1-f32 = { count = 32 }
+attention-audio-medium-beam1-bf16 = { count = 32 }
+attention-audio-medium-beam5-f32 = { count = 32 }
+attention-audio-medium-beam5-bf16 = { count = 32 }
 layer-norm = { count = 2500 }
 gelu = { count = 500000 }
 softmax = { count = 16000 }
