@@ -126,6 +126,10 @@ impl Search<'_> {
                     sum: text.sum + f64::from(scores[index(token)]) - f64::from(total),
                 }));
             }
+            // Timestamps compete for places just like words. Even a near tie for the first
+            // segment end can change how many repetitions the model hears much later. On
+            // nb-whisper medium, two such paths cover the same audio but differ by a whole
+            // phrase before segment cutting. See reference/whisper-omissions.md.
             candidates.sort_by(|a, b| b.sum.total_cmp(&a.sum));
 
             // Every ending on the way counts, also more than needed. When a limit ends all of them,

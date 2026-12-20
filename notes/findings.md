@@ -44,13 +44,6 @@ something that was really said several times. `Transcriber::transcribe` in `src/
 again if it gives more letters than can be said in its length. Read from the code, not observed with
 the engine.
 
-## F91. Medium and large nb-whisper files have never been loaded by the engine
-
-`crates/rost-whisper/src/loader.rs`. The README lists q5_0 downloads for small, medium and large, but
-only the small file was ever read, and checked against an independent reader. The vocabulary sizes
-51865 and 51866 and the larger dimensions are covered by unit tests only. Download the other two and
-load them; natle#104 names medium.
-
 ## F92. The engine crate carries no license notices
 
 `crates/rost-whisper` has no license file or source credit, and nothing in its sources names the

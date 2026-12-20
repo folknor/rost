@@ -565,12 +565,17 @@ fn a_file_that_cannot_be_read_is_not_a_bad_model() {
     }
 }
 
-/// The expected numbers were read from the file by a separate program.
-#[test]
-#[ignore = "needs models/stt/nb-whisper-small-q5_0.bin, which is not in the repository"]
-fn the_norwegian_model_loads() {
-    let path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/stt/nb-whisper-small-q5_0.bin");
+/// Expected bit patterns come from a separate reader of the original GGML files.
+fn check_norwegian_model(
+    size: &str,
+    tokens: usize,
+    width: usize,
+    layers: usize,
+    bins: usize,
+    expected: [u32; 12],
+) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("../../models/stt/nb-whisper-{size}-q5_0.bin"));
     let Model {
         dims,
         vocab,
@@ -578,8 +583,14 @@ fn the_norwegian_model_loads() {
         decoder,
         mel_filters,
     } = load(&path, Isa::detect(), AsStored, AsStored).expect("a good file");
-    assert_eq!((dims.vocab, dims.state, dims.mel_bins), (51_865, 768, 80));
-    assert_eq!((encoder.layers.len(), decoder.layers.len()), (12, 12));
+    assert_eq!(
+        (dims.vocab, dims.state, dims.mel_bins),
+        (tokens, width, bins)
+    );
+    assert_eq!(
+        (encoder.layers.len(), decoder.layers.len()),
+        (layers, layers)
+    );
     assert_eq!(vocab.find(b" og"), Some(5360));
     assert_eq!(vocab.find(b" ikke"), Some(13_076));
     assert_eq!(vocab.text(&[0, 220, 50_256, 50_257, 50_364]), "! ");
@@ -589,34 +600,100 @@ fn the_norwegian_model_loads() {
         matrix.read_row(row, &mut out);
         out[col].to_bits()
     };
-    let last = &encoder.layers[11].attention.query_key_value;
+    let last = &encoder.layers[layers - 1].attention.query_key_value;
     let cross = &decoder.layers[4].cross_attention.key_value;
     let found = [
         mel_filters.weights[203].to_bits(),
-        at(&encoder.conv1.weight, 5, 2 * 80 + 7),
-        at(&encoder.conv2.weight, 700, 768 + 301),
-        at(&last.weight, 768 + 3, 50),
-        at(&last.weight, 2 * 768 + 3, 50),
-        at(&cross.weight, 768 + 767, 13),
-        at(&decoder.embedding.weight, 51_864, 767),
+        mel_filters.weights[mel_filters.weights.len() - 2].to_bits(),
+        at(&encoder.conv1.weight, 5, 2 * bins + 7),
+        at(&encoder.conv2.weight, 700, width + 301),
+        at(&last.weight, width + 3, 50),
+        at(&last.weight, 2 * width + 3, 50),
+        at(&cross.weight, 2 * width - 1, 13),
+        at(&decoder.embedding.weight, tokens - 1, width - 1),
         at(&decoder.embedding.weight, 1000, 20),
-        cross.bias.as_deref().expect("a bias")[768 + 9].to_bits(),
-        encoder.positions[1499 * 768 + 100].to_bits(),
-        decoder.positions[447 * 768 + 2].to_bits(),
-    ];
-    let expected = [
-        0.022_871_772f32.to_bits(),
-        0x3ac9_a000,
-        0xbc88_4000,
-        0x3b67_8000,
-        0x3d86_5e00,
-        0x3c77_d000,
-        0x3c37_2000,
-        0x3c58_0000,
-        0x3dac_4000,
-        0xbe6c_4000,
-        0x3b1f_0000,
+        cross.bias.as_deref().expect("a bias")[width + 9].to_bits(),
+        encoder.positions[1499 * width + 100].to_bits(),
+        decoder.positions[447 * width + 2].to_bits(),
     ];
     assert_eq!(found, expected);
     assert!(is_quantized(&last.weight) && is_quantized(&decoder.embedding.weight));
+}
+
+#[test]
+#[ignore = "needs models/stt/nb-whisper-small-q5_0.bin, which is not in the repository"]
+fn the_norwegian_model_loads_small() {
+    check_norwegian_model(
+        "small",
+        51_865,
+        768,
+        12,
+        80,
+        [
+            0x3cbb_5d95,
+            0x39eb_476a,
+            0x3ac9_a000,
+            0xbc88_4000,
+            0x3b67_8000,
+            0x3d86_5e00,
+            0x3c77_d000,
+            0x3c37_2000,
+            0x3c58_0000,
+            0x3dac_4000,
+            0xbe6c_4000,
+            0x3b1f_0000,
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs models/stt/nb-whisper-medium-q5_0.bin, which is not in the repository"]
+fn the_norwegian_model_loads_medium() {
+    check_norwegian_model(
+        "medium",
+        51_865,
+        1024,
+        24,
+        80,
+        [
+            0x3cbb_5d95,
+            0x39eb_476a,
+            0xbd43_8000,
+            0xbc7b_8000,
+            0xbcc4_4000,
+            0x3ba5_6000,
+            0x3c3d_7800,
+            0x3b92_2000,
+            0x3b74_5000,
+            0xbaca_a000,
+            0x3f51_0000,
+            0xbb29_e000,
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs models/stt/nb-whisper-large-q5_0.bin, which is not in the repository"]
+fn the_norwegian_model_loads_large() {
+    check_norwegian_model(
+        "large",
+        51_866,
+        1280,
+        32,
+        128,
+        [
+            0,
+            0x3a92_0d0a,
+            0x3bf9_0000,
+            0x3b65_0000,
+            0xbc80_0000,
+            0xbca6_8000,
+            0x3b44_0000,
+            0xbd15_8000,
+            0xbca4_8000,
+            0xbb54_0000,
+            0x3ea6_0000,
+            0xbc17_0000,
+        ],
+    );
 }
