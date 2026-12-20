@@ -385,8 +385,9 @@ fn size_of<S: Simd>(s: S, x: S::F) -> S::F {
 /// `e^x` for `x` up to 0. Below -87 it is 0, where `f32` soon runs out of exponents. What is not a
 /// number stays so, which is how decoding finds out that a model is broken.
 ///
-/// The polynomial and the two parts of ln 2 are those of `expf` in Cephes. Its terms are added in pairs,
-/// since a chain from one term to the next would leave the CPU waiting.
+/// The polynomial and the two parts of ln 2 are those of `expf` in Cephes, see
+/// `THIRD-PARTY-NOTICES.md`. Its terms are added in pairs, since a chain from one term to the next would
+/// leave the CPU waiting.
 #[inline(always)]
 fn exp<S: Simd>(s: S, x: S::F) -> S::F {
     let n = s.round(s.mul(x, s.splat(std::f32::consts::LOG2_E)));

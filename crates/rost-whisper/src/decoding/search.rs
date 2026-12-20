@@ -4,6 +4,9 @@
 //! Beam search is OpenAI's: `width` texts go on at every step, texts that end are set aside, and
 //! the search stops when `width` of them have. With a width of 1 that is greedy decoding, and
 //! sampling differs only in how it picks the next token.
+//!
+//! The loop is adapted from svod, `likeliest` and its unit test from oxinfer. That low entropy of the
+//! last 32 tokens means repetition follows whisper.cpp. See `THIRD-PARTY-NOTICES.md`.
 
 use super::rules::{Last, Progress, Rules, index};
 use crate::cancel::Cancel;

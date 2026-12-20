@@ -17,6 +17,9 @@
 //!
 //! The modules are public so that benchmarks and comparisons can run one stage at a time. Programs
 //! need only what is re-exported here.
+//!
+//! Some parts are adapted from other projects. `THIRD-PARTY-NOTICES.md` in this crate lists them with
+//! their copyright notices, and has to go along with every copy.
 
 #![deny(clippy::undocumented_unsafe_blocks)]
 

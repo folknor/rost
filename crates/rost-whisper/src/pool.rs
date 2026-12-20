@@ -419,7 +419,8 @@ pub fn physical_cores() -> NonZeroUsize {
     linux_cores().map_or(logical, |cores| cores.min(logical))
 }
 
-/// The cores behind the CPUs in this process's affinity mask, from procfs and sysfs.
+/// The cores behind the CPUs in this process's affinity mask, from procfs and sysfs. Adapted from
+/// oxinfer, see `THIRD-PARTY-NOTICES.md`.
 fn linux_cores() -> Option<NonZeroUsize> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let allowed = status

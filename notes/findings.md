@@ -32,12 +32,21 @@ something that was really said several times. `Transcriber::transcribe` in `src/
 again if it gives more letters than can be said in its length. Read from the code, not observed with
 the engine.
 
-## F92. The engine crate carries no license notices
+## F210. The repository names the MIT license but does not contain it
 
-`crates/rost-whisper` has no license file or source credit, and nothing in its sources names the
-clones in `research/`. The Goal in `notes/stt-engine.md` says notices are kept for code taken from
-them. Establish whether anything was ported (the q5_0 layout, the mel, the beam bookkeeping), and add
-the notices that apply.
+`README.md` says "MIT" about the project. There is no `LICENSE` file for our own code, no copyright
+holder named, and no `license` field in our `Cargo.toml` files. So the repository gives nobody a
+license text for it. Only the user can say who holds the copyright, and whether the engine goes to
+its customer under MIT or other terms. What form the engine is delivered in is open too. If it is a
+binary, `crates/rost-whisper/THIRD-PARTY-NOTICES.md` has to be packed along with it.
+
+## F211. Where the code outside the engine came from is not established
+
+`LLM.md` describes a process where the agent that writes code never sees third-party source. The
+engine was not built that way, as the document says. The audit of the engine did not cover
+`src/`. `research/` has reports on other Rust voice projects, and `src/embedding.rs` and
+`src/wakeword.rs` reimplement the pipeline of openWakeWord. Compare `src/` with those projects and the
+agents' transcripts, and add notices where something was taken.
 
 ## F140. ydotool does not type Norwegian letters, as far as its source shows
 

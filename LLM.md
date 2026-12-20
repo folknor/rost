@@ -12,7 +12,8 @@ same principle, with LLMs as the separation boundary.
 We have no control over or insight into the training data of the LLMs we
 use, and we recognize that this is not a perfect implementation of the
 clean-room process. It is as close as we can get, and we built dedicated
-tooling to enforce it.
+tooling to enforce it. Not all of the project was built this way: see
+"Third-party isolation" for the speech-to-text engine.
 
 ## Process
 
@@ -22,8 +23,14 @@ changes, and makes architectural decisions.
 
 ## Third-party isolation
 
-Where this project operates in a space with existing implementations under
-different licenses, a structural separation is maintained:
+The speech-to-text engine, `crates/rost-whisper`, was built without this
+separation. The agents that wrote it read the source of other speech-to-text
+projects and adapted pieces of it. The crate's
+[third-party notices](crates/rost-whisper/THIRD-PARTY-NOTICES.md) say what came
+from where, and under which terms.
+
+For work that uses the isolated review process, a structural separation is
+maintained:
 
 - The **development agent** - the LLM session that writes and modifies source
   code - never sees third-party source code.
@@ -42,6 +49,6 @@ implementation from the specification.
 ## Why this document exists
 
 The legal status of LLM-generated code is unsettled. This document exists to
-be transparent about how LLMs were used and what steps were taken to avoid
-introducing code derived from differently-licensed sources. This is a
-risk-reduction process, not a guarantee of non-infringement.
+be transparent about how LLMs were used, and where isolation was used to
+reduce the risk of copying code unintentionally. This is a risk-reduction
+process, not a guarantee of non-infringement.

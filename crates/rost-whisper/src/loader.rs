@@ -182,6 +182,7 @@ impl<R: Read + Seek> Weights<'_, '_, R> {
     }
 
     /// The projections `parts` of an attention block, stacked. The key has no bias in the file.
+    /// The layout follows wavo, see `THIRD-PARTY-NOTICES.md`.
     fn projections(&mut self, name: &str, parts: &[&str], state: usize) -> Result<Linear> {
         let names: Vec<String> = parts
             .iter()

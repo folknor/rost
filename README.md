@@ -206,3 +206,7 @@ The old Python prototype (WebSocket server, phone UI, faster-whisper) is archive
 ## License
 
 MIT
+
+The speech-to-text engine contains parts adapted from other projects. Their notices are in
+[`crates/rost-whisper/THIRD-PARTY-NOTICES.md`](crates/rost-whisper/THIRD-PARTY-NOTICES.md), which must
+go along with every copy of the engine, also one compiled into a program.

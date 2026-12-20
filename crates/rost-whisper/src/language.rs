@@ -3,7 +3,8 @@ use std::str::FromStr;
 
 use crate::error::{Error, Result};
 
-/// Whisper's languages in the order of their tokens. Models have the first 99 or all 100.
+/// Whisper's languages in the order of their tokens. Models have the first 99 or all 100. The list is
+/// OpenAI's, see `THIRD-PARTY-NOTICES.md`.
 const CODES: [&str; 100] = [
     "en", "zh", "de", "es", "ru", "ko", "fr", "ja", "pt", "tr", "pl", "ca", "nl", "ar", "sv", "it",
     "id", "hi", "fi", "vi", "he", "uk", "el", "ms", "cs", "ro", "da", "hu", "ta", "no", "th", "ur",

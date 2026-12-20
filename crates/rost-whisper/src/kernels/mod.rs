@@ -122,7 +122,7 @@ pub struct LayerNorm {
 }
 
 /// What happens to each product once its bias is added. Doing it in the same loop spares another
-/// pass over the memory.
+/// pass over the memory. It follows wavo's, see `THIRD-PARTY-NOTICES.md`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Epilogue {
     /// It replaces the output.

@@ -11,7 +11,7 @@ use crate::vocab::{SpecialTokens, Vocab};
 const LATEST_FIRST_STEP: usize = 50;
 
 /// What only describes sounds, on its own or after a space. This is OpenAI's list, which
-/// whisper.cpp has too.
+/// whisper.cpp has too, in the form kjarni gives it. See `THIRD-PARTY-NOTICES.md`.
 const SYMBOLS: &[&str] = &[
     "\"",
     "#",
