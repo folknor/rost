@@ -70,6 +70,11 @@ wget -O models/vad/silero_vad.onnx \
   https://github.com/snakers4/silero-vad/raw/v6.2.1/src/silero_vad/data/silero_vad.onnx
 ```
 
+openWakeWord's pretrained wake words, `hey_jarvis_v0.1.onnx` among them, are under the
+[CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) license: not for commercial
+use. Its two base models are its own versions of a mel transform and of Google's `speech_embedding`;
+their license is not settled here.
+
 Other nb-whisper models (larger = more accurate, slower):
 
 | Model | Size | URL |
@@ -216,9 +221,10 @@ The old Python prototype (WebSocket server, phone UI, faster-whisper) is archive
 
 Copyright (c) 2026 folknor. All rights reserved.
 
-The speech-to-text engine, the speech detector and its model reader contain parts adapted from other
-projects. Their notices are in `THIRD-PARTY-NOTICES.md` in
+Parts of røst are adapted from other projects or use their constants. Their notices are in
+`THIRD-PARTY-NOTICES.md` at [the root](THIRD-PARTY-NOTICES.md), for `src/`, and in
 [`crates/rost-whisper`](crates/rost-whisper/THIRD-PARTY-NOTICES.md),
-[`crates/rost-vad`](crates/rost-vad/THIRD-PARTY-NOTICES.md) and
-[`crates/rost-onnx`](crates/rost-onnx/THIRD-PARTY-NOTICES.md), which must go along with every copy of
-those crates, also one compiled into a program.
+[`crates/rost-vad`](crates/rost-vad/THIRD-PARTY-NOTICES.md),
+[`crates/rost-onnx`](crates/rost-onnx/THIRD-PARTY-NOTICES.md) and
+[`crates/rost-wake`](crates/rost-wake/THIRD-PARTY-NOTICES.md). Each must go along with every copy of
+what it covers, also one compiled into a program.

@@ -179,6 +179,9 @@ fn refused(source: Option<&'static str>, actual: Option<&'static str>) -> Result
     Ok(error)
 }
 
+/// The two lists are whole answers to GET_SOURCE_INFO_LIST at protocol version
+/// 14, recorded by us from a local PulseAudio 17 and PipeWire 1.6.12 server.
+/// They were not taken from any project.
 #[test]
 fn real_servers_lists_are_understood() -> Result<()> {
     let mic = Device {

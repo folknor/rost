@@ -40,13 +40,26 @@ Per window it needs one audio span to judge both candidates by and a rule for wh
 starts, since a retry could otherwise pass by claiming more audio. A whole-clip policy in the engine
 is the other shape.
 
-## F211. Where the code outside the engine came from is not established
+## F310. `LLM.md` says the code-writing agent never sees third-party source; that is not so
 
-`LLM.md` describes a process where the agent that writes code never sees third-party source. The
-engine was not built that way. `LLM.md` is the user's own text: do not edit it. The audit of the engine did not cover
-`src/`. `research/` has reports on other Rust voice projects, and `src/embedding.rs` and
-`src/wakeword.rs` reimplement the pipeline of openWakeWord. Compare `src/` with those projects and the
-agents' transcripts, and add notices where something was taken.
+`LLM.md` is the user's own text and is not edited by agents. It says the development agent never sees
+third-party source and that tooling enforces this. In this repository the agents that wrote
+`crates/rost-whisper`, `crates/rost-onnx` and `crates/rost-vad` read the clones under `research/` and
+adapted code from them, credited in their notices files, on the user's instruction to rip out what
+fits. The first `src/` was written in the same session as the reports in `research/`, which quote
+code from the projects they describe. The user decides whether `LLM.md` changes.
+
+## F311. Where the hallucination list in `src/stt.rs` came from is not known
+
+`HALLUCINATION_PHRASES` was in the first Rust commit. It is not voicsh's list nor hoover's
+`is_hallucinated_noise`, the two the reports describe, and no transcript found shows where its
+selection came from. Nothing was credited. If it was copied, the source needs a notice.
+
+## F312. Which notices reach the customer's program is not checked
+
+The ruling is that the notices are packed with the finished program the customer gets. Nothing in the
+tree builds that delivery, so nothing shows which `THIRD-PARTY-NOTICES.md` files go with it. It needs
+`crates/rost-whisper`'s, and those of any other crate it contains.
 
 ## F140. ydotool does not type Norwegian letters, as far as its source shows
 

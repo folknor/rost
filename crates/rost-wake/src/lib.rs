@@ -1,5 +1,8 @@
 //! The three openWakeWord networks. All weights come from the user's ONNX
 //! files. Share the mel and embedding stages between all active classifiers.
+//!
+//! Some constants are from openWakeWord. `THIRD-PARTY-NOTICES.md` in this crate
+//! has its copyright notice and says which, and has to go along with every copy.
 
 mod classifier;
 mod embedding;
