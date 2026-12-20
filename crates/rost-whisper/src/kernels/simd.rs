@@ -1,6 +1,6 @@
 //! The vector instructions, behind one trait for both instruction sets.
 
-use super::buffer::Line;
+use super::buffer::{Half, Line};
 
 #[cfg(target_arch = "x86_64")]
 pub use x86::{Avx, Avx2};
@@ -25,6 +25,8 @@ pub trait Simd: Copy {
     fn load(self, x: &[f32; 8]) -> Self::F;
     /// Uses that the memory is aligned. Built for Sandy Bridge, every other 256-bit load is split.
     fn load_line(self, x: &Line) -> [Self::F; 2];
+    /// The same for a line in 16 bits, widened exactly.
+    fn load_half(self, x: &Half) -> [Self::F; 2];
     fn store(self, x: Self::F, out: &mut [f32; 8]);
     fn add(self, a: Self::F, b: Self::F) -> Self::F;
     fn sub(self, a: Self::F, b: Self::F) -> Self::F;
@@ -68,7 +70,7 @@ mod x86 {
     use std::arch::x86_64::*;
 
     use super::super::isa::{Isa, Level};
-    use super::{Line, Simd};
+    use super::{Half, Line, Simd};
 
     /// AVX for floats, SSSE3 and SSE4.1 for integers.
     #[derive(Clone, Copy)]
@@ -184,6 +186,15 @@ mod x86 {
         };
     }
 
+    /// The words of a [`Half`], and the first eight values of it as floats.
+    #[inline(always)]
+    fn half_words(x: &Half) -> (__m256i, __m256) {
+        // A `Half` is aligned to 32 bytes, as this load needs.
+        let words = cpu!(_mm256_load_si256(x.0.as_ptr().cast()));
+        let mask = cpu!(_mm256_castsi256_ps(_mm256_set1_epi32(-0x1_0000)));
+        (words, cpu!(_mm256_and_ps(_mm256_castsi256_ps(words), mask)))
+    }
+
     #[inline(always)]
     fn halves(x: __m256i) -> (__m128i, __m128i) {
         cpu!((_mm256_castsi256_si128(x), _mm256_extractf128_si256::<1>(x)))
@@ -205,6 +216,17 @@ mod x86 {
 
         /// The low and the high half, since AVX has no integer arithmetic on 256 bits.
         type I = (__m128i, __m128i);
+
+        #[inline(always)]
+        fn load_half(self, x: &Half) -> [__m256; 2] {
+            let (words, first) = half_words(x);
+            let (low, high) = halves(words);
+            let shift = |x| cpu!(_mm_slli_epi32::<16>(x));
+            [
+                first,
+                cpu!(_mm256_castsi256_ps(join(shift(low), shift(high)))),
+            ]
+        }
 
         #[inline(always)]
         fn mul_add(self, a: __m256, b: __m256, c: __m256) -> __m256 {
@@ -307,6 +329,15 @@ mod x86 {
         floats!();
 
         type I = __m256i;
+
+        #[inline(always)]
+        fn load_half(self, x: &Half) -> [__m256; 2] {
+            let (words, first) = half_words(x);
+            [
+                first,
+                cpu!(_mm256_castsi256_ps(_mm256_slli_epi32::<16>(words))),
+            ]
+        }
 
         #[inline(always)]
         fn mul_add(self, a: __m256, b: __m256, c: __m256) -> __m256 {

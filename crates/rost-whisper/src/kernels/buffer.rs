@@ -15,6 +15,54 @@ pub const LINE: usize = 16;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Line(pub [f32; LINE]);
 
+/// A line of 16 values in 16 bits each, the upper halves of their `f32`: word `i` has value `i` in its
+/// high half and value `i + 8` in its low half, so that one mask gives the first eight and one shift the
+/// others.
+#[repr(C, align(32))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Half(pub [u32; LINE / 2]);
+
+impl Half {
+    pub fn get(&self, i: usize) -> u16 {
+        let word = self.0[i % 8];
+        // The cast keeps the half that is asked for.
+        #[allow(clippy::cast_possible_truncation)]
+        if i < 8 {
+            (word >> 16) as u16
+        } else {
+            word as u16
+        }
+    }
+
+    pub fn set(&mut self, i: usize, x: u16) {
+        let word = &mut self.0[i % 8];
+        *word = if i < 8 {
+            (*word & 0xffff) | u32::from(x) << 16
+        } else {
+            (*word & 0xffff_0000) | u32::from(x)
+        };
+    }
+}
+
+/// `x` in 16 bits, rounded to nearest with ties to even. What is not a number stays so.
+pub fn to_half(x: f32) -> u16 {
+    let bits = x.to_bits();
+    // The casts keep the upper half, which is what is meant.
+    #[allow(clippy::cast_possible_truncation)]
+    if x.is_nan() {
+        // The quiet bit, so that a payload only in the lower half does not become infinity.
+        (bits >> 16) as u16 | 0x0040
+    } else {
+        // At most 0xff7f_ffff + 0x8000 for a finite value, so this cannot wrap.
+        ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
+    }
+}
+
+/// The `f32` that [`to_half`] gave `x` for.
+pub fn from_half(x: u16) -> f32 {
+    f32::from_bits(u32::from(x) << 16)
+}
+
 /// Floats that start on a cache line. The length is rounded up to whole lines.
 #[derive(Debug, Default)]
 pub struct Buffer(Vec<Line>);

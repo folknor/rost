@@ -30,7 +30,7 @@ mod vector;
 use std::num::NonZeroUsize;
 
 pub use isa::{Isa, Level};
-pub use key_values::{KeyValues, Run, Seen};
+pub use key_values::{Format, KeyValues, Run, Seen};
 pub use matrix::Matrix;
 pub use q5_0::{BLOCK as Q5_0_BLOCK, BLOCK_BYTES as Q5_0_BLOCK_BYTES, dequantize, f16_to_f32};
 

@@ -8,8 +8,8 @@
 //! Matrices and caches keep [`LINE`] rows of weights, or positions, side by side. One input value is
 //! multiplied with all of them at once, so there are no sums across a vector.
 
-use super::buffer::{LINE, Line};
-use super::key_values::KeyValues;
+use super::buffer::{Half, LINE, Line};
+use super::key_values::{KeyValues, Lines};
 use super::matrix::{Group, Matrix, Packed};
 use super::products::InputBlock;
 use super::q5_0::BLOCK;
@@ -92,19 +92,38 @@ entry! {
     log_sum_exp => log_sum_exp_body(x: &[f32]) -> f32
 }
 
+/// A line of 16 values, as the kernels read it.
+trait Unit: Copy {
+    fn load<S: Simd>(&self, s: S) -> [S::F; 2];
+}
+
+impl Unit for Line {
+    #[inline(always)]
+    fn load<S: Simd>(&self, s: S) -> [S::F; 2] {
+        s.load_line(self)
+    }
+}
+
+impl Unit for Half {
+    #[inline(always)]
+    fn load<S: Simd>(&self, s: S) -> [S::F; 2] {
+        s.load_half(self)
+    }
+}
+
 /// Lines in memory: `segments` times `depth` of them, `step` from one to the next and `stride` from
 /// one segment to the next.
 #[derive(Clone, Copy)]
-struct Panel<'a> {
-    data: &'a [Line],
+struct Panel<'a, U = Line> {
+    data: &'a [U],
     depth: usize,
     step: usize,
     segments: usize,
     stride: usize,
 }
 
-impl<'a> Panel<'a> {
-    fn dense(data: &'a [Line]) -> Self {
+impl<'a, U> Panel<'a, U> {
+    fn dense(data: &'a [U]) -> Self {
         Self {
             data,
             depth: data.len(),
@@ -127,30 +146,35 @@ impl<'a> Panel<'a> {
 
 /// Adds to the sums of each input its values times the lines of `panel`.
 #[inline(always)]
-fn float_tiles<S: Simd>(s: S, inputs: Rows<'_>, panel: Panel<'_>, sums: &mut [[f32; LINE]]) {
+fn float_tiles<S: Simd, U: Unit>(
+    s: S,
+    inputs: Rows<'_>,
+    panel: Panel<'_, U>,
+    sums: &mut [[f32; LINE]],
+) {
     assert_eq!(inputs.count(), sums.len());
     let mut first = 0;
     while first < sums.len() {
         let rest = &mut sums[first..];
         let count = rest.len().min(S::FLOAT_INPUTS);
         match count {
-            1 => float_tile::<S, 1>(s, inputs, first, panel, rest),
-            2 => float_tile::<S, 2>(s, inputs, first, panel, rest),
-            3 => float_tile::<S, 3>(s, inputs, first, panel, rest),
-            4 => float_tile::<S, 4>(s, inputs, first, panel, rest),
-            5 => float_tile::<S, 5>(s, inputs, first, panel, rest),
-            _ => float_tile::<S, 6>(s, inputs, first, panel, rest),
+            1 => float_tile::<S, U, 1>(s, inputs, first, panel, rest),
+            2 => float_tile::<S, U, 2>(s, inputs, first, panel, rest),
+            3 => float_tile::<S, U, 3>(s, inputs, first, panel, rest),
+            4 => float_tile::<S, U, 4>(s, inputs, first, panel, rest),
+            5 => float_tile::<S, U, 5>(s, inputs, first, panel, rest),
+            _ => float_tile::<S, U, 6>(s, inputs, first, panel, rest),
         }
         first += count.min(6);
     }
 }
 
 #[inline(always)]
-fn float_tile<S: Simd, const T: usize>(
+fn float_tile<S: Simd, U: Unit, const T: usize>(
     s: S,
     inputs: Rows<'_>,
     first: usize,
-    panel: Panel<'_>,
+    panel: Panel<'_, U>,
     sums: &mut [[f32; LINE]],
 ) {
     assert!(panel.fits(inputs.width()));
@@ -173,7 +197,7 @@ fn float_tile<S: Simd, const T: usize>(
                     .data
                     .get_unchecked(segment * panel.stride + row * panel.step)
             };
-            let [a, b] = s.load_line(line);
+            let [a, b] = line.load(s);
             for t in 0..T {
                 // SAFETY: `k` counts the lines of the panel, as many as an input has values.
                 let x = s.splat(unsafe { *input[t].add(k) });
@@ -552,6 +576,24 @@ fn attention_body<S: Simd>(
     seen: usize,
     scratch: &mut [[f32; LINE]],
 ) {
+    // The format is settled here, so the loops below have no choice to make.
+    match source.lines() {
+        Lines::Floats(lines) => attention_in(s, queries, source, lines, head, seen, scratch),
+        Lines::Halves(lines) => attention_in(s, queries, source, lines, head, seen, scratch),
+    }
+}
+
+/// [`attention_body`] for the `lines` of `source`.
+#[inline(always)]
+fn attention_in<S: Simd, U: Unit>(
+    s: S,
+    queries: Rows<'_>,
+    source: &KeyValues,
+    lines_of: &[U],
+    head: usize,
+    seen: usize,
+    scratch: &mut [[f32; LINE]],
+) {
     let count = queries.count();
     assert!((1..=source.len()).contains(&seen));
     let (scores, sums) = scratch.split_at_mut(attention_scratch(source, count, seen).0);
@@ -563,8 +605,8 @@ fn attention_body<S: Simd>(
     let tile = &mut sums[..count];
     for line in 0..lines {
         tile.fill([0.0; LINE]);
-        let panel = Panel::dense(source.keys(head, line * LINE));
-        float_tiles(s, queries, panel, tile);
+        let keys = &lines_of[source.line(head, line * LINE)..][..source.width()];
+        float_tiles(s, queries, Panel::dense(keys), tile);
         for (scores, tile) in scores[line..].iter_mut().step_by(lines).zip(&*tile) {
             *scores = *tile;
         }
@@ -574,17 +616,19 @@ fn attention_body<S: Simd>(
     for scores in scores.chunks_exact_mut(stride) {
         softmax_body(s, &mut scores[..seen], scale);
     }
-    sum_values(s, scores, stride, source, head, seen, sums);
+    sum_values(s, scores, stride, source, lines_of, head, seen, sums);
 }
 
 /// The sums of the values of `seen` positions, weighted with `scores`, which has `stride` of them for
 /// each query. Writes `[lines of a value][queries]`.
 #[inline(always)]
-fn sum_values<S: Simd>(
+#[allow(clippy::too_many_arguments)]
+fn sum_values<S: Simd, U: Unit>(
     s: S,
     scores: &[f32],
     stride: usize,
     source: &KeyValues,
+    lines_of: &[U],
     head: usize,
     seen: usize,
     sums: &mut [[f32; LINE]],
@@ -609,7 +653,7 @@ fn sum_values<S: Simd>(
             let scores = Rows::new(&scores[at..], count, depth * segments, stride);
             for (strip, sums) in sums.chunks_exact_mut(count).enumerate() {
                 let panel = Panel {
-                    data: &source.values(head, at)[strip..],
+                    data: &lines_of[source.line(head, at) + source.width() + strip..],
                     depth,
                     step,
                     segments,

@@ -396,6 +396,47 @@ fn check_attention(heads: usize, state: usize, count: usize, len: usize) {
     }
 }
 
+/// Keys and values in 16 bits give what `f32` ones holding the same rounded values give, to the bit,
+/// and the scalar kernels agree as they do for `f32`.
+#[test]
+fn attention_to_halves_is_attention_to_their_values() {
+    use super::buffer::{from_half, to_half};
+    for (heads, width) in [(3, 20), (2, 64), (1, 1)] {
+        let state = heads * width;
+        for (count, len) in [(1, 1), (5, 16), (7, 17), (3, 150), (6, 280)] {
+            let queries = noise(count * state, 19);
+            let queries = Rows::dense(&queries, state);
+            let rows = noise(2 * state * len, 20);
+            let rounded: Vec<f32> = rows.iter().map(|&x| from_half(to_half(x))).collect();
+            let run = |isa, threads, format, rows: &[f32]| {
+                let mut cache = KeyValues::with_format(isa, heads, state, 300, format);
+                let old = vec![f32::NAN; 2 * state * 300];
+                cache.store(0, Rows::dense(&old, 2 * state));
+                cache.store(0, Rows::dense(rows, 2 * state));
+                let run = Run {
+                    source: &cache,
+                    queries: count,
+                    seen: Seen::First(len),
+                };
+                let mut out = vec![9.0; count * state];
+                compute(isa, threads).attention(queries, &[run], &mut out);
+                out
+            };
+            let expected = run(reference(), 1, Format::Bf16, &rows);
+            assert_eq!(
+                bits(&expected),
+                bits(&run(reference(), 1, Format::F32, &rounded))
+            );
+            for isa in vectors() {
+                let got = run(isa, 1, Format::Bf16, &rows);
+                assert_eq!(bits(&got), bits(&run(isa, 1, Format::F32, &rounded)));
+                assert_close(&got, &expected, 1e-6);
+                assert_eq!(bits(&got), bits(&run(isa, 4, Format::Bf16, &rows)));
+            }
+        }
+    }
+}
+
 const HEADS: usize = 2;
 const STATE: usize = 64;
 
