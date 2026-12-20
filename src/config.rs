@@ -68,13 +68,33 @@ pub struct SttConfig {
     pub beam_size: i32,
 }
 
-fn default_volume() -> f32 { 1.0 }
-fn default_str() -> String { "default".into() }
-fn default_wakeword_threshold() -> f32 { 0.5 }
-fn default_models_dir() -> String { "./models/wake_word".into() }
-fn default_vad_model() -> String { "./models/vad/silero_vad.onnx".into() }
-fn default_vad_threshold() -> f32 { 0.5 }
-fn default_silence_ms() -> u32 { 3000 }
-fn default_min_speech_ms() -> u32 { 250 }
-fn default_language() -> String { "no".into() }
-fn default_beam_size() -> i32 { 5 }
+fn default_volume() -> f32 {
+    1.0
+}
+fn default_str() -> String {
+    "default".into()
+}
+fn default_wakeword_threshold() -> f32 {
+    0.5
+}
+fn default_models_dir() -> String {
+    "./models/wake_word".into()
+}
+fn default_vad_model() -> String {
+    "./models/vad/silero_vad.onnx".into()
+}
+fn default_vad_threshold() -> f32 {
+    0.5
+}
+fn default_silence_ms() -> u32 {
+    3000
+}
+fn default_min_speech_ms() -> u32 {
+    250
+}
+fn default_language() -> String {
+    "no".into()
+}
+fn default_beam_size() -> i32 {
+    5
+}

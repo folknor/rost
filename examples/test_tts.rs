@@ -38,7 +38,10 @@ fn main() {
 
     // Step 2: Load ONNX model
     let t1 = Instant::now();
-    let mut session = Session::builder()
+    let env = ort::init()
+        .build()
+        .expect("ONNX Runtime environment failed");
+    let mut session = Session::builder(&env)
         .expect("Session builder failed")
         .with_intra_threads(4)
         .expect("Failed to set threads")

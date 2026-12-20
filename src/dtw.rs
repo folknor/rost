@@ -27,10 +27,7 @@ fn cosine_distance(a: &[f32; EMBEDDING_DIM], b: &[f32; EMBEDDING_DIM]) -> f32 {
 
 /// Compute the DTW distance between two sequences of embeddings.
 /// Returns the normalized distance (total path cost / path length).
-pub fn dtw_distance(
-    seq_a: &[[f32; EMBEDDING_DIM]],
-    seq_b: &[[f32; EMBEDDING_DIM]],
-) -> f32 {
+pub fn dtw_distance(seq_a: &[[f32; EMBEDDING_DIM]], seq_b: &[[f32; EMBEDDING_DIM]]) -> f32 {
     let n = seq_a.len();
     let m = seq_b.len();
     if n == 0 || m == 0 {
@@ -86,7 +83,11 @@ mod tests {
 
     #[test]
     fn identical_sequences_have_zero_distance() {
-        let seq = vec![make_embedding(1.0), make_embedding(2.0), make_embedding(3.0)];
+        let seq = vec![
+            make_embedding(1.0),
+            make_embedding(2.0),
+            make_embedding(3.0),
+        ];
         let dist = dtw_distance(&seq, &seq);
         assert!(dist < 1e-6, "Expected ~0, got {dist}");
     }

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audio::AudioStream;
 use crate::config::AudioConfig;
-use crate::embedding::{EmbeddingExtractor, EMBEDDING_DIM};
+use crate::embedding::{EMBEDDING_DIM, EmbeddingExtractor};
 use crate::vad::SileroVad;
 
 /// Current on-disk format version. Bump when changing the schema in an
@@ -72,8 +72,8 @@ impl EnrollmentData {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("Failed to create directory: {parent:?}"))?;
         }
-        let json = serde_json::to_string_pretty(self)
-            .context("Failed to serialize enrollment data")?;
+        let json =
+            serde_json::to_string_pretty(self).context("Failed to serialize enrollment data")?;
         let tmp = match path.file_name() {
             Some(name) => {
                 let mut tmp_name = name.to_os_string();
@@ -97,15 +97,14 @@ pub fn run(
     vad_model_path: &str,
     audio_config: &AudioConfig,
 ) -> Result<()> {
-    let mut extractor = EmbeddingExtractor::new(models_dir)
-        .context("Failed to initialize embedding extractor")?;
+    let mut extractor =
+        EmbeddingExtractor::new(models_dir).context("Failed to initialize embedding extractor")?;
 
     let vad_config = crate::config::VadConfig::for_enrollment();
-    let mut vad = SileroVad::new(vad_model_path, &vad_config)
-        .context("Failed to initialize VAD")?;
+    let mut vad =
+        SileroVad::new(vad_model_path, &vad_config).context("Failed to initialize VAD")?;
 
-    let audio_stream = AudioStream::start(audio_config)
-        .context("Failed to start audio capture")?;
+    let audio_stream = AudioStream::start(audio_config).context("Failed to start audio capture")?;
 
     let mut samples = Vec::new();
 
@@ -167,7 +166,11 @@ pub fn run(
         }
 
         let duration = total_samples as f32 / 16000.0;
-        println!("  Got {:.1}s of audio, {} embeddings.", duration, embeddings.len());
+        println!(
+            "  Got {:.1}s of audio, {} embeddings.",
+            duration,
+            embeddings.len()
+        );
         samples.push(embeddings);
     }
 

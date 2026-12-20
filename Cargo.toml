@@ -41,7 +41,7 @@ too_many_lines = "deny"
 [dependencies]
 # Audio
 cpal = "0.18"
-rodio = "0.22"
+rodio = "0.23"
 rubato = "5.0.0"
 libc = "0.2.186"
 audioadapter-buffers = "5.1.0"

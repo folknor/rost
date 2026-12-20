@@ -1,8 +1,6 @@
 use anyhow::{Context, Result};
 use tracing::{debug, info, warn};
-use whisper_rs::{
-    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters,
-};
+use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
 use crate::config::SttConfig;
 

@@ -30,7 +30,7 @@ pub struct EmbeddingExtractor {
 }
 
 fn load_session(path: &std::path::Path) -> Result<Session> {
-    let mut builder = Session::builder()
+    let mut builder = Session::builder(crate::onnx_env::get()?)
         .map_err(|e| anyhow::anyhow!("Failed to create session builder: {e}"))?;
     builder = builder
         .with_intra_threads(1)
@@ -99,7 +99,11 @@ impl EmbeddingExtractor {
     fn compute_mel(&mut self, frame: &[f32]) -> Result<Vec<f32>> {
         let input_data: Vec<f32> = frame
             .iter()
-            .map(|&s| (s * i16::MAX as f32).clamp(i16::MIN as f32, i16::MAX as f32).round())
+            .map(|&s| {
+                (s * i16::MAX as f32)
+                    .clamp(i16::MIN as f32, i16::MAX as f32)
+                    .round()
+            })
             .collect();
 
         let input_tensor =

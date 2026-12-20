@@ -37,11 +37,14 @@ where
         }
 
         let devnull = std::fs::File::open("/dev/null").ok();
-        let guard = devnull.as_ref().and_then(|_| {
-            // SAFETY: dup is safe on a valid fd
-            let saved = unsafe { libc::dup(2) };
-            if saved >= 0 { Some(saved) } else { None }
-        }).map(RestoreStderr);
+        let guard = devnull
+            .as_ref()
+            .and_then(|_| {
+                // SAFETY: dup is safe on a valid fd
+                let saved = unsafe { libc::dup(2) };
+                if saved >= 0 { Some(saved) } else { None }
+            })
+            .map(RestoreStderr);
 
         if let (Some(devnull), Some(_)) = (&devnull, &guard) {
             unsafe {
@@ -223,13 +226,8 @@ impl AudioStream {
 
         let channels = device_channels;
 
-        let stream = build_input_stream(
-            &device,
-            stream_config,
-            sample_format,
-            channels,
-            raw_sender,
-        )?;
+        let stream =
+            build_input_stream(&device, stream_config, sample_format, channels, raw_sender)?;
 
         stream.play().context("Failed to start audio stream")?;
 
@@ -381,8 +379,12 @@ impl WavDump {
     }
 
     fn write_samples(&self, samples: &[f32]) {
-        let Ok(mut w) = self.writer.lock() else { return };
-        let Ok(mut count) = self.samples_written.lock() else { return };
+        let Ok(mut w) = self.writer.lock() else {
+            return;
+        };
+        let Ok(mut count) = self.samples_written.lock() else {
+            return;
+        };
         for &s in samples {
             let scaled = (s.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round();
             #[allow(clippy::cast_possible_truncation)]
@@ -398,12 +400,18 @@ impl WavDump {
 
 impl Drop for WavDump {
     fn drop(&mut self) {
-        let Ok(mut w) = self.writer.lock() else { return };
-        let Ok(count) = self.samples_written.lock() else { return };
+        let Ok(mut w) = self.writer.lock() else {
+            return;
+        };
+        let Ok(count) = self.samples_written.lock() else {
+            return;
+        };
         if w.flush().is_err() {
             return;
         }
-        let Ok(file) = w.get_mut().try_clone() else { return };
+        let Ok(file) = w.get_mut().try_clone() else {
+            return;
+        };
         drop(w);
         let mut file = file;
         use std::io::Seek;

@@ -4,7 +4,7 @@ use ort::value::{Tensor, ValueType};
 use tracing::info;
 
 use crate::config::WakeWordConfig;
-use crate::embedding::{EmbeddingExtractor, EMBEDDING_DIM};
+use crate::embedding::{EMBEDDING_DIM, EmbeddingExtractor};
 
 /// openWakeWord 3-stage ONNX wake word detector.
 ///
@@ -26,7 +26,7 @@ pub struct WakeWordDetector {
 }
 
 fn load_session(path: &std::path::Path) -> Result<Session> {
-    let mut builder = Session::builder()
+    let mut builder = Session::builder(crate::onnx_env::get()?)
         .map_err(|e| anyhow::anyhow!("Failed to create session builder: {e}"))?;
     builder = builder
         .with_intra_threads(1)
@@ -165,11 +165,9 @@ impl WakeWordDetector {
         let start = self.embedding_buffer.len() - n * EMBEDDING_DIM;
         let data: Vec<f32> = self.embedding_buffer[start..].to_vec();
 
-        let input_tensor = Tensor::from_array((
-            [1usize, n, EMBEDDING_DIM],
-            data.into_boxed_slice(),
-        ))
-        .map_err(|e| anyhow::anyhow!("Failed to create classifier input tensor: {e}"))?;
+        let input_tensor =
+            Tensor::from_array(([1usize, n, EMBEDDING_DIM], data.into_boxed_slice()))
+                .map_err(|e| anyhow::anyhow!("Failed to create classifier input tensor: {e}"))?;
 
         let outputs = self
             .classifier

@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tracing::{debug, error, info, warn};
 
 mod audio;
@@ -11,6 +11,7 @@ mod detect;
 mod dtw;
 mod embedding;
 mod enroll;
+mod onnx_env;
 mod pipeline;
 mod playback;
 mod resample;
@@ -48,13 +49,9 @@ enum Command {
         path: PathBuf,
     },
     /// Feed a WAV through the wake word pipeline and print per-classification scores
-    ProbeWakeword {
-        path: PathBuf,
-    },
+    ProbeWakeword { path: PathBuf },
     /// Feed a WAV through the Silero VAD and print per-frame speech probabilities
-    ProbeVad {
-        path: PathBuf,
-    },
+    ProbeVad { path: PathBuf },
     /// Listen and detect a previously enrolled word in real time
     Detect {
         /// Name of the enrolled word to detect
@@ -96,7 +93,11 @@ fn main() -> Result<()> {
     let config = load_config()?;
 
     match cli.command {
-        Some(Command::Enroll { name, samples, models_dir }) => {
+        Some(Command::Enroll {
+            name,
+            samples,
+            models_dir,
+        }) => {
             return enroll::run(
                 &name,
                 samples,
@@ -114,7 +115,12 @@ fn main() -> Result<()> {
         Some(Command::ProbeVad { path }) => {
             return run_probe_vad(&path, &config);
         }
-        Some(Command::Detect { name, threshold, models_dir, verbose }) => {
+        Some(Command::Detect {
+            name,
+            threshold,
+            models_dir,
+            verbose,
+        }) => {
             return detect::run(
                 &name,
                 threshold,
@@ -161,11 +167,9 @@ fn main() -> Result<()> {
         .transpose()
         .context("Failed to load wake sound")?;
 
-    let main_player = playback::AudioPlayer::new(
-        &config.audio.output_device,
-        config.audio.sound_volume,
-    )
-    .context("Failed to initialize main-thread audio playback")?;
+    let main_player =
+        playback::AudioPlayer::new(&config.audio.output_device, config.audio.sound_volume)
+            .context("Failed to initialize main-thread audio playback")?;
 
     let pipeline_handle = init_pipeline(&config)?;
 
@@ -205,8 +209,7 @@ fn run_probe_vad(path: &std::path::Path, config: &Config) -> Result<()> {
     }
     let samples = read_wav_pcm16_mono_16k(path)?;
     let global_peak = samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
-    let global_rms =
-        (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
+    let global_rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
     info!(
         path = ?path,
         samples = samples.len(),
@@ -318,8 +321,7 @@ fn read_wav_pcm16_mono_16k(path: &std::path::Path) -> Result<Vec<f32>> {
                     anyhow::bail!("Only PCM (fmt 1) supported, got {audio_format}");
                 }
                 channels = u16::from_le_bytes([body[2], body[3]]);
-                sample_rate =
-                    u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+                sample_rate = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
                 bits_per_sample = u16::from_le_bytes([body[14], body[15]]);
             }
             b"data" => {
@@ -356,20 +358,22 @@ fn load_config() -> Result<Config> {
              [audio], [wake_word], [vad], [stt]."
         );
     }
-    let contents =
-        std::fs::read_to_string(&config_path).context("Failed to read config.toml")?;
+    let contents = std::fs::read_to_string(&config_path).context("Failed to read config.toml")?;
     toml::from_str::<Config>(&contents).context("Failed to parse config.toml")
 }
 
 fn init_pipeline(config: &Arc<Config>) -> Result<pipeline::Pipeline> {
-    let transcriber =
-        stt::Transcriber::new(&config.stt.model_path, &config.stt.language)
-            .context("Failed to initialize STT")?;
+    let transcriber = stt::Transcriber::new(&config.stt.model_path, &config.stt.language)
+        .context("Failed to initialize STT")?;
 
     pipeline::Pipeline::new(Arc::clone(config), transcriber).context("Failed to create pipeline")
 }
 
-#[allow(clippy::too_many_arguments, clippy::cognitive_complexity, clippy::too_many_lines)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::cognitive_complexity,
+    clippy::too_many_lines
+)]
 fn run_main_loop(
     audio_stream: &audio::AudioStream,
     pipeline_handle: &pipeline::Pipeline,

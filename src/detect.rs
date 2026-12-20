@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use crate::audio::AudioStream;
 use crate::config::AudioConfig;
 use crate::dtw;
-use crate::embedding::{EmbeddingExtractor, EMBEDDING_DIM};
+use crate::embedding::{EMBEDDING_DIM, EmbeddingExtractor};
 use crate::enroll::EnrollmentData;
 
 /// Run live detection against enrolled templates.
@@ -34,11 +34,10 @@ pub fn run(
     println!("Threshold: {threshold}");
     println!("Listening... (Ctrl+C to stop)\n");
 
-    let mut extractor = EmbeddingExtractor::new(models_dir)
-        .context("Failed to initialize embedding extractor")?;
+    let mut extractor =
+        EmbeddingExtractor::new(models_dir).context("Failed to initialize embedding extractor")?;
 
-    let audio_stream = AudioStream::start(audio_config)
-        .context("Failed to start audio capture")?;
+    let audio_stream = AudioStream::start(audio_config).context("Failed to start audio capture")?;
 
     // Sliding window of recent embeddings
     let window_capacity = max_len + 4; // some headroom

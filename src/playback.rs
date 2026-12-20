@@ -2,9 +2,9 @@ use anyhow::{Context, Result};
 use core::num::NonZero;
 // Device enumeration here must go through rodio's own cpal (0.17): the crate
 // links two cpal versions, and rodio's sink builder only accepts its own Device.
+use rodio::buffer::SamplesBuffer;
 use rodio::cpal;
 use rodio::cpal::traits::{DeviceTrait, HostTrait};
-use rodio::buffer::SamplesBuffer;
 use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player, Source};
 use tracing::info;
 
@@ -97,8 +97,7 @@ impl AudioPlayer {
             return;
         }
 
-        let source = mono_source(clip.samples.clone(), clip.sample_rate)
-            .amplify(self.sound_volume);
+        let source = mono_source(clip.samples.clone(), clip.sample_rate).amplify(self.sound_volume);
         let player = Player::connect_new(self.sink.mixer());
         player.append(source);
         player.detach(); // Don't block - fire and forget
@@ -111,4 +110,3 @@ fn mono_source(samples: Vec<f32>, sample_rate: u32) -> SamplesBuffer {
     let rate = NonZero::new(sample_rate).expect("sample rate is nonzero");
     SamplesBuffer::new(channels, rate, samples)
 }
-

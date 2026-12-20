@@ -43,12 +43,7 @@ impl AudioResampler {
 
         debug!(
             source_rate,
-            target_rate,
-            ratio,
-            chunk_size,
-            input_frames,
-            output_max,
-            "Created audio resampler"
+            target_rate, ratio, chunk_size, input_frames, output_max, "Created audio resampler"
         );
 
         Ok(Self {
@@ -81,9 +76,8 @@ impl AudioResampler {
         // Use SequentialSliceOfVecs adapters for rubato 1.0
         use audioadapter_buffers::direct::SequentialSliceOfVecs;
 
-        let input_adapter =
-            SequentialSliceOfVecs::new(&self.input_buffer, 1, needed_input)
-                .context("Failed to create input adapter")?;
+        let input_adapter = SequentialSliceOfVecs::new(&self.input_buffer, 1, needed_input)
+            .context("Failed to create input adapter")?;
         let mut output_adapter =
             SequentialSliceOfVecs::new_mut(&mut self.output_buffer, 1, needed_output)
                 .context("Failed to create output adapter")?;
@@ -100,7 +94,12 @@ impl AudioResampler {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap
+)]
 mod tests {
     use super::*;
 

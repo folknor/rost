@@ -62,7 +62,7 @@ impl SileroVad {
     pub fn new(model_path: &str, config: &VadConfig) -> Result<Self> {
         info!("Loading Silero VAD model from {model_path}");
 
-        let mut builder = Session::builder()
+        let mut builder = Session::builder(crate::onnx_env::get()?)
             .map_err(|e| anyhow::anyhow!("Failed to create VAD session builder: {e}"))?;
         builder = builder
             .with_intra_threads(1)
@@ -71,7 +71,6 @@ impl SileroVad {
             .commit_from_file(model_path)
             .map_err(|e| anyhow::anyhow!("Failed to load Silero VAD model: {e}"))?;
 
-
         // silence_duration_ms / 32ms per frame (min 1 so small ms values still
         // require an actual silent frame instead of ending speech immediately)
         let silence_frame_limit = (config.silence_duration_ms / 32).max(1);
@@ -79,9 +78,7 @@ impl SileroVad {
 
         info!(
             speech_threshold = config.speech_threshold,
-            silence_frame_limit,
-            min_speech_frames,
-            "Silero VAD loaded"
+            silence_frame_limit, min_speech_frames, "Silero VAD loaded"
         );
 
         Ok(Self {
@@ -209,9 +206,8 @@ impl SileroVad {
         ))
         .map_err(|e| anyhow::anyhow!("Failed to create VAD state tensor: {e}"))?;
 
-        let sr_tensor =
-            Tensor::from_array(([1usize], vec![VAD_SAMPLE_RATE].into_boxed_slice()))
-                .map_err(|e| anyhow::anyhow!("Failed to create VAD sr tensor: {e}"))?;
+        let sr_tensor = Tensor::from_array(([1usize], vec![VAD_SAMPLE_RATE].into_boxed_slice()))
+            .map_err(|e| anyhow::anyhow!("Failed to create VAD sr tensor: {e}"))?;
 
         let outputs = self
             .session
