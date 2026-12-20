@@ -1,0 +1,293 @@
+//! The engine's kernels one at a time, on made-up input with the shapes of nb-whisper-small.
+//!
+//! A case's name stands for everything below that decides its work: shape, input, seeds and what is
+//! timed. Stored runs are compared by name, so a case that changes needs a new one.
+
+use std::hint::black_box;
+use std::num::{NonZeroU16, NonZeroU32};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use clap::ValueEnum;
+use rost_whisper::kernels::{
+    Compute, Epilogue, Isa, KeyValues, LayerNorm, Level, Linear, Matrix, Q5_0_BLOCK,
+    Q5_0_BLOCK_BYTES, Rows, Run, Seen,
+};
+use serde_json::json;
+
+use crate::digest::digest;
+use crate::micros;
+
+const STATE: usize = 768;
+const HIDDEN: usize = 4 * STATE;
+const HEADS: usize = 12;
+const VOCAB: usize = 51_865;
+/// Encoder positions of a full window.
+const AUDIO: usize = 1500;
+const BEAMS: usize = 5;
+/// Tokens that the short decoder case has behind it.
+const TEXT: usize = 32;
+
+#[derive(clap::Args)]
+pub struct Args {
+    #[arg(long)]
+    kernel: Kernel,
+    /// The instructions to compute with. This fails on a CPU without them
+    #[arg(long)]
+    isa: IsaLevel,
+    #[arg(long)]
+    threads: NonZeroU16,
+    /// How many times to run the kernel
+    #[arg(long)]
+    count: NonZeroU32,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Kernel {
+    /// The first half of the encoder's feed-forward block
+    #[value(name = "expand-q5_0")]
+    ExpandQ5_0,
+    #[value(name = "expand-f32")]
+    ExpandF32,
+    /// Scores for every token, for all beams
+    #[value(name = "logits-q5_0")]
+    LogitsQ5_0,
+    #[value(name = "logits-f32")]
+    LogitsF32,
+    /// The encoder's self-attention over a full window
+    AttentionEncoder,
+    /// One step of every beam, each looking at its own short text
+    AttentionText,
+    /// One step of every beam, all looking at a full window of audio
+    AttentionAudio,
+    LayerNorm,
+    /// This and the two below work on one thread and do not use the others. Those that overwrite
+    /// their input get it copied back each time, which is part of the time
+    Gelu,
+    Softmax,
+    LogSumExp,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum IsaLevel {
+    Scalar,
+    Avx,
+    Avx2,
+}
+
+struct Timed {
+    time: Duration,
+    out: Vec<f32>,
+}
+
+pub fn run(args: &Args) -> Result<()> {
+    let start = Instant::now();
+    let isa = Isa::new(match args.isa {
+        IsaLevel::Scalar => Level::Scalar,
+        IsaLevel::Avx => Level::Avx,
+        IsaLevel::Avx2 => Level::Avx2,
+    })
+    .context("this CPU does not have the instructions asked for")?;
+    let compute = Compute::new(isa, args.threads.into())?;
+    let timed = measure(args.kernel, args.count.get(), &compute)?;
+    let report = json!({
+        "isa": args.isa.to_possible_value().map(|v| v.get_name().to_owned()),
+        "threads": compute.threads(),
+        "count": args.count,
+        "setup_us": micros(start.elapsed().saturating_sub(timed.time)),
+        "kernel_us": micros(timed.time),
+        "output": digest(timed.out.iter().flat_map(|x| x.to_bits().to_le_bytes())),
+    });
+    println!("{report}");
+    Ok(())
+}
+
+fn measure(kernel: Kernel, count: u32, compute: &Compute) -> Result<Timed> {
+    let isa = compute.isa();
+    Ok(match kernel {
+        Kernel::ExpandQ5_0 => {
+            let weight = q5_0(isa, HIDDEN, STATE)?;
+            linear(compute, count, weight, AUDIO, Epilogue::Gelu)
+        }
+        Kernel::ExpandF32 => {
+            let weight = Matrix::from_f32(isa, HIDDEN, STATE, &noise(HIDDEN * STATE, 1))?;
+            linear(compute, count, weight, AUDIO, Epilogue::Gelu)
+        }
+        Kernel::LogitsQ5_0 => {
+            let weight = q5_0(isa, VOCAB, STATE)?;
+            linear(compute, count, weight, BEAMS, Epilogue::Store)
+        }
+        Kernel::LogitsF32 => {
+            let weight = Matrix::from_f32(isa, VOCAB, STATE, &noise(VOCAB * STATE, 1))?;
+            linear(compute, count, weight, BEAMS, Epilogue::Store)
+        }
+        Kernel::AttentionEncoder => {
+            let source = cache(isa, AUDIO, 3);
+            let run = Run {
+                source: &source,
+                queries: AUDIO,
+                seen: Seen::First(AUDIO),
+            };
+            attention(compute, count, &[run])
+        }
+        Kernel::AttentionText => {
+            let sources: Vec<KeyValues> = (3..).take(BEAMS).map(|s| cache(isa, TEXT, s)).collect();
+            let runs: Vec<Run<'_>> = sources
+                .iter()
+                .map(|source| Run {
+                    source,
+                    queries: 1,
+                    seen: Seen::Causal { before: TEXT - 1 },
+                })
+                .collect();
+            attention(compute, count, &runs)
+        }
+        Kernel::AttentionAudio => {
+            let source = cache(isa, AUDIO, 3);
+            let run = Run {
+                source: &source,
+                queries: BEAMS,
+                seen: Seen::First(AUDIO),
+            };
+            attention(compute, count, &[run])
+        }
+        Kernel::LayerNorm => {
+            let norm = LayerNorm {
+                gain: noise(STATE, 1),
+                bias: noise(STATE, 2),
+            };
+            let input = noise(AUDIO * STATE, 3);
+            repeat(count, input.len(), |out| {
+                compute.layer_norm(&norm, black_box(&input), out);
+            })
+        }
+        Kernel::Gelu => {
+            let input = noise(HIDDEN, 1);
+            repeat(count, input.len(), |out| {
+                out.copy_from_slice(black_box(&input));
+                isa.gelu(out);
+            })
+        }
+        Kernel::Softmax => {
+            let input = scores();
+            repeat(count, input.len(), |out| {
+                out.copy_from_slice(black_box(&input));
+                isa.softmax(out);
+            })
+        }
+        Kernel::LogSumExp => {
+            let input = scores();
+            repeat(count, 1, |out| {
+                out[0] = isa.log_sum_exp(black_box(&input));
+            })
+        }
+    })
+}
+
+/// Times `count` calls of `kernel`, which writes `len` values.
+fn repeat(count: u32, len: usize, mut kernel: impl FnMut(&mut [f32])) -> Timed {
+    let mut out = vec![0.0; len];
+    let start = Instant::now();
+    for _ in 0..count {
+        kernel(black_box(&mut out));
+    }
+    Timed {
+        time: start.elapsed(),
+        out: black_box(out),
+    }
+}
+
+/// The product of `weight` with `rows` rows.
+fn linear(compute: &Compute, count: u32, weight: Matrix, rows: usize, epilogue: Epilogue) -> Timed {
+    let layer = Linear {
+        bias: Some(noise(weight.rows(), 2)),
+        weight,
+    };
+    let input = noise(rows * layer.weight.cols(), 3);
+    let input = Rows::dense(&input, layer.weight.cols());
+    repeat(count, rows * layer.weight.rows(), |out| {
+        compute.linear(&layer, black_box(input), out, epilogue);
+    })
+}
+
+fn attention(compute: &Compute, count: u32, runs: &[Run<'_>]) -> Timed {
+    let rows: usize = runs.iter().map(|run| run.queries).sum();
+    let queries = noise(rows * STATE, 2);
+    let queries = Rows::dense(&queries, STATE);
+    repeat(count, rows * STATE, |out| {
+        compute.attention(black_box(queries), runs, out);
+    })
+}
+
+/// Keys and values for `positions` positions.
+fn cache(isa: Isa, positions: usize, seed: u32) -> KeyValues {
+    let mut cache = KeyValues::new(isa, HEADS, STATE, positions);
+    let rows = noise(positions * 2 * STATE, seed);
+    cache.store(0, Rows::dense(&rows, 2 * STATE));
+    cache
+}
+
+/// One score per token, from -16 to 16.
+fn scores() -> Vec<f32> {
+    noise(VOCAB, 1).iter().map(|x| 16.0 * x).collect()
+}
+
+/// Random weights from -1 to 1.
+fn q5_0(isa: Isa, rows: usize, cols: usize) -> Result<Matrix> {
+    let size = rows * cols / Q5_0_BLOCK * Q5_0_BLOCK_BYTES;
+    let mut bytes: Vec<u8> = random(1).flat_map(u32::to_le_bytes).take(size).collect();
+    for block in bytes.as_chunks_mut::<Q5_0_BLOCK_BYTES>().0 {
+        // The scale, 1/16 in half precision.
+        block[..2].copy_from_slice(&0x2c00u16.to_le_bytes());
+    }
+    Ok(Matrix::from_q5_0(isa, rows, cols, &bytes)?)
+}
+
+/// Numbers from -1 to 1 that look random and are always the same.
+fn noise(count: usize, seed: u32) -> Vec<f32> {
+    random(seed)
+        .map(|bits| {
+            let [_, _, low, high] = bits.to_le_bytes();
+            f32::from(i16::from_le_bytes([low, high])) / 32768.0
+        })
+        .take(count)
+        .collect()
+}
+
+/// Marsaglia's xorshift.
+fn random(seed: u32) -> impl Iterator<Item = u32> {
+    let mut state = seed.wrapping_mul(2_654_435_761) | 1;
+    std::iter::repeat_with(move || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_kernel_runs_and_gives_the_same_on_more_threads() {
+        // The large ones take too long without optimization.
+        let kernels = [
+            Kernel::AttentionText,
+            Kernel::AttentionAudio,
+            Kernel::LayerNorm,
+            Kernel::Gelu,
+            Kernel::Softmax,
+            Kernel::LogSumExp,
+        ];
+        for kernel in kernels {
+            let [one, three] = [1, 3].map(|threads| {
+                let threads = NonZeroU16::new(threads).expect("not zero");
+                let compute = Compute::new(Isa::detect(), threads.into()).expect("threads start");
+                let timed = measure(kernel, 2, &compute).expect("it runs");
+                timed.out.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+            });
+            assert!(one == three && one.iter().any(|&bits| bits != 0));
+        }
+    }
+}

@@ -35,37 +35,20 @@ bodies. Files per item, under `src/`:
 The rest is shared: `lib.rs`, `model.rs`, `options.rs`, `transcript.rs`, `token_model.rs`,
 `pool.rs`, `cancel.rs`, `error.rs`, `language.rs`. A module can become a directory.
 
-### B1. Benchmarks
-
-Write røst's benchmarks as brokkr script benches, used the way brokkr intends. `brokkr man bench`,
-`bench-config` and `results` describe them, and dellingr and pbfhogg, beside this repository, are
-working examples.
-
-They answer two questions, on the 5900X and on the Xeon:
-
-- Is our engine faster than whisper.cpp at transcribing the same recording, with the same model and
-  settings, and does it give the same text?
-- Did a change to our engine make it faster or slower, as a whole and in its kernels?
-
-whisper.cpp must be measurable before our engine is finished. Parts of the engine that are still
-`todo!()` get their benches when they land. The model and the recordings are not in git. Recordings are
-someone's speech, so their text is not stored with results. The engine crate keeps its empty dependency
-list. `brokkr.toml` gets whatever else the project needs for this, and `brokkr run` should start røst
-without naming it.
-
 ### E3. Kernels
 
 Vector versions of the scalar kernels in `kernels/scalar.rs`, tested against them: matrix products
 for f32 and for q5_0 weights, attention, softmax, log-sum-exp, GELU and layer norm. One set for AVX
 without AVX2 or FMA (with SSSE3/SSE4.1 integer code), one for AVX2 with FMA. Each can pack `Matrix`
-and `KeyValues` as it likes. Speed is measured with the benches from B1, on both target machines.
+and `KeyValues` as it likes. Speed is measured with `brokkr bench kernel`, on both target machines.
 
 ### E7. Put it together and match whisper.cpp
 
 Wire the parts of the engine into one transcription call, and compare with whisper.cpp through whisper-rs on
 identical audio and settings: text, and speed at equal context and thread count. `dump.wav` in the
-repository root (ignored by git) is a real recording. The comparison is repeatable with one
-command. Switching røst over to the engine is a separate, later item.
+repository root (ignored by git) is a real recording. The comparison is `brokkr bench transcribe`
+(`brokkr.d/bench.toml`), which so far runs only whisper.cpp: add `rost` to its `engine` param and to
+`crates/rost-bench/src/transcribe.rs`. Switching røst over to the engine is a separate, later item.
 
 Known differences, from reading whisper.cpp: its beam search draws candidates at random, so only
 greedy decoding can match token for token. Its no-speech probability is wrong (F1 in

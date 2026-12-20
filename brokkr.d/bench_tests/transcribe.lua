@@ -1,0 +1,85 @@
+local model = project_root .. "/models/stt/nb-whisper-small-q5_0.bin"
+local recording = project_root .. "/dump.wav"
+
+local function report(changes)
+    local all = {
+        engine = "whisper.cpp", build = "whisper.cpp 1", threads = 4, beam = 5, fallback = true,
+        audio_context = 1285, samples = 379320, load_us = 100, best_pass_us = 900,
+        pass_us = { 1000, 900, 950 }, text = "00112233445566ff",
+    }
+    for key, value in pairs(changes or {}) do all[key] = value end
+    return all
+end
+
+local function transcribe(response, params)
+    local words = { "--engine", "whisper.cpp" }
+    for _, word in ipairs(params or {}) do words[#words + 1] = word end
+    return run { bench = "transcribe", params = words, calls = { response } }
+end
+
+local function value_of(argv, flag)
+    for i, word in ipairs(argv) do
+        if word == flag then return argv[i + 1] end
+    end
+end
+
+local function expect_failure(r, reason)
+    assert(r.outcome == "failed", r.outcome)
+    assert(string.find(r.reason, reason, 1, true), r.reason)
+end
+
+test("the defaults are what røst runs, on warm files, and the process is what counts", function()
+    local r = transcribe({ stdout = json.encode(report()) })
+    assert(r.outcome == "completed", r.reason)
+    local call = r.calls[1]
+    assert(call.argv[1] == "transcribe", call.argv[1])
+    local expected = {
+        ["--engine"] = "whisper.cpp", ["--model"] = model, ["--recording"] = recording,
+        ["--beam"] = "5", ["--threads"] = "4", ["--fallback"] = "on", ["--passes"] = "3",
+    }
+    for flag, value in pairs(expected) do
+        assert(value_of(call.argv, flag) == value, flag)
+    end
+    assert(#call.argv == 15, "unexpected arguments")
+    assert(call.measured, "the process is not measured")
+    assert(call.warm[1] == model and call.warm[2] == recording, "the files are not warm")
+end)
+
+test("params reach the harness", function()
+    local r = transcribe({ stdout = json.encode(report({ pass_us = { 7 } })) },
+        { "--threads", "12", "--beam", "1", "--fallback", "off", "--passes", "1" })
+    assert(r.outcome == "completed", r.reason)
+    local argv = r.calls[1].argv
+    assert(value_of(argv, "--threads") == "12" and value_of(argv, "--beam") == "1")
+    assert(value_of(argv, "--fallback") == "off" and value_of(argv, "--passes") == "1")
+end)
+
+test("the verdict is the digest, and only known fields are stored", function()
+    local r = transcribe({ stdout = json.encode(report({ words = "noe noen sa" })) })
+    assert(r.verdict == "00112233445566ff", r.verdict)
+    assert(r.record.load_us == 100 and r.record.pass_us[3] == 950, "wrong record")
+    assert(not string.find(json.encode(r.record), "noe noen sa", 1, true), "speech was stored")
+end)
+
+test("a harness that fails or leaves something out fails the run", function()
+    expect_failure(transcribe({ exit = 1, stderr = "Error: the passes gave different texts\n" }),
+        "the passes gave different texts")
+    local cut = report()
+    cut.load_us = nil
+    expect_failure(transcribe({ stdout = json.encode(cut) }), "reported no load_us")
+    cut = report()
+    cut.text = nil
+    expect_failure(transcribe({ stdout = json.encode(cut) }), "no digest of the text")
+    expect_failure(transcribe({ stdout = json.encode(report({ pass_us = { 1 } })) }),
+        "reported 1 passes, not 3")
+    assert(transcribe({ stdout = "not json" }).outcome == "failed")
+end)
+
+test("files that cannot be kept in the page cache are refused before the build", function()
+    local r = run {
+        bench = "transcribe",
+        params = { "--engine", "whisper.cpp" },
+        page_cache = { [model] = "not yours" },
+    }
+    assert(r.stage == "preflight" and r.outcome == "refused", r.stage)
+end)

@@ -1339,6 +1339,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rost-bench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "rost-whisper",
+ "serde_json",
+ "whisper-rs",
+]
+
+[[package]]
 name = "rost-whisper"
 version = "0.1.0"
 

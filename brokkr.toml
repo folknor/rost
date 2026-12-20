@@ -1,5 +1,16 @@
 project = "røst"
+include = ["brokkr.d/bench.toml"]
+
+# The program itself, which `brokkr run` starts. rost-bench is for `brokkr bench`.
+[bin]
+default = "rost"
+install = ["rost"]
 
 [test]
 debug = true
 
+# The engine is pure Rust down to the last crate, so it has no dependencies at all.
+[[dependency_rule]]
+name = "engine-has-no-dependencies"
+from = "rost-whisper"
+allow = []

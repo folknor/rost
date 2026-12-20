@@ -1,0 +1,93 @@
+# The benchmarks. `brokkr man bench` and `brokkr man bench-config` document the tables, and
+# `brokkr bench NAME --help` the params. Every bench builds crates/rost-bench, and its Lua is beside
+# this file. bench_tests/ has contract tests for the scripts, which `brokkr check` runs.
+#
+# The machines that count are plantasjen (Ryzen 5900X) and kdbrain (Xeon E5-1650). Runs of one
+# `--rounds` invocation are from one machine. With `brokkr results --compare`, look for a `host:`
+# line: it names two runs that are not.
+#
+# A bench, recording or kernel keeps its name only as long as its work stays the same, since stored
+# runs are compared by name. Work that changes gets a new name, or the bench a new version with a
+# changelog entry.
+
+bench_scripts = "."
+bench_tests = "bench_tests"
+
+# OpenBLAS and ggml read these, and they change how fast whisper.cpp is.
+capture_env = ["OPENBLAS*", "GGML*", "WHISPER*"]
+
+# One engine on one recording. Engine against engine, once there are two:
+#
+#   brokkr bench --rounds 6 --versus engine transcribe --engine whisper.cpp,rost
+#
+# One engine before and after a change:
+#
+#   brokkr bench --rounds 6 --commit OLD --commit NEW transcribe --engine rost
+#
+# `brokkr results --invocation ID` then compares the results. A result is the wall of a new process
+# that loads the model once and transcribes the recording `passes` times. røst keeps its model
+# loaded, so what it waits for is in the record: `pass_us` has the time of each pass, and `load_us`
+# that of the load.
+#
+# The verdict is a digest of the text, before røst's filters. The recordings are someone's speech, so
+# the text itself is never stored. Two engines heard the same if all their runs in the table of
+# `brokkr results` have the same verdict. whisper.cpp's beam search and its retries at higher
+# temperatures draw at random, so ask that question with `--beam 1 --fallback off`. To read the
+# texts, run `brokkr run rost-bench -- transcribe --show-text` with the arguments of a stored run.
+[bench.transcribe]
+script_file = "transcribe.lua"
+description = "Load a speech-to-text model and transcribe a recording several times"
+version = 1
+target = "rost-bench"
+profile = "release"
+params.engine = { choices = ["whisper.cpp"], required = true, help = "the engine to run" }
+params.model = { from = "data.models", default = "nb-whisper-small-q5_0", help = "the model" }
+params.recording = { from = "data.recordings", default = "dump", help = "the speech to transcribe" }
+params.beam = { integer = "u16", min = 1, default = "5", help = "beams to search with; 1 is greedy decoding" }
+params.threads = { integer = "u16", min = 1, default = "4", help = "threads to compute with" }
+params.fallback = { choices = ["on", "off"], default = "on", help = "on: decode a bad window again at higher temperatures, as røst does" }
+params.passes = { integer = "u32", min = 1, default = "3", help = "how many times to transcribe the recording" }
+
+# One of the engine's kernels, on made-up input: no model or recording needed. Before and after a
+# change:
+#
+#   brokkr bench --rounds 6 --commit OLD --commit NEW kernel --kernel all --isa avx2
+#
+# kdbrain has avx but not avx2. An instruction set without kernels of its own runs the scalar ones.
+# The result is the wall of the whole process. `kernel_us` in the record leaves out the setup. The
+# verdict is a digest of the output, which shows that a change altered the arithmetic, not whether
+# it is right: the engine's tests do that.
+[bench.kernel]
+script_file = "kernel.lua"
+description = "Repeat one kernel of the engine"
+version = 1
+target = "rost-bench"
+profile = "release"
+params.kernel = { from = "data.kernels", required = true, help = "the kernel" }
+params.isa = { choices = ["scalar", "avx", "avx2"], required = true, help = "instructions to compute with; fails on a CPU without them" }
+params.threads = { integer = "u16", min = 1, default = "1", help = "threads to compute with" }
+
+# Not in git, but at the same path on every machine. A new file needs a new digest here.
+[data.models.nb-whisper-small-q5_0]
+file = "models/stt/nb-whisper-small-q5_0.bin"
+xxhash = "d01e8407d8270fb3d474e9775954e6e6"
+
+# 24 seconds: "Hey Jarvis" several times, and some other speech.
+[data.recordings.dump]
+file = "dump.wav"
+xxhash = "00b960a93e4892b6c86e82f4ea52be4d"
+
+# `count` is how many times a process runs the kernel: enough to take seconds with the scalar kernels,
+# so that setup stays small beside faster ones. crates/rost-bench/src/kernel.rs has the rest.
+[data.kernels]
+expand-q5_0 = { count = 12 }
+expand-f32 = { count = 12 }
+logits-q5_0 = { count = 300 }
+logits-f32 = { count = 200 }
+attention-encoder = { count = 10 }
+attention-text = { count = 100000 }
+attention-audio = { count = 3000 }
+layer-norm = { count = 2500 }
+gelu = { count = 500000 }
+softmax = { count = 16000 }
+log-sum-exp = { count = 16000 }

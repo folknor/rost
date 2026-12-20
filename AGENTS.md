@@ -30,6 +30,9 @@ Use `brokkr` (not `cargo`) for check/test/clippy. Output is never capped or scop
   - `--raw` - bypass output filtering, print everything cargo emits.
   - `--debug` - build and run the test in dev profile instead of release. Use this for subprocess-lifecycle / IPC / boot-path tests where release-LTO compile time dominates wall time and the optimization level doesn't change the behavior under test. `BROKKR_TEST_BIN_DIR` points at `<target>/debug` accordingly.
 
+- `brokkr bench` - the benchmarks. `brokkr.d/bench.toml` says what each measures, how to compare
+  engines or commits, and how to read the results. Their program is `crates/rost-bench`.
+
 A healthy `brokkr check` finishes well under 4 minutes. If it does not, something is wrong - kill it and investigate.
 
 ## Architecture

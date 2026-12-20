@@ -1,6 +1,8 @@
 # Rust
 target
 .brokkr
+# Where brokkr bench keeps the files of a running iteration
+/data
 
 # Claude Code local state
 .claude
