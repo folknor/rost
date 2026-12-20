@@ -1,11 +1,13 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
-use crossbeam_channel::{Receiver, Sender, TrySendError};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
 use tracing::{debug, error, info, warn};
 
 use crate::config::AudioConfig;
@@ -13,6 +15,10 @@ use crate::resample::AudioResampler;
 
 /// Target sample rate for the entire pipeline (VAD, wake word, STT all require 16kHz).
 const TARGET_SAMPLE_RATE: u32 = 16000;
+
+/// A working microphone delivers audio many times per second, silent or not.
+/// After this long without any, it is considered lost.
+const NO_AUDIO_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Suppress ALSA stderr noise during device enumeration.
 /// ALSA prints warnings about missing configs to stderr; this silences them
@@ -117,17 +123,92 @@ fn u16_to_f32(samples: &[u16]) -> Vec<f32> {
 }
 
 /// Audio stream that captures from the microphone and provides 16kHz mono f32 chunks.
-pub struct AudioStream {
-    /// Receives 16kHz mono f32 audio chunks
-    receiver: Receiver<Vec<f32>>,
-    /// Keep the cpal stream alive - dropping it stops capture
-    _stream: cpal::Stream,
+pub struct AudioStream<'a> {
+    config: &'a AudioConfig,
+    /// `None` after a failed `reopen`. Declared before `dump`, so that its
+    /// thread has stopped writing when the dump is closed.
+    capture: Option<Capture>,
+    /// Shared by all captures. Audio from before and after a loss ends up
+    /// back to back in the file.
+    dump: Option<Arc<WavDump>>,
 }
 
-impl AudioStream {
-    /// Start capturing audio from the default input device.
+impl<'a> AudioStream<'a> {
+    /// Start capturing audio from the configured input device.
     /// Audio is resampled to 16kHz mono f32 and sent in chunks.
-    pub fn start(config: &AudioConfig) -> Result<Self> {
+    pub fn start(config: &'a AudioConfig) -> Result<Self> {
+        let dump = WavDump::from_env().map(Arc::new);
+        Ok(Self {
+            config,
+            capture: Some(Capture::start(config, dump.clone())?),
+            dump,
+        })
+    }
+
+    /// Block until an audio chunk is available. Returns 16kHz mono f32 samples.
+    ///
+    /// An error means that the microphone is lost. Some losses end the capture,
+    /// others just stop the audio, so waiting forever would not do.
+    pub fn recv(&self) -> Result<Vec<f32>> {
+        self.capture
+            .as_ref()
+            .and_then(|c| c.receiver.as_ref())
+            .context("The microphone is not open")?
+            .recv_timeout(NO_AUDIO_TIMEOUT)
+            .map_err(|e| match e {
+                RecvTimeoutError::Timeout => anyhow!("No audio for {NO_AUDIO_TIMEOUT:?}"),
+                RecvTimeoutError::Disconnected => anyhow!("Audio capture ended"),
+            })
+    }
+
+    /// Open the configured input device again after losing it.
+    pub fn reopen(&mut self) -> Result<()> {
+        // First, since a device may refuse to be opened twice.
+        self.capture = None;
+        self.capture = Some(Capture::start(self.config, self.dump.clone())?);
+        Ok(())
+    }
+
+    /// Drain all pending audio chunks from the channel, discarding them.
+    ///
+    /// For use after a wait in which nobody called `recv`, when what is in the
+    /// channel is old.
+    pub fn drain(&self) {
+        if let Some(receiver) = self.capture.as_ref().and_then(|c| c.receiver.as_ref()) {
+            while receiver.try_recv().is_ok() {}
+        }
+    }
+
+    /// Stop capturing audio by consuming the stream.
+    pub fn stop(self) {
+        drop(self);
+        info!("Audio capture stopped");
+    }
+}
+
+/// One opened input device and the thread that processes its audio.
+struct Capture {
+    /// Receives 16kHz mono f32 audio chunks. `None` only while dropping.
+    receiver: Option<Receiver<Vec<f32>>>,
+    /// Dropping it stops the capture. `None` only while dropping.
+    stream: Option<cpal::Stream>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        // The thread can be waiting for room in one channel or for audio in the
+        // other. Both ends must be gone before it is joined.
+        self.receiver = None;
+        self.stream = None;
+        if self.thread.take().is_some_and(|t| t.join().is_err()) {
+            error!("Audio processing thread panicked");
+        }
+    }
+}
+
+impl Capture {
+    fn start(config: &AudioConfig, dump: Option<Arc<WavDump>>) -> Result<Self> {
         let host = suppress_alsa_stderr(cpal::default_host);
 
         let (device, supported_config) = if &config.input_device == "default" {
@@ -201,7 +282,11 @@ impl AudioStream {
         let (sender, receiver): (Sender<Vec<f32>>, Receiver<Vec<f32>>) =
             crossbeam_channel::bounded(64);
 
-        let needs_resample = device_sample_rate != TARGET_SAMPLE_RATE;
+        let resampler = if device_sample_rate == TARGET_SAMPLE_RATE {
+            None
+        } else {
+            Some(AudioResampler::new(device_sample_rate)?)
+        };
 
         // Build a processing pipeline that runs on a separate thread.
         // The audio callback sends raw f32 mono chunks via try_send.
@@ -210,18 +295,9 @@ impl AudioStream {
             crossbeam_channel::bounded(64);
 
         // Spawn processing thread for resampling
-        let target_rate = TARGET_SAMPLE_RATE;
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("audio-resample".into())
-            .spawn(move || {
-                process_audio_thread(
-                    raw_receiver,
-                    &sender,
-                    device_sample_rate,
-                    target_rate,
-                    needs_resample,
-                );
-            })
+            .spawn(move || process_audio_thread(raw_receiver, &sender, resampler, dump.as_deref()))
             .context("Failed to spawn audio processing thread")?;
 
         let channels = device_channels;
@@ -229,49 +305,22 @@ impl AudioStream {
         let stream =
             build_input_stream(&device, stream_config, sample_format, channels, raw_sender)?;
 
-        stream.play().context("Failed to start audio stream")?;
+        // If this fails, dropping the capture also ends and joins the thread.
+        let capture = Self {
+            receiver: Some(receiver),
+            stream: Some(stream),
+            thread: Some(thread),
+        };
+        if let Some(stream) = &capture.stream {
+            stream.play().context("Failed to start audio stream")?;
+        }
 
         info!(
             device_sample_rate,
             target_rate = TARGET_SAMPLE_RATE,
-            needs_resample,
             "Audio capture started"
         );
-
-        Ok(Self {
-            receiver,
-            _stream: stream,
-        })
-    }
-
-    /// Block until an audio chunk is available. Returns 16kHz mono f32 samples.
-    pub fn recv(&self) -> Result<Vec<f32>> {
-        self.receiver
-            .recv()
-            .context("Audio channel closed unexpectedly")
-    }
-
-    /// Drain all pending audio chunks from the channel, discarding them.
-    /// Returns the number of chunks drained.
-    ///
-    /// Call this before resuming wake word detection after a long blocking
-    /// operation (STT, Claude, TTS) to avoid processing stale audio that
-    /// includes our own speaker output.
-    /// Currently unused - kept for potential error recovery (mic disconnect, etc.)
-    #[allow(dead_code)]
-    pub fn drain(&self) -> usize {
-        let mut count = 0;
-        while self.receiver.try_recv().is_ok() {
-            count += 1;
-        }
-        count
-    }
-
-    /// Stop capturing audio by consuming the stream.
-    pub fn stop(self) {
-        // Dropping self._stream stops capture.
-        // Dropping self.receiver closes the channel.
-        info!("Audio capture stopped");
+        Ok(capture)
     }
 }
 
@@ -459,16 +508,14 @@ fn wav_header(num_samples: u32, sample_rate: u32) -> [u8; 44] {
 fn process_audio_thread(
     input: Receiver<Vec<f32>>,
     output: &Sender<Vec<f32>>,
-    source_rate: u32,
-    target_rate: u32,
-    needs_resample: bool,
+    resampler: Option<AudioResampler>,
+    dump: Option<&WavDump>,
 ) {
-    let dump = WavDump::from_env();
-    if !needs_resample {
+    let Some(mut resampler) = resampler else {
         // Pass through directly
         debug!("Audio processing: passthrough mode (no resampling needed)");
         for chunk in input {
-            if let Some(d) = dump.as_ref() {
+            if let Some(d) = dump {
                 d.write_samples(&chunk);
             }
             if output.send(chunk).is_err() {
@@ -476,20 +523,9 @@ fn process_audio_thread(
             }
         }
         return;
-    }
-
-    // Create resampler
-    let mut resampler = match AudioResampler::new(source_rate) {
-        Ok(r) => r,
-        Err(e) => {
-            error!("Failed to create resampler: {}", e);
-            return;
-        }
     };
 
     debug!(
-        source_rate,
-        target_rate,
         input_frames = resampler.input_frames_next(),
         "Audio processing: resampling mode"
     );
@@ -508,7 +544,7 @@ fn process_audio_thread(
             match resampler.process(&input_chunk) {
                 Ok(resampled) => {
                     if !resampled.is_empty() {
-                        if let Some(d) = dump.as_ref() {
+                        if let Some(d) = dump {
                             d.write_samples(&resampled);
                         }
                         if output.send(resampled).is_err() {
@@ -563,6 +599,52 @@ mod tests {
         assert!((result[1] + 1.0).abs() < 0.01);
         // MAX should be near 1
         assert!((result[2] - 1.0).abs() < 0.01);
+    }
+
+    /// A capture without a device. The caller plays the part of the device.
+    fn fake_capture() -> Result<(Capture, Sender<Vec<f32>>)> {
+        let (raw_sender, raw_receiver) = crossbeam_channel::bounded(64);
+        let (sender, receiver) = crossbeam_channel::bounded(1);
+        let thread = std::thread::Builder::new()
+            .spawn(move || process_audio_thread(raw_receiver, &sender, None, None))?;
+        let capture = Capture {
+            receiver: Some(receiver),
+            stream: None,
+            thread: Some(thread),
+        };
+        Ok((capture, raw_sender))
+    }
+
+    #[test]
+    fn recv_reports_a_lost_microphone() -> Result<()> {
+        let config: AudioConfig = toml::from_str("")?;
+        let (capture, device) = fake_capture()?;
+        let stream = AudioStream {
+            config: &config,
+            capture: Some(capture),
+            dump: None,
+        };
+        device.send(vec![0.5])?;
+        assert_eq!(stream.recv()?, [0.5]);
+
+        let error = |s: &AudioStream| s.recv().map_or_else(|e| e.to_string(), |_| "audio".into());
+        // Open, but silent in the sense of sending nothing at all.
+        assert!(error(&stream).contains("No audio"));
+        drop(device);
+        assert!(error(&stream).contains("ended"));
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_a_capture_nobody_reads_does_not_hang() -> Result<()> {
+        let (capture, device) = fake_capture()?;
+        // More than the output holds, so that the thread waits for room.
+        for _ in 0..4 {
+            device.send(vec![0.0])?;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        drop(capture);
+        Ok(())
     }
 
     #[test]

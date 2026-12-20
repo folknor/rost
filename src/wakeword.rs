@@ -47,6 +47,16 @@ impl WakeWords {
         })
     }
 
+    /// Forget all audio, for when the next does not follow the last, such as
+    /// after losing the microphone. Not for changes of state, see above.
+    pub fn reset(&mut self) {
+        self.extractor.reset();
+        self.wake.reset();
+        for d in [&mut self.submit, &mut self.cancel].into_iter().flatten() {
+            d.reset();
+        }
+    }
+
     /// Feed audio samples (16kHz mono f32) to every detector.
     ///
     /// Inference errors are logged. They clear whatever would otherwise span
@@ -56,10 +66,7 @@ impl WakeWords {
             Ok(embeddings) => embeddings,
             Err(e) => {
                 warn!("Wake word front end error: {e}");
-                self.wake.reset();
-                for d in [&mut self.submit, &mut self.cancel].into_iter().flatten() {
-                    d.reset();
-                }
+                self.reset();
                 return Heard::default();
             }
         };

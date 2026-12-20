@@ -56,6 +56,15 @@ const MAX_AUDIO_CTX: usize = 1500;
 /// necessarily worse, since the full context sometimes skipped speech.
 const AUDIO_CTX_MARGIN: usize = 100;
 
+/// The most samples (28 s) that still leave room for `AUDIO_CTX_MARGIN`.
+///
+/// Longer audio is accepted, but whisper.cpp then splits it into windows where
+/// its own timestamps say, and that can lose speech: from 8 FLEURS clips in a
+/// row (96 s, with a second or more of silence between some) it dropped a
+/// sentence that it got right from the clip alone. With the silences trimmed
+/// to 0.7 s it kept everything.
+pub const LONGEST_CLIP: usize = (MAX_AUDIO_CTX - AUDIO_CTX_MARGIN) * SAMPLES_PER_POSITION;
+
 /// Minimum N-gram size for repetition detection.
 const NGRAM_SIZE: usize = 3;
 

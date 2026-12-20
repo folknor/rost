@@ -3,14 +3,19 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread::Thread;
+use std::time::Duration;
 use tracing::{debug, error, info, warn};
 
 mod audio;
 mod config;
 mod detect;
+mod dictation;
 mod dtw;
 mod embedding;
+mod endpoint;
 mod enroll;
+mod listener;
 mod onnx_env;
 mod pipeline;
 mod playback;
@@ -21,6 +26,10 @@ mod wakeword;
 mod ydotool;
 
 use config::Config;
+use listener::{Event, Listener};
+
+/// How long to wait between attempts to open a lost microphone.
+const REOPEN_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Parser)]
 #[command(name = "rost", about = "Røst - voice-to-keystrokes dictation")]
@@ -52,6 +61,9 @@ enum Command {
     ProbeWakeword { path: PathBuf },
     /// Feed a WAV through the Silero VAD and print per-frame speech probabilities
     ProbeVad { path: PathBuf },
+    /// Run a WAV through everything but the microphone and ydotool, and print
+    /// each dictation in it
+    ProbeDictation { path: PathBuf },
     /// Listen and detect a previously enrolled word in real time
     Detect {
         /// Name of the enrolled word to detect
@@ -71,9 +83,11 @@ enum Command {
 
 /// Global interrupt counter - all pipeline stages check this for cancellation.
 /// Incrementing it signals all stages to abort their current work.
+/// Its value is also the id of the current dictation.
 static INTERRUPT: AtomicU64 = AtomicU64::new(0);
 
 /// Bump the interrupt counter, causing all stages to notice and abort.
+/// Returns the new value.
 fn interrupt() -> u64 {
     INTERRUPT.fetch_add(1, Ordering::SeqCst) + 1
 }
@@ -115,6 +129,9 @@ fn main() -> Result<()> {
         Some(Command::ProbeVad { path }) => {
             return run_probe_vad(&path, &config);
         }
+        Some(Command::ProbeDictation { path }) => {
+            return run_probe_dictation(&path, &config);
+        }
         Some(Command::Detect {
             name,
             threshold,
@@ -138,14 +155,11 @@ fn main() -> Result<()> {
 
     audio::list_devices()?;
 
-    let audio_stream =
+    let mut audio_stream =
         audio::AudioStream::start(&config.audio).context("Failed to start audio capture")?;
     info!("Audio capture started");
 
-    let mut wake_words = wakeword::WakeWords::new(&config)
-        .context("Failed to initialize wake, submit and cancel word detection")?;
-    let mut silero_vad = vad::SileroVad::new(&config.vad.model_path, &config.vad)
-        .context("Failed to initialize Silero VAD")?;
+    let mut listener = Listener::new(&config)?;
 
     let wake_sound = config
         .audio
@@ -159,29 +173,20 @@ fn main() -> Result<()> {
         playback::AudioPlayer::new(&config.audio.output_device, config.audio.sound_volume)
             .context("Failed to initialize main-thread audio playback")?;
 
-    let pipeline_handle = init_pipeline(&config)?;
+    let mut session = Session {
+        pipeline: init_pipeline(&config)?,
+        player: main_player,
+        wake_sound,
+        dictation: 0,
+    };
 
-    let shutdown_flag = Arc::new(AtomicBool::new(false));
-    {
-        let flag = Arc::clone(&shutdown_flag);
-        ctrlc::set_handler(move || {
-            flag.store(true, Ordering::SeqCst);
-        })
-        .context("Failed to set Ctrl+C handler")?;
-    }
+    let shutdown = Arc::new(AtomicBool::new(false));
+    set_ctrlc_handler(Arc::clone(&shutdown), std::thread::current())?;
 
     info!("Listening for wake word...");
     info!("Press Ctrl+C to exit");
 
-    run_main_loop(
-        &audio_stream,
-        &pipeline_handle,
-        &shutdown_flag,
-        &mut wake_words,
-        &mut silero_vad,
-        &wake_sound,
-        &main_player,
-    );
+    run_main_loop(&mut audio_stream, &mut listener, &mut session, &shutdown);
 
     audio_stream.stop();
     info!("Røst v2 stopped.");
@@ -190,7 +195,7 @@ fn main() -> Result<()> {
 
 fn run_probe_vad(path: &std::path::Path, config: &Config) -> Result<()> {
     {
-        let mut v = vad::SileroVad::new(&config.vad.model_path, &config.vad)?;
+        let mut v = vad::SileroVad::new(&config.vad)?;
         v.synthetic_probe()?;
     }
     let samples = read_wav_pcm16_mono_16k(path)?;
@@ -203,7 +208,7 @@ fn run_probe_vad(path: &std::path::Path, config: &Config) -> Result<()> {
         global_rms,
         "Loaded WAV"
     );
-    let mut vad = vad::SileroVad::new(&config.vad.model_path, &config.vad)?;
+    let mut vad = vad::SileroVad::new(&config.vad)?;
     let probs = vad.probe(&samples)?;
     let n = probs.len();
     let max = probs.iter().copied().fold(0.0f32, f32::max);
@@ -289,6 +294,58 @@ fn run_transcribe(path: &std::path::Path, config: &Config) -> Result<()> {
     Ok(())
 }
 
+fn run_probe_dictation(path: &std::path::Path, config: &Config) -> Result<()> {
+    let samples = read_wav_pcm16_mono_16k(path)?;
+    let mut listener = Listener::new(config)?;
+    let transcriber = stt::Transcriber::new(&config.stt.model_path, &config.stt.language)?;
+
+    let mut texts = Vec::new();
+    let mut report = |event: Event, at: f32| {
+        let mut transcribe = |audio: &[f32]| {
+            if !audio.is_empty() {
+                let text = pipeline::transcribe(audio, config, &transcriber);
+                println!("           {:.2}s: {text:?}", audio.len() as f32 / 16_000.0);
+                texts.push(text);
+            }
+        };
+        match event {
+            Event::Started => println!("t={at:7.2}s wake word"),
+            Event::Piece(piece) => {
+                let how = if piece.forced {
+                    "without a pause"
+                } else {
+                    "in a pause"
+                };
+                println!("t={at:7.2}s cut {how}");
+                transcribe(&piece.audio);
+            }
+            Event::Finished { reason, audio } => {
+                println!("t={at:7.2}s finished: {reason}");
+                transcribe(&audio);
+                println!("           typed: {:?}", pipeline::join(&texts));
+                texts.clear();
+            }
+            Event::Abandoned { reason } => {
+                println!("t={at:7.2}s abandoned: {reason}");
+                texts.clear();
+            }
+        }
+    };
+
+    let mut fed = 0usize;
+    for chunk in samples.chunks(160) {
+        fed += chunk.len();
+        listener.process(chunk, |event| {
+            report(event, fed as f32 / 16_000.0);
+            true
+        });
+    }
+    if let Some(event) = listener.audio_lost("the file ended") {
+        report(event, fed as f32 / 16_000.0);
+    }
+    Ok(())
+}
+
 /// Read a 16kHz mono PCM-16 WAV file into f32 samples in [-1.0, 1.0].
 fn read_wav_pcm16_mono_16k(path: &std::path::Path) -> Result<Vec<f32>> {
     let bytes = std::fs::read(path).with_context(|| format!("Failed to read {path:?}"))?;
@@ -336,7 +393,7 @@ fn read_wav_pcm16_mono_16k(path: &std::path::Path) -> Result<Vec<f32>> {
         anyhow::bail!("Expected mono, got {channels} channels");
     }
     if sample_rate != 16_000 {
-        warn!("Expected 16kHz, got {sample_rate} Hz; transcribing anyway");
+        anyhow::bail!("Expected 16kHz, got {sample_rate} Hz");
     }
     if bits_per_sample != 16 {
         anyhow::bail!("Expected 16-bit PCM, got {bits_per_sample}");
@@ -370,122 +427,109 @@ fn init_pipeline(config: &Arc<Config>) -> Result<pipeline::Pipeline> {
     pipeline::Pipeline::new(Arc::clone(config), transcriber).context("Failed to create pipeline")
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    clippy::cognitive_complexity,
-    clippy::too_many_lines
-)]
+/// The first Ctrl+C asks the main loop to stop, waking it if it is parked. The
+/// second exits at once, for when the sound system hangs in a call.
+fn set_ctrlc_handler(shutdown: Arc<AtomicBool>, main_thread: Thread) -> Result<()> {
+    ctrlc::set_handler(move || {
+        if shutdown.swap(true, Ordering::SeqCst) {
+            std::process::exit(130);
+        }
+        // The worker runs until the process ends, and should not type meanwhile.
+        interrupt();
+        main_thread.unpark();
+    })
+    .context("Failed to set Ctrl+C handler")
+}
+
 fn run_main_loop(
-    audio_stream: &audio::AudioStream,
-    pipeline_handle: &pipeline::Pipeline,
-    shutdown_flag: &AtomicBool,
-    wake_words: &mut wakeword::WakeWords,
-    silero_vad: &mut vad::SileroVad,
-    wake_sound: &Option<playback::SoundClip>,
-    main_player: &playback::AudioPlayer,
+    audio_stream: &mut audio::AudioStream,
+    listener: &mut Listener,
+    session: &mut Session,
+    shutdown: &AtomicBool,
 ) {
-    #[derive(Debug, PartialEq)]
-    enum LoopState {
-        Idle,
-        Listening,
-    }
-
-    let mut state = LoopState::Idle;
-    let mut speech_buffer: Vec<f32> = Vec::new();
-
     loop {
-        if shutdown_flag.load(Ordering::SeqCst) {
-            info!("Ctrl+C received, shutting down...");
-            pipeline_handle.send(pipeline::WorkerCommand::Shutdown);
+        let received = audio_stream.recv();
+        // Checked after the wait, so that a lost microphone is not reopened.
+        if shutdown.load(Ordering::SeqCst) {
             break;
         }
-
-        if let Some(event) = pipeline_handle.try_recv_event() {
-            match event {
-                pipeline::WorkerEvent::Idle => {
-                    debug!("Worker is idle");
-                }
-            }
-        }
-
-        match audio_stream.recv() {
-            Ok(chunk) => {
-                // In every state, so that no word starts from an empty window.
-                let heard = wake_words.process(&chunk);
-                match state {
-                    LoopState::Idle => {
-                        if heard.wake {
-                            info!("Wake word detected! Listening...");
-                            interrupt();
-                            if let Some(clip) = wake_sound {
-                                main_player.play_sound(clip);
-                            }
-                            state = LoopState::Listening;
-                            speech_buffer.clear();
-                        }
-                    }
-                    LoopState::Listening => {
-                        speech_buffer.extend_from_slice(&chunk);
-
-                        if heard.submit {
-                            info!("Submit word detected, submitting speech");
-                            send_speech(&mut speech_buffer, pipeline_handle, silero_vad);
-                            state = LoopState::Idle;
-                            continue;
-                        }
-
-                        if heard.cancel {
-                            info!("Cancel word detected, discarding speech");
-                            speech_buffer.clear();
-                            silero_vad.reset();
-                            state = LoopState::Idle;
-                            info!("Listening for wake word...");
-                            continue;
-                        }
-
-                        let vad_result = silero_vad.process(&chunk);
-                        let speech_ended = matches!(vad_result, Ok(Some(false)));
-
-                        if let Err(e) = vad_result {
-                            warn!("VAD error: {e}");
-                        }
-
-                        if speech_ended {
-                            send_speech(&mut speech_buffer, pipeline_handle, silero_vad);
-                            state = LoopState::Idle;
-                        }
-
-                        if speech_buffer.len() > 16000 * 30 {
-                            warn!("Speech buffer exceeded 30s, discarding");
-                            speech_buffer.clear();
-                            silero_vad.reset();
-                            state = LoopState::Idle;
-                            info!("Listening for wake word...");
-                        }
-                    }
-                }
-            }
+        match received {
+            Ok(chunk) => listener.process(&chunk, |event| session.handle(event)),
             Err(e) => {
-                error!("Audio stream error: {e}");
-                break;
+                error!("Lost the microphone: {e}. Trying to open it again");
+                if let Some(event) = listener.audio_lost("the microphone was lost") {
+                    session.handle(event);
+                }
+                reopen(audio_stream, shutdown);
             }
         }
+    }
+    info!("Ctrl+C received, shutting down...");
+}
+
+/// Keep trying to open the microphone until it works or røst is stopped.
+fn reopen(audio_stream: &mut audio::AudioStream, shutdown: &AtomicBool) {
+    while !shutdown.load(Ordering::SeqCst) {
+        match audio_stream.reopen() {
+            Ok(()) => return,
+            Err(e) => debug!("Cannot open the microphone yet: {e:#}"),
+        }
+        std::thread::park_timeout(REOPEN_INTERVAL);
     }
 }
 
-fn send_speech(
-    speech_buffer: &mut Vec<f32>,
-    pipeline_handle: &pipeline::Pipeline,
-    silero_vad: &mut vad::SileroVad,
-) {
-    let duration = speech_buffer.len() as f32 / 16000.0;
-    info!("Speech ended: {duration:.1}s");
+/// Acts on what the listener hears.
+struct Session {
+    pipeline: pipeline::Pipeline,
+    player: playback::AudioPlayer,
+    wake_sound: Option<playback::SoundClip>,
+    /// Id of the current dictation.
+    dictation: u64,
+}
 
-    let buffer = std::mem::take(speech_buffer);
-    if !pipeline_handle.try_send(pipeline::WorkerCommand::ProcessSpeech(buffer)) {
-        tracing::warn!("Pipeline worker busy, dropping speech");
+impl Session {
+    /// Returns `false` if the dictation had to be given up.
+    fn handle(&mut self, event: Event) -> bool {
+        match event {
+            Event::Started => {
+                info!("Wake word detected! Listening...");
+                self.dictation = interrupt();
+                if let Some(clip) = &self.wake_sound {
+                    self.player.play_sound(clip);
+                }
+                true
+            }
+            Event::Piece(piece) => {
+                if piece.forced {
+                    warn!("No pause to cut the dictation in, so a word may be damaged");
+                }
+                self.send(piece.audio, false)
+            }
+            Event::Finished { reason, audio } => {
+                info!("Dictation finished: {reason}");
+                let sent = self.send(audio, true);
+                info!("Listening for wake word...");
+                sent
+            }
+            Event::Abandoned { reason } => {
+                info!("Dictation abandoned: {reason}");
+                interrupt();
+                info!("Listening for wake word...");
+                true
+            }
+        }
     }
 
-    silero_vad.reset();
-    info!("Listening for wake word...");
+    fn send(&self, audio: Vec<f32>, last: bool) -> bool {
+        let sent = self.pipeline.try_send(pipeline::Job {
+            dictation: self.dictation,
+            audio,
+            last,
+        });
+        if !sent {
+            error!("The transcription worker is stuck or gone. This dictation is lost");
+            interrupt();
+        }
+        sent
+    }
 }

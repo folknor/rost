@@ -5,9 +5,13 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::audio::AudioStream;
-use crate::config::AudioConfig;
-use crate::embedding::{EMBEDDING_DIM, EmbeddingExtractor};
-use crate::vad::SileroVad;
+use crate::config::{AudioConfig, VadConfig};
+use crate::embedding::{EMBEDDING_DIM, Embedding, EmbeddingExtractor};
+use crate::endpoint::{End, Endpointer};
+use crate::vad::{FRAME_SAMPLES, SileroVad};
+
+/// The longest recording of one word, in seconds.
+const MAX_SAMPLE_SECONDS: u32 = 5;
 
 /// Current on-disk format version. Bump when the schema changes in an
 /// incompatible way, and when `EmbeddingExtractor` starts producing different
@@ -133,9 +137,8 @@ pub fn run(
     let mut extractor =
         EmbeddingExtractor::new(models_dir).context("Failed to initialize embedding extractor")?;
 
-    let vad_config = crate::config::VadConfig::for_enrollment();
-    let mut vad =
-        SileroVad::new(vad_model_path, &vad_config).context("Failed to initialize VAD")?;
+    let vad_config = VadConfig::for_enrollment(vad_model_path);
+    let mut vad = SileroVad::new(&vad_config).context("Failed to initialize VAD")?;
 
     let audio_stream = AudioStream::start(audio_config).context("Failed to start audio capture")?;
 
@@ -147,58 +150,23 @@ pub fn run(
         let mut line = String::new();
         std::io::stdin().read_line(&mut line)?;
 
-        // Drain any buffered audio
-        audio_stream.drain();
-        extractor.reset();
-        vad.reset();
-
-        println!("  Recording... speak now!");
-
-        let mut embeddings = Vec::new();
-        let mut speech_started = false;
-        let mut total_samples = 0usize;
-
-        loop {
-            let chunk = audio_stream.recv()?;
-            total_samples += chunk.len();
-
-            // Extract embeddings from this chunk
-            let new_embeddings = extractor.process(&chunk)?;
-            embeddings.extend(new_embeddings);
-
-            // Use VAD to detect speech boundaries
-            match vad.process(&chunk)? {
-                Some(true) => {
-                    speech_started = true;
-                }
-                Some(false) if speech_started => {
-                    // Speech ended
-                    break;
-                }
-                _ => {}
+        let (embeddings, duration) = loop {
+            // Drain any buffered audio
+            audio_stream.drain();
+            extractor.reset();
+            vad.reset();
+            println!("  Recording... speak now!");
+            if let Some(sample) = record(&audio_stream, &mut extractor, &mut vad, &vad_config)? {
+                break sample;
             }
-
-            // Safety: 5-second hard cap
-            if total_samples > 16000 * 5 {
-                if speech_started {
-                    break;
-                }
-                println!("  No speech detected in 5s, try again.");
-                embeddings.clear();
-                extractor.reset();
-                vad.reset();
-                audio_stream.drain();
-                total_samples = 0;
-                println!("  Recording... speak now!");
-            }
-        }
+            println!("  No speech detected, try again.");
+        };
 
         if embeddings.is_empty() {
             println!("  Warning: no embeddings captured, skipping sample.");
             continue;
         }
 
-        let duration = total_samples as f32 / 16000.0;
         println!(
             "  Got {:.1}s of audio, {} embeddings.",
             duration,
@@ -225,6 +193,37 @@ pub fn run(
 
     audio_stream.stop();
     Ok(())
+}
+
+/// Record one word. Returns its embeddings and the seconds of audio, or `None`
+/// if nobody spoke.
+fn record(
+    audio_stream: &AudioStream,
+    extractor: &mut EmbeddingExtractor,
+    vad: &mut SileroVad,
+    vad_config: &VadConfig,
+) -> Result<Option<(Vec<Embedding>, f32)>> {
+    let mut endpointer = Endpointer::new(vad_config, MAX_SAMPLE_SECONDS);
+    let mut embeddings = Vec::new();
+    let mut total_samples = 0usize;
+    let mut partial: Vec<f32> = Vec::new();
+    loop {
+        let chunk = audio_stream.recv()?;
+        total_samples += chunk.len();
+        embeddings.extend(extractor.process(&chunk)?);
+
+        partial.extend_from_slice(&chunk);
+        while partial.len() >= FRAME_SAMPLES {
+            let frame: Vec<f32> = partial.drain(..FRAME_SAMPLES).collect();
+            match endpointer.push(Some(vad.process(&frame)?)) {
+                None => {}
+                Some(End::Silence | End::Limit) if endpointer.qualified() => {
+                    return Ok(Some((embeddings, total_samples as f32 / 16000.0)));
+                }
+                Some(_) => return Ok(None),
+            }
+        }
+    }
 }
 
 #[cfg(test)]

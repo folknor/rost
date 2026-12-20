@@ -1,13 +1,15 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use ort::session::Session;
 use ort::value::Tensor;
-use std::collections::VecDeque;
 use tracing::info;
 
 use crate::config::VadConfig;
 
 /// Frame size in samples: 512 at 16kHz = 32ms per frame.
-const FRAME_SAMPLES: usize = 512;
+pub const FRAME_SAMPLES: usize = 512;
+
+/// Milliseconds of audio in a frame.
+pub const FRAME_MS: u32 = 32;
 
 /// Silero v5 feeds the model 64 samples of trailing context from the previous
 /// frame concatenated with the current frame, for a total input of 576 samples.
@@ -28,6 +30,7 @@ const VAD_SAMPLE_RATE: i64 = 16_000;
 /// Silero VAD v5 voice activity detector via ONNX Runtime.
 ///
 /// Processes 512-sample frames (32ms at 16kHz) and returns speech probability.
+/// What the probabilities mean for a recording is up to `Endpointer`.
 /// Maintains LSTM hidden/cell state between frames for temporal context.
 pub struct SileroVad {
     session: Session,
@@ -40,30 +43,21 @@ pub struct SileroVad {
     diag_min_prob: f32,
     diag_frames: u32,
     diag_last_log: std::time::Instant,
-    /// Accumulator for incoming audio until we have a full frame
-    audio_accumulator: Vec<f32>,
-    /// Speech threshold (probability above = speech)
-    speech_threshold: f32,
-    /// Number of consecutive silence frames to end speech
-    silence_frame_limit: u32,
-    /// Minimum speech frames before allowing silence to end
-    min_speech_frames: u32,
-    // Running state
-    in_speech: bool,
-    silence_frames: u32,
-    speech_frames: u32,
-    /// Transitions detected within a single `process()` call are queued here
-    /// so callers that consume one transition per call do not miss any.
-    pending: VecDeque<bool>,
 }
 
 impl SileroVad {
     /// Load the Silero VAD ONNX model and check that it has the v5 interface.
     ///
     /// A v4 file, such as the one openWakeWord publishes, loads without error
-    /// and only fails when it is run. The main loop logs VAD errors and carries
-    /// on, so a recording left to end on silence would run to its length limit.
-    pub fn new(model_path: &str, config: &VadConfig) -> Result<Self> {
+    /// and only fails when it is run. Without this check no dictation would work.
+    pub fn new(config: &VadConfig) -> Result<Self> {
+        let model_path = &config.model_path;
+        // At 0 everything is speech, and above 1 nothing is.
+        ensure!(
+            config.speech_threshold > 0.0 && config.speech_threshold <= 1.0,
+            "speech_threshold is {}, but must be above 0 and at most 1",
+            config.speech_threshold
+        );
         info!("Loading Silero VAD model from {model_path}");
 
         let mut builder = Session::builder(crate::onnx_env::get()?)
@@ -75,11 +69,6 @@ impl SileroVad {
             .commit_from_file(model_path)
             .map_err(|e| anyhow::anyhow!("Failed to load Silero VAD model: {e}"))?;
 
-        // silence_duration_ms / 32ms per frame (min 1 so small ms values still
-        // require an actual silent frame instead of ending speech immediately)
-        let silence_frame_limit = (config.silence_duration_ms / 32).max(1);
-        let min_speech_frames = (config.min_speech_duration_ms / 32).max(1);
-
         let mut vad = Self {
             session,
             state: vec![0.0; STATE_SIZE],
@@ -88,14 +77,6 @@ impl SileroVad {
             diag_min_prob: 1.0,
             diag_frames: 0,
             diag_last_log: std::time::Instant::now(),
-            audio_accumulator: Vec::with_capacity(FRAME_SAMPLES),
-            speech_threshold: config.speech_threshold,
-            silence_frame_limit,
-            min_speech_frames,
-            in_speech: false,
-            silence_frames: 0,
-            speech_frames: 0,
-            pending: VecDeque::new(),
         };
         // Twice, so that the second run takes the state the first one returned.
         for _ in 0..2 {
@@ -108,82 +89,30 @@ impl SileroVad {
         }
         vad.reset();
 
-        info!(
-            speech_threshold = config.speech_threshold,
-            silence_frame_limit, min_speech_frames, "Silero VAD loaded"
-        );
+        info!("Silero VAD loaded");
 
         Ok(vad)
     }
 
-    /// Feed audio samples and detect speech/silence transitions.
+    /// Returns the probability (0.0-1.0) that the next frame is speech.
     ///
-    /// Returns `Some(true)` when speech just started (transition to speech),
-    /// `Some(false)` when speech just ended (transition to silence after enough
-    /// silence frames), or `None` if no transition occurred.
-    pub fn process(&mut self, audio: &[f32]) -> Result<Option<bool>> {
-        // Drain any transition queued from a previous multi-frame call first
-        // so callers that consume one transition per call never miss one.
-        if let Some(t) = self.pending.pop_front() {
-            // Still feed the new audio so we don't fall behind.
-            self.audio_accumulator.extend_from_slice(audio);
-            return Ok(Some(t));
+    /// On error the model forgets the earlier audio, so that a bad state cannot
+    /// make every later frame fail too.
+    pub fn process(&mut self, frame: &[f32]) -> Result<f32> {
+        let result = self.infer_frame(frame);
+        if result.is_err() {
+            self.reset();
         }
+        let prob = result?;
 
-        self.audio_accumulator.extend_from_slice(audio);
-
-        while self.audio_accumulator.len() >= FRAME_SAMPLES {
-            let frame: Vec<f32> = self.audio_accumulator.drain(..FRAME_SAMPLES).collect();
-            let prob = self.infer_frame(&frame)?;
-
-            self.diag_frames += 1;
-            if prob > self.diag_max_prob {
-                self.diag_max_prob = prob;
-            }
-            if prob < self.diag_min_prob {
-                self.diag_min_prob = prob;
-            }
-
-            if prob >= self.speech_threshold {
-                self.silence_frames = 0;
-                self.speech_frames += 1;
-
-                if !self.in_speech {
-                    self.in_speech = true;
-                    info!(prob, "VAD: speech started");
-                    self.pending.push_back(true);
-                }
-            } else if self.in_speech {
-                self.silence_frames += 1;
-
-                // Only end speech if we've had enough speech AND enough silence
-                if self.silence_frames >= self.silence_frame_limit
-                    && self.speech_frames >= self.min_speech_frames
-                {
-                    self.in_speech = false;
-                    info!(
-                        prob,
-                        speech_frames = self.speech_frames,
-                        silence_frames = self.silence_frames,
-                        silence_frame_limit = self.silence_frame_limit,
-                        "VAD: speech ended"
-                    );
-                    self.speech_frames = 0;
-                    self.silence_frames = 0;
-                    self.pending.push_back(false);
-                }
-            }
-        }
-
+        self.diag_frames += 1;
+        self.diag_max_prob = self.diag_max_prob.max(prob);
+        self.diag_min_prob = self.diag_min_prob.min(prob);
         if self.diag_last_log.elapsed() >= std::time::Duration::from_secs(3) {
             info!(
                 max_prob = self.diag_max_prob,
                 min_prob = self.diag_min_prob,
                 frames = self.diag_frames,
-                in_speech = self.in_speech,
-                speech_frames = self.speech_frames,
-                silence_frames = self.silence_frames,
-                threshold = self.speech_threshold,
                 "VAD diag (3s window)"
             );
             self.diag_max_prob = 0.0;
@@ -191,8 +120,7 @@ impl SileroVad {
             self.diag_frames = 0;
             self.diag_last_log = std::time::Instant::now();
         }
-
-        Ok(self.pending.pop_front())
+        Ok(prob)
     }
 
     /// Run Silero VAD inference on a single 512-sample frame.
@@ -234,7 +162,7 @@ impl SileroVad {
             ])
             .map_err(|e| anyhow::anyhow!("Silero VAD inference failed: {e}"))?;
 
-        anyhow::ensure!(
+        ensure!(
             outputs.len() == 2,
             "Expected 2 VAD outputs, got {}",
             outputs.len()
@@ -242,13 +170,13 @@ impl SileroVad {
         let prob_view = outputs[0]
             .try_extract_array::<f32>()
             .map_err(|e| anyhow::anyhow!("Failed to extract VAD probability: {e}"))?;
-        anyhow::ensure!(
+        ensure!(
             prob_view.shape() == [1, 1],
             "Unexpected VAD probability shape {:?}",
             prob_view.shape()
         );
         let prob = prob_view[[0, 0]];
-        anyhow::ensure!(
+        ensure!(
             (0.0..=1.0).contains(&prob),
             "VAD probability {prob} is out of range"
         );
@@ -256,10 +184,14 @@ impl SileroVad {
         let state_view = outputs[1]
             .try_extract_array::<f32>()
             .map_err(|e| anyhow::anyhow!("Failed to extract VAD state: {e}"))?;
-        anyhow::ensure!(
+        ensure!(
             state_view.shape() == [STATE_DIM_0, STATE_DIM_1, STATE_DIM_2],
             "Unexpected VAD state shape {:?}",
             state_view.shape()
+        );
+        ensure!(
+            state_view.iter().all(|x| x.is_finite()),
+            "VAD state is not finite"
         );
         self.state = state_view.iter().copied().collect();
 
@@ -291,23 +223,13 @@ impl SileroVad {
 
     /// Feed audio and return raw per-frame probabilities. Offline analysis only.
     pub fn probe(&mut self, audio: &[f32]) -> Result<Vec<f32>> {
-        self.audio_accumulator.extend_from_slice(audio);
-        let mut probs = Vec::new();
-        while self.audio_accumulator.len() >= FRAME_SAMPLES {
-            let frame: Vec<f32> = self.audio_accumulator.drain(..FRAME_SAMPLES).collect();
-            probs.push(self.infer_frame(&frame)?);
-        }
-        Ok(probs)
+        let (frames, _rest) = audio.as_chunks::<FRAME_SAMPLES>();
+        frames.iter().map(|f| self.infer_frame(f)).collect()
     }
 
-    /// Reset all state (call after processing a segment or on errors).
+    /// Forget all earlier audio.
     pub fn reset(&mut self) {
         self.state.fill(0.0);
         self.context.fill(0.0);
-        self.audio_accumulator.clear();
-        self.in_speech = false;
-        self.silence_frames = 0;
-        self.speech_frames = 0;
-        self.pending.clear();
     }
 }

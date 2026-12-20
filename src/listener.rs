@@ -1,0 +1,144 @@
+use anyhow::{Context, Result};
+use tracing::warn;
+
+use crate::config::Config;
+use crate::dictation::{Dictation, Piece};
+use crate::endpoint::End;
+use crate::vad::{FRAME_SAMPLES, SileroVad};
+use crate::wakeword::WakeWords;
+
+/// What happened in the audio.
+pub enum Event {
+    /// The wake word was heard and a dictation began.
+    Started,
+    /// Part of the dictation, which goes on.
+    Piece(Piece),
+    /// The dictation is over. `audio` is the rest of it, empty if quiet.
+    Finished {
+        reason: &'static str,
+        audio: Vec<f32>,
+    },
+    /// The dictation is over and nothing of it should be typed.
+    Abandoned { reason: &'static str },
+}
+
+/// Turns microphone audio into dictations: wake word, recording, end.
+///
+/// Works in whole VAD frames, so that the result does not depend on how the
+/// audio was divided on arrival. A frame is too short to give a word two
+/// scores, so words are also heard in the order they were said. In a frame
+/// with several, cancel wins over submit.
+pub struct Listener<'a> {
+    config: &'a Config,
+    wake_words: WakeWords,
+    vad: SileroVad,
+    /// Audio waiting to become a whole frame.
+    partial: Vec<f32>,
+    dictation: Option<Dictation>,
+}
+
+impl<'a> Listener<'a> {
+    pub fn new(config: &'a Config) -> Result<Self> {
+        Ok(Self {
+            config,
+            wake_words: WakeWords::new(config)
+                .context("Failed to initialize wake, submit and cancel word detection")?,
+            vad: SileroVad::new(&config.vad).context("Failed to initialize Silero VAD")?,
+            partial: Vec::new(),
+            dictation: None,
+        })
+    }
+
+    /// Feed audio samples (16kHz mono f32).
+    ///
+    /// Events go to `handle` before any later audio is looked at. If it returns
+    /// `false`, the current dictation is dropped.
+    pub fn process(&mut self, audio: &[f32], mut handle: impl FnMut(Event) -> bool) {
+        self.partial.extend_from_slice(audio);
+        let partial = std::mem::take(&mut self.partial);
+        let (frames, rest) = partial.as_chunks::<FRAME_SAMPLES>();
+        self.partial = rest.to_vec();
+        for frame in frames {
+            if let Some(event) = self.frame(frame)
+                && !handle(event)
+            {
+                self.dictation = None;
+            }
+        }
+    }
+
+    /// The audio stopped, and whatever comes next does not follow it. Ends the
+    /// dictation, keeping what was said.
+    pub fn audio_lost(&mut self, reason: &'static str) -> Option<Event> {
+        self.wake_words.reset();
+        let tail = std::mem::take(&mut self.partial);
+        let dictation = self.dictation.take()?;
+        Some(if dictation.has_speech() {
+            Event::Finished {
+                reason,
+                audio: dictation.finish(&tail),
+            }
+        } else {
+            Event::Abandoned { reason }
+        })
+    }
+
+    fn frame(&mut self, frame: &[f32]) -> Option<Event> {
+        // In every state, so that no word starts from an empty window.
+        let heard = self.wake_words.process(frame);
+
+        // The wake word itself does nothing during a dictation: one false
+        // alarm would otherwise cost everything said so far.
+        let Some(mut dictation) = self.dictation.take() else {
+            if !heard.wake {
+                return None;
+            }
+            self.vad.reset();
+            self.dictation = Some(Dictation::new(&self.config.vad));
+            return Some(Event::Started);
+        };
+
+        let probability = match self.vad.process(frame) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                warn!("VAD error: {e}");
+                None
+            }
+        };
+        let end = dictation.push(frame, probability);
+
+        if heard.cancel {
+            return Some(Event::Abandoned {
+                reason: "cancel word",
+            });
+        }
+        let reason = if heard.submit {
+            "submit word"
+        } else {
+            match end {
+                Some(End::Silence) => "silence",
+                Some(End::Limit) => "it reached the maximum length",
+                Some(End::Fault) if dictation.has_speech() => "the VAD keeps failing",
+                Some(End::Fault) => {
+                    return Some(Event::Abandoned {
+                        reason: "the VAD keeps failing",
+                    });
+                }
+                Some(End::NoSpeech) => {
+                    return Some(Event::Abandoned {
+                        reason: "no speech",
+                    });
+                }
+                None => {
+                    let piece = dictation.cut();
+                    self.dictation = Some(dictation);
+                    return piece.map(Event::Piece);
+                }
+            }
+        };
+        Some(Event::Finished {
+            reason,
+            audio: dictation.finish(&[]),
+        })
+    }
+}

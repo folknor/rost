@@ -14,11 +14,15 @@ mic → wake word (ONNX) → VAD (Silero) → STT (nb-whisper) → ydotool type 
 ```
 
 1. Listens for "Hey Jarvis" wake word via openWakeWord ONNX models
-2. Captures speech until Silero VAD detects silence, or a **submit word** is spoken
+2. Captures speech until Silero VAD detects silence, or a **submit word** is spoken. If nobody speaks, it goes back to waiting
 3. Transcribes Norwegian speech with nb-whisper (normalizes dialects to Bokmål)
 4. Types the transcription into whatever window currently has focus, via `ydotool`
 
 A **cancel word** can discard captured speech mid-sentence and return to idle.
+
+A dictation can last up to 5 minutes. Whisper handles at most 30 seconds at a time, so a longer one is cut, at a pause if there is one, and transcribed while you speak. Nothing is typed before the dictation is over. If part of it could not be transcribed, `[...]` is typed in its place.
+
+If the microphone disappears, røst types what it heard until then and keeps trying to open the microphone again.
 
 ## Requirements
 
@@ -110,6 +114,17 @@ models_dir = "./models/wake_word"
 
 The threshold controls sensitivity (0.0-1.0). Lower = more sensitive but more false positives.
 
+### End of speech
+
+```toml
+[vad]
+model_path = "./models/vad/silero_vad.onnx"
+speech_threshold = 0.5
+silence_duration_ms = 2000     # a dictation ends after this much silence
+min_speech_duration_ms = 250   # anything shorter does not count as speech
+no_speech_timeout_ms = 5000    # stop listening if nobody has spoken by then
+```
+
 ### Submit word (optional)
 
 Detected during listening to immediately submit speech to STT, skipping the silence timeout:
@@ -169,12 +184,14 @@ beam_size = 5
 
 ## Architecture
 
-Two threads connected by a bounded(1) crossbeam channel:
+Two threads connected by a bounded crossbeam channel:
 
-- **Main thread**: audio capture → wake word detection → VAD → speech capture
-- **Worker thread**: STT → `ydotool type` into the focused window
+- **Main thread**: audio capture → wake word detection → VAD → speech capture, cut into pieces
+- **Worker thread**: STT of each piece as it arrives → `ydotool type` of the whole text into the focused window
 
-An `AtomicU64` interrupt counter enables cancellation: saying the wake word again during STT bumps the counter, and all pipeline stages check it between operations.
+`cargo run -- probe-dictation recording.wav` runs a 16 kHz mono WAV through all of it except the microphone and `ydotool`, and prints what would be typed.
+
+An `AtomicU64` interrupt counter enables cancellation. Its value identifies the current dictation, and the worker skips everything that belongs to an older one. The cancel word bumps it, and so does the wake word, unless a dictation is being recorded: saying the wake word while røst transcribes takes the text back.
 
 ## v1
 

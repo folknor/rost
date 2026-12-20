@@ -15,6 +15,7 @@ model_path = "./models/vad/silero_vad.onnx"
 speech_threshold = 0.5
 silence_duration_ms = 2000
 min_speech_duration_ms = 250
+no_speech_timeout_ms = 5000
 
 [stt]
 model_path = "./models/stt/nb-whisper-small-q5_0.bin"

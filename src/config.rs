@@ -46,17 +46,21 @@ pub struct VadConfig {
     pub silence_duration_ms: u32,
     #[serde(default = "default_min_speech_ms")]
     pub min_speech_duration_ms: u32,
+    /// Stop listening when no speech has begun this long after the wake word.
+    #[serde(default = "default_no_speech_timeout_ms")]
+    pub no_speech_timeout_ms: u32,
 }
 
 impl VadConfig {
     /// VAD config tuned for enrollment: shorter silence window since we're
     /// recording isolated words, not continuous speech.
-    pub fn for_enrollment() -> Self {
+    pub fn for_enrollment(model_path: &str) -> Self {
         Self {
-            model_path: default_vad_model(),
+            model_path: model_path.into(),
             speech_threshold: default_vad_threshold(),
             silence_duration_ms: 600,
             min_speech_duration_ms: 200,
+            no_speech_timeout_ms: default_no_speech_timeout_ms(),
         }
     }
 }
@@ -93,6 +97,9 @@ fn default_silence_ms() -> u32 {
 }
 fn default_min_speech_ms() -> u32 {
     250
+}
+fn default_no_speech_timeout_ms() -> u32 {
+    5000
 }
 fn default_language() -> String {
     "no".into()

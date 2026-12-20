@@ -120,11 +120,8 @@ Both still run the C++ library, so this is only worth doing if OpenSSL is a prob
 
 | Where | Problem |
 |---|---|
-| `src/main.rs` | Speech longer than 30 s is thrown away instead of transcribed |
-| `src/audio.rs` | If the microphone disappears, `recv` blocks forever and Ctrl+C no longer works |
 | `src/stt.rs` | Segments are dropped on no-speech probability alone. wavo, svod and oxinfer also require low average log-probability, which protects confident speech |
-| `src/vad.rs` | `process` can fall one call behind after a transition. Harmless for small chunks |
-| `src/vad.rs` | One threshold for both start and stop. Silero's own code stops 0.15 lower than it starts |
+| `src/endpoint.rs` | One threshold for both start and stop. Silero's own code stops 0.15 lower than it starts |
 | `src/playback.rs` | Comments describe old rodio and cpal versions |
 | `AGENTS.md`, `README.md` | They name the 5900X, and refer to `v1/`, which is not tracked |
 
@@ -375,7 +372,7 @@ sound server's socket.
   `ROST_DUMP_WAV` recordings before trusting its quality.
 - **Device names carry over**, so `input_device = "MXL"` should still work.
 - **Gap:** it ignores the message that a stream was killed, for example by an unplugged
-  microphone. røst needs a "no audio for N seconds" check.
+  microphone. `AudioStream::recv` already treats a lack of audio as a lost microphone, so keep that.
 - **Gap:** it gives up if one candidate socket path is missing, and a hung server can block it
   forever. Both are small fixes.
 - It needs PulseAudio or `pipewire-pulse` on the machine. Check with
@@ -476,9 +473,7 @@ Their dependency advice is obsolete: cpal, ort, whisper-rs and OpenBLAS all link
 - retrying at a higher temperature when a transcription looks bad
 - per-token confidence
 - hallucination phrases in a data file, with milder ones dropped only at low confidence
-- splitting long speech at pauses, which would also solve the 30-second limit
 - a token limit for short clips
-- an injectable clock for testing VAD timing
 
 ## 11. Licenses
 
