@@ -2,7 +2,7 @@
 # `brokkr bench NAME --help` the params. Every bench builds crates/rost-bench, and its Lua is beside
 # this file. bench_tests/ has contract tests for the scripts, which `brokkr check` runs.
 #
-# The machines that count are plantasjen (Ryzen 5900X) and kdbrain (Xeon E5-1650). Runs of one
+# The benches run on bygg, the development machine, and on kdbrain (Xeon E5-1650). Runs of one
 # `--rounds` invocation are from one machine. With `brokkr results --compare`, look for a `host:`
 # line: it names two runs that are not.
 #
@@ -16,7 +16,7 @@ bench_tests = "bench_tests"
 # OpenBLAS and ggml read these, and they change how fast whisper.cpp is.
 capture_env = ["OPENBLAS*", "GGML*", "WHISPER*"]
 
-# One engine on one recording. Engine against engine, once there are two:
+# One engine on one recording. `rost` is crates/rost-whisper. Engine against engine:
 #
 #   brokkr bench --rounds 6 --versus engine transcribe --engine whisper.cpp,rost
 #
@@ -34,13 +34,19 @@ capture_env = ["OPENBLAS*", "GGML*", "WHISPER*"]
 # `brokkr results` have the same verdict. whisper.cpp's beam search and its retries at higher
 # temperatures draw at random, so ask that question with `--beam 1 --fallback off`. To read the
 # texts, run `brokkr run rost-bench -- transcribe --show-text` with the arguments of a stored run.
+# Where two tokens are nearly as likely, a tiny difference in the arithmetic can change the text, so
+# different verdicts are a reason to read the texts and not yet an error.
+#
+# Both engines get the same audio context for every window. A fair race also needs a recording that
+# takes each of them a single window: whisper.cpp gives a later window the text of the one before, even
+# with `no_context`, and can place it elsewhere. How many tokens each decodes can still differ.
 [bench.transcribe]
 script_file = "transcribe.lua"
 description = "Load a speech-to-text model and transcribe a recording several times"
 version = 1
 target = "rost-bench"
 profile = "release"
-params.engine = { choices = ["whisper.cpp"], required = true, help = "the engine to run" }
+params.engine = { choices = ["whisper.cpp", "rost"], required = true, help = "the engine to run" }
 params.model = { from = "data.models", default = "nb-whisper-small-q5_0", help = "the model" }
 params.recording = { from = "data.recordings", default = "dump", help = "the speech to transcribe" }
 params.beam = { integer = "u16", min = 1, default = "5", help = "beams to search with; 1 is greedy decoding" }

@@ -1,10 +1,12 @@
-use std::num::{NonZeroU16, NonZeroU32};
+use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
-use rost_whisper::{AudioContext, SAMPLES_PER_FRAME};
+use rost_whisper::{
+    AudioContext, Cancel, EngineOptions, Language, SAMPLES_PER_FRAME, Search, TranscribeOptions,
+};
 use serde_json::json;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
@@ -47,6 +49,7 @@ pub struct Args {
 enum Engine {
     #[value(name = "whisper.cpp")]
     WhisperCpp,
+    Rost,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -70,6 +73,7 @@ pub fn run(args: &Args) -> Result<()> {
     let samples = wav::read(&args.recording)?;
     let outcome = match args.engine {
         Engine::WhisperCpp => whisper_cpp(args, &samples)?,
+        Engine::Rost => rost(args, &samples)?,
     };
     let text = outcome.texts.first().context("no passes")?;
     // Every pass starts afresh with fixed seeds, so there is no reason for it to differ.
@@ -99,6 +103,54 @@ pub fn run(args: &Args) -> Result<()> {
     Ok(())
 }
 
+/// The positions every window of the recording gets. whisper.cpp has one number for all of them, so
+/// the engine does not fit its own to what is left after the first window.
+fn audio_context(samples: &[f32], full: usize) -> Result<usize> {
+    Ok(CONTEXT.positions(samples.len().div_ceil(SAMPLES_PER_FRAME), full)?)
+}
+
+fn rost(args: &Args, samples: &[f32]) -> Result<Outcome> {
+    let start = Instant::now();
+    let options = EngineOptions {
+        threads: Some(NonZeroUsize::from(args.threads)),
+        ..EngineOptions::default()
+    };
+    let engine = rost_whisper::Engine::load(&args.model, &options)?;
+    let load = start.elapsed();
+
+    let audio_context = audio_context(samples, engine.model().dims.audio_context)?;
+    let mut options = TranscribeOptions {
+        search: match args.beam.get() {
+            1 => Search::Greedy,
+            beams => Search::Beam {
+                width: beams.into(),
+            },
+        },
+        audio_context: AudioContext::Positions(audio_context),
+        suppress_non_speech: true,
+        ..TranscribeOptions::new(LANGUAGE.parse::<Language>()?)
+    };
+    if args.fallback == Switch::Off {
+        options.fallback_temperatures.clear();
+    }
+    let mut outcome = Outcome {
+        load,
+        passes: Vec::new(),
+        texts: Vec::new(),
+        audio_context,
+        build: format!("rost-whisper, {:?}", engine.compute().isa().level()),
+    };
+    for _ in 0..args.passes.get() {
+        let start = Instant::now();
+        let text = engine
+            .transcribe(samples, &options, Cancel::never())?
+            .text();
+        outcome.passes.push(start.elapsed());
+        outcome.texts.push(text);
+    }
+    Ok(outcome)
+}
+
 fn whisper_cpp(args: &Args, samples: &[f32]) -> Result<Outcome> {
     // Without this whisper.cpp logs to stderr.
     whisper_rs::install_logging_hooks();
@@ -106,8 +158,7 @@ fn whisper_cpp(args: &Args, samples: &[f32]) -> Result<Outcome> {
     let context = load(&args.model)?;
     let load = start.elapsed();
 
-    let full = usize::try_from(context.n_audio_ctx())?;
-    let audio_context = CONTEXT.positions(samples.len().div_ceil(SAMPLES_PER_FRAME), full)?;
+    let audio_context = audio_context(samples, usize::try_from(context.n_audio_ctx())?)?;
     let mut outcome = Outcome {
         load,
         passes: Vec::new(),

@@ -1,6 +1,6 @@
 //! Which tokens may follow a text.
 
-use super::Window;
+use super::{TOO_SHORT, Window};
 use crate::FRAMES_PER_POSITION;
 use crate::error::{Error, Result};
 use crate::kernels::Isa;
@@ -9,10 +9,6 @@ use crate::vocab::{SpecialTokens, Vocab};
 
 /// The latest timestamp a text can begin with: one second.
 const LATEST_FIRST_STEP: usize = 50;
-
-/// Frames that are too few to hold speech. [`crate::Engine::transcribe`] skips what is left of a
-/// clip when it is shorter.
-const TOO_SHORT: usize = 10;
 
 /// What only describes sounds, on its own or after a space. This is OpenAI's list, which
 /// whisper.cpp has too.

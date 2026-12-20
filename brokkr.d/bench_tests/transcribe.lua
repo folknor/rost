@@ -54,6 +54,17 @@ test("params reach the harness", function()
     assert(value_of(argv, "--fallback") == "off" and value_of(argv, "--passes") == "1")
 end)
 
+test("the other engine is asked for by its name, and stored under it", function()
+    local r = run {
+        bench = "transcribe",
+        params = { "--engine", "rost" },
+        calls = { { stdout = json.encode(report({ engine = "rost" })) } },
+    }
+    assert(r.outcome == "completed", r.reason)
+    assert(value_of(r.calls[1].argv, "--engine") == "rost")
+    assert(r.record.engine == "rost", r.record.engine)
+end)
+
 test("the verdict is the digest, and only known fields are stored", function()
     local r = transcribe({ stdout = json.encode(report({ words = "noe noen sa" })) })
     assert(r.verdict == "00112233445566ff", r.verdict)

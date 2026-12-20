@@ -1,12 +1,19 @@
 use std::num::NonZeroUsize;
 use std::path::Path;
 
+use std::time::Duration;
+
+use crate::FRAMES_PER_POSITION;
 use crate::cancel::Cancel;
+use crate::decoder::Decoder;
+use crate::decoding::{self, DecodedWindow, TOO_SHORT, Window, decode_window};
+use crate::encoder::{EncoderState, encode};
 use crate::error::Result;
 use crate::kernels::{Compute, Isa};
 use crate::loader;
+use crate::mel::log_mel;
 use crate::model::Model;
-use crate::options::TranscribeOptions;
+use crate::options::{AudioContext, TranscribeOptions};
 use crate::pool::physical_cores;
 use crate::transcript::Transcript;
 
@@ -57,26 +64,328 @@ impl Engine {
         &self.compute
     }
 
-    /// Transcribes 16 kHz mono audio of any length. Less than 100 ms, whether a whole clip or what
-    /// is left after its last window, is too short to hold speech and gives no text.
+    /// Transcribes 16 kHz mono audio of any length.
+    ///
+    /// The clip is worked through in windows. Each starts where the one before says, and encodes the
+    /// audio context that [`TranscribeOptions::audio_context`] gives for what is left of the clip.
+    /// What is left counts in complete frames of 10 ms, and ten or fewer are too short to hold speech:
+    /// they give no text, whether they are a whole clip or its end.
+    ///
+    /// Options that the model cannot follow are refused whatever the length of the clip.
     pub fn transcribe(
         &self,
         samples: &[f32],
         options: &TranscribeOptions,
         cancel: Cancel<'_>,
     ) -> Result<Transcript> {
+        let Self { model, compute } = self;
+        let full = model.dims.audio_context;
         options.validate()?;
         cancel.check()?;
-        todo!(
-            "loop over the windows of {} samples: mel, encode, decode",
-            samples.len()
-        )
+        options.audio_context.positions(0, full)?;
+        decoding::prompt(&model.vocab, options, model.dims.text_context)?;
+
+        let mel = log_mel(&model.mel_filters, compute, samples, cancel)?;
+        let mut audio = EncoderState::default();
+        let mut decoder = None;
+        let frames = mel.audio_frames();
+        transcribe_windows(frames, options.audio_context, full, |first, window| {
+            let positions = window.encoded / FRAMES_PER_POSITION;
+            encode(
+                &model.encoder,
+                compute,
+                &mel,
+                first,
+                positions,
+                &mut audio,
+                cancel,
+            )?;
+            let ready = match decoder.take() {
+                None => {
+                    let beams = options.search.width();
+                    Decoder::new(&model.decoder, compute, &audio, beams, cancel)?
+                }
+                Some(used) => Decoder::next_window(used, &audio, cancel)?,
+            };
+            decode_window(
+                decoder.insert(ready),
+                &model.vocab,
+                compute.isa(),
+                options,
+                window,
+                cancel,
+            )
+        })
     }
+}
+
+/// Goes through a clip of `frames` mel frames, and puts the segments of its windows on one clock.
+///
+/// `transcribe` gets the frame a window starts at and what the window covers. `full` is the model's
+/// audio context.
+fn transcribe_windows(
+    frames: usize,
+    context: AudioContext,
+    full: usize,
+    mut transcribe: impl FnMut(usize, Window) -> Result<DecodedWindow>,
+) -> Result<Transcript> {
+    let mut transcript = Transcript::default();
+    let mut first = 0;
+    while frames - first > TOO_SHORT {
+        let remaining = frames - first;
+        let window = Window {
+            encoded: FRAMES_PER_POSITION * context.positions(remaining, full)?,
+            remaining,
+        };
+        let decoded = transcribe(first, window)?;
+        // Anything else would repeat audio for ever, skip some, or run past the end.
+        assert!((1..=window.longest_advance()).contains(&decoded.advance));
+        let start = Duration::from_millis(10 * first as u64);
+        transcript
+            .segments
+            .extend(decoded.segments.into_iter().map(|mut segment| {
+                segment.start += start;
+                segment.end += start;
+                segment
+            }));
+        first += decoded.advance;
+    }
+    Ok(transcript)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
+    use crate::SAMPLES_PER_FRAME;
+    use crate::error::Error;
+    use crate::language::Language;
+    use crate::loader::tests::sample_model;
+    use crate::options::Search;
+    use crate::transcript::Segment;
+
+    const FIT: AudioContext = AudioContext::Fit {
+        margin: 5,
+        minimum: 0,
+    };
+
+    /// What a scripted window gives: its segments in frames from its start, and its advance.
+    type Scripted<'a> = (&'a [(u64, u64, &'a str)], usize);
+
+    /// The windows that were asked for, as first frame, frames encoded and frames remaining, and the
+    /// segments of the clip in frames.
+    type Windows = (Vec<(usize, usize, usize)>, Vec<(u128, u128, String)>);
+
+    fn scripted(frames: usize, context: AudioContext, script: &[Scripted<'_>]) -> Windows {
+        let mut asked = Vec::new();
+        let transcript = transcribe_windows(frames, context, 50, |first, window| {
+            let (segments, advance) = script[asked.len()];
+            asked.push((first, window.encoded, window.remaining));
+            let segments = segments.iter().map(|&(start, end, text)| Segment {
+                start: Duration::from_millis(10 * start),
+                end: Duration::from_millis(10 * end),
+                text: text.to_owned(),
+                no_speech_prob: 0.0,
+                avg_logprob: 0.0,
+            });
+            Ok(DecodedWindow {
+                segments: segments.collect(),
+                tokens: Vec::new(),
+                advance,
+            })
+        })
+        .expect("it decodes");
+        assert_eq!(asked.len(), script.len(), "windows");
+        let frames = |time: Duration| time.as_millis() / 10;
+        let segments = transcript.segments.into_iter();
+        let segments = segments.map(|s| (frames(s.start), frames(s.end), s.text));
+        (asked, segments.collect())
+    }
+
+    #[test]
+    fn each_window_starts_where_the_last_one_says() {
+        // One that leaves an unfinished segment to the next, one of silence, and one that starts at
+        // an odd frame and needs less than the full context.
+        let script: [Scripted<'_>; 4] = [
+            (&[(0, 20, " a"), (24, 40, " b")], 40),
+            (&[(20, 60, " c")], 100),
+            (&[], 71),
+            (&[(2, 30, " d")], 30),
+        ];
+        let (asked, segments) = scripted(241, FIT, &script);
+        assert_eq!(
+            asked,
+            [
+                (0, 100, 241),
+                (40, 100, 201),
+                (140, 100, 101),
+                (211, 40, 30)
+            ]
+        );
+        let expected = [
+            (0, 20, " a"),
+            (24, 40, " b"),
+            (60, 100, " c"),
+            (213, 241, " d"),
+        ];
+        assert_eq!(segments, expected.map(|(a, b, t)| (a, b, t.to_owned())));
+    }
+
+    #[test]
+    fn ten_frames_are_too_short_for_a_window() {
+        for frames in 0..=10 {
+            assert_eq!(scripted(frames, FIT, &[]), (Vec::new(), Vec::new()));
+            let (asked, _) = scripted(100 + frames, AudioContext::Full, &[(&[], 100)]);
+            assert_eq!(asked, [(0, 100, 100 + frames)]);
+        }
+        assert_eq!(scripted(11, FIT, &[(&[], 11)]).0, [(0, 22, 11)]);
+        let two = scripted(111, AudioContext::Full, &[(&[], 100), (&[], 11)]).0;
+        assert_eq!(two, [(0, 100, 111), (100, 100, 11)]);
+    }
+
+    #[test]
+    fn a_window_that_fails_ends_the_transcription() {
+        let mut windows = 0;
+        let result = transcribe_windows(300, AudioContext::Full, 50, |_, window| {
+            windows += 1;
+            if windows == 2 {
+                return Err(Error::Cancelled);
+            }
+            Ok(DecodedWindow {
+                segments: Vec::new(),
+                tokens: Vec::new(),
+                advance: window.longest_advance(),
+            })
+        });
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert_eq!(windows, 2);
+    }
+
+    fn engine(threads: usize) -> Engine {
+        let threads = NonZeroUsize::new(threads).expect("not zero");
+        Engine {
+            model: sample_model(),
+            compute: Compute::new(Isa::detect(), threads).expect("threads"),
+        }
+    }
+
+    /// A tone that changes all the time.
+    fn sound(frames: usize) -> Vec<f32> {
+        (0..u16::try_from(frames * SAMPLES_PER_FRAME / 16).expect("short"))
+            .flat_map(|i| {
+                let pitch = 0.05 + f32::from(i % 997) / 500.0;
+                let loudness = f32::from(i % 613) / 700.0;
+                (0..16u8).map(move |j| loudness * (pitch * f32::from(j)).sin())
+            })
+            .collect()
+    }
+
+    fn options(audio_context: AudioContext) -> TranscribeOptions {
+        TranscribeOptions {
+            search: Search::Beam { width: 2 },
+            audio_context,
+            ..TranscribeOptions::new(Language::NORWEGIAN)
+        }
+    }
+
+    /// The same as [`Engine::transcribe`], but nothing is left from one window to the next.
+    fn with_fresh_state(
+        engine: &Engine,
+        samples: &[f32],
+        options: &TranscribeOptions,
+    ) -> Transcript {
+        let Engine { model, compute } = engine;
+        let cancel = Cancel::never();
+        let mel = log_mel(&model.mel_filters, compute, samples, cancel).expect("a spectrogram");
+        let full = model.dims.audio_context;
+        let context = options.audio_context;
+        transcribe_windows(mel.audio_frames(), context, full, |first, window| {
+            let mut audio = EncoderState::default();
+            let positions = window.encoded / 2;
+            encode(
+                &model.encoder,
+                compute,
+                &mel,
+                first,
+                positions,
+                &mut audio,
+                cancel,
+            )?;
+            let mut decoder = Decoder::new(&model.decoder, compute, &audio, 2, cancel)?;
+            let isa = compute.isa();
+            decode_window(&mut decoder, &model.vocab, isa, options, window, cancel)
+        })
+        .expect("it decodes")
+    }
+
+    #[test]
+    fn windows_leave_nothing_behind_and_threads_change_nothing() {
+        // Windows of equal size, and a full one followed by a short one.
+        for (frames, context, windows) in [(350, AudioContext::Positions(50), 4), (3200, FIT, 2)] {
+            let (samples, options) = (sound(frames), options(context));
+            let one = engine(1);
+            let found = one
+                .transcribe(&samples, &options, Cancel::never())
+                .expect("a transcript");
+            assert_eq!(found, with_fresh_state(&one, &samples, &options));
+            let threaded = engine(5).transcribe(&samples, &options, Cancel::never());
+            assert_eq!(Some(&found), threaded.ok().as_ref());
+
+            // The model must hear a difference between the windows, or this shows nothing.
+            let mut heard: Vec<u32> = found
+                .segments
+                .iter()
+                .map(|s| s.avg_logprob.to_bits())
+                .collect();
+            heard.sort_unstable();
+            heard.dedup();
+            assert_eq!(heard.len(), windows);
+            let end = found.segments.last().expect("not empty").end;
+            assert!(end <= Duration::from_millis(10 * frames as u64));
+        }
+    }
+
+    #[test]
+    fn the_caller_can_stop_it_at_any_point() {
+        let (engine, samples) = (engine(2), sound(250));
+        let options = options(AudioContext::Positions(50));
+        let mut stops = 0;
+        loop {
+            let asked = Cell::new(0);
+            let stop = || asked.replace(asked.get() + 1) == stops;
+            match engine.transcribe(&samples, &options, Cancel::when(&stop)) {
+                Ok(_) => break,
+                Err(error) => assert!(matches!(error, Error::Cancelled)),
+            }
+            stops += 1;
+        }
+        // Three windows with at least two layers each.
+        assert!(stops > 6, "{stops}");
+    }
+
+    #[test]
+    fn options_the_model_cannot_follow_are_refused_without_audio() {
+        let engine = engine(1);
+        let good = options(AudioContext::Full);
+        let none = engine.transcribe(&[], &good, Cancel::never());
+        assert_eq!(none.ok(), Some(Transcript::default()));
+        let bad = [
+            options(AudioContext::Positions(1501)),
+            TranscribeOptions {
+                max_tokens: Some(0),
+                ..good.clone()
+            },
+            TranscribeOptions {
+                language: "yue".parse().expect("a language of newer models"),
+                ..good
+            },
+        ];
+        for options in bad {
+            let result = engine.transcribe(&[], &options, Cancel::never());
+            assert!(matches!(result, Err(Error::Options(_))));
+        }
+    }
 
     #[test]
     fn an_engine_can_be_shared_between_threads() {

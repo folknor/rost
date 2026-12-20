@@ -236,6 +236,23 @@ impl Sample {
     }
 }
 
+/// A model with one layer on each side and weights without meaning, for tests of the whole engine. Its
+/// text context has room for three tokens after the prompt.
+pub(crate) fn sample_model() -> Model {
+    let mut sample = Sample::new(TYPE_Q5_0);
+    // Numbers this large would drown the audio.
+    for tensor in &mut sample.tensors {
+        if tensor.kind == TYPE_F32 {
+            let values = tensor.values();
+            tensor.data = values
+                .iter()
+                .flat_map(|x| (x / 65_536.0).to_le_bytes())
+                .collect();
+        }
+    }
+    sample.load(AsStored).expect("a good file")
+}
+
 fn parse(bytes: &[u8], format: WeightFormat) -> Result<Model> {
     let path = Path::new("sample.bin");
     read(Cursor::new(bytes), path, Isa::detect(), format, format)

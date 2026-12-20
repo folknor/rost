@@ -16,6 +16,10 @@ use crate::vocab::Vocab;
 use rules::{Rules, index, not_numbers};
 use search::{Choice, Random, Search};
 
+/// This many frames or fewer are too short to hold speech. A timestamp that leaves no more of the clip
+/// ends the text, and [`crate::Engine::transcribe`] starts no window for so little.
+pub(crate) const TOO_SHORT: usize = 10;
+
 /// The audio a window covers, in mel frames of 10 ms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Window {
@@ -88,13 +92,7 @@ pub fn decode_window(
         "a search {width} wide with a model for {} beams",
         model.max_beams()
     );
-    let prompt = prompt(vocab, options)?;
-    if prompt.len() > model.context_limit() {
-        return Err(Error::Model(format!(
-            "a text context of {}, too short to start a text",
-            model.context_limit()
-        )));
-    }
+    let prompt = prompt(vocab, options, model.context_limit())?;
     let last = prompt.len() - 1;
     let rules = Rules::new(vocab, options, window);
     let search = Search {
@@ -154,8 +152,9 @@ pub fn decode_window(
     })
 }
 
-/// What the model is given before its first token of text.
-fn prompt(vocab: &Vocab, options: &TranscribeOptions) -> Result<Vec<u32>> {
+/// What the model is given before its first token of text. Fails if the model does not know the
+/// language, or if `limit`, its text context, has no room for the prompt.
+pub(crate) fn prompt(vocab: &Vocab, options: &TranscribeOptions, limit: usize) -> Result<Vec<u32>> {
     let special = vocab.special();
     let mut prompt = vec![special.start_of_transcript];
     if let Some(language) = special.language(options.language)? {
@@ -163,6 +162,11 @@ fn prompt(vocab: &Vocab, options: &TranscribeOptions) -> Result<Vec<u32>> {
     }
     if !options.timestamps {
         prompt.push(special.no_timestamps);
+    }
+    if prompt.len() > limit {
+        return Err(Error::Model(format!(
+            "a text context of {limit}, too short to start a text"
+        )));
     }
     Ok(prompt)
 }
