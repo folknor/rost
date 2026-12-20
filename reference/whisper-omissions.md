@@ -113,3 +113,91 @@ context can expose a disagreement, but preferring more words also rewards
 hallucinations. Test whether independent evidence of speech in the disputed
 interval can select the better result. A timestamp spanning that interval
 does not tell how many words were said.
+
+## When the end token leaves speech behind
+
+There is a second failure with a different remedy. On the dictation starting
+4.352 s into `dump.wav`, small q5_0 at beam five ended its second segment
+at 7.08 s and chose the end token. Its mean log probability was -0.292.
+The engine advanced by all 19.35 s of complete frames. Five words survived.
+The two-part retry below gave 19, including the remaining greetings, with
+some spelling changes.
+
+On 579 arbitrary cuts of the same recording and eight read sentences,
+64 small-model texts had fewer than 60% of the local median word count.
+In 54 of those the last segment left at least three seconds. All 100
+arbitrary cuts with such a gap that we replayed ended in a closing
+timestamp and the end token and advanced the full window. Their mean
+token log probabilities ranged from -0.682 to -0.160. Even an early end
+with high confidence can be wrong. Sometimes the words are from the end
+of the audio and the missing speech comes *before* them.
+
+### Recovery in Engine::transcribe
+
+Only consider a whole advance with the end token, timestamps enabled
+and no explicit token limit. Require at least nine seconds of audio in
+the window and three seconds after the last segment. Allow one second
+of timestamp error before checking the remaining signal. Use the tenth
+and ninetieth percentiles of power in 10 ms frames. Require a factor of
+16 between them and a high level within 20 dB of the window's high level.
+This rejects steady noise and faint room sound without assuming a mic gain.
+It is a conservative test for activity. Other varying sounds can pass.
+
+Split at the quietest 200 ms in the middle third, at least 10 dB down,
+with activity on both sides. Retry the two parts independently using
+the original mel scale and the caller's context policy. No overlap,
+recursion or change of advance. Each part must finish its window, leave
+less than three seconds, score at least -0.5 and have at most 20 letters
+and digits per second. These are selection rules for an optional retry.
+They never discard an original transcription.
+
+Require at least three additional words and reject a repeated passage
+of eight words or more. Keep at least half of the original words in order
+and miss at most two, ignoring case and punctuation. Comparing letters
+instead let a replacement lose five consecutive words while matching
+90% of the letters. The check can reject real repetitions and can still
+miss substitutions. A rejected retry leaves the first text intact.
+
+### Evidence and limits
+
+Small q5_0, beam five, margin 100 and normal temperature fallback on
+bygg. Replay the original cuts with gaps of at least three seconds,
+keeping the archived baseline on the other cuts. The local median uses
+up to five adjacent cuts each way, Rust greedy and beam five and
+whisper.cpp beam five. Neighbours can fail together. The cuts overlap
+and the numbers are comparisons on these recordings only.
+
+| Policy | Below 60% of median, of 579 | Unmatched reference words, of 8084 | New repeated passages | New insertion runs |
+|---|---:|---:|---:|---:|
+| Original | 64 | 1344 | 0 | 0 |
+| Append from last timestamp | 18 | 974 | 30 | 6 |
+| Replace with full context | 28 | 804 | 2 | 4 |
+| Replace with two parts | 12 | 588 | 1 | 1 |
+| Guarded two parts | 34 | 1026 | 0 | 0 |
+
+The last three columns use the 309 cuts of read speech. For omissions
+match the words of fully contained sentences, transcribed in isolation,
+in order against the whole output. For extra text align to all sentences
+touched by a cut, allowing free truncation at either end of the reference.
+Count cuts newly repeating a three-word sequence (all are unique in the
+reference), then cuts with at least three consecutive insertions and no
+such repeat. A split without checks repeated a 17-word passage.
+
+These are proxies. With the guarded retry, individual inserted words
+outside repeated word pairs rose from 424 to 447. Insertions in repeated
+pairs stayed at 47. Three cuts each lost one previously matched reference
+word. Spelling, partial words, and mistakes in the isolated text can
+all affect these counts. They cannot establish zero invention or loss.
+
+The guarded retry changed 60 arbitrary cuts and none of 194 cuts with
+room sound at the end. On a separate systematic sample of 72 cuts with
+medium, two changed. Both retained the original words in order. The
+models share the same source audio. Neither test establishes performance
+on new speakers. The omission inside a segment at the start of this
+document remains possible.
+
+For each model also check five lengths of zeros, five of room sound,
+15 of random noise and eight sentences with nine seconds of quiet room
+sound added. No guarded retry changed any of them. The unfiltered
+baseline itself returned words on 24 of 25 non-speech clips for small
+and 22 for medium. This recovery does not solve silence detection.

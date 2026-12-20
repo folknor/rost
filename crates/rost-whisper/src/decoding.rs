@@ -52,8 +52,9 @@ pub struct DecodedWindow {
     /// Always from 1 to [`Window::longest_advance`], so that a clip ends and no audio is skipped.
     /// If the model started a segment after a finished one, but did not finish it, this is where
     /// the finished one ends. The unfinished one is then not in `segments`, as the next window
-    /// decodes it again. In every other case it is the longest advance: no timestamps, silence, or a
-    /// text that came to the end of the clip.
+    /// decodes it again. Otherwise this is the longest advance, even when the model chose
+    /// the end token long before the audio ended. The engine checks for missed speech before
+    /// moving on.
     pub advance: usize,
 }
 

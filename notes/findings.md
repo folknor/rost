@@ -57,21 +57,15 @@ window that is 110 MB over the twelve layers, read once per step for all beams t
 them in 16 bits would halve it, but changes the arithmetic, and the Xeon cannot convert half precision
 in hardware. Sizes calculated, the share of the time not measured.
 
-## F190. Whisper can end its text early, and the rest of the piece is lost
+## F190. Check the remaining omissions against independent speech
 
-The model sometimes ends its text after a finished segment, long before the audio ends.
-`segments::cut` in `crates/rost-whisper/src/decoding/segments.rs` then skips the rest of the window, as
-whisper.cpp and OpenAI's code do. What is typed looks complete. `brokkr run -- probe-dictation dump.wav`
-shows it: the dictation is cut off by the end of the file, and what follows the first three phrases is
-missing. whisper.cpp got that one right, but has the same fault on other cuts.
+On the small model at beam five, 34 of 579 arbitrary cuts still fell below 60% of the
+neighbouring word count in replay. Of these, 24 originally left at least three seconds after
+the last segment. The other ten gave no such warning. The guarded split in
+`crates/rost-whisper/src/engine/recovery.rs` also left all 194 dictation-like cuts alone,
+including eight below 75% of the expected words.
 
-Measured with the small model and beam 5 at ea9b63c. Of 579 cuts of 15 to 27 s at arbitrary places, 64
-gave under 60% of the words that neighbouring cuts gave, and 57 with whisper.cpp, mostly the same ones. Of
-194 made like real dictations, from the wake word or a pause to the end of the speech plus about 2 s of room
-sound, 8 and 7 gave under 75% of the words due, and none under 60%. So it matters most where a piece ends without silence:
-at a forced cut, a submit word, a lost microphone. One speaker and eight sentences read aloud.
-
-Candidate: if røst's VAD heard speech well after the last segment ends, transcribe the rest again. To
-test first: words typed twice when the last timestamp is too early, and text made up when the VAD took
-noise for speech, since nb-whisper makes up text for silence and never reports it.
-`reference/whisper-omissions.md` describes a different loss, inside a text.
+Check new speakers and verified transcripts before relaxing the guards. Count lost, invented
+and repeated words separately, including single words. The overlapping cuts and isolated
+sentence proxies in `reference/whisper-omissions.md` cannot distinguish every substitution
+from an insertion. A retry from the last timestamp can repeat a whole passage.

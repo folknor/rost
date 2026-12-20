@@ -11,11 +11,13 @@ use crate::encoder::{EncoderState, encode};
 use crate::error::Result;
 use crate::kernels::{Compute, Isa};
 use crate::loader;
-use crate::mel::log_mel;
+use crate::mel::{Mel, log_mel};
 use crate::model::Model;
 use crate::options::{AudioContext, TranscribeOptions};
 use crate::pool::physical_cores;
 use crate::transcript::Transcript;
+
+mod recovery;
 
 /// How to load and run a model.
 #[derive(Clone, Copy, Debug, Default)]
@@ -71,6 +73,10 @@ impl Engine {
     /// What is left counts in complete frames of 10 ms, and ten or fewer are too short to hold speech:
     /// they give no text, whether they are a whole clip or its end.
     ///
+    /// If a timed text ends early with substantial sound left, the engine may try the window
+    /// once more in two independent parts. Each uses the configured audio context. This does
+    /// not change where the next window starts. An explicit token limit disables this retry.
+    ///
     /// Options that the model cannot follow are refused whatever the length of the clip.
     pub fn transcribe(
         &self,
@@ -89,12 +95,12 @@ impl Engine {
         let mut audio = EncoderState::default();
         let mut decoder = None;
         let frames = mel.audio_frames();
-        transcribe_windows(frames, options.audio_context, full, |first, window| {
+        let mut decode = |mel: &Mel, first, window: Window| {
             let positions = window.encoded / FRAMES_PER_POSITION;
             encode(
                 &model.encoder,
                 compute,
-                &mel,
+                mel,
                 first,
                 positions,
                 &mut audio,
@@ -115,6 +121,34 @@ impl Engine {
                 window,
                 cancel,
             )
+        };
+        transcribe_windows(frames, options.audio_context, full, |first, window| {
+            let mut decoded = decode(&mel, first, window)?;
+            if options.timestamps
+                && options.max_tokens.is_none()
+                && decoded.advance == window.longest_advance()
+                && decoded.tokens.last() == Some(&model.vocab.special().end_of_text)
+            {
+                let start = first * crate::SAMPLES_PER_FRAME;
+                let end = start + decoded.advance * crate::SAMPLES_PER_FRAME;
+                recovery::retry(
+                    &mut decoded.segments,
+                    &samples[start..end],
+                    |offset, remaining| {
+                        let positions = options.audio_context.positions(remaining, full)?;
+                        let part = mel.section(first + offset, remaining);
+                        decode(
+                            &part,
+                            0,
+                            Window {
+                                encoded: FRAMES_PER_POSITION * positions,
+                                remaining,
+                            },
+                        )
+                    },
+                )?;
+            }
+            Ok(decoded)
         })
     }
 }

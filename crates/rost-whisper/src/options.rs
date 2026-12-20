@@ -22,7 +22,8 @@ pub struct TranscribeOptions {
     pub stop_on_repetition: bool,
     /// When a window decodes badly by [`Thresholds`], decode it again by sampling one sequence at
     /// each of these temperatures in turn, and keep the first that is good enough, or the last.
-    /// Empty means one attempt only. Sampling is seeded, so the same clip gives the same text.
+    /// Empty disables temperature fallback. It does not disable the engine's check for missed
+    /// speech. Sampling is seeded, so the same clip gives the same text.
     pub fallback_temperatures: Vec<f32>,
     pub thresholds: Thresholds,
 }

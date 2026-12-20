@@ -110,6 +110,20 @@ impl Mel {
         self.data.len() / self.bins
     }
 
+    /// Isolate part of a window for a retry, keeping the scale of the whole clip. Only the
+    /// part that reaches the real end gets the extra frames that straddle that end.
+    pub(crate) fn section(&self, first: usize, frames: usize) -> Self {
+        let end = first + frames;
+        let stored = if end == self.audio_frames {
+            self.stored_frames().saturating_sub(first)
+        } else {
+            frames
+        };
+        let mut data = vec![0.0; stored * self.bins];
+        self.copy_window(first, &mut data);
+        Self::new(self.bins, frames, self.silence, data)
+    }
+
     /// Fills `out`, `[frames][bins]`, with the frames from `first` on, and silence after them.
     ///
     /// The zeros that the convolutions want before and after their input are not part of this:
@@ -547,6 +561,19 @@ mod tests {
             assert!((power[0] - zero).abs() < 1e-14);
             assert!((power[FREQUENCIES - 1] - highest).abs() < 1e-14);
         }
+    }
+
+    #[test]
+    fn a_section_keeps_the_scale_but_excludes_neighbouring_frames() {
+        let mel = Mel::new(1, 5, -1.0, vec![1., 2., 3., 4., 5., 6.]);
+        let mut values = [0.; 4];
+        let middle = mel.section(1, 2);
+        middle.copy_window(0, &mut values);
+        assert_eq!(values, [2., 3., -1., -1.]);
+        let last = mel.section(3, 2);
+        assert_eq!(last.audio_frames(), 2);
+        last.copy_window(0, &mut values);
+        assert_eq!(values, [4., 5., 6., -1.]);
     }
 
     #[test]
