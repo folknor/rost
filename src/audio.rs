@@ -239,25 +239,49 @@ impl Capture {
     }
 }
 
+/// Monotonic time including time spent suspended.
+fn capture_time() -> Result<Duration> {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: time is valid writable storage for the clock reading.
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut time) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("Read the capture clock");
+    }
+    Ok(Duration::new(
+        u64::try_from(time.tv_sec)?,
+        u32::try_from(time.tv_nsec)?,
+    ))
+}
+
 /// Pass audio on until there is a gap in it, which is the error, or until
 /// nobody wants it.
 fn read_audio(connection: &mut Connection, sender: &Sender<Vec<f32>>) -> Result<()> {
     let mut bytes = Vec::new();
     let mut timeout = FIRST_AUDIO_TIMEOUT;
-    let mut deadline = Instant::now() + timeout;
+    let mut capture_deadline = capture_time()? + timeout;
+    let mut socket_deadline = Instant::now() + timeout;
     let gap = loop {
-        match connection.recorded(deadline) {
-            // Checked again, for when this thread was kept from running. The
-            // server throws audio away by itself if it is not fetched for long
-            // enough, and does not say so. That takes much longer than this.
-            Ok(Some(audio)) if audio.is_empty() => {}
-            Ok(Some(audio)) if Instant::now() <= deadline => {
-                bytes.extend(audio);
-                timeout = NO_AUDIO_TIMEOUT;
-                deadline = Instant::now() + timeout;
-            }
-            Ok(_) => break anyhow!("No audio for {timeout:?}"),
+        let audio = match connection.recorded(socket_deadline) {
+            Ok(Some(audio)) => audio,
+            Ok(None) => break anyhow!("No audio for {timeout:?}"),
             Err(e) => break e,
+        };
+        // Socket waits use Instant, which stops during system suspend on Linux.
+        // Check the capture clock before accepting even a packet already queued.
+        let now = match capture_time() {
+            Ok(now) => now,
+            Err(e) => break e,
+        };
+        if now > capture_deadline {
+            break anyhow!("No audio for {timeout:?}");
+        }
+        if !audio.is_empty() {
+            bytes.extend(audio);
+            timeout = NO_AUDIO_TIMEOUT;
+            capture_deadline = now + timeout;
+            socket_deadline = Instant::now() + timeout;
         }
         while bytes.len() >= CHUNK_SAMPLES * size_of::<f32>() {
             match sender.try_send(pulse::take_samples(&mut bytes, CHUNK_SAMPLES)) {

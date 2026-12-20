@@ -19,13 +19,6 @@ Ctrl+C should work in between, and a `ROST_DUMP_WAV` file from that session shou
 devices matching `input_device`, unplugging the one in use moves røst to the other for good.
 `brokkr test -p rost a_real_server` exercises capture and playback against the running server alone.
 
-## F230. A system suspend is not seen as a gap in the audio
-
-`read_audio` in `src/audio.rs` notices interruptions by the time between pieces of audio, measured with
-`Instant`, which on Linux stops while the machine sleeps. If the sound server delivers audio from before
-and after a suspend back to back, the wake word windows span the gap. A clock that counts the sleep
-(`CLOCK_BOOTTIME`) would catch it. Read from the code, not observed.
-
 ## F40. The engine does not notice repetition in a text of 32 tokens or fewer
 
 `crates/rost-whisper/src/decoding/search.rs`. Both the early stop and the entropy threshold need more
