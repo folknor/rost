@@ -26,8 +26,18 @@ pub struct EncoderState {
     /// What the first convolution makes of them, also between rows of zeros.
     convolved: Vec<f32>,
     activations: Activations,
-    /// The keys and values of one layer at a time.
+    /// The keys and values of one layer at a time, with room for the model's whole audio context.
     keys_values: Option<KeyValues>,
+    /// The model's audio context, once a window was encoded.
+    context: usize,
+}
+
+impl EncoderState {
+    /// The most positions a window of this model can have, as far as this state knows: at least
+    /// those of its window.
+    pub fn context(&self) -> usize {
+        self.context.max(self.positions)
+    }
 }
 
 /// Encodes `positions` positions of `mel`, starting at mel frame `first_frame`, into `state`.
@@ -80,31 +90,31 @@ pub fn encode(
         *x += position;
     }
 
+    state.context = most;
     let fits = |cache: &KeyValues| {
         cache.isa() == compute.isa()
             && cache.heads() == weights.heads
             && cache.state() == width
-            && cache.capacity() >= positions
+            && cache.capacity() >= most
     };
-    let mut keys_values = state
-        .keys_values
-        .take()
-        .filter(fits)
-        .unwrap_or_else(|| KeyValues::new(compute.isa(), weights.heads, width, positions));
+    if !state.keys_values.as_ref().is_some_and(fits) {
+        // Reserved, not touched: only what windows write is ever initialized.
+        state.keys_values = Some(KeyValues::new(compute.isa(), weights.heads, width, most));
+    }
+    let keys_values = state.keys_values.as_mut().expect("made above");
     for layer in &weights.layers {
         cancel.check()?;
         state.activations.self_attention(
             compute,
             &layer.attention_norm,
             &layer.attention,
-            vec![Tail::replacing(&mut keys_values)],
+            vec![Tail::replacing(keys_values)],
             Seen::First(positions),
         );
         state
             .activations
             .feed_forward(compute, &layer.feed_forward_norm, &layer.feed_forward);
     }
-    state.keys_values = Some(keys_values);
 
     state.output.resize(positions * width, 0.0);
     state

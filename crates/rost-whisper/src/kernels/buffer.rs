@@ -73,6 +73,21 @@ impl Buffer {
         Self(vec![Line([0.0; LINE]); len.div_ceil(LINE)])
     }
 
+    /// Nothing yet, with room for at least `len` floats reserved. Reserving touches no memory, so
+    /// pages that [`Self::grow`] never reaches cost nothing.
+    pub fn reserved(len: usize) -> Self {
+        Self(Vec::with_capacity(len.div_ceil(LINE)))
+    }
+
+    /// Makes it hold at least `len` floats, zeros where it held none. Within what was reserved
+    /// nothing moves.
+    pub fn grow(&mut self, len: usize) {
+        let lines = len.div_ceil(LINE);
+        if self.0.len() < lines {
+            self.0.resize(lines, Line([0.0; LINE]));
+        }
+    }
+
     pub fn lines(&self) -> &[Line] {
         &self.0
     }

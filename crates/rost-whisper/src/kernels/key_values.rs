@@ -28,8 +28,12 @@ pub struct KeyValues {
     shape: Shape,
     capacity: usize,
     len: usize,
+    /// How far the open write in [`Self::parts`] reaches: [`Self::finish`] may count no more.
+    prepared: usize,
     /// `[capacity / lanes][heads]`, each first keys as `[width][lanes]`, then values as
-    /// `[lanes][padded]`. All of it is initialized, also what lies past the length.
+    /// `[lanes][padded]`. Room for all of it is reserved when the cache is made, but only the chunks
+    /// up to the furthest ever written are initialized, so a cache costs what it is used for. They stay
+    /// initialized when the cache is cleared and used again; what lies past the length is stale.
     data: Data,
 }
 
@@ -128,16 +132,33 @@ impl KeyValues {
         };
         let size = capacity.div_ceil(lanes) * shape.chunk();
         let data = if format == Format::Bf16 && lanes == LINE {
-            Data::Halves(vec![Half::default(); size / LINE])
+            Data::Halves(Vec::with_capacity(size / LINE))
         } else {
-            Data::Floats(Buffer::zeros(size))
+            Data::Floats(Buffer::reserved(size))
         };
         Self {
             isa,
             shape,
             capacity,
             len: 0,
+            prepared: 0,
             data,
+        }
+    }
+
+    /// Initializes the chunks up to the one that holds position `end - 1`, if they are not yet.
+    fn grow(&mut self, end: usize) {
+        let chunks = end.div_ceil(self.shape.lanes);
+        match &mut self.data {
+            // A chunk of the scalar kernels is not whole lines, so the floats are counted in all.
+            Data::Floats(data) => data.grow(chunks * self.shape.chunk()),
+            Data::Halves(data) => {
+                let lines = chunks * self.shape.chunk() / LINE;
+                if data.len() < lines {
+                    // Within what was reserved, so nothing moves.
+                    data.resize(lines, Half::default());
+                }
+            }
         }
     }
 
@@ -174,6 +195,7 @@ impl KeyValues {
     /// Forgets every position.
     pub fn clear(&mut self) {
         self.len = 0;
+        self.prepared = 0;
     }
 
     /// Writes positions from `first` on, and forgets any after them. Each row is the `state` values
@@ -199,6 +221,8 @@ impl KeyValues {
         assert!(count <= self.capacity - first, "the cache is full");
         self.len = first;
         let (shape, end) = (self.shape, first + count);
+        self.prepared = end;
+        self.grow(end);
         let begin = first / shape.lanes;
         let after = if count == 0 {
             begin
@@ -232,8 +256,13 @@ impl KeyValues {
 
     /// Says that the first `len` positions are written.
     pub(crate) fn finish(&mut self, len: usize) {
-        assert!((self.len..=self.capacity).contains(&len));
+        assert!(
+            (self.len..=self.prepared).contains(&len),
+            "positions that no part was handed out for"
+        );
+        // The write is over: what it did not reach cannot be counted later.
         self.len = len;
+        self.prepared = len;
     }
 
     /// Becomes the first `len` positions of `other`, given that the first `same` already are.
@@ -242,6 +271,7 @@ impl KeyValues {
         assert!(same <= self.len && same <= len && len <= other.len && len <= self.capacity);
         let shape = self.shape;
         let chunks = len.div_ceil(shape.lanes);
+        self.grow(len);
         // The positions of chunk `i` to copy, if any.
         let range = |i: usize| {
             let start = i * shape.lanes;
@@ -292,6 +322,7 @@ impl KeyValues {
             _ => unreachable!("the shapes are the same, and so are the formats"),
         }
         self.len = len;
+        self.prepared = len;
     }
 
     /// The key and the value of one position in one head, as the scalar kernels keep them.
@@ -623,6 +654,55 @@ mod tests {
                 assert_eq!(seen(&some), [5, 6, 7, 7, 7][first..end]);
             }
         }
+    }
+
+    /// Lines that are initialized.
+    fn touched(cache: &KeyValues) -> usize {
+        match &cache.data {
+            Data::Floats(data) => data.lines().len(),
+            Data::Halves(data) => data.len(),
+        }
+    }
+
+    #[test]
+    fn only_chunks_that_were_written_are_initialized() {
+        let rows = rows(20);
+        for isa in Isa::all() {
+            for format in [Format::F32, Format::Bf16] {
+                let mut cache = KeyValues::with_format(isa, 2, 4, 1000, format);
+                assert_eq!(touched(&cache), 0);
+                cache.store(0, Rows::dense(&rows, 8));
+                let chunks = 20usize.div_ceil(cache.shape.lanes);
+                let lines = (chunks * cache.shape.chunk()).div_ceil(LINE);
+                assert_eq!(touched(&cache), lines);
+                // Used again, it keeps what it has and shows only what is written now.
+                cache.clear();
+                let other: Vec<f32> = rows[..24].iter().map(|x| -x).collect();
+                cache.store(0, Rows::dense(&other, 8));
+                assert_eq!(touched(&cache), lines);
+                check(&cache, &[&kept(format, &other)]);
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "no part was handed out")]
+    fn positions_that_were_not_handed_out_cannot_count() {
+        let mut cache = KeyValues::new(Isa::detect(), 2, 4, 40);
+        cache.store(0, Rows::dense(&rows(20), 8));
+        cache.clear();
+        assert_eq!(cache.parts(0, 1).count(), 1);
+        cache.finish(17);
+    }
+
+    #[test]
+    #[should_panic(expected = "no part was handed out")]
+    fn a_finished_write_cannot_count_more() {
+        let mut cache = KeyValues::new(Isa::detect(), 2, 4, 40);
+        cache.store(0, Rows::dense(&rows(20), 8));
+        assert_eq!(cache.parts(0, 17).count(), 2);
+        cache.finish(16);
+        cache.finish(17);
     }
 
     #[test]

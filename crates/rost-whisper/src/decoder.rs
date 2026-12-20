@@ -9,6 +9,20 @@ use crate::kernels::{Compute, Epilogue, Format, KeyValues, Rows, Seen};
 use crate::model::DecoderWeights;
 use crate::token_model::TokenModel;
 
+/// What a decoder computes in, kept from one transcription to the next so that it is allocated,
+/// and its pages touched, only once. It holds no window: a [`Decoder`] made with it projects the
+/// audio of its window again before any text can be decoded.
+#[derive(Debug, Default)]
+pub struct Storage {
+    /// The keys and values of the audio, per layer, with room for the model's whole audio context.
+    cross: Vec<KeyValues>,
+    /// The keys and values of the text.
+    text: Option<BeamCache>,
+    activations: Activations,
+    /// `[scored][vocab]` of the last call, and possibly more that means nothing.
+    logits: Vec<f32>,
+}
+
 /// The decoder over one encoded window.
 ///
 /// If one of its functions panics, the decoder is either as it was or has no live text, so it never
@@ -16,60 +30,49 @@ use crate::token_model::TokenModel;
 pub struct Decoder<'a> {
     weights: &'a DecoderWeights,
     compute: &'a Compute,
-    /// The keys and values of the audio, per layer. Every beam reads the same ones, and they stay
-    /// when a window is decoded again at another temperature.
-    cross: Vec<KeyValues>,
+    /// Every beam reads the same audio caches, and they stay when a window is decoded again at
+    /// another temperature.
+    storage: &'a mut Storage,
+    /// Storage for the audio's keys and values.
     audio_cache: Format,
-    /// The keys and values of the text so far.
-    text: BeamCache,
-    activations: Activations,
-    /// `[scored][vocab]` of the last call, and possibly more that means nothing.
-    logits: Vec<f32>,
-    /// How many rows of `logits` are good.
+    /// How many rows of `storage.logits` are good.
     scored: usize,
 }
 
 impl<'a> Decoder<'a> {
-    /// Prepares to decode up to `max_beams` texts side by side over the window in `audio`.
+    /// Prepares to decode up to `max_beams` texts side by side over the window in `audio`, in
+    /// `storage`, with the audio's keys and values kept as `audio_cache` says. Whatever `storage`
+    /// held before is forgotten; what it has room for is used again.
     ///
     /// `audio` has to come from the encoder of the same model. Panics if it holds no window or one
     /// of another width, or if `max_beams` is 0.
     pub fn new(
         weights: &'a DecoderWeights,
         compute: &'a Compute,
-        audio: &EncoderState,
-        max_beams: usize,
-        cancel: Cancel<'_>,
-    ) -> Result<Self> {
-        Self::with_audio_cache(weights, compute, audio, max_beams, Format::F32, cancel)
-    }
-
-    /// Like [`Self::new`], with a storage format for the audio of this and later windows.
-    pub fn with_audio_cache(
-        weights: &'a DecoderWeights,
-        compute: &'a Compute,
+        storage: &'a mut Storage,
         audio: &EncoderState,
         max_beams: usize,
         audio_cache: Format,
         cancel: Cancel<'_>,
     ) -> Result<Self> {
+        assert!(max_beams > 0, "no beams");
         let state = weights.norm.gain.len();
-        let text = BeamCache::new(
-            compute.isa(),
-            max_beams,
-            weights.layers.len(),
-            weights.heads,
-            state,
-            weights.positions.len() / state,
-        );
+        let (isa, layers, heads) = (compute.isa(), weights.layers.len(), weights.heads);
+        let capacity = weights.positions.len() / state;
+        let fits = |text: &BeamCache| text.fits(isa, layers, heads, state, capacity);
+        match &mut storage.text {
+            Some(text) if fits(text) => text.prepare(max_beams),
+            text => {
+                *text = Some(BeamCache::new(
+                    isa, max_beams, layers, heads, state, capacity,
+                ));
+            }
+        }
         let decoder = Self {
             weights,
             compute,
-            cross: Vec::new(),
+            storage,
             audio_cache,
-            text,
-            activations: Activations::default(),
-            logits: Vec::new(),
             scored: 0,
         };
         decoder.next_window(audio, cancel)
@@ -88,17 +91,31 @@ impl<'a> Decoder<'a> {
         assert_eq!(audio.output.len(), positions * state);
         self.scored = 0;
         // This opens a step for a prompt, and until that is done there is nothing to continue.
-        self.text.reset();
+        self.text().reset();
 
-        if self.cross.iter().any(|c| c.capacity() < positions) {
-            self.cross.clear();
+        let (isa, heads, layers) = (
+            self.compute.isa(),
+            self.weights.heads,
+            self.weights.layers.len(),
+        );
+        let (format, context) = (self.audio_cache, audio.context());
+        let fits = |c: &KeyValues| {
+            c.isa() == isa
+                && c.heads() == heads
+                && c.state() == state
+                && c.format() == format
+                && c.capacity() >= context
+        };
+        let cross = &mut self.storage.cross;
+        if cross.len() != layers || !cross.iter().all(fits) {
+            // Reserved for the whole audio context, so a later window never needs more.
+            cross.clear();
+            cross.resize_with(layers, || {
+                KeyValues::with_format(isa, heads, state, context, format)
+            });
         }
-        let (isa, heads) = (self.compute.isa(), self.weights.heads);
-        self.cross.resize_with(self.weights.layers.len(), || {
-            KeyValues::with_format(isa, heads, state, positions, self.audio_cache)
-        });
         let audio = Rows::dense(&audio.output, state);
-        for (layer, cross) in self.weights.layers.iter().zip(&mut self.cross) {
+        for (layer, cross) in self.weights.layers.iter().zip(&mut self.storage.cross) {
             cancel.check()?;
             let weights = &layer.cross_attention.key_value;
             let parts = cross.parts(0, positions).collect();
@@ -106,6 +123,14 @@ impl<'a> Decoder<'a> {
             cross.finish(positions);
         }
         Ok(self)
+    }
+
+    fn text(&mut self) -> &mut BeamCache {
+        self.storage.text.as_mut().expect("made by `new`")
+    }
+
+    fn text_ref(&self) -> &BeamCache {
+        self.storage.text.as_ref().expect("made by `new`")
     }
 
     fn check_tokens(&self, tokens: &[u32]) {
@@ -124,13 +149,23 @@ impl<'a> Decoder<'a> {
         cancel: Cancel<'_>,
     ) -> Result<()> {
         let Self {
-            weights, compute, ..
+            weights,
+            compute,
+            ref mut storage,
+            ..
         } = *self;
+        let Storage {
+            cross,
+            text,
+            activations,
+            logits,
+        } = &mut **storage;
+        let text = text.as_mut().expect("made by `new`");
         let state = weights.norm.gain.len();
-        let each = tokens.len() / self.text.beams();
-        let before = self.text.len();
+        let each = tokens.len() / text.beams();
+        let before = text.len();
 
-        let rows = self.activations.start(tokens.len() * state);
+        let rows = activations.start(tokens.len() * state);
         for (i, (row, &token)) in rows.chunks_exact_mut(state).zip(tokens).enumerate() {
             weights.embedding.weight.read_row(token as usize, row);
             let position = &weights.positions[(before + i % each) * state..][..state];
@@ -138,40 +173,39 @@ impl<'a> Decoder<'a> {
                 *x += position;
             }
         }
-        for (i, (layer, cross)) in weights.layers.iter().zip(&self.cross).enumerate() {
+        for (i, (layer, cross)) in weights.layers.iter().zip(&*cross).enumerate() {
             cancel.check()?;
-            self.activations.self_attention(
+            activations.self_attention(
                 compute,
                 &layer.self_attention_norm,
                 &layer.self_attention,
-                self.text.tails(i),
+                text.tails(i),
                 Seen::Causal { before },
             );
-            self.activations.cross_attention(
+            activations.cross_attention(
                 compute,
                 &layer.cross_attention_norm,
                 &layer.cross_attention,
                 cross,
             );
-            self.activations
-                .feed_forward(compute, &layer.feed_forward_norm, &layer.feed_forward);
+            activations.feed_forward(compute, &layer.feed_forward_norm, &layer.feed_forward);
         }
 
         let scored = want.len();
         if scored > 0 {
             let len = scored * weights.embedding.weight.rows();
-            if self.logits.len() < len {
-                self.logits.resize(len, 0.0);
+            if logits.len() < len {
+                logits.resize(len, 0.0);
             }
-            let rows = self.activations.finish_some(compute, &weights.norm, want);
+            let rows = activations.finish_some(compute, &weights.norm, want);
             compute.linear(
                 &weights.embedding,
                 Rows::dense(rows, state),
-                &mut self.logits[..len],
+                &mut logits[..len],
                 Epilogue::Store,
             );
         }
-        self.text.commit(each);
+        text.commit(each);
         self.scored = scored;
         Ok(())
     }
@@ -183,11 +217,11 @@ impl TokenModel for Decoder<'_> {
     }
 
     fn context_limit(&self) -> usize {
-        self.text.capacity()
+        self.text_ref().capacity()
     }
 
     fn max_beams(&self) -> usize {
-        self.text.max_beams()
+        self.text_ref().max_beams()
     }
 
     fn prefill(&mut self, prompt: &[u32], want: &[usize], cancel: Cancel<'_>) -> Result<()> {
@@ -203,27 +237,30 @@ impl TokenModel for Decoder<'_> {
         );
         self.check_tokens(prompt);
         self.scored = 0;
-        self.text.reset();
+        self.text().reset();
         self.advance(prompt, want.iter().copied(), cancel)
     }
 
     fn step(&mut self, parents: &[usize], tokens: &[u32], cancel: Cancel<'_>) -> Result<()> {
         assert_eq!(parents.len(), tokens.len());
         assert!((1..=self.max_beams()).contains(&parents.len()));
-        let live = self.text.beams();
+        let live = self.text_ref().beams();
         assert!(parents.iter().all(|&p| p < live), "{parents:?} of {live}");
-        assert!(self.text.len() < self.context_limit(), "the texts are full");
+        assert!(
+            self.text_ref().len() < self.context_limit(),
+            "the texts are full"
+        );
         self.check_tokens(tokens);
         self.scored = 0;
         // The step is open from here on, so after any error the cache insists on a new prompt.
-        self.text.begin(parents);
+        self.text().begin(parents);
         self.advance(tokens, 0..tokens.len(), cancel)
     }
 
     fn logits(&self, row: usize) -> &[f32] {
         assert!(row < self.scored, "row {row} of {}", self.scored);
         let vocab = self.vocab_size();
-        &self.logits[row * vocab..][..vocab]
+        &self.storage.logits[row * vocab..][..vocab]
     }
 }
 
@@ -238,6 +275,8 @@ mod tests {
     };
     use crate::error::Error;
 
+    const F32: crate::kernels::Format = crate::kernels::Format::F32;
+
     /// An encoded window that is nothing but noise.
     fn audio(positions: usize, seed: u32) -> EncoderState {
         let mut state = EncoderState::default();
@@ -247,7 +286,35 @@ mod tests {
     }
 
     fn decoder<'a>(tiny: &'a Tiny, compute: &'a Compute, audio: &EncoderState) -> Decoder<'a> {
-        Decoder::new(&tiny.decoder, compute, audio, 3, Cancel::never()).expect("not cancelled")
+        with_storage(tiny, compute, fresh(), audio, 3)
+    }
+
+    /// Storage of its own for one decoder of a test.
+    fn fresh() -> &'static mut Storage {
+        Box::leak(Box::default())
+    }
+
+    fn with_storage<'a>(
+        tiny: &'a Tiny,
+        compute: &'a Compute,
+        storage: &'a mut Storage,
+        audio: &EncoderState,
+        beams: usize,
+    ) -> Decoder<'a> {
+        in_format(tiny, compute, storage, audio, beams, F32)
+    }
+
+    fn in_format<'a>(
+        tiny: &'a Tiny,
+        compute: &'a Compute,
+        storage: &'a mut Storage,
+        audio: &EncoderState,
+        beams: usize,
+        audio_cache: crate::kernels::Format,
+    ) -> Decoder<'a> {
+        let (weights, cancel) = (&tiny.decoder, Cancel::never());
+        Decoder::new(weights, compute, storage, audio, beams, audio_cache, cancel)
+            .expect("not cancelled")
     }
 
     fn prefill(decoder: &mut Decoder<'_>, prompt: &[u32], want: &[usize]) {
@@ -395,6 +462,100 @@ mod tests {
         }
     }
 
+    /// Scores of every live text through a prompt and steps that fork into all three slots.
+    fn three_beams(decoder: &mut Decoder<'_>) -> Vec<u32> {
+        let mut scores = Vec::new();
+        prefill(decoder, &[3, 1, 4, 1, 5, 9], &[5]);
+        scores.extend(bits(decoder.logits(0)));
+        for (parents, tokens) in [(&[0, 0, 0][..], &[1, 2, 3][..]), (&[2, 2, 1], &[4, 5, 6])] {
+            step(decoder, parents, tokens);
+            for row in 0..parents.len() {
+                scores.extend(bits(decoder.logits(row)));
+            }
+        }
+        scores
+    }
+
+    #[test]
+    fn storage_that_was_used_changes_nothing() {
+        let compute = compute(2);
+        for audio_cache in [F32, crate::kernels::Format::Bf16] {
+            let tiny = Tiny::new(compute.isa(), Format::F32);
+            let mut storage = Storage::default();
+            // All three slots written, then two, then all three again over shorter audio, which
+            // brings back a slot that was idle with the text of before.
+            for (beams, positions, seed) in [(3, AUDIO_CONTEXT, 29), (2, 4, 30), (3, 6, 31)] {
+                let audio = audio(positions, seed);
+                let expected = if beams == 3 {
+                    three_beams(&mut in_format(
+                        &tiny,
+                        &compute,
+                        fresh(),
+                        &audio,
+                        beams,
+                        audio_cache,
+                    ))
+                } else {
+                    scores(&mut in_format(
+                        &tiny,
+                        &compute,
+                        fresh(),
+                        &audio,
+                        beams,
+                        audio_cache,
+                    ))
+                };
+                let mut used = in_format(&tiny, &compute, &mut storage, &audio, beams, audio_cache);
+                assert_eq!(used.max_beams(), beams);
+                let found = if beams == 3 {
+                    three_beams(&mut used)
+                } else {
+                    scores(&mut used)
+                };
+                assert_eq!(found, expected);
+                // Left half way through a step, as a cancelled transcription leaves it.
+                let stop = || true;
+                assert!(used.step(&[0, 0], &[6, 7], Cancel::when(&stop)).is_err());
+            }
+            // A window that was cancelled after some of its layers.
+            let long = audio(AUDIO_CONTEXT, 32);
+            let asked = Cell::new(0);
+            let stop = || asked.replace(asked.get() + 1) == 1;
+            let (weights, cancel) = (&tiny.decoder, Cancel::when(&stop));
+            let cancelled = Decoder::new(
+                weights,
+                &compute,
+                &mut storage,
+                &long,
+                3,
+                audio_cache,
+                cancel,
+            )
+            .is_err();
+            assert!(cancelled);
+            let short = audio(3, 33);
+            let expected = three_beams(&mut in_format(
+                &tiny,
+                &compute,
+                fresh(),
+                &short,
+                3,
+                audio_cache,
+            ));
+            assert_eq!(
+                three_beams(&mut in_format(
+                    &tiny,
+                    &compute,
+                    &mut storage,
+                    &short,
+                    3,
+                    audio_cache
+                )),
+                expected
+            );
+        }
+    }
+
     /// Calls `task` with a [`Cancel`] that stops at the first question, then one that stops at the
     /// second, and so on until it gets through. Returns how often it was stopped.
     fn stop_everywhere(mut task: impl FnMut(Cancel<'_>) -> Result<()>) -> usize {
@@ -416,7 +577,7 @@ mod tests {
         let tiny = Tiny::new(compute.isa(), Format::F32);
         let audio = audio(6, 27);
         let made = stop_everywhere(|cancel| {
-            Decoder::new(&tiny.decoder, &compute, &audio, 2, cancel).map(drop)
+            Decoder::new(&tiny.decoder, &compute, fresh(), &audio, 2, F32, cancel).map(drop)
         });
         assert!(made > 0);
 

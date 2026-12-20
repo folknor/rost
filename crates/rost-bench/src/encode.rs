@@ -1,6 +1,7 @@
 //! The engine up to the first token of the first window, repeated: the spectrogram of the whole
 //! recording, the encoder over the first window, and the decoder made ready with the audio's keys
-//! and values in every layer. Each pass starts with nothing, as `Engine::transcribe` does.
+//! and values in every layer. Each pass starts from the spectrogram, as `Engine::transcribe` does, and
+//! like it computes in the buffers of the pass before: the first pass also pays for making them.
 //!
 //! What "ready" takes may move between the encoder and the decoder, or into the load: the work stays
 //! the same as long as the next step could be the first token of a fresh transcription. Nothing is
@@ -11,7 +12,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
-use rost_whisper::decoder::Decoder;
+use rost_whisper::decoder::{Decoder, Storage};
 use rost_whisper::encoder::{EncoderState, encode};
 use rost_whisper::kernels::Format;
 use rost_whisper::mel::log_mel;
@@ -84,11 +85,11 @@ pub fn run(args: &Args) -> Result<()> {
     let cancel = Cancel::never();
     let mut mel_times: Vec<Duration> = Vec::new();
     let mut passes: Vec<Duration> = Vec::new();
+    let (mut audio, mut storage) = (EncoderState::default(), Storage::default());
     for _ in 0..args.passes.get() {
         let start = Instant::now();
         let mel = log_mel(&model.mel_filters, compute, &samples, cancel)?;
         mel_times.push(start.elapsed());
-        let mut audio = EncoderState::default();
         encode(
             &model.encoder,
             compute,
@@ -98,17 +99,19 @@ pub fn run(args: &Args) -> Result<()> {
             &mut audio,
             cancel,
         )?;
-        let decoder = Decoder::with_audio_cache(
+        let decoder = Decoder::new(
             &model.decoder,
             compute,
+            &mut storage,
             &audio,
             args.beam.get().into(),
             format,
             cancel,
         )?;
         ensure!(audio.positions == positions, "the window was not encoded");
-        // Freed inside the pass, as a transcription frees it before it returns.
-        drop((decoder, audio, mel));
+        // The handle and the spectrogram end with the pass, as in a transcription; the buffers they
+        // computed in stay for the next.
+        drop((decoder, mel));
         passes.push(start.elapsed());
     }
     let pass_us: Vec<u64> = passes.into_iter().map(micros).collect();

@@ -18,8 +18,10 @@ use crate::kernels::{Isa, KeyValues, Part};
 /// then [`Self::commit`]. If it is abandoned half way, [`Self::reset`] has to come next.
 #[derive(Debug)]
 pub struct BeamCache {
-    /// `[slot][layer]`
+    /// `[slot][layer]`. Slots from `max_beams` on are kept for a later search that wants more.
     slots: Vec<Vec<KeyValues>>,
+    /// Texts the current search may have, at most as many as there are slots.
+    max_beams: usize,
     /// Per slot and position, which row is there. Equal ids mean equal rows in every layer, so an
     /// id is only written once all layers have the row.
     rows: Vec<Vec<u64>>,
@@ -50,6 +52,7 @@ impl BeamCache {
         };
         Self {
             slots: (0..max_beams).map(|_| slot()).collect(),
+            max_beams,
             rows: vec![Vec::with_capacity(capacity); max_beams],
             next_row: 0,
             live: Vec::with_capacity(max_beams),
@@ -64,7 +67,42 @@ impl BeamCache {
     }
 
     pub fn max_beams(&self) -> usize {
-        self.slots.len()
+        self.max_beams
+    }
+
+    /// Whether it holds caches of this shape, for any number of texts.
+    pub fn fits(
+        &self,
+        isa: Isa,
+        layers: usize,
+        heads: usize,
+        state: usize,
+        capacity: usize,
+    ) -> bool {
+        let cache = &self.slots[0];
+        self.capacity == capacity
+            && cache.len() == layers
+            && cache
+                .iter()
+                .all(|c| c.isa() == isa && c.heads() == heads && c.state() == state)
+    }
+
+    /// Makes room for up to `max_beams` texts, keeping the slots it has, and forgets everything as
+    /// [`Self::reset`] does.
+    pub fn prepare(&mut self, max_beams: usize) {
+        assert!(max_beams > 0);
+        let template = &self.slots[0];
+        let (isa, layers) = (template[0].isa(), template.len());
+        let (heads, state, capacity) = (template[0].heads(), template[0].state(), self.capacity);
+        while self.slots.len() < max_beams {
+            let slot = (0..layers)
+                .map(|_| KeyValues::new(isa, heads, state, capacity))
+                .collect();
+            self.slots.push(slot);
+            self.rows.push(Vec::with_capacity(capacity));
+        }
+        self.max_beams = max_beams;
+        self.reset();
     }
 
     /// Positions that are complete, and so the position the next row goes to.
@@ -89,6 +127,8 @@ impl BeamCache {
         for layer in self.slots.iter_mut().flatten() {
             layer.clear();
         }
+        // No row of before is left to be equal to.
+        self.next_row = 0;
         self.live.clear();
         self.live.push(0);
         self.len = 0;

@@ -1,11 +1,12 @@
 use std::num::NonZeroUsize;
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
 use std::time::Duration;
 
 use crate::FRAMES_PER_POSITION;
 use crate::cancel::Cancel;
-use crate::decoder::Decoder;
+use crate::decoder::{self, Decoder};
 use crate::decoding::{self, DecodedWindow, TOO_SHORT, Window, decode_window};
 use crate::encoder::{EncoderState, encode};
 use crate::error::Result;
@@ -50,6 +51,18 @@ pub struct Engine {
     model: Model,
     compute: Compute,
     audio_cache: Format,
+    /// What finished transcriptions computed in, for the next ones: one for each that ran at the
+    /// same time. Allocating and touching hundreds of megabytes of caches anew would otherwise cost
+    /// every call, and a dictation is short.
+    spare: Mutex<Vec<Workspace>>,
+}
+
+/// The buffers of one transcription. They hold no result: each window is encoded and projected into
+/// them afresh.
+#[derive(Default)]
+struct Workspace {
+    audio: EncoderState,
+    decoder: decoder::Storage,
 }
 
 impl Engine {
@@ -62,6 +75,7 @@ impl Engine {
             model,
             compute,
             audio_cache: options.audio_cache,
+            spare: Mutex::default(),
         })
     }
 
@@ -91,11 +105,31 @@ impl Engine {
         options: &TranscribeOptions,
         cancel: Cancel<'_>,
     ) -> Result<Transcript> {
+        // A panic drops the workspace with it, so a half-written one is never used again.
+        let spare = || self.spare.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut workspace = spare().pop().unwrap_or_default();
+        let result = self.transcribe_in(&mut workspace, samples, options, cancel);
+        spare().push(workspace);
+        result
+    }
+
+    fn transcribe_in(
+        &self,
+        workspace: &mut Workspace,
+        samples: &[f32],
+        options: &TranscribeOptions,
+        cancel: Cancel<'_>,
+    ) -> Result<Transcript> {
         let Self {
             model,
             compute,
             audio_cache,
+            ..
         } = self;
+        let Workspace {
+            audio,
+            decoder: storage,
+        } = workspace;
         let full = model.dims.audio_context;
         options.validate()?;
         cancel.check()?;
@@ -103,8 +137,8 @@ impl Engine {
         decoding::prompt(&model.vocab, options, model.dims.text_context)?;
 
         let mel = log_mel(&model.mel_filters, compute, samples, cancel)?;
-        let mut audio = EncoderState::default();
-        let mut decoder = None;
+        let mut decoder: Option<Decoder<'_>> = None;
+        let mut storage = Some(storage);
         let frames = mel.audio_frames();
         let mut decode = |mel: &Mel, first, window: Window| {
             let positions = window.encoded / FRAMES_PER_POSITION;
@@ -114,22 +148,20 @@ impl Engine {
                 mel,
                 first,
                 positions,
-                &mut audio,
+                audio,
                 cancel,
             )?;
             let ready = match decoder.take() {
-                None => {
-                    let beams = options.search.width();
-                    Decoder::with_audio_cache(
-                        &model.decoder,
-                        compute,
-                        &audio,
-                        beams,
-                        *audio_cache,
-                        cancel,
-                    )?
-                }
-                Some(used) => Decoder::next_window(used, &audio, cancel)?,
+                None => Decoder::new(
+                    &model.decoder,
+                    compute,
+                    storage.take().expect("used once"),
+                    audio,
+                    options.search.width(),
+                    *audio_cache,
+                    cancel,
+                )?,
+                Some(used) => Decoder::next_window(used, audio, cancel)?,
             };
             decode_window(
                 decoder.insert(ready),
@@ -320,6 +352,7 @@ mod tests {
             model: sample_model(),
             audio_cache: Format::F32,
             compute: Compute::new(Isa::detect(), threads).expect("threads"),
+            spare: Mutex::default(),
         }
     }
 
@@ -352,6 +385,7 @@ mod tests {
             model,
             compute,
             audio_cache,
+            ..
         } = engine;
         let cancel = Cancel::never();
         let mel = log_mel(&model.mel_filters, compute, samples, cancel).expect("a spectrogram");
@@ -369,9 +403,11 @@ mod tests {
                 &mut audio,
                 cancel,
             )?;
-            let mut decoder = Decoder::with_audio_cache(
+            let mut storage = decoder::Storage::default();
+            let mut decoder = Decoder::new(
                 &model.decoder,
                 compute,
+                &mut storage,
                 &audio,
                 2,
                 *audio_cache,
@@ -393,6 +429,16 @@ mod tests {
                 .transcribe(&samples, &options, Cancel::never())
                 .expect("a transcript");
             assert_eq!(found, with_fresh_state(&one, &samples, &options));
+            // The buffers of a transcription with other options, and of this one, change nothing.
+            let greedy = TranscribeOptions {
+                search: Search::Greedy,
+                audio_context: AudioContext::Full,
+                ..options.clone()
+            };
+            let used = &one.transcribe(&sound(frames + 77), &greedy, Cancel::never());
+            assert!(used.is_ok());
+            let again = one.transcribe(&samples, &options, Cancel::never());
+            assert_eq!(Some(&found), again.ok().as_ref());
             let threaded = engine(5).transcribe(&samples, &options, Cancel::never());
             assert_eq!(Some(&found), threaded.ok().as_ref());
 

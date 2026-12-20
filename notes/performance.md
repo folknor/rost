@@ -153,28 +153,6 @@ the caches.
 dictation, and retries and live re-runs pay one fused pass. **Risk** low; the test
 `the_next_window_leaves_nothing_of_the_last` and the reference comparison carry over.
 
-## PERF-004 - Every transcription allocates and zero-fills its caches on one thread
-
-Reported by the decoder hunter as possibly the largest win on short clips and live. A local change.
-
-**Bottleneck.** `Engine::transcribe` starts with `decoder = None`, so every call builds a `Decoder` whose
-`BeamCache` holds `max_beams x layers` `KeyValues` at the full text capacity of 448, plus one cross
-`KeyValues` per layer. Self cache: 28 chunks x 16 heads x 2048 floats per layer, 3.67 MB, x 24 layers x 5
-slots is about 440 MB for medium, about 920 MB for large. Cross cache at full context: 295 MB for medium,
-490 MB for large. `Buffer::zeros` is `vec![Line([0.0; 16]); n]` and `Data::Halves` is
-`vec![Half::default(); n]`; `Line` and `Half` are user structs, so the standard library's zero
-specialisation does not apply, and both write every byte on one thread after a page fault per 4 KB page.
-Everything is freed at the end. A dictation of 30 to 150 tokens gets a self cache zeroed to 448 positions,
-and the cross cache is zeroed and then overwritten at once. Estimated 100 to 300 ms before the first token on
-a 3 s dictation; `rost-live` pays it on every job, and `src/stt.rs`'s full-context second transcription pays
-it again. The same pattern costs encoder and mel buffers wherever `Buffer::zeros` is used for large sizes.
-
-**Redesign.** Decoder memory lives as long as the engine, a pool of spare buffers in `Engine` or decoder
-state kept by the caller. Allocate with `alloc_zeroed` or a typed byte cast, so untouched pages cost
-nothing; `KeyValues` needs initialised memory only for soundness. Grow the self cache in 16-position chunks
-as the text grows. With long-lived buffers, allocate the cross cache at full context once. **Risk** none for
-the contract.
-
 ## PERF-005 - Every beam reads its own copy of a nearly always shared prefix: a shared-prefix self-attention cache
 
 Reported by the decoder hunter as a rewrite of `beams.rs` and the self-attention grouping.
@@ -232,7 +210,7 @@ batched. Then:
 
 **Payoff.** Large on bad windows and live, nothing lost on the common single beam search. **Risk.** The most
 invasive change: `TokenModel`, `Search::run` and `decode_window` change shape; memory grows one self cache per
-stream, cheap with PERF-004's growable cache. Speculatively starting draws beside every beam search was judged
+stream, cheap now that a cache initializes only the chunks it is written to. Speculatively starting draws beside every beam search was judged
 wasteful by the whole-pass hunter.
 
 ## PERF-007 - Live text transcribes the whole growing piece at full fidelity on every update
