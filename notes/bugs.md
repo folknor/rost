@@ -27,11 +27,6 @@ the tentative is shown until the final arrives. Worth a test.
 Reported by the whole-pass hunter. The `Engine::transcribe` doc says recovery is disabled by an explicit token
 limit. It is also disabled when timestamps are off, which the doc does not say.
 
-## BUG-003 - The encoder's reference layer norm hard-codes the width
-
-Reported by the encoder hunter. `normalize` in `crates/rost-whisper/src/encoder/reference.rs` uses
-`count = 64.0` instead of `STATE`. Correct today, wrong as soon as `STATE` changes.
-
 ## BUG-004 - Live text and røst each define the piece length, and nothing ties them
 
 Reported by the whole-pass hunter. `crates/rost-live` computes `PIECE_FRAMES` as `28 * 16000 / FRAME_SAMPLES`,

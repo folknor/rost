@@ -78,19 +78,6 @@ Per-head int8 keys are known to hold up in attention, but accuracy on nb-whisper
 would be written by the encoder's projection, in the attention layout
 `[chunk][head]{keys [width][16], values [16][padded]}`. røst does not set `audio_cache`.
 
-## F190. Check the remaining omissions against independent speech
-
-On the small model at beam five, 34 of 579 arbitrary cuts still fell below 60% of the
-neighbouring word count in replay. Of these, 24 originally left at least three seconds after
-the last segment. The other ten gave no such warning. The guarded split in
-`crates/rost-whisper/src/engine/recovery.rs` also left all 194 dictation-like cuts alone,
-including eight below 75% of the expected words.
-
-Check new speakers and verified transcripts before relaxing the guards. Count lost, invented
-and repeated words separately, including single words. The overlapping cuts and isolated
-sentence proxies in `reference/whisper-omissions.md` cannot distinguish every substitution
-from an insertion. A retry from the last timestamp can repeat a whole passage.
-
 ## F220. Speech 40 dB below full scale is not detected
 
 `crates/rost-vad`. With the sentences and `dump.wav` scaled to 1%, Silero gave at most one frame above

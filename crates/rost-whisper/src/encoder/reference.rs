@@ -384,7 +384,7 @@ fn add(x: &mut [f64], y: &[f64]) {
 }
 
 fn normalize(norm: &LayerNorm, x: &Table) -> Table {
-    let count = 64.0;
+    let count = f64::from(u32::try_from(STATE).expect("small"));
     x.iter()
         .map(|row| {
             let mean = row.iter().sum::<f64>() / count;

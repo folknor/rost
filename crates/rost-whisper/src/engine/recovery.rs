@@ -25,6 +25,10 @@ pub(super) fn retry(
         return Ok(());
     };
     let end = frame(last.end);
+    // Short gaps also occur when the model heard the ending. On npsc-long the
+    // small model left 1.04 s. Splitting at a pause lost 29 consecutive words
+    // in the middle even though both pieces passed credible(). Keep the gap
+    // and word checks independent. See reference/whisper-omissions.md.
     if frames < 3 * GAP || frames - end < GAP {
         return Ok(());
     }

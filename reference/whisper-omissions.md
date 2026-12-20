@@ -201,3 +201,60 @@ For each model also check five lengths of zeros, five of room sound,
 sound added. No guarded retry changed any of them. The unfiltered
 baseline itself returned words on 24 of 25 non-speech clips for small
 and 22 for medium. This recovery does not solve silence detection.
+
+### Check against human transcripts
+
+On bygg at 3ab9691, score the five NPSC speakers in `brokkr.d/speech`
+with `rost-bench score`, nb-whisper q5_0, beam five, fallback on, fitted
+context with margin 100, f32 audio cache and no prompt. Use the accepted
+forms in `fasit.json`. Count substitutions separately from deletions.
+Of inserted words, count extra adjacent copies of a word or passage as
+repeated and the rest as invented. A repetition in the key is speech.
+
+| Model | Wrong | Lost | Invented | Repeated |
+|---|---:|---:|---:|---:|
+| Small | 13 | 4 | 0 | 0 |
+| Medium | 7 | 8 | 0 | 0 |
+
+All errors were on `npsc-long` except one substitution by small on
+`npsc-short-south`. Both models reached the final words. Small lost
+four single words. Medium lost six singles and one pair. The counts
+describe the alignment, which can also charge a rephrasing as a deletion
+and a substitution.
+
+Neither model left a three-second gap on a whole advance with the end
+token. In a probe, skip the gap and the activity test past the timestamp.
+Keep the nine-second minimum, quiet cut, activity on both sides and checks
+on both pieces. This gives three candidate replacements, all on
+`npsc-long`. Small left 1.04 s and 0.16 s in successive windows, medium
+1.08 s in the first. None gained even one word. Lowering the minimum gain
+from three to one as well would still change nothing.
+
+Taking those replacements without the word checks gives these scores for
+`npsc-long` alone. Each cell gives the original followed by the replacement.
+
+| Model | Wrong | Lost | Invented | Repeated |
+|---|---:|---:|---:|---:|
+| Small | 12 / 6 | 4 / 32 | 0 / 1 | 0 / 0 |
+| Medium | 7 / 9 | 8 / 15 | 0 / 5 | 0 / 0 |
+
+In the first 30 s both models split at 17.72 s. Small jumped over 29
+consecutive reference words. Medium moved part of a later sentence into
+an earlier one, so some words count as both inserted and missing elsewhere.
+Both halves passed the timing, confidence and speech rate tests in each
+model.
+
+As a sensitivity check on small, take all runs of complete sentences
+lasting 9 to 30 s within `npsc-window` and `npsc-long`, excluding the
+originals (13 cuts at NPSC sentence boundaries). Join the short clips in key
+order and its two rotations, with 0.7 or 2 s of zeros between clips.
+These 19 inputs reuse the same speech. Eight gave candidates, none longer
+than the original. Taking all eight changed the totals from 22 lost words
+to 24, with 50 substitutions, four inventions and no extra repeats in
+either case.
+
+Keep the guards. These speakers give no evidence that a shorter gap
+identifies a recoverable omission. They also leave the choice among
+replacements for gaps of three seconds or more untested. Relaxing the
+word checks there needs verified examples where those checks actually
+reject a better text.
