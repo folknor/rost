@@ -3,8 +3,8 @@
 //! The input is 16 kHz mono `f32` audio, the output text segments. The crate knows nothing about
 //! audio devices, wake words, voice detection or any program's configuration.
 //!
-//! One binary runs on every x86-64 CPU: [`kernels::Isa`] picks the vector instructions at run
-//! time, and nothing may depend on `target-cpu`.
+//! Each machine builds its own binary and may use `target-cpu=native`. [`kernels::Isa`] selects
+//! kernels at run time based on the CPU's supported instructions.
 //!
 //! How a transcription flows:
 //!

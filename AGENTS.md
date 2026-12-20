@@ -71,6 +71,8 @@ When the wake word doesn't fire or STT looks off, work from the bottom of the pi
 
 The main loop also logs a `Wake word diag` line per configured word every 3 seconds at info level with `max_confidence`, `max_audio_peak`, and `classifications` for the window - quick way to see whether audio is reaching the detector and how close it's getting to threshold.
 
+`brokkr run -- probe-dictation recording.wav` feeds a 16 kHz mono PCM-16 WAV through the dictation pipeline. It reports wake-word detections, recording cuts and how dictations end, then prints the text that would be typed. It bypasses the microphone and `ydotool`.
+
 Requires system packages: `libasound2-dev`, `libopenblas-dev`, `ydotool`.
 BLAS include path is set in `.cargo/config.toml`.
 Runtime requires `ydotoold` running and the user in the `input` group (or some other path to `/dev/uinput`).
