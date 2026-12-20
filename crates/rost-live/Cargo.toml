@@ -1,0 +1,14 @@
+[package]
+name = "rost-live"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+description = "Text while someone speaks: the speech-to-text engine and the speech detector on arriving audio"
+
+[lints]
+workspace = true
+
+# Nothing in this crate's tree may compile C or C++ or link a native library.
+[dependencies]
+rost-vad = { path = "../rost-vad" }
+rost-whisper = { path = "../rost-whisper" }

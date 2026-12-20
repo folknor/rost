@@ -19,36 +19,6 @@ Ctrl+C should work in between, and a `ROST_DUMP_WAV` file from that session shou
 devices matching `input_device`, unplugging the one in use moves røst to the other for good.
 `brokkr test -p rost a_real_server` exercises capture and playback against the running server alone.
 
-## F300. røst's repeat cleanup deletes what was really said three times
-
-`remove_repetition_loops` in `src/stt.rs` keeps one copy of any block of 3 to 10 words that comes
-three or more times in a row, whatever the clip's length. The engine gets clip 16 of
-`recordings/second` right with small and medium: "Hallo, hører du meg? Hallo, hører du meg? Hallo,
-hører du meg? Nå hører jeg deg." The cleanup turns that into one copy, as read from the code
-(`NGRAM_SIZE` 3, `MAX_REPETITIONS` 2). As a regression test, that text in should be the same text
-out. The ledger's ruling that the cleanup stays (F22+F70+F71+F90, 3) and the one that repetition
-alone never justifies deleting speech (F190, 4) disagree on this input. The user decides which
-changes.
-
-## F301. Callers of the engine do not get røst's retry of over-long text
-
-`Transcriber::transcribe` in `src/stt.rs` decodes a whole clip again at the full context when it has
-more letters than can be said in its length. That is røst's, not the engine's, so a program that
-calls `Engine::transcribe` directly has no such retry; whether the second program of
-`notes/stt-engine.md` has its own was not checked. Moving it into the engine is a separate decision.
-Per window it needs one audio span to judge both candidates by and a rule for where the next window
-starts, since a retry could otherwise pass by claiming more audio. A whole-clip policy in the engine
-is the other shape.
-
-## F310. `LLM.md` says the code-writing agent never sees third-party source; that is not so
-
-`LLM.md` is the user's own text and is not edited by agents. It says the development agent never sees
-third-party source and that tooling enforces this. In this repository the agents that wrote
-`crates/rost-whisper`, `crates/rost-onnx` and `crates/rost-vad` read the clones under `research/` and
-adapted code from them, credited in their notices files, on the user's instruction to rip out what
-fits. The first `src/` was written in the same session as the reports in `research/`, which quote
-code from the projects they describe. The user decides whether `LLM.md` changes.
-
 ## F311. Where the hallucination list in `src/stt.rs` came from is not known
 
 `HALLUCINATION_PHRASES` was in the first Rust commit. It is not voicsh's list nor hoover's
@@ -121,4 +91,21 @@ Not looked into: whether a prompted model types the list back on noise. On the o
 Handy filters a transcript that is mostly the list in its order; such a guard would also remove names that
 were really said, so add one only if paired runs on non-speech audio show list words that come from the
 prompt.
+
+## F320. A cut in live text hides what was shown after it for seconds
+
+When `rost-live` cuts a piece at 28 s, the tentative text of the old growing piece goes, the cut piece is
+transcribed, and only then the rest after the cut, which can be up to 18 s of audio. On
+`recordings/dialect/24.wav` (37 s), small at the estimated kdbrain speed showed nothing new for 4 to 7 s and the
+newest shown audio was 12 to 16 s old at that point. Every other clip is under 28 s and never cut. Splicing the
+old text by timestamps was put aside as unsafe. Transcribing the rest first, or both at once on halves of the
+threads, would shorten the gap; neither is measured.
+
+## F321. The 28 s piece cut cost words on the one long clip
+
+On `recordings/dialect/24.wav`, beam 5, counted as `score` counts: small 27 wrong, missing and invented as a
+whole, 29 in live pieces (`score --live`); medium 26 and 29. The pieces recover a sentence both whole runs lost
+and lose others. One clip says little. Every clip under 28 s gives the same text both ways, except silence:
+clip 22 of `recordings/second` gets no text in pieces, against "Au!" from small and a sentence from medium as a
+whole.
 

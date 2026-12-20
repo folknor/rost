@@ -45,4 +45,20 @@ and a phone ringing, each from three starting points. What is left:
 - Run `brokkr test -p rost-vad silero` on kdbrain. It compares with ONNX Runtime's numbers, and has only
   run on bygg.
 
+### P6. Words shown while the person speaks
+
+`crates/rost-live` gives the text while someone speaks, and `brokkr run --release rost-bench -- live` replays
+recordings through it on a clock. Estimated from bygg, small keeps up on kdbrain and medium does not. What is
+left:
+
+- Time it on kdbrain, small and medium, at 6 threads:
+  `brokkr run --release rost-bench -- live --model models/stt/nb-whisper-small-q5_0.bin --recording
+  recordings/second/20.wav --recording recordings/second/21.wav --recording recordings/dialect/24.wav
+  --recording dump.wav`, then the same with `nb-whisper-medium-q5_0.bin`. Slowdown stays at its default of 1.
+- Medium on kdbrain, estimated: an update every 2 s, text up to 7 s behind, the final text up to 15 s after
+  the end. Try the bf16 audio cache there (F120), or shorter pieces for medium, which changes its final text.
+- The final text waits for a running stale transcription and then a whole one, up to 5 s with small on
+  kdbrain. Cancelling the stale one at the end would save part of that.
+- røst does not use it: `src/dictation.rs` has its own copy of the same piece rule.
+
 `whisper-rs` stays in `crates/rost-bench`, for testing and development, to check our engine against.

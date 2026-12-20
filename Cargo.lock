@@ -589,10 +589,20 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "rost-live",
+ "rost-vad",
  "rost-whisper",
  "serde",
  "serde_json",
  "whisper-rs",
+]
+
+[[package]]
+name = "rost-live"
+version = "0.1.0"
+dependencies = [
+ "rost-vad",
+ "rost-whisper",
 ]
 
 [[package]]

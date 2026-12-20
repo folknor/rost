@@ -56,6 +56,7 @@ mic (PulseAudio protocol, 16kHz) → [crossbeam bounded(256)] → Wake Word (ros
 - **crates/rost-whisper/** - Whisper speech-to-text library in pure Rust, shared with a second program on a CPU without AVX2. No dependencies, no C
 - **crates/rost-vad/** - Silero VAD in pure Rust, and what decides where speech starts and stops, for live audio and for whole clips. Also for the second program. Depends only on `rost-onnx`
 - **crates/rost-onnx/** - Reads what is in an ONNX file, without running it. No dependencies
+- **crates/rost-live/** - Text while someone speaks, for the second program: audio as it arrives, through `rost-vad` into pieces, each transcribed by `rost-whisper`, with the text that will not change told apart from the text that may. `brokkr run --release rost-bench -- live` replays recordings through it and times it
 - **crates/rost-wake/** - Mel, streaming embeddings and openWakeWord classifiers in Rust. Reads ONNX files at startup. `brokkr test -p rost-wake word` checks the installed classifiers and compares with saved ONNX Runtime results
 - **crates/rost-bench/** - What `brokkr bench` runs. The only crate that uses whisper.cpp, to compare with
 - **research/** - Analysis of 15 Rust voice/STT projects, `SUMMARY.md` has consolidated findings

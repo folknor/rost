@@ -20,6 +20,24 @@ pub struct Args {
     /// empty one is the run without. None given means only the run without
     #[arg(long)]
     prompt: Vec<String>,
+    /// A Silero VAD model. With it each clip is transcribed as text shown while speaking ends up:
+    /// in the pieces of `rost_live`, without the parts it leaves out
+    #[arg(long)]
+    live: Option<PathBuf>,
+}
+
+/// How every clip is transcribed, here and in `live`.
+pub fn options(prompt: String) -> TranscribeOptions {
+    TranscribeOptions {
+        search: Search::Beam { width: 5 },
+        audio_context: AudioContext::Fit {
+            margin: 100,
+            minimum: 0,
+        },
+        suppress_non_speech: true,
+        prompt,
+        ..TranscribeOptions::new(Language::NORWEGIAN)
+    }
 }
 
 #[derive(Deserialize)]
@@ -208,14 +226,12 @@ pub fn run(args: &Args) -> Result<()> {
         }
     }
 
-    let options = TranscribeOptions {
-        search: Search::Beam { width: 5 },
-        audio_context: AudioContext::Fit {
-            margin: 100,
-            minimum: 0,
-        },
-        suppress_non_speech: true,
-        ..TranscribeOptions::new(Language::NORWEGIAN)
+    let silero = match &args.live {
+        Some(path) => Some(
+            rost_vad::Silero::load(path)
+                .with_context(|| format!("cannot load {}", path.display()))?,
+        ),
+        None => None,
     };
     let prompts = if args.prompt.is_empty() {
         vec![String::new()]
@@ -233,19 +249,26 @@ pub fn run(args: &Args) -> Result<()> {
         };
         for prompt in &prompts {
             println!("\nPrompt: {prompt:?}");
-            let options = TranscribeOptions {
-                prompt: prompt.clone(),
-                ..options.clone()
-            };
+            let options = options(prompt.clone());
             let mut total = Counts::default();
             for (engine, (clip, samples, reference)) in engine
                 .iter()
                 .flat_map(|e| available.iter().map(move |clip| (e, clip)))
             {
-                let transcript = engine
-                    .transcribe(samples, &options, Cancel::never())
-                    .with_context(|| format!("cannot transcribe {}", clip.file.display()))?
-                    .text();
+                let transcript = match &silero {
+                    Some(silero) => rost_live::transcribe(
+                        engine,
+                        &options,
+                        Some(silero.stream()),
+                        rost_vad::Threshold::default(),
+                        samples,
+                        Cancel::never(),
+                    ),
+                    None => engine
+                        .transcribe(samples, &options, Cancel::never())
+                        .map(|t| t.text()),
+                }
+                .with_context(|| format!("cannot transcribe {}", clip.file.display()))?;
                 let counts = compare(reference, &transcript, &clip.ignore);
                 counts.print(&clip.file.display().to_string());
                 println!(

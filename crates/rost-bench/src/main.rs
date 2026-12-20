@@ -6,6 +6,7 @@
 
 mod digest;
 mod kernel;
+mod live;
 mod score;
 mod transcribe;
 mod wav;
@@ -30,6 +31,8 @@ enum Command {
     Transcribe(transcribe::Args),
     /// Repeat one kernel on made-up input
     Kernel(kernel::Args),
+    /// Replay recordings as if spoken now, and time the text shown while speaking
+    Live(live::Args),
 }
 
 fn main() -> Result<()> {
@@ -37,6 +40,7 @@ fn main() -> Result<()> {
         Command::Score(args) => score::run(&args),
         Command::Transcribe(args) => transcribe::run(&args),
         Command::Kernel(args) => kernel::run(&args),
+        Command::Live(args) => live::run(&args),
     }
 }
 

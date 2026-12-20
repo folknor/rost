@@ -26,3 +26,9 @@ allow = []
 name = "vad-needs-only-the-onnx-reader"
 from = "rost-vad"
 allow = ["rost-onnx"]
+
+# Live text goes into the customer's program too: the engine and the speech detector, nothing else.
+[[dependency_rule]]
+name = "live-needs-only-the-engine-and-detector"
+from = "rost-live"
+allow = ["rost-whisper", "rost-vad", "rost-onnx"]
