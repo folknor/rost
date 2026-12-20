@@ -1,12 +1,11 @@
 use std::path::Path;
 
-use anyhow::{Result, bail};
-use ort::session::Session;
-use ort::value::{Tensor, ValueType};
+use anyhow::{Context, Result};
+use rost_wake::Classifier;
 use tracing::{info, warn};
 
 use crate::config::{Config, WakeWordConfig};
-use crate::embedding::{EMBEDDING_DIM, Embedding, EmbeddingExtractor, load_session};
+use crate::embedding::{EMBEDDING_DIM, Embedding, EmbeddingExtractor};
 
 /// Which words were newly heard in a chunk of audio.
 #[derive(Debug, Default, Clone, Copy)]
@@ -105,7 +104,7 @@ impl RisingEdge {
 /// latest embeddings from an `EmbeddingExtractor`.
 pub struct WakeWordDetector {
     model: String,
-    classifier: Session,
+    classifier: Classifier,
     /// Number of consecutive embeddings the classifier expects.
     classifier_window: usize,
     threshold: f32,
@@ -121,19 +120,11 @@ pub struct WakeWordDetector {
 impl WakeWordDetector {
     pub fn new(config: &WakeWordConfig) -> Result<Self> {
         let classifier_path = Path::new(&config.models_dir).join(format!("{}.onnx", config.model));
-        let classifier = load_session(&classifier_path)?;
-
-        // Derive classifier window from the model's input shape [1, N, 96].
-        let classifier_window = classifier
-            .inputs()
-            .first()
-            .and_then(|input| match input.dtype() {
-                ValueType::Tensor { shape, .. } => {
-                    shape.get(1).and_then(|&d| usize::try_from(d).ok())
-                }
-                _ => None,
-            })
-            .unwrap_or(16); // fallback: standard openWakeWord classifiers use 16
+        let file = std::fs::read(&classifier_path)
+            .with_context(|| format!("Cannot read {}", classifier_path.display()))?;
+        let classifier = Classifier::read(&file)
+            .with_context(|| format!("Cannot load {}", classifier_path.display()))?;
+        let classifier_window = classifier.window();
 
         info!(
             classifier_window,
@@ -212,7 +203,7 @@ impl WakeWordDetector {
         };
         self.embedding_buffer.drain(..excess);
 
-        let confidence = self.classify()?;
+        let confidence = self.classifier.score(&self.embedding_buffer)?;
         let rose = self.edge.update(confidence, self.threshold);
         Ok(Some(Score { confidence, rose }))
     }
@@ -221,29 +212,6 @@ impl WakeWordDetector {
     fn reset(&mut self) {
         self.embedding_buffer.clear();
         self.edge = RisingEdge::default();
-    }
-
-    /// Run the classifier. Input [1, N, 96], output confidence.
-    fn classify(&mut self) -> Result<f32> {
-        let input_tensor = Tensor::from_array((
-            [1usize, self.classifier_window, EMBEDDING_DIM],
-            self.embedding_buffer.clone().into_boxed_slice(),
-        ))
-        .map_err(|e| anyhow::anyhow!("Failed to create classifier input tensor: {e}"))?;
-
-        let outputs = self
-            .classifier
-            .run(ort::inputs![input_tensor])
-            .map_err(|e| anyhow::anyhow!("Classifier inference failed: {e}"))?;
-
-        let view = outputs[0]
-            .try_extract_array::<f32>()
-            .map_err(|e| anyhow::anyhow!("Failed to extract classifier tensor: {e}"))?;
-
-        if view.is_empty() {
-            bail!("Classifier returned no score");
-        }
-        Ok(view.iter().copied().fold(0.0f32, f32::max))
     }
 }
 

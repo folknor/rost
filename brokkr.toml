@@ -5,6 +5,7 @@ include = ["brokkr.d/bench.toml"]
 [bin]
 default = "rost"
 install = ["rost"]
+debug = true
 
 [test]
 debug = true
@@ -14,3 +15,14 @@ debug = true
 name = "engine-has-no-dependencies"
 from = "rost-whisper"
 allow = []
+
+# Speech detection goes into other programs too, and needs nothing but the reader of its model file.
+[[dependency_rule]]
+name = "onnx-reader-has-no-dependencies"
+from = "rost-onnx"
+allow = []
+
+[[dependency_rule]]
+name = "vad-needs-only-the-onnx-reader"
+from = "rost-vad"
+allow = ["rost-onnx"]

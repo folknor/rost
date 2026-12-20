@@ -1,0 +1,13 @@
+[package]
+name = "rost-vad"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+description = "Finds speech in audio with Silero VAD, in pure Rust"
+
+[lints]
+workspace = true
+
+# Nothing in this crate's tree may compile C or C++ or link a native library.
+[dependencies]
+rost-onnx = { path = "../rost-onnx" }

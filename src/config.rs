@@ -1,6 +1,8 @@
 use std::num::NonZeroU8;
 
-use serde::Deserialize;
+use rost_vad::{EndpointOptions, Threshold};
+use serde::de::Error;
+use serde::{Deserialize, Deserializer};
 
 #[derive(Debug, Deserialize)]
 pub struct Config {
@@ -42,8 +44,8 @@ pub struct WakeWordConfig {
 pub struct VadConfig {
     #[serde(default = "default_vad_model")]
     pub model_path: String,
-    #[serde(default = "default_vad_threshold")]
-    pub speech_threshold: f32,
+    #[serde(default, deserialize_with = "threshold")]
+    pub speech_threshold: Threshold,
     #[serde(default = "default_silence_ms")]
     pub silence_duration_ms: u32,
     #[serde(default = "default_min_speech_ms")]
@@ -59,12 +61,27 @@ impl VadConfig {
     pub fn for_enrollment(model_path: &str) -> Self {
         Self {
             model_path: model_path.into(),
-            speech_threshold: default_vad_threshold(),
+            speech_threshold: Threshold::default(),
             silence_duration_ms: 600,
             min_speech_duration_ms: 200,
             no_speech_timeout_ms: default_no_speech_timeout_ms(),
         }
     }
+
+    /// When a recording of at most `max_seconds` is over.
+    pub fn endpoint(&self, max_seconds: u32) -> EndpointOptions {
+        EndpointOptions {
+            threshold: self.speech_threshold,
+            silence_ms: self.silence_duration_ms,
+            min_speech_ms: self.min_speech_duration_ms,
+            no_speech_timeout_ms: self.no_speech_timeout_ms,
+            max_ms: max_seconds * 1000,
+        }
+    }
+}
+
+fn threshold<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Threshold, D::Error> {
+    Threshold::new(f32::deserialize(deserializer)?).map_err(D::Error::custom)
 }
 
 #[derive(Debug, Deserialize)]
@@ -76,6 +93,9 @@ pub struct SttConfig {
     #[serde(default = "default_beam_size")]
     /// Texts that the search keeps at a time. 1 is greedy decoding.
     pub beam_size: NonZeroU8,
+    /// Names and words whisper should expect, spelled as they should be typed.
+    #[serde(default)]
+    pub vocabulary: Vec<String>,
 }
 
 fn default_volume() -> f32 {
@@ -92,9 +112,6 @@ fn default_models_dir() -> String {
 }
 fn default_vad_model() -> String {
     "./models/vad/silero_vad.onnx".into()
-}
-fn default_vad_threshold() -> f32 {
-    0.5
 }
 fn default_silence_ms() -> u32 {
     3000

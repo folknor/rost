@@ -1,0 +1,46 @@
+//! Finds speech in 16 kHz mono audio, in pure Rust.
+//!
+//! [`Silero`] is the network of Silero VAD, which gives the probability that someone speaks in each
+//! frame of 32 ms. It runs on one thread and takes a small part of it, on any CPU.
+//!
+//! - For a whole clip, [`Silero::speech`] gives the ranges with speech in it. Whisper writes words
+//!   for audio without speech, so give it those ranges only, and nothing if there are none.
+//! - For audio that is still arriving, feed a [`Stream`] and let an [`Endpointer`] decide when the
+//!   speaker is done. [`cut_point`] finds a place to divide a recording that gets too long.
+//!
+//! Samples are floats with a full scale of 1. The crate knows nothing about audio devices, speech to
+//! text or any program's configuration.
+//!
+//! Some parts are adapted from other projects. `THIRD-PARTY-NOTICES.md` in this crate lists them with
+//! their copyright notices, and has to go along with every copy.
+
+mod attempt;
+mod clip;
+mod cut;
+mod endpoint;
+mod error;
+mod file;
+mod network;
+mod silero;
+mod threshold;
+
+pub use clip::{ClipOptions, speech_ranges};
+pub use cut::{Cut, cut_point};
+pub use endpoint::{End, EndpointOptions, Endpointer};
+pub use error::{Error, Result};
+pub use silero::{Silero, Stream};
+pub use threshold::Threshold;
+
+/// Samples per second of the audio.
+pub const SAMPLE_RATE: usize = 16_000;
+
+/// Samples in a frame, the unit that speech is judged in.
+pub const FRAME_SAMPLES: usize = 512;
+
+/// Milliseconds of audio in a frame.
+pub const FRAME_MS: u32 = 32;
+
+/// The whole frames in a time, but at least one.
+fn frames(ms: u32) -> usize {
+    (ms / FRAME_MS).max(1) as usize
+}

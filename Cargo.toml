@@ -48,16 +48,18 @@ too_many_lines = "deny"
 
 [dependencies]
 # Audio
-cpal = "0.18"
-rodio = "0.23"
-rubato = "5.0.0"
-libc = "0.2.186"
-audioadapter-buffers = "5.1.0"
+socket2 = "0.6"
+symphonia = { version = "0.6", default-features = false, features = [
+  "aac", "flac", "isomp4", "mp3", "ogg", "pcm", "vorbis", "wav", "id3v1", "id3v2",
+] }
 
 # ML inference
-ort = { version = "2.0.0-rc.12", features = ["ndarray"] }
-ndarray = "0.17"
+rost-vad = { path = "crates/rost-vad" }
+rost-wake = { path = "crates/rost-wake" }
 rost-whisper = { path = "crates/rost-whisper" }
+
+# Stopping a process group, and telling the sound server who we are
+libc = "0.2.186"
 
 # Concurrency
 crossbeam-channel = "0.5"
@@ -82,4 +84,8 @@ tempfile = "3"
 # Speech-to-text does billions of operations per second of audio, which an unoptimized build turns
 # into minutes. Debug assertions and overflow checks stay on.
 [profile.dev.package.rost-whisper]
+opt-level = 3
+
+# Keep the streaming convolutions fast enough for live audio in debug builds too.
+[profile.dev.package.rost-wake]
 opt-level = 3

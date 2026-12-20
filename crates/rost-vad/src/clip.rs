@@ -1,0 +1,289 @@
+use std::ops::Range;
+
+use crate::attempt::Attempt;
+use crate::{Error, FRAME_SAMPLES, Result, Threshold, cut_point, frames};
+
+/// What counts as speech in a clip, and how to divide it.
+///
+/// Times are counted in whole frames, rounded down, but at least one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClipOptions {
+    pub threshold: Threshold,
+    /// Less speech than this in one attempt to speak does not count, unless it
+    /// is near some that does.
+    pub min_speech_ms: u32,
+    /// Speech on either side of a silence shorter than this stays together. Below
+    /// 350 ms it makes no difference: such gaps also occur inside words.
+    pub min_silence_ms: u32,
+    /// Audio to keep before and after speech. Soft beginnings and ends of words
+    /// are often below the threshold.
+    pub padding_ms: u32,
+    /// The longest range, padding included. One that would be longer is divided,
+    /// at a pause if there is one, into parts of at least a third of this.
+    pub max_ms: u32,
+}
+
+impl Default for ClipOptions {
+    /// For giving the ranges to Whisper, which loses speech when it gets more
+    /// than its window of 30 s at once, less what it needs after the audio.
+    fn default() -> Self {
+        Self {
+            threshold: Threshold::default(),
+            min_speech_ms: 100,
+            min_silence_ms: 1000,
+            padding_ms: 300,
+            max_ms: 28_000,
+        }
+    }
+}
+
+/// Speech with only short gaps in it, as frames.
+struct Spoken {
+    frames: Range<usize>,
+    /// How many of them are speech.
+    speech: usize,
+}
+
+impl Spoken {
+    /// Frames between the two. 0 to itself.
+    fn gap_to(&self, other: &Self) -> usize {
+        let after = other.frames.start.saturating_sub(self.frames.end);
+        let before = self.frames.start.saturating_sub(other.frames.end);
+        after.max(before)
+    }
+}
+
+/// The ranges of a clip that have speech in them, in samples.
+///
+/// `probabilities` has one for each frame of 512 samples, the last of which may
+/// be incomplete, and `samples` is the length of the clip. The ranges are in
+/// order and never overlap. Without any, nobody spoke.
+///
+/// Only frames at or above the threshold are evidence of speech. Everything else
+/// is left out, except for short gaps and the padding, however long it goes on.
+pub fn speech_ranges(
+    probabilities: &[f32],
+    samples: usize,
+    options: &ClipOptions,
+) -> Result<Vec<Range<usize>>> {
+    assert_eq!(probabilities.len(), samples.div_ceil(FRAME_SAMPLES));
+    let longest = frames(options.max_ms);
+    let shortest = longest / 3;
+    if shortest == 0 {
+        return Err(Error::Options(format!(
+            "ranges of at most {} ms are too short to divide speech into",
+            options.max_ms
+        )));
+    }
+
+    let stretches = stretches(probabilities, options);
+    let padding = (options.padding_ms / crate::FRAME_MS) as usize;
+    let scored: Vec<Option<f32>> = probabilities.iter().copied().map(Some).collect();
+    let mut ranges = Vec::new();
+    for (i, stretch) in stretches.iter().enumerate() {
+        // Neighbours share a gap that is too short for the padding of both.
+        let before = match i.checked_sub(1) {
+            Some(last) => padding.min((stretch.start - stretches[last].end) / 2),
+            None => padding.min(stretch.start),
+        };
+        let after = match stretches.get(i + 1) {
+            Some(next) => padding.min((next.start - stretch.end) / 2),
+            None => padding.min(probabilities.len() - stretch.end),
+        };
+        let mut start = stretch.start - before;
+        let end = stretch.end + after;
+        while end - start > longest {
+            // Leaves enough for another part.
+            let latest = start + longest.min(end - start - shortest);
+            let cut = cut_point(&scored[start..latest], options.threshold, shortest).at;
+            ranges.push(start..start + cut);
+            start += cut;
+        }
+        ranges.push(start..end);
+    }
+    let in_samples =
+        |range: Range<usize>| range.start * FRAME_SAMPLES..(range.end * FRAME_SAMPLES).min(samples);
+    Ok(ranges.into_iter().map(in_samples).collect())
+}
+
+/// The stretches of frames that belong together, from speech to speech.
+fn stretches(probabilities: &[f32], options: &ClipOptions) -> Vec<Range<usize>> {
+    let min_speech = frames(options.min_speech_ms);
+    let min_silence = frames(options.min_silence_ms);
+    let attempts = attempts(probabilities, options.threshold);
+    let is_enough = |attempt: &Spoken| attempt.speech >= min_speech;
+    // Too little speech to count on its own may be a short word or the rest of
+    // one, but only next to speech that does count. A row of clicks must not
+    // reach far by each being near the next.
+    let is_near_enough = |attempt: &Spoken| {
+        attempts
+            .iter()
+            .any(|other| is_enough(other) && attempt.gap_to(other) < min_silence)
+    };
+    let mut stretches: Vec<Range<usize>> = Vec::new();
+    for attempt in &attempts {
+        if !is_near_enough(attempt) {
+            continue;
+        }
+        match stretches.last_mut() {
+            Some(last) if attempt.frames.start - last.end < min_silence => {
+                last.end = attempt.frames.end;
+            }
+            _ => stretches.push(attempt.frames.clone()),
+        }
+    }
+    stretches
+}
+
+fn attempts(probabilities: &[f32], threshold: Threshold) -> Vec<Spoken> {
+    let mut attempts: Vec<Spoken> = Vec::new();
+    let mut attempt = Attempt::default();
+    for (i, &p) in probabilities.iter().enumerate() {
+        let is_speech = threshold.is_speech(p);
+        attempt.push(is_speech);
+        if !is_speech {
+            continue;
+        }
+        match attempts.last_mut() {
+            Some(last) if attempt.speech() > 1 => {
+                last.frames.end = i + 1;
+                last.speech = attempt.speech();
+            }
+            _ => attempts.push(Spoken {
+                frames: i..i + 1,
+                speech: 1,
+            }),
+        }
+    }
+    attempts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SPEECH: f32 = 0.9;
+    const UNSURE: f32 = 0.4;
+    const QUIET: f32 = 0.1;
+
+    /// Three frames of speech are enough, 31 without divide it, 9 are kept on
+    /// each side, and 99 are the most in a range.
+    fn options() -> ClipOptions {
+        ClipOptions {
+            threshold: Threshold::default(),
+            min_speech_ms: 100,
+            min_silence_ms: 1000,
+            padding_ms: 300,
+            max_ms: 99 * 32,
+        }
+    }
+
+    /// The ranges in frames, for a clip that is a whole number of them.
+    fn ranges(parts: &[(f32, usize)]) -> Vec<(usize, usize)> {
+        let probabilities: Vec<f32> = parts
+            .iter()
+            .flat_map(|&(p, n)| std::iter::repeat_n(p, n))
+            .collect();
+        let samples = probabilities.len() * FRAME_SAMPLES;
+        speech_ranges(&probabilities, samples, &options())
+            .expect("ranges")
+            .into_iter()
+            .map(|r| (r.start / FRAME_SAMPLES, r.end / FRAME_SAMPLES))
+            .collect()
+    }
+
+    #[test]
+    fn a_clip_without_speech_has_no_ranges() {
+        assert_eq!(ranges(&[]), []);
+        assert_eq!(ranges(&[(QUIET, 500)]), []);
+        assert_eq!(ranges(&[(UNSURE, 500)]), []);
+        assert_eq!(ranges(&[(QUIET, 50), (SPEECH, 2), (QUIET, 50)]), []);
+        // Clicks do not add up.
+        assert_eq!(ranges(&[(SPEECH, 1), (QUIET, 11)].repeat(99)), []);
+    }
+
+    #[test]
+    fn silence_before_and_after_speech_is_left_out() {
+        assert_eq!(
+            ranges(&[(QUIET, 200), (SPEECH, 3), (QUIET, 300)]),
+            [(191, 212)]
+        );
+        assert_eq!(ranges(&[(QUIET, 4), (SPEECH, 3), (QUIET, 5)]), [(0, 12)]);
+        // The same when it is not clear that it is silence.
+        for middle in [&[(UNSURE, 900)][..], &[(QUIET, 1), (UNSURE, 899)]] {
+            let clip = [&[(SPEECH, 10)], middle].concat();
+            assert_eq!(ranges(&clip), [(0, 19)]);
+        }
+    }
+
+    #[test]
+    fn only_a_long_silence_divides_speech() {
+        let with_gap = |gap| ranges(&[(SPEECH, 5), (QUIET, gap), (SPEECH, 5)]);
+        assert_eq!(with_gap(30), [(0, 40)]);
+        assert_eq!(with_gap(31), [(0, 14), (27, 41)]);
+        let mut short = options();
+        short.min_silence_ms = 160;
+        // Too short a gap for the padding of both: one frame is nobody's.
+        let mut probabilities = [SPEECH; 15];
+        probabilities[5..10].fill(QUIET);
+        // Within one attempt a gap is never long enough to divide it.
+        let found = speech_ranges(&probabilities, 15 * FRAME_SAMPLES, &short).expect("ranges");
+        assert_eq!(found.len(), 1);
+        short.min_silence_ms = 352;
+        let mut probabilities = [SPEECH; 21];
+        probabilities[5..16].fill(QUIET);
+        let found = speech_ranges(&probabilities, 21 * FRAME_SAMPLES, &short).expect("ranges");
+        let expected = [
+            0..10 * FRAME_SAMPLES,
+            11 * FRAME_SAMPLES..21 * FRAME_SAMPLES,
+        ];
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn a_short_word_counts_only_near_speech() {
+        let word = (SPEECH, 2);
+        let clip = [(SPEECH, 5), (QUIET, 20), word, (QUIET, 40), word];
+        assert_eq!(ranges(&clip), [(0, 36)]);
+        let before = [word, (QUIET, 20), (SPEECH, 5)];
+        assert_eq!(ranges(&before), [(0, 27)]);
+        // A row of clicks reaches no further than the first one or so.
+        let clicks = [(QUIET, 20), (SPEECH, 1)].repeat(50);
+        let clip = [&[(SPEECH, 5)], &clicks[..]].concat();
+        assert_eq!(ranges(&clip), [(0, 5 + 21 + 9)]);
+        let clicks = [(SPEECH, 1), (QUIET, 20)].repeat(50);
+        let clip = [&clicks[..], &[(SPEECH, 5)]].concat();
+        assert_eq!(ranges(&clip), [(1050 - 21 - 9, 1055)]);
+    }
+
+    #[test]
+    fn long_speech_is_divided_and_nothing_of_it_lost() {
+        // In a pause.
+        let clip = [(SPEECH, 60), (QUIET, 10), (SPEECH, 60)];
+        assert_eq!(ranges(&clip), [(0, 65), (65, 130)]);
+        // Without one. Both parts are long enough, also just above the limit.
+        for len in 100..700 {
+            let found = ranges(&[(SPEECH, len)]);
+            assert_eq!((found[0].0, found.last().map(|r| r.1)), (0, Some(len)));
+            assert!(found.windows(2).all(|pair| pair[0].1 == pair[1].0));
+            assert!(found.iter().all(|r| (33..=99).contains(&(r.1 - r.0))));
+        }
+        assert_eq!(ranges(&[(SPEECH, 99)]), [(0, 99)]);
+    }
+
+    #[test]
+    fn the_last_range_ends_with_the_clip() {
+        let found = speech_ranges(&[SPEECH; 4], 3 * FRAME_SAMPLES + 1, &options());
+        let only = 0..3 * FRAME_SAMPLES + 1;
+        assert_eq!(found.ok().as_deref(), Some(std::slice::from_ref(&only)));
+    }
+
+    #[test]
+    fn ranges_must_have_room_to_divide() {
+        let options = ClipOptions {
+            max_ms: 64,
+            ..options()
+        };
+        assert!(speech_ranges(&[], 0, &options).is_err());
+    }
+}

@@ -1,10 +1,5 @@
-use crate::config::VadConfig;
-use crate::vad::FRAME_MS;
-
-/// Frames without speech (0.32s) that are still part of one attempt to speak.
-/// After a longer gap the count towards `min_speech_duration_ms` starts over,
-/// so that separate clicks do not add up to speech.
-const MAX_ONSET_GAP: u32 = 10;
+use crate::attempt::Attempt;
+use crate::{Threshold, frames};
 
 /// Why a recording ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,43 +8,61 @@ pub enum End {
     Silence,
     /// Nobody spoke before the timeout.
     NoSpeech,
-    /// The VAD failed on too many frames to tell speech from silence.
+    /// The detector failed on too many frames to tell speech from silence.
     Fault,
     /// The recording reached its maximum length.
     Limit,
 }
 
-/// Decides from speech probabilities when a recording is over.
+/// When a recording is over.
+///
+/// Times are counted in whole frames, rounded down, but at least one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EndpointOptions {
+    pub threshold: Threshold,
+    /// A recording with speech in it ends after this long without any.
+    pub silence_ms: u32,
+    /// Less speech than this in one attempt does not count as speech.
+    pub min_speech_ms: u32,
+    /// The recording ends when no speech has begun after this long.
+    pub no_speech_timeout_ms: u32,
+    /// The recording ends here whatever is in it.
+    pub max_ms: u32,
+}
+
+/// Decides from speech probabilities when a recording is over, while it is being made.
 ///
 /// It always ends: at the latest when it reaches its maximum length, however
 /// the probabilities behave. All times are counted in frames of audio.
+///
+/// Everything below the threshold counts as silence, also what is not clearly
+/// quiet. Otherwise some background noise could keep a recording open.
+#[derive(Debug, Clone)]
 pub struct Endpointer {
-    speech_threshold: f32,
-    silence_limit: u32,
-    min_speech: u32,
-    onset_limit: u32,
-    max_frames: u32,
-    frames: u32,
-    /// Speech frames in the current attempt. Only used until it qualifies.
-    speech: u32,
+    threshold: Threshold,
+    silence_limit: usize,
+    min_speech: usize,
+    onset_limit: usize,
+    max_frames: usize,
+    frames: usize,
+    /// Only matters until the speech in it qualifies.
+    attempt: Attempt,
     /// Frames since the last speech frame, by what is known about them.
-    quiet: u32,
-    unknown: u32,
+    quiet: usize,
+    unknown: usize,
     qualified: bool,
 }
 
 impl Endpointer {
-    pub fn new(config: &VadConfig, max_seconds: u32) -> Self {
-        // At least 1, so that a small setting still needs an actual frame.
-        let frames = |ms: u32| (ms / FRAME_MS).max(1);
+    pub fn new(options: &EndpointOptions) -> Self {
         Self {
-            speech_threshold: config.speech_threshold,
-            silence_limit: frames(config.silence_duration_ms),
-            min_speech: frames(config.min_speech_duration_ms),
-            onset_limit: frames(config.no_speech_timeout_ms),
-            max_frames: max_seconds * 1000 / FRAME_MS,
+            threshold: options.threshold,
+            silence_limit: frames(options.silence_ms),
+            min_speech: frames(options.min_speech_ms),
+            onset_limit: frames(options.no_speech_timeout_ms),
+            max_frames: frames(options.max_ms),
             frames: 0,
-            speech: 0,
+            attempt: Attempt::default(),
             quiet: 0,
             unknown: 0,
             qualified: false,
@@ -61,30 +74,30 @@ impl Endpointer {
         self.qualified
     }
 
-    /// Add the speech probability of the next frame, `None` if the VAD failed.
+    /// Add the speech probability of the next frame, `None` if the detector
+    /// failed. Once this has returned an end, the recording is over, and what
+    /// it returns for later frames means nothing.
     ///
     /// A failed frame is neither speech nor silence. Both kinds of count are
     /// reset by speech only, so a mix of silence and failures ends too.
     pub fn push(&mut self, probability: Option<f32>) -> Option<End> {
         // Before the frame is counted, so that an attempt already under way at
         // the timeout may finish, but no new one can start.
-        if !self.qualified && self.speech == 0 && self.frames >= self.onset_limit {
+        if !self.qualified && self.attempt.speech() == 0 && self.frames >= self.onset_limit {
             return Some(End::NoSpeech);
         }
         self.frames += 1;
 
-        match probability {
-            Some(p) if p >= self.speech_threshold => {
-                self.speech += 1;
-                self.quiet = 0;
-                self.unknown = 0;
-                self.qualified |= self.speech >= self.min_speech;
-            }
-            Some(_) => self.quiet += 1,
-            None => self.unknown += 1,
-        }
-        if self.quiet + self.unknown > MAX_ONSET_GAP {
-            self.speech = 0;
+        let is_speech = probability.is_some_and(|p| self.threshold.is_speech(p));
+        self.attempt.push(is_speech);
+        if is_speech {
+            self.quiet = 0;
+            self.unknown = 0;
+            self.qualified |= self.attempt.speech() >= self.min_speech;
+        } else if probability.is_some() {
+            self.quiet += 1;
+        } else {
+            self.unknown += 1;
         }
 
         if self.unknown >= self.silence_limit {
@@ -109,14 +122,13 @@ mod tests {
 
     /// 62 frames of silence end it, 7 of speech qualify, 156 without are too many.
     fn endpointer() -> Endpointer {
-        let config = VadConfig {
-            model_path: String::new(),
-            speech_threshold: 0.5,
-            silence_duration_ms: 2000,
-            min_speech_duration_ms: 250,
+        Endpointer::new(&EndpointOptions {
+            threshold: Threshold::default(),
+            silence_ms: 2000,
+            min_speech_ms: 250,
             no_speech_timeout_ms: 5000,
-        };
-        Endpointer::new(&config, 300)
+            max_ms: 300_000,
+        })
     }
 
     /// How it ended, and on which frame, counted from 1.

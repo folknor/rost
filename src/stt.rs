@@ -164,8 +164,25 @@ fn options(config: &SttConfig) -> Result<TranscribeOptions> {
             minimum: 0,
         },
         suppress_non_speech: true,
+        prompt: prompt(&config.vocabulary),
         ..TranscribeOptions::new(language)
     })
+}
+
+/// The text whisper reads before every window: the names and words of
+/// `[stt] vocabulary` as a list, "Horpestad, Pollestad, Vigrestad.". Nothing if
+/// the list is empty, so that whisper then gets no prompt at all.
+fn prompt(vocabulary: &[String]) -> String {
+    let words: Vec<&str> = vocabulary
+        .iter()
+        .map(|word| word.trim())
+        .filter(|word| !word.is_empty())
+        .collect();
+    if words.is_empty() {
+        String::new()
+    } else {
+        format!("{}.", words.join(", "))
+    }
 }
 
 /// Join the segments that are not known hallucinations.
@@ -289,7 +306,17 @@ mod tests {
             model_path: String::new(),
             language: language.into(),
             beam_size: beam_size.try_into().expect("not zero"),
+            vocabulary: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_vocabulary_is_a_list_or_nothing() {
+        let list =
+            |words: &[&str]| prompt(&words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>());
+        assert_eq!(list(&[]), "");
+        assert_eq!(list(&[" ", ""]), "");
+        assert_eq!(list(&["Horpestad", " Undheim ", ""]), "Horpestad, Undheim.");
     }
 
     #[test]

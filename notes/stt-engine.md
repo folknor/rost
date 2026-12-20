@@ -26,3 +26,23 @@ Requirements that hold for every engine item:
 The crate is `crates/rost-whisper`. It transcribes whole clips, with vector kernels for both CPUs, and
 the doc comments state what each part promises the others. No item of the engine is open. What is
 left to look into is in `notes/findings.md`.
+
+## The rest of the stack
+
+Keep native dependencies out of the `rost` package. Only `rost-bench` builds whisper.cpp.
+
+### P1. What the speech detector costs in words
+
+`crates/rost-vad` detects speech without ONNX Runtime, and `Silero::speech` gives the ranges of a clip to
+transcribe. It finds no speech, so nothing to transcribe, in any of the 25 clips without speech of
+F190, of which the engine wrote words for 24, nor in 15 others: room sound, hum, typing, brown noise, tones
+and a phone ringing, each from three starting points. What is left:
+
+- Measure what speech it loses: transcribe sentences, sentences with silence before or after, quiet and
+  noisy speech and short phrases whole and through `Silero::speech`, and count lost and added words. The
+  probe that does it is `gate` in `research/swarm/p1-probe`. It was stopped before it ran, since it held
+  the build lock too long. Run it outside the busy hours, or make it cheaper first.
+- Run `brokkr test -p rost-vad silero` on kdbrain. It compares with ONNX Runtime's numbers, and has only
+  run on bygg.
+
+`whisper-rs` stays in `crates/rost-bench`, for testing and development, to check our engine against.

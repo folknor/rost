@@ -93,7 +93,10 @@ pub fn decode_window(
         "a search {width} wide with a model for {} beams",
         model.max_beams()
     );
-    let prompt = prompt(vocab, options, model.context_limit())?;
+    let Prompt {
+        tokens: prompt,
+        start,
+    } = prompt(vocab, options, model.context_limit())?;
     let last = prompt.len() - 1;
     let rules = Rules::new(vocab, options, window);
     let search = Search {
@@ -104,8 +107,9 @@ pub fn decode_window(
     };
     let thresholds = &options.thresholds;
 
-    // The model was trained to say at the start of the transcript whether there is speech.
-    model.prefill(&prompt, &[last, 0], cancel)?;
+    // The model was trained to say at the start of the transcript whether there is speech. After
+    // the caller's text, so that is in what it says.
+    model.prefill(&prompt, &[last, start], cancel)?;
     let no_speech_prob = probability(isa, model.logits(1), vocab.special().no_speech)?;
     let looks_silent = no_speech_prob > thresholds.no_speech_prob;
     let is_unlikely = |avg_logprob: f64| avg_logprob < f64::from(thresholds.avg_logprob);
@@ -153,11 +157,34 @@ pub fn decode_window(
     })
 }
 
-/// What the model is given before its first token of text. Fails if the model does not know the
-/// language, or if `limit`, its text context, has no room for the prompt.
-pub(crate) fn prompt(vocab: &Vocab, options: &TranscribeOptions, limit: usize) -> Result<Vec<u32>> {
+/// What the model is given before its first token of text.
+pub(crate) struct Prompt {
+    pub tokens: Vec<u32>,
+    /// Where the start of the transcript is in `tokens`, after the caller's text.
+    pub start: usize,
+}
+
+/// What the model is given before its first token of text: the caller's text if there is any, and
+/// then the start of the transcript, as OpenAI gives it (see `THIRD-PARTY-NOTICES.md`). Fails if the model does not know the language, if the caller's
+/// text is too long or cannot be encoded, or if `limit`, the text context, has no room.
+pub(crate) fn prompt(vocab: &Vocab, options: &TranscribeOptions, limit: usize) -> Result<Prompt> {
     let special = vocab.special();
-    let mut prompt = vec![special.start_of_transcript];
+    let mut prompt = Vec::new();
+    let text = options.prompt.trim();
+    if !text.is_empty() {
+        let tokens = vocab.encode(&format!(" {text}"))?;
+        let most = (limit / 2).saturating_sub(1);
+        if tokens.len() > most {
+            return Err(Error::Options(format!(
+                "a prompt of {} tokens, where the model takes at most {most}",
+                tokens.len()
+            )));
+        }
+        prompt.push(special.previous_text);
+        prompt.extend(tokens);
+    }
+    let start = prompt.len();
+    prompt.push(special.start_of_transcript);
     if let Some(language) = special.language(options.language)? {
         prompt.extend([language, special.transcribe]);
     }
@@ -169,7 +196,10 @@ pub(crate) fn prompt(vocab: &Vocab, options: &TranscribeOptions, limit: usize) -
             "a text context of {limit}, too short to start a text"
         )));
     }
-    Ok(prompt)
+    Ok(Prompt {
+        tokens: prompt,
+        start,
+    })
 }
 
 /// The probability of `token`, out of all tokens.

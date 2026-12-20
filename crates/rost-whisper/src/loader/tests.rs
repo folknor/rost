@@ -583,6 +583,22 @@ fn check_norwegian_model(
         decoder,
         mel_filters,
     } = load(&path, Isa::detect(), AsStored, AsStored).expect("a good file");
+    // OpenAI's tokens for these, from its ranks.
+    let names = " Horpestad, Pollestad, Vigrestad, Undheim, Nærbø, Jæren.";
+    let mixed = "Det er'ke 12 kr  i  hjørnet\n";
+    assert_eq!(
+        vocab.encode(names).expect("it encodes"),
+        [
+            10691, 79, 377, 345, 11, 31304, 377, 345, 11, 691, 328, 4149, 345, 11, 2719, 18673, 11,
+            426, 32011, 65, 6715, 11, 508, 7303, 1095, 13
+        ]
+    );
+    assert_eq!(
+        vocab.encode(mixed).expect("it encodes"),
+        [
+            41444, 1189, 6, 330, 2272, 15913, 220, 741, 220, 23731, 15499, 7129, 198
+        ]
+    );
     assert_eq!(
         (dims.vocab, dims.state, dims.mel_bins),
         (tokens, width, bins)

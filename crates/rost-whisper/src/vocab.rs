@@ -1,5 +1,7 @@
 //! Token ids, and the text they stand for.
 
+use std::collections::HashMap;
+
 use crate::error::{Error, Result};
 use crate::language::Language;
 
@@ -77,13 +79,40 @@ impl SpecialTokens {
 pub struct Vocab {
     pieces: Vec<Vec<u8>>,
     special: SpecialTokens,
+    /// The id of each text piece, or `None` if the pieces cannot be used to encode text: one is
+    /// empty or there twice, or a single byte has no piece of its own.
+    ids: Option<HashMap<Vec<u8>, u32>>,
 }
 
 impl Vocab {
     /// `pieces[id]` is the text of token `id`. Pieces are bytes, since a character can be split
     /// over several tokens. Files can leave out special tokens at the end, which then have no text.
     pub fn new(pieces: Vec<Vec<u8>>, special: SpecialTokens) -> Self {
-        Self { pieces, special }
+        let ids = encoder(&pieces, special.end_of_text);
+        Self {
+            pieces,
+            special,
+            ids,
+        }
+    }
+
+    /// The tokens of `text`, as OpenAI's tokenizer gives them: the text is split into words, numbers,
+    /// other characters and blanks as GPT-2 splits it, and the bytes of each part are joined by
+    /// byte-pair merges. Whisper's tokens are numbered in the order of their merges, so the id is the
+    /// rank of a merge, and the file needs no list of merges. Special tokens are never produced:
+    /// text that looks like one is encoded as ordinary text.
+    ///
+    /// Fails if the vocabulary cannot encode text, which no Whisper model's can.
+    pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
+        let ids = self
+            .ids
+            .as_ref()
+            .ok_or_else(|| Error::Model("a vocabulary that cannot encode text".to_owned()))?;
+        let mut tokens = Vec::new();
+        for part in split(text) {
+            merge(part.as_bytes(), ids, &mut tokens);
+        }
+        Ok(tokens)
     }
 
     pub fn special(&self) -> &SpecialTokens {
@@ -118,9 +147,156 @@ impl Vocab {
     }
 }
 
+/// The id of every text piece, if they are all different and every byte is one. Empty pieces are
+/// left out: multilingual models have one, where GPT-2's end token was.
+fn encoder(pieces: &[Vec<u8>], end_of_text: u32) -> Option<HashMap<Vec<u8>, u32>> {
+    let mut ids = HashMap::with_capacity(pieces.len());
+    for (id, piece) in (0..end_of_text).zip(pieces) {
+        if !piece.is_empty() && ids.insert(piece.clone(), id).is_some() {
+            return None;
+        }
+    }
+    (0..=u8::MAX)
+        .all(|byte| ids.contains_key(&[byte][..]))
+        .then_some(ids)
+}
+
+/// Adds the tokens of one part of a text: its bytes, merged pair by pair, always the pair whose
+/// joined bytes are the token with the lowest id, as in OpenAI's tokenizer.
+fn merge(part: &[u8], ids: &HashMap<Vec<u8>, u32>, tokens: &mut Vec<u32>) {
+    if let Some(&id) = ids.get(part) {
+        tokens.push(id);
+        return;
+    }
+    let mut bounds: Vec<usize> = (0..=part.len()).collect();
+    loop {
+        let best = bounds
+            .windows(3)
+            .enumerate()
+            .filter_map(|(at, w)| ids.get(&part[w[0]..w[2]]).map(|&id| (id, at)))
+            .min();
+        let Some((_, at)) = best else { break };
+        bounds.remove(at + 1);
+    }
+    // Every single byte is a token, so every remaining piece is.
+    tokens.extend(bounds.windows(2).map(|w| ids[&part[w[0]..w[1]]]));
+}
+
+/// What a character is to GPT-2's split.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Class {
+    Letter,
+    Number,
+    Blank,
+    Other,
+}
+
+fn class(c: char) -> Class {
+    if c.is_alphabetic() {
+        Class::Letter
+    } else if c.is_numeric() {
+        Class::Number
+    } else if c.is_whitespace() {
+        Class::Blank
+    } else {
+        Class::Other
+    }
+}
+
+/// The parts of `text`, as GPT-2's pattern splits it, which is OpenAI's, see
+/// `THIRD-PARTY-NOTICES.md`:
+/// `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`.
+fn split(text: &str) -> Vec<&str> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let at = |i: usize| chars.get(i).map_or(text.len(), |&(byte, _)| byte);
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let start = i;
+        let c = chars[i].1;
+        if c == '\'' {
+            let rest = &text[at(i + 1)..];
+            let suffix = ["s", "t", "re", "ve", "m", "ll", "d"]
+                .into_iter()
+                .find(|s| rest.starts_with(s));
+            if let Some(suffix) = suffix {
+                i += 1 + suffix.len();
+                parts.push(&text[at(start)..at(i)]);
+                continue;
+            }
+        }
+        // A space joins the word, number or other characters that follow it.
+        let first = if c == ' ' {
+            chars.get(i + 1).map(|&(_, next)| class(next))
+        } else {
+            Some(class(c))
+        };
+        match first {
+            Some(kind @ (Class::Letter | Class::Number | Class::Other)) => {
+                i += usize::from(c == ' ') + 1;
+                while i < chars.len() && class(chars[i].1) == kind {
+                    i += 1;
+                }
+            }
+            _ => {
+                while i < chars.len() && class(chars[i].1) == Class::Blank {
+                    i += 1;
+                }
+                // Leave the last blank to what follows, unless it is alone.
+                if i < chars.len() && i - start > 1 {
+                    i -= 1;
+                }
+            }
+        }
+        parts.push(&text[at(start)..at(i)]);
+    }
+    parts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_is_split_as_gpt2_splits_it() {
+        let cases: [(&str, &[&str]); 6] = [
+            (
+                " Horpestad, Pollestad.",
+                &[" Horpestad", ",", " Pollestad", "."],
+            ),
+            ("Det er'ke 12 kr", &["Det", " er", "'", "ke", " 12", " kr"]),
+            (
+                "it's  two\n\nlines ",
+                &["it", "'s", " ", " two", "\n", "\n", "lines", " "],
+            ),
+            ("Jæren  ", &["Jæren", "  "]),
+            ("<|endoftext|>", &["<|", "endoftext", "|>"]),
+            ("a\tb", &["a", "\t", "b"]),
+        ];
+        for (text, parts) in cases {
+            assert_eq!(split(text), parts, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn merges_go_by_the_lowest_id() {
+        let mut pieces: Vec<Vec<u8>> = (0..=u8::MAX).map(|b| vec![b]).collect();
+        // "ab" ranks before "bc", so "abc" is "ab" + "c" even though "bc" exists.
+        pieces.extend([b"ab".to_vec(), b"bc".to_vec(), b" ab".to_vec()]);
+        let special = SpecialTokens {
+            end_of_text: 259,
+            ..SPECIAL
+        };
+        let vocab = Vocab::new(pieces.clone(), special);
+        let encode = |text| vocab.encode(text).expect("it encodes");
+        assert_eq!(encode("abc"), [256, u32::from(b'c')]);
+        assert_eq!(encode("xbc"), [u32::from(b'x'), 257]);
+        assert_eq!(encode(" abc"), [258, u32::from(b'c')]);
+        assert_eq!(vocab.text(&encode(" æ, bc!")), " æ, bc!");
+        // A missing byte leaves nothing to fall back on.
+        pieces[7] = b"q".to_vec();
+        assert!(Vocab::new(pieces, special).encode("a").is_err());
+    }
 
     const SPECIAL: SpecialTokens = SpecialTokens {
         end_of_text: 4,

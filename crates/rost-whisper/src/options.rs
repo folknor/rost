@@ -5,10 +5,19 @@ use crate::language::Language;
 /// How to transcribe one clip.
 ///
 /// Text is never carried from one window of a clip to the next, nor between clips: that spreads
-/// hallucinations, and a dictation clip has no history worth keeping.
+/// hallucinations, and a dictation clip has no history worth keeping. [`Self::prompt`] is not
+/// such text: it is the caller's, and every window gets the same.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TranscribeOptions {
     pub language: Language,
+    /// Text the model reads before the speech of every window, as if it had been said just before.
+    /// Names and words in it are spelled as here more often, and the style of it is followed. Empty
+    /// or blank text gives the model nothing, exactly as if there were no prompt.
+    ///
+    /// It is given to the model as OpenAI does, after `<|startofprev|>` and with a space in front.
+    /// At most the model's text context halved, less one, in tokens: longer is refused, not
+    /// shortened. Every attempt at a window gets it, also at the fallback temperatures.
+    pub prompt: String,
     pub search: Search,
     pub audio_context: AudioContext,
     /// Let the model time its text. Without it a window gives one segment.
@@ -33,6 +42,7 @@ impl TranscribeOptions {
     pub fn new(language: Language) -> Self {
         Self {
             language,
+            prompt: String::new(),
             search: Search::Greedy,
             audio_context: AudioContext::Full,
             timestamps: true,

@@ -26,7 +26,8 @@ If the microphone disappears, røst types what it heard until then and keeps try
 
 ## Requirements
 
-- Linux with `/dev/uinput` available
+- Linux with PulseAudio, or PipeWire with `pipewire-pulse`. røst talks to the sound server over its socket and links no sound library
+- `/dev/uinput` available
 - `ydotool` and a running `ydotoold` daemon
 - User must have permission to write to `/dev/uinput` (typically by being in the `input` group)
 
@@ -36,7 +37,7 @@ Note: `ydotool` does not respect your keyboard layout; it sends raw keycodes as 
 
 ```bash
 # System dependencies (Ubuntu/Debian)
-sudo apt install libasound2-dev ydotool
+sudo apt install ydotool
 
 # Build
 cargo build --release -p rost
@@ -64,7 +65,7 @@ wget -P models/wake_word/ \
 wget -P models/wake_word/ \
   https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/hey_jarvis_v0.1.onnx
 
-# VAD - Silero VAD v6.2.1 (needs the v5 or later interface; openWakeWord's copy is v4 and does not work)
+# VAD - Silero VAD v6.2.1 (5.0 to 6.3 work; openWakeWord's copy is v4 and does not)
 wget -O models/vad/silero_vad.onnx \
   https://github.com/snakers4/silero-vad/raw/v6.2.1/src/silero_vad/data/silero_vad.onnx
 ```
@@ -79,7 +80,11 @@ Other nb-whisper models (larger = more accurate, slower):
 
 The file must be in whisper.cpp's GGML format, as q5_0 or without quantization. Other quantizations do not load.
 
-Other wake word classifiers: [community collection](https://github.com/fwartner/home-assistant-wakewords-collection/tree/main/en/) (100+ words, .onnx + .tflite).
+røst reads the ONNX files at startup and runs the networks in Rust. Use the two base files above.
+For another word, put its `.onnx` file in `models/wake_word` and set `model` to its name without the extension.
+The loader supports the two hidden layers with layer normalization used by the
+[community collection](https://github.com/fwartner/home-assistant-wakewords-collection/tree/main/en/)
+and the extra verifier in Hey Jarvis. Check each model's license separately.
 
 ## Configuration
 
@@ -93,7 +98,9 @@ input_device = "default"   # microphone
 output_device = "default"  # speaker (used only for the optional wake sound)
 ```
 
-Set to `"default"` to use system defaults, or a **substring** of the device name. Device descriptions are logged at startup.
+Set to `"default"` to use the sound server's default, or the internal name of a device, or a **substring** of its name or description. Every microphone and speaker is logged at startup. If several match, the first is used and a warning names them all. A microphone that records what the speakers play (a "Monitor of") is never used, also not as the default.
+
+The sound server converts the audio to what røst needs (16 kHz mono). When the microphone is lost, or the audio is interrupted for another reason, røst types what it heard, opens the microphone again as soon as it can, and logs why.
 
 ### Wake sound (optional)
 
@@ -155,6 +162,8 @@ models_dir = "./models/wake_word"
 
 ### Custom word enrollment
 
+Record your words again if you enrolled them with an older version that used ONNX Runtime.
+
 Instead of training an openWakeWord classifier (requires Python + PyTorch), you can enroll custom words by recording a few samples. This uses DTW on the same neural embeddings the wake word detector already extracts - no training needed.
 
 **Enroll a word** (records 5 samples by default):
@@ -205,8 +214,11 @@ The old Python prototype (WebSocket server, phone UI, faster-whisper) is archive
 
 ## License
 
-MIT
+Copyright (c) 2026 folknor. All rights reserved.
 
-The speech-to-text engine contains parts adapted from other projects. Their notices are in
-[`crates/rost-whisper/THIRD-PARTY-NOTICES.md`](crates/rost-whisper/THIRD-PARTY-NOTICES.md), which must
-go along with every copy of the engine, also one compiled into a program.
+The speech-to-text engine, the speech detector and its model reader contain parts adapted from other
+projects. Their notices are in `THIRD-PARTY-NOTICES.md` in
+[`crates/rost-whisper`](crates/rost-whisper/THIRD-PARTY-NOTICES.md),
+[`crates/rost-vad`](crates/rost-vad/THIRD-PARTY-NOTICES.md) and
+[`crates/rost-onnx`](crates/rost-onnx/THIRD-PARTY-NOTICES.md), which must go along with every copy of
+those crates, also one compiled into a program.

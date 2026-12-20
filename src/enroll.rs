@@ -2,13 +2,13 @@ use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
+use rost_vad::{End, Endpointer, FRAME_SAMPLES};
 use serde::{Deserialize, Serialize};
 
 use crate::audio::AudioStream;
 use crate::config::{AudioConfig, VadConfig};
 use crate::embedding::{EMBEDDING_DIM, Embedding, EmbeddingExtractor};
-use crate::endpoint::{End, Endpointer};
-use crate::vad::{FRAME_SAMPLES, SileroVad};
+use crate::vad::SileroVad;
 
 /// The longest recording of one word, in seconds.
 const MAX_SAMPLE_SECONDS: u32 = 5;
@@ -21,7 +21,8 @@ const MAX_SAMPLE_SECONDS: u32 = 5;
 ///
 /// 1: 5 mel frames per 80ms, and repeated embeddings at the start of a sample.
 /// 2: 8 mel frames per 80ms, one embedding per 80ms.
-const ENROLLMENT_FORMAT_VERSION: u32 = 2;
+/// 3: the same frames, computed by rost-wake instead of ONNX Runtime, whose rounding differs.
+const ENROLLMENT_FORMAT_VERSION: u32 = 3;
 
 fn default_format_version() -> u32 {
     1
@@ -203,7 +204,7 @@ fn record(
     vad: &mut SileroVad,
     vad_config: &VadConfig,
 ) -> Result<Option<(Vec<Embedding>, f32)>> {
-    let mut endpointer = Endpointer::new(vad_config, MAX_SAMPLE_SECONDS);
+    let mut endpointer = Endpointer::new(&vad_config.endpoint(MAX_SAMPLE_SECONDS));
     let mut embeddings = Vec::new();
     let mut total_samples = 0usize;
     let mut partial: Vec<f32> = Vec::new();
@@ -213,8 +214,8 @@ fn record(
         embeddings.extend(extractor.process(&chunk)?);
 
         partial.extend_from_slice(&chunk);
-        while partial.len() >= FRAME_SAMPLES {
-            let frame: Vec<f32> = partial.drain(..FRAME_SAMPLES).collect();
+        while let Some((&frame, rest)) = partial.split_first_chunk::<FRAME_SAMPLES>() {
+            partial = rest.to_vec();
             match endpointer.push(Some(vad.process(&frame)?)) {
                 None => {}
                 Some(End::Silence | End::Limit) if endpointer.qualified() => {

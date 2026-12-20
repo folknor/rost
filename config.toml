@@ -21,3 +21,6 @@ no_speech_timeout_ms = 5000
 model_path = "./models/stt/nb-whisper-small-q5_0.bin"
 language = "no"
 beam_size = 5
+# Names and words whisper should expect, spelled as they should be typed.
+# Helps with local names; an empty list changes nothing.
+# vocabulary = ["Horpestad", "Pollestad", "Vigrestad"]

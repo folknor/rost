@@ -76,6 +76,11 @@ https://github.com/openai/whisper
 - The languages and their order in `src/language.rs`, and the symbols that are not speech in
   `src/decoding/rules.rs`. Both lists are from `whisper/tokenizer.py`.
 - The method of the beam search and the rules for timestamps, in `src/decoding/`.
+- How a text is split before it is encoded, GPT-2's pattern as Whisper's tokenizer uses it, in
+  `split` in `src/vocab.rs`, and how the caller's text goes before the start of the transcript, in
+  `prompt` in `src/decoding.rs`. Both follow `whisper/tokenizer.py` and `whisper/decoding.py`.
+- The expected tokens in the test of the Norwegian models in `src/loader/tests.rs`, worked out from
+  the ranks in `whisper/assets/multilingual.tiktoken`.
 
 ### whisper.cpp and ggml
 

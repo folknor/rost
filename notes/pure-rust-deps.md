@@ -70,19 +70,17 @@ Consequences:
    same network. `hey_jarvis` is the exception, and is easy to support.
 4. **Whisper is the only part where speed is in doubt.** Nearly every fast kernel we found
    needs AVX2, so the Xeon needs kernels of its own.
-5. **libasound can go**, by speaking the PulseAudio protocol from Rust. This also reaches
-   PipeWire.
-6. **`cc` cannot go in the short term.** røst itself still gets it through `ort`, for a
-   download at build time. `whisper-rs` is left in the benchmarks only, to compare with. The earlier claim that `tls-rustls` was a quick win is wrong.
+5. **libasound is gone.** røst speaks the PulseAudio protocol itself, which reaches PipeWire too.
+6. **Only the benchmarks need `cc`.** Replacing `ort` removed its build-time download and OpenSSL.
 7. **røst has bugs to fix first.** Whisper is asked for twice the encoder work it needs. Today's output is not a safe reference.
 
 | Part | Today | Replacement |
 |---|---|---|
 | Whisper | `crates/rost-whisper` | Done |
-| Mel, embedding, wake word | ort | Handwritten, weights read from the ONNX files |
-| VAD | ort | Handwritten Silero, based on kjarni's version |
-| Capture and playback | cpal, rodio | `pulseaudio` crate |
-| Resampling | rubato | The sound server, if its quality is good enough |
+| Mel, embedding, wake word | `crates/rost-wake` | Done |
+| VAD | `crates/rost-vad` | Done |
+| Capture and playback | `src/pulse.rs` | Done |
+| Resampling | the sound server | Done |
 
 ## 3. Where the native code comes from
 
@@ -90,29 +88,6 @@ Consequences:
 |---|---|---|
 | `whisper-rs-sys` | Compiles whisper.cpp with cmake (which uses `cc`), runs bindgen, needs OpenBLAS. Only for `crates/rost-bench` | nobody needs the comparison |
 | `clang-sys`, `prettyplease` | Through that bindgen step | same |
-| `ort-sys` | Links a downloaded onnxruntime | ort is replaced |
-| `openssl-sys` | Uses `cc`, links OpenSSL. Only for ort's build-time download | ort is replaced, or its download is turned off |
-| `alsa-sys` | Links libasound, through cpal and rodio | cpal is replaced |
-
-There are two paths to `cc`: openssl-sys, and for the benchmarks whisper-rs-sys. `cargo tree -p rost -i cc`
-shows røst's own. Use that command to check progress. Searching `Cargo.lock` gives false alarms, because it also lists
-packages that are never built.
-
-### Why `tls-rustls` is not a fix
-
-- ort-sys's `tls-rustls` enables ureq's `rustls`. In the locked ureq 3.6.0 that means aws-lc-rs,
-  whose `aws-lc-sys` needs both `cc` and cmake.
-- Pinning ureq to 3.5.2 gives `ring` instead, which also uses `cc`.
-- No other provider can be injected into ort-sys's build script without patching it.
-
-### If OpenSSL has to go before ort does
-
-Turn off ort's `download-binaries`, then either:
-
-1. point `ORT_LIB_PATH` at a directory with a static `libonnxruntime.a`, or
-2. use `load-dynamic` and `ORT_DYLIB_PATH`.
-
-Both still run the C++ library, so this is only worth doing if OpenSSL is a problem today.
 
 ## 4. Bugs found in røst
 
@@ -128,7 +103,10 @@ Both still run the C++ library, so this is only worth doing if OpenSSL is a prob
 
 The exact networks are known, taken from the installed files. A Python version written from these
 descriptions gave a hey_jarvis peak of 0.9993 on `dump.wav` with røst's old, wrong framing, matching
-the 0.999 in røst's git history. The stages were not compared with onnxruntime value by value.
+the 0.999 in røst's git history. With the corrected framing, the Rust implementation was compared
+on `dump.wav` with ONNX Runtime on identical inputs. Maximum absolute differences were 0.000039 dB
+for mel, 0.000058 for embeddings and 0.000073 for scores across all 104 classifiers. Running the
+whole pipeline changed no decision at 0.5 in 28,184 scores.
 
 ### Cost
 
@@ -353,34 +331,13 @@ well end up with different ones.
 
 ## 8. Audio without libasound
 
-Turning on cpal's `pulseaudio` feature is not enough: cpal always depends on `alsa` on Linux. Its
-`pipewire` feature needs bindgen and libpipewire.
-
-| Option | Work (estimate) | Verdict |
-|---|---|---|
-| **`pulseaudio` crate directly** | 200 lines | **Recommended** |
-| Fork cpal and make ALSA optional | small patch | Must be carried forever |
-| ALSA kernel interface directly | 300 lines, plus resampling | Fallback without a sound server |
-| Native PipeWire protocol | 1,500 lines | Not worth it; PipeWire speaks PulseAudio |
-| Run `parec` or `arecord` | tiny | Good stopgap, but only moves the dependency |
-
-The `pulseaudio` crate is MIT, has no build script, and handles both capture and playback over the
-sound server's socket.
-
-- **The server can convert to 16 kHz mono float**, so rubato may go too. Compare
-  `ROST_DUMP_WAV` recordings before trusting its quality.
-- **Device names carry over**, so `input_device = "MXL"` should still work.
-- **Gap:** it ignores the message that a stream was killed, for example by an unplugged
-  microphone. `AudioStream::recv` already treats a lack of audio as a lost microphone, so keep that.
-- **Gap:** it gives up if one candidate socket path is missing, and a hung server can block it
-  forever. Both are small fixes.
-- It needs PulseAudio or `pipewire-pulse` on the machine. Check with
-  `ls $XDG_RUNTIME_DIR/pulse/native`.
-
-For the wake sound, rodio without `playback` and `recording` keeps its Rust decoders and drops
-cpal. Our own WAV reader would be simpler, but loses MP3, OGG, FLAC and AAC.
-
-None of this has been tried on real audio hardware.
+Done. `src/pulse.rs` is a small client of the PulseAudio protocol over the server's Unix socket,
+written for røst with the protocol layout taken from the MIT crate `pulseaudio`. The crate itself
+was not used: its reactor never reports a killed, moved or suspended stream. Asked to, the server
+converts to 16 kHz mono, so rubato went too. Measured against PulseAudio 17 and PipeWire 1.6.12,
+unpacked into a sandbox on the development machine: their conversion lost none of the wake words in
+`dump.wav`, and no more of its words than røst's own conversion did. The wake sound is decoded with
+symphonia, as rodio did. What is left to try on real hardware is F72 in `notes/findings.md`.
 
 ## 9. TLS and downloads
 
@@ -491,9 +448,8 @@ Their dependency advice is obsolete: cpal, ort, whisper-rs and OpenBLAS all link
 2. **Time whisper.cpp on the Xeon** at beam sizes 1 and 5. That is the
    number to beat.
 3. **Record reference outputs** from onnxruntime and whisper.cpp, stage by stage.
-4. **Replace audio.** Independent of the rest. Removes alsa-sys and cpal.
-5. **Handwrite the small networks.** Removes ort, OpenSSL and one path to `cc`.
-6. **Write Whisper:** GGML loader, kernels, encoder, decoder, then beam search. Done. røst no longer
+4. **Replace audio.** Done: removed alsa-sys, cpal, rodio and rubato.
+5. **Write Whisper:** GGML loader, kernels, encoder, decoder, then beam search. Done. røst no longer
    needs whisper-rs, cmake, bindgen or OpenBLAS.
 
 Compare each new part with the old engine on **identical input tensors** before removing the old
@@ -517,4 +473,3 @@ items are in `notes/stt-engine.md`.
   margin was chosen on the small model, one recording and a few FLEURS clips.
 - Is the sound server's resampling good enough for the wake word and Whisper?
 - Does the real q5_0 file match the block layout described in the projects?
-- Do the handwritten networks match onnxruntime at every stage?

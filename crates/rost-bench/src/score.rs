@@ -16,6 +16,10 @@ pub struct Args {
     /// Model file supported by rost-whisper. Repeat to compare models
     #[arg(long, required = true)]
     model: Vec<PathBuf>,
+    /// Text the model reads before the speech. Repeat to compare prompts on one loaded model; an
+    /// empty one is the run without. None given means only the run without
+    #[arg(long)]
+    prompt: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -213,13 +217,31 @@ pub fn run(args: &Args) -> Result<()> {
         suppress_non_speech: true,
         ..TranscribeOptions::new(Language::NORWEGIAN)
     };
+    let prompts = if args.prompt.is_empty() {
+        vec![String::new()]
+    } else {
+        args.prompt.clone()
+    };
     for model in &args.model {
         println!("\nModel: {}", model.display());
-        let mut total = Counts::default();
-        if !available.is_empty() {
-            let engine = Engine::load(model, &EngineOptions::default())
+        let engine = if available.is_empty() {
+            None
+        } else {
+            let loaded = Engine::load(model, &EngineOptions::default())
                 .with_context(|| format!("cannot load {}", model.display()))?;
-            for (clip, samples, reference) in &available {
+            Some(loaded)
+        };
+        for prompt in &prompts {
+            println!("\nPrompt: {prompt:?}");
+            let options = TranscribeOptions {
+                prompt: prompt.clone(),
+                ..options.clone()
+            };
+            let mut total = Counts::default();
+            for (engine, (clip, samples, reference)) in engine
+                .iter()
+                .flat_map(|e| available.iter().map(move |clip| (e, clip)))
+            {
                 let transcript = engine
                     .transcribe(samples, &options, Cancel::never())
                     .with_context(|| format!("cannot transcribe {}", clip.file.display()))?
@@ -232,8 +254,8 @@ pub fn run(args: &Args) -> Result<()> {
                 );
                 total = total.add(counts);
             }
+            total.print(&format!("Total ({} clips)", available.len()));
         }
-        total.print(&format!("Total ({} clips)", available.len()));
     }
     Ok(())
 }

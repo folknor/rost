@@ -1,45 +1,36 @@
-use anyhow::{Context, Result};
-use core::num::NonZero;
-// Device enumeration here must go through rodio's own cpal (0.17): the crate
-// links two cpal versions, and rodio's sink builder only accepts its own Device.
-use rodio::buffer::SamplesBuffer;
-use rodio::cpal;
-use rodio::cpal::traits::{DeviceTrait, HostTrait};
-use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player, Source};
-use tracing::info;
+use std::fs::File;
+use std::path::Path;
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Duration;
 
-/// Pre-loaded sound clip (WAV decoded to f32 samples).
+use anyhow::{Context, Result, ensure};
+use symphonia::core::codecs::audio::AudioDecoderOptions;
+use symphonia::core::errors::Error;
+use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::{FormatOptions, TrackType};
+use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
+use symphonia::core::meta::MetadataOptions;
+use tracing::{debug, info, warn};
+
+use crate::audio::choose_device;
+use crate::pulse::{Connection, Direction};
+
+/// How long everything but the sound itself can take. A sound that comes later
+/// than this says nothing about what røst is doing.
+const SERVER_LIMIT: Duration = Duration::from_secs(5);
+
+/// A sound file decoded to mono samples.
 pub struct SoundClip {
-    samples: Vec<f32>,
+    samples: Arc<[f32]>,
     sample_rate: u32,
 }
 
 impl SoundClip {
-    /// Load a WAV/OGG/MP3/FLAC file into memory as f32 samples.
+    /// Load a WAV, MP3, OGG, FLAC, MP4 or AAC file into memory.
     pub fn load(path: &str) -> Result<Self> {
-        use rodio::Decoder;
-        use rodio::Source;
-
-        let file =
-            std::fs::File::open(path).with_context(|| format!("Failed to open sound: {path}"))?;
-        let reader = std::io::BufReader::new(file);
-        let decoder = Decoder::new(reader)
-            .map_err(|e| anyhow::anyhow!("Failed to decode sound {path}: {e}"))?;
-
-        let sample_rate = decoder.sample_rate().get();
-        let channels = decoder.channels();
-
-        // Collect all samples as f32, convert to mono if needed
-        let raw: Vec<f32> = decoder.collect();
-        let samples = if channels.get() == 1 {
-            raw
-        } else {
-            let ch = channels.get() as usize;
-            raw.chunks_exact(ch)
-                .map(|frame| frame.iter().sum::<f32>() / ch as f32)
-                .collect()
-        };
-
+        let (samples, sample_rate) =
+            decode(Path::new(path)).with_context(|| format!("Failed to decode sound: {path}"))?;
         info!(
             path,
             sample_rate,
@@ -47,66 +38,223 @@ impl SoundClip {
             "Loaded sound clip"
         );
         Ok(Self {
-            samples,
+            samples: samples.into(),
             sample_rate,
         })
     }
+
+    fn duration(&self) -> Duration {
+        Duration::from_secs_f64(self.samples.len() as f64 / f64::from(self.sample_rate))
+    }
 }
 
-/// Audio playback via rodio 0.22.
+/// The samples, averaged over the channels, and their rate.
+fn decode(path: &Path) -> Result<(Vec<f32>, u32)> {
+    let file = File::open(path).context("Failed to open it")?;
+    let stream = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
+    let mut hint = Hint::new();
+    if let Some(extension) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(extension);
+    }
+    let mut format = symphonia::default::get_probe().probe(
+        &hint,
+        stream,
+        FormatOptions::default(),
+        MetadataOptions::default(),
+    )?;
+    let track = format
+        .default_track(TrackType::Audio)
+        .context("There is no sound in it")?;
+    let id = track.id;
+    let codec = track
+        .codec_params
+        .as_ref()
+        .and_then(|c| c.audio())
+        .context("Unknown kind of sound")?;
+    let mut decoder = symphonia::default::get_codecs()
+        .make_audio_decoder(codec, &AudioDecoderOptions::default())?;
+
+    let mut samples = Vec::new();
+    let mut rate = None;
+    let mut interleaved: Vec<f32> = Vec::new();
+    while let Some(packet) = format.next_packet()? {
+        if packet.track_id != id {
+            continue;
+        }
+        let audio = match decoder.decode(&packet) {
+            Ok(audio) => audio,
+            // Losing one packet is better than losing the sound.
+            Err(Error::DecodeError(e)) => {
+                debug!("Skipped a damaged part of {path:?}: {e}");
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let channels = audio.num_planes();
+        if audio.is_empty() || channels == 0 {
+            continue;
+        }
+        let this = audio.spec().rate();
+        ensure!(
+            *rate.get_or_insert(this) == this,
+            "Its sample rate changes on the way"
+        );
+        audio.copy_to_vec_interleaved(&mut interleaved);
+        samples.extend(
+            interleaved
+                .chunks_exact(channels)
+                .map(|frame| frame.iter().sum::<f32>() / channels as f32),
+        );
+    }
+    let rate = rate.filter(|&r| r > 0).context("There is no sound in it")?;
+    Ok((samples, rate))
+}
+
+/// Plays a clip on the configured speaker.
 ///
-/// Holds the output device sink alive and provides methods to play raw PCM
-/// samples (speech) and pre-loaded sound clips (effects).
+/// Each time gets a connection of its own, so a sound server that was
+/// restarted or that hangs costs one sound and nothing else.
 pub struct AudioPlayer {
-    sink: MixerDeviceSink,
-    sound_volume: f32,
+    clip: SoundClip,
+    output_device: String,
+    /// The last sound, which may be playing still.
+    thread: Option<JoinHandle<()>>,
 }
 
 impl AudioPlayer {
-    /// Create a new player, optionally targeting a named output device.
-    pub fn new(output_device: &str, sound_volume: f32) -> Result<Self> {
-        let sink = if output_device == "default" {
-            DeviceSinkBuilder::open_default_sink()
-                .context("Failed to open default audio output device")?
-        } else {
-            let host = cpal::default_host();
-            let device = host
-                .output_devices()
-                .context("Failed to enumerate output devices")?
-                .find(|d| {
-                    d.description()
-                        .map(|desc| desc.to_string().contains(output_device))
-                        .unwrap_or(false)
-                })
-                .with_context(|| format!("Output device not found: {output_device}"))?;
-            info!("Using output device: {:?}", device.description());
-            DeviceSinkBuilder::from_device(device)
-                .context("Failed to configure output device")?
-                .open_stream()
-                .context("Failed to open output device stream")?
-        };
-
-        info!(sound_volume, "Audio playback initialized");
-        Ok(Self { sink, sound_volume })
+    /// Fails if the sound server cannot be reached or has no such speaker.
+    pub fn new(clip: &SoundClip, output_device: &str, volume: f32) -> Result<Self> {
+        let mut connection = Connection::open(SERVER_LIMIT)?;
+        let sink = choose_device(&mut connection, Direction::Playback, output_device, None)?;
+        info!(
+            device = sink.as_deref().unwrap_or("default"),
+            volume, "Audio playback ready"
+        );
+        Ok(Self {
+            clip: SoundClip {
+                samples: clip.samples.iter().map(|s| s * volume).collect(),
+                sample_rate: clip.sample_rate,
+            },
+            output_device: output_device.into(),
+            thread: None,
+        })
     }
 
-    /// Play a pre-loaded sound clip without blocking.
-    /// Useful for wake sounds that shouldn't delay the main loop.
-    pub fn play_sound(&self, clip: &SoundClip) {
-        if clip.samples.is_empty() {
+    /// Play the clip without waiting for it. Does nothing if the last one is
+    /// not over yet.
+    pub fn play(&mut self) {
+        if self.thread.as_ref().is_some_and(|t| !t.is_finished()) {
+            debug!("The last sound is still playing");
             return;
         }
-
-        let source = mono_source(clip.samples.clone(), clip.sample_rate).amplify(self.sound_volume);
-        let player = Player::connect_new(self.sink.mixer());
-        player.append(source);
-        player.detach(); // Don't block - fire and forget
+        let samples = Arc::clone(&self.clip.samples);
+        let rate = self.clip.sample_rate;
+        let limit = self.clip.duration() + SERVER_LIMIT;
+        let output_device = self.output_device.clone();
+        let spawned = std::thread::Builder::new()
+            .name("wake-sound".into())
+            .spawn(move || {
+                if let Err(e) = play(&samples, rate, &output_device, limit) {
+                    warn!("Could not play the sound: {e:#}");
+                }
+            });
+        match spawned {
+            Ok(thread) => self.thread = Some(thread),
+            Err(e) => warn!("Could not start playing the sound: {e}"),
+        }
     }
 }
 
-/// Create a mono SamplesBuffer from f32 samples at the given sample rate.
-fn mono_source(samples: Vec<f32>, sample_rate: u32) -> SamplesBuffer {
-    let channels = NonZero::new(1).expect("1 is nonzero");
-    let rate = NonZero::new(sample_rate).expect("sample rate is nonzero");
-    SamplesBuffer::new(channels, rate, samples)
+fn play(samples: &[f32], rate: u32, output_device: &str, limit: Duration) -> Result<()> {
+    let mut connection = Connection::open(SERVER_LIMIT)?;
+    let sink = choose_device(&mut connection, Direction::Playback, output_device, None)?;
+    connection.set_deadline(limit);
+    connection.play(sink.as_deref(), samples, rate)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A WAV file with 16 bits per sample.
+    fn wav(channels: u16, rate: u32, samples: &[i16]) -> Vec<u8> {
+        let data: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let length = u32::try_from(data.len()).unwrap_or(0);
+        let mut file = b"RIFF".to_vec();
+        file.extend((36 + length).to_le_bytes());
+        file.extend(b"WAVEfmt ");
+        file.extend(16u32.to_le_bytes());
+        file.extend(1u16.to_le_bytes());
+        file.extend(channels.to_le_bytes());
+        file.extend(rate.to_le_bytes());
+        file.extend((rate * u32::from(channels) * 2).to_le_bytes());
+        file.extend((channels * 2).to_le_bytes());
+        file.extend(16u16.to_le_bytes());
+        file.extend(b"data");
+        file.extend(length.to_le_bytes());
+        file.extend(data);
+        file
+    }
+
+    #[test]
+    fn stereo_files_become_mono_at_their_own_rate() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("wake.wav");
+        std::fs::write(&path, wav(2, 44_100, &[16384, 0, -16384, -16384]))?;
+        let clip = SoundClip::load(&path.to_string_lossy())?;
+        assert_eq!(clip.sample_rate, 44_100);
+        assert_eq!(*clip.samples, [0.25, -0.5]);
+        Ok(())
+    }
+
+    #[test]
+    fn every_promised_format_can_be_decoded() -> Result<()> {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/playback");
+        for name in ["wav", "mp3", "ogg", "flac", "m4a", "aac"] {
+            let path = folder.join(format!("tone.{name}"));
+            let (samples, rate) = decode(&path).with_context(|| name.to_string())?;
+            assert_eq!(rate, 22_050, "{name}");
+            // Half a second of 441 Hz at half volume. Some encoders pad it.
+            assert!((11_000..14_500).contains(&samples.len()), "{name}");
+            let middle = &samples[4000..8000];
+            let crossings = middle
+                .windows(2)
+                .filter(|pair| pair[0] < 0.0 && pair[1] >= 0.0)
+                .count();
+            assert!((79..=81).contains(&crossings), "{name}: {crossings}");
+            let peak = middle.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+            assert!((0.45..0.55).contains(&peak), "{name}: {peak}");
+        }
+        Ok(())
+    }
+
+    /// Against a real sound server, like the one in `audio::tests`.
+    #[test]
+    #[ignore = "needs a sound server"]
+    fn a_real_server_plays() -> Result<()> {
+        let output = std::env::var("ROST_TEST_OUTPUT").unwrap_or_else(|_| "default".into());
+        let tone: Vec<f32> = (0..66_150)
+            .map(|i| 0.5 * (i as f32 * std::f32::consts::TAU / 50.0).sin())
+            .collect();
+        // Shorter than the server wants before it starts, and longer than it
+        // takes at once.
+        for samples in [&tone[..500], &tone] {
+            let started = std::time::Instant::now();
+            play(samples, 22_050, &output, Duration::from_secs(10))?;
+            let sound = samples.len() as f32 / 22_050.0;
+            println!("{sound:.2}s of sound took {:?}", started.elapsed());
+            assert!(started.elapsed().as_secs_f32() >= sound * 0.9);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn other_files_are_refused() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("wake.wav");
+        std::fs::write(&path, b"not a sound at all")?;
+        assert!(SoundClip::load(&path.to_string_lossy()).is_err());
+        assert!(SoundClip::load("no such file").is_err());
+        Ok(())
+    }
 }

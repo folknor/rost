@@ -112,7 +112,7 @@ impl<F: Fn(&[u32]) -> Vec<(u32, f32)>> TokenModel for Scripted<F> {
                 if at == prompt.len() - 1 {
                     Self::scores(&(self.script)(&[]))
                 } else {
-                    assert_eq!(at, 0);
+                    assert_eq!(prompt[at], SPECIAL.start_of_transcript);
                     Self::scores(&[
                         (SPECIAL.no_speech, self.no_speech),
                         (A, 1.0 - self.no_speech),
@@ -311,6 +311,40 @@ fn every_segment_takes_time() {
         assert_eq!(pieces(&decoded), [(0, 2, " a")]);
         assert_eq!(decoded.advance, 2);
     }
+}
+
+#[test]
+fn the_callers_text_comes_first_and_alone() {
+    let special = SpecialTokens::for_vocab_size(51_865).expect("a Whisper size");
+    let bytes = Vocab::new((0..=u8::MAX).map(|b| vec![b]).collect(), special);
+    let with = |text: &str, limit| {
+        let options = TranscribeOptions {
+            prompt: text.to_owned(),
+            ..options()
+        };
+        prompt(&bytes, &options, limit)
+    };
+    let bare = with("", 448).expect("a prompt");
+    assert_eq!(bare.start, 0);
+    for blank in [" ", "\n\t "] {
+        assert_eq!(with(blank, 448).expect("a prompt").tokens, bare.tokens);
+    }
+    let named = with(" Vigrestad ", 448).expect("a prompt");
+    let text: Vec<u32> = b" Vigrestad".iter().map(|&b| u32::from(b)).collect();
+    assert_eq!(named.tokens[0], special.previous_text);
+    assert_eq!(named.tokens[1..=text.len()], text);
+    assert_eq!(named.start, text.len() + 1);
+    assert_eq!(named.tokens[named.start..], bare.tokens);
+    // Ten tokens with a space, where a context of 22 takes ten and 20 nine.
+    assert!(with("123456789", 22).is_ok());
+    assert!(matches!(with("123456789", 20), Err(Error::Options(_))));
+    // A vocabulary that cannot encode refuses a prompt, but not the lack of one.
+    assert!(with("", 448).is_ok());
+    let prompted = TranscribeOptions {
+        prompt: "a".to_owned(),
+        ..options()
+    };
+    assert!(prompt(&vocab(), &prompted, 448).is_err());
 }
 
 #[test]

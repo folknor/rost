@@ -1,7 +1,7 @@
+use rost_vad::{End, Endpointer, FRAME_SAMPLES, Threshold, cut_point};
+
 use crate::config::VadConfig;
-use crate::endpoint::{End, Endpointer};
 use crate::stt::LONGEST_CLIP;
-use crate::vad::FRAME_SAMPLES;
 
 /// The longest dictation, in seconds. Without a limit, a noise that the VAD
 /// takes for speech would keep røst from ever hearing the wake word again.
@@ -14,10 +14,6 @@ const PIECE_FRAMES: usize = LONGEST_CLIP / FRAME_SAMPLES;
 /// No cut comes earlier than this in a piece (10s), since whisper does better
 /// with more to go on.
 const MIN_PIECE_FRAMES: usize = 10 * 16_000 / FRAME_SAMPLES;
-
-/// The fewest quiet frames (96ms) that count as a pause. Shorter ones also
-/// occur inside words.
-const MIN_PAUSE_FRAMES: usize = 3;
 
 /// The fewest quiet frames (320ms) that set the submit word apart from what was
 /// said before it. A phrase like "Hey Jarvis" can have a pause of 260ms inside.
@@ -40,10 +36,7 @@ pub struct Piece {
 /// so a long dictation is cut into pieces that fit, at pauses if there are any.
 pub struct Dictation {
     endpointer: Endpointer,
-    speech_threshold: f32,
-    /// Frames with a lower probability than this are taken to be silence.
-    /// Between this and the speech threshold it can be either.
-    quiet_below: f32,
+    threshold: Threshold,
     /// What has not been cut off yet, and the probability of each of its
     /// frames. `None` where the VAD failed.
     audio: Vec<f32>,
@@ -55,12 +48,9 @@ pub struct Dictation {
 
 impl Dictation {
     pub fn new(config: &VadConfig) -> Self {
-        let threshold = config.speech_threshold;
         Self {
-            endpointer: Endpointer::new(config, MAX_SECONDS),
-            speech_threshold: threshold,
-            // Silero's own code also ends speech 0.15 below where it starts.
-            quiet_below: (threshold - 0.15).max(threshold / 2.0),
+            endpointer: Endpointer::new(&config.endpoint(MAX_SECONDS)),
+            threshold: config.speech_threshold,
             audio: Vec::new(),
             probabilities: Vec::new(),
             quiet_before: MIN_WORD_GAP,
@@ -85,18 +75,17 @@ impl Dictation {
         if self.probabilities.len() < PIECE_FRAMES {
             return None;
         }
-        let pause = self.longest_pause();
-        let at = pause.unwrap_or_else(|| self.least_speechlike());
-        let quiet = self.probabilities[..at]
+        let cut = cut_point(&self.probabilities, self.threshold, MIN_PIECE_FRAMES);
+        let quiet = self.probabilities[..cut.at]
             .iter()
             .rev()
             .take_while(|&&p| self.is_quiet(p))
             .count();
         self.quiet_before = quiet;
-        self.probabilities.drain(..at);
+        self.probabilities.drain(..cut.at);
         Some(Piece {
-            audio: self.audio.drain(..at * FRAME_SAMPLES).collect(),
-            forced: pause.is_none(),
+            audio: self.audio.drain(..cut.at * FRAME_SAMPLES).collect(),
+            forced: !cut.in_pause,
         })
     }
 
@@ -128,7 +117,7 @@ impl Dictation {
             } else {
                 gap = 0;
                 start = i;
-                has_speech |= p.is_some_and(|p| p >= self.speech_threshold);
+                has_speech |= p.is_some_and(|p| self.threshold.is_speech(p));
             }
             if gap == MIN_WORD_GAP {
                 break;
@@ -155,41 +144,7 @@ impl Dictation {
     }
 
     fn is_quiet(&self, probability: Option<f32>) -> bool {
-        probability.is_some_and(|p| p < self.quiet_below)
-    }
-
-    /// The middle of the longest pause that gives a long enough piece.
-    fn longest_pause(&self) -> Option<usize> {
-        let mut best: Option<(usize, usize)> = None;
-        let mut start = 0;
-        for run in self
-            .probabilities
-            .chunk_by(|&a, &b| self.is_quiet(a) == self.is_quiet(b))
-        {
-            let len = run.len();
-            let middle = start + len / 2;
-            if self.is_quiet(run[0])
-                && len >= MIN_PAUSE_FRAMES
-                && middle >= MIN_PIECE_FRAMES
-                && best.is_none_or(|(longest, _)| len >= longest)
-            {
-                best = Some((len, middle));
-            }
-            start += len;
-        }
-        best.map(|(_, middle)| middle)
-    }
-
-    /// Just after the frame least like speech, or the end if the VAD failed on
-    /// all of them.
-    fn least_speechlike(&self) -> usize {
-        self.probabilities
-            .iter()
-            .enumerate()
-            .skip(MIN_PIECE_FRAMES)
-            .filter_map(|(i, p)| p.map(|p| (i, p)))
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map_or(self.probabilities.len(), |(i, _)| i + 1)
+        probability.is_some_and(|p| self.threshold.is_quiet(p))
     }
 }
 
@@ -203,7 +158,7 @@ mod tests {
     fn dictation() -> Dictation {
         Dictation::new(&VadConfig {
             model_path: String::new(),
-            speech_threshold: 0.5,
+            speech_threshold: Threshold::default(),
             silence_duration_ms: 2000,
             min_speech_duration_ms: 250,
             no_speech_timeout_ms: 5000,

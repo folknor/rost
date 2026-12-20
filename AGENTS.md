@@ -38,7 +38,7 @@ A healthy `brokkr check` finishes well under 4 minutes. If it does not, somethin
 ## Architecture
 
 ```
-cpal mic → [crossbeam bounded(64)] → Wake Word (ONNX/ort)
+mic (PulseAudio protocol, 16kHz) → [crossbeam bounded(256)] → Wake Word (rost-wake)
                                           │ wake word detected
                                           ▼
                                      VAD + Capture
@@ -54,6 +54,9 @@ cpal mic → [crossbeam bounded(64)] → Wake Word (ONNX/ort)
 
 - **src/** - Rust source (the v2 project)
 - **crates/rost-whisper/** - Whisper speech-to-text library in pure Rust, shared with a second program on a CPU without AVX2. No dependencies, no C
+- **crates/rost-vad/** - Silero VAD in pure Rust, and what decides where speech starts and stops, for live audio and for whole clips. Also for the second program. Depends only on `rost-onnx`
+- **crates/rost-onnx/** - Reads what is in an ONNX file, without running it. No dependencies
+- **crates/rost-wake/** - Mel, streaming embeddings and openWakeWord classifiers in Rust. Reads ONNX files at startup. `brokkr test -p rost-wake word` checks the installed classifiers and compares with saved ONNX Runtime results
 - **crates/rost-bench/** - What `brokkr bench` runs. The only crate that uses whisper.cpp, to compare with
 - **research/** - Analysis of 15 Rust voice/STT projects, `SUMMARY.md` has consolidated findings
 - **v1/** - Old Python prototype (WebSocket server, phone UI, faster-whisper). Archived, not actively developed.
@@ -62,7 +65,7 @@ cpal mic → [crossbeam bounded(64)] → Wake Word (ONNX/ort)
 
 When the wake word doesn't fire or STT looks off, work from the bottom of the pipeline up.
 
-`ROST_DUMP_WAV=path/to/dump.wav brokkr run` writes the post-resample 16kHz mono PCM-16 stream to a WAV file (sized correctly on graceful Ctrl+C shutdown). Open it in any player to verify the audio actually fed into the models is clean, full-amplitude, and not chipmunked or muffled. This is the single most useful sanity check - confirms mic selection, channel mixdown, and resampler in one go.
+`ROST_DUMP_WAV=path/to/dump.wav brokkr run` writes the 16kHz mono stream that røst hears to a PCM-16 WAV file (sized correctly on graceful Ctrl+C shutdown). Open it in any player to verify the audio actually fed into the models is clean, full-amplitude, and not chipmunked or muffled. This is the single most useful sanity check - confirms mic selection, channel mixdown and the sound server's resampling in one go. Audio from both sides of an interruption ends up back to back in it.
 
 `brokkr run -- transcribe ./dump.wav` runs that WAV through the loaded whisper model and prints the transcription. Useful when you suspect STT is misbehaving (or to confirm you really said what you think you said). The Norwegian nb-whisper model will romanize English phonetically (English "Hey Jarvis" → "Hei Jarvis") - that's not a bug, just the language model doing its job.
 
@@ -74,16 +77,16 @@ The main loop also logs a `Wake word diag` line per configured word every 3 seco
 
 `brokkr run -- probe-dictation recording.wav` feeds a 16 kHz mono PCM-16 WAV through the dictation pipeline. It reports wake-word detections, recording cuts and how dictations end, then prints the text that would be typed. It bypasses the microphone and `ydotool`.
 
-Requires system packages: `libasound2-dev`, `ydotool`. `crates/rost-bench`, and so `brokkr check`, also needs
+Requires the system package `ydotool`. `crates/rost-bench`, and so `brokkr check`, also needs
 `libopenblas-dev`, cmake and libclang for whisper.cpp. Its BLAS include path is set in `.cargo/config.toml`.
-Runtime requires `ydotoold` running and the user in the `input` group (or some other path to `/dev/uinput`).
+Runtime requires a PulseAudio server or PipeWire with `pipewire-pulse` (`src/pulse.rs` speaks its protocol over the socket, nothing native is linked), `ydotoold` running and the user in the `input` group (or some other path to `/dev/uinput`).
 
 ## Key Concepts
 
 - **Pipeline stages** connected by bounded crossbeam channels - never block the audio thread
 - **`AtomicU64` interrupt counter** for cancellation - all stages check expected value
 - **nb-whisper** normalizes Norwegian dialects to written standard (Bokmål)
-- **Models**: nb-whisper GGML on HuggingFace, openWakeWord ONNX, Silero VAD ONNX
+- **Models**: nb-whisper GGML on HuggingFace, openWakeWord ONNX, Silero VAD ONNX. `rost-vad` runs Silero itself and accepts only files whose network it knows (`KNOWN` in `crates/rost-vad/src/file.rs`)
 - **Submit/cancel words** (optional): openWakeWord detectors that end listening early or discard speech
 - **Custom word enrollment**: record samples → extract embeddings → DTW matching (no ML training)
 - **`EmbeddingExtractor`** in `embedding.rs`: reusable mel+embedding pipeline (stages 1-2 of openWakeWord), used by `WakeWords` and the enrollment/detection CLI. Each mel call gets 1760 samples, 480 of them history. If its output changes, bump `ENROLLMENT_FORMAT_VERSION` in `enroll.rs`

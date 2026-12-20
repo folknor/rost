@@ -1,10 +1,10 @@
 use anyhow::{Context, Result};
+use rost_vad::{End, FRAME_SAMPLES};
 use tracing::{info, warn};
 
 use crate::config::Config;
 use crate::dictation::{Dictation, Piece};
-use crate::endpoint::End;
-use crate::vad::{FRAME_SAMPLES, SileroVad};
+use crate::vad::SileroVad;
 use crate::wakeword::WakeWords;
 
 /// What happened in the audio.
@@ -83,7 +83,7 @@ impl<'a> Listener<'a> {
         })
     }
 
-    fn frame(&mut self, frame: &[f32]) -> Option<Event> {
+    fn frame(&mut self, frame: &[f32; FRAME_SAMPLES]) -> Option<Event> {
         // In every state, so that no word starts from an empty window.
         let heard = self.wake_words.process(frame);
 

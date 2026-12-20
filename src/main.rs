@@ -14,13 +14,11 @@ mod detect;
 mod dictation;
 mod dtw;
 mod embedding;
-mod endpoint;
 mod enroll;
 mod listener;
-mod onnx_env;
 mod pipeline;
 mod playback;
-mod resample;
+mod pulse;
 mod stt;
 mod vad;
 mod wakeword;
@@ -100,7 +98,7 @@ fn is_interrupted(expected: u64) -> bool {
 
 fn main() -> Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,ort=warn"));
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     let cli = Cli::parse();
@@ -154,7 +152,7 @@ fn main() -> Result<()> {
 
     audio::list_devices()?;
 
-    let mut audio_stream =
+    let audio_stream =
         audio::AudioStream::start(&config.audio).context("Failed to start audio capture")?;
     info!("Audio capture started");
 
@@ -164,17 +162,19 @@ fn main() -> Result<()> {
         .audio
         .wake_sound
         .as_ref()
-        .map(|path| playback::SoundClip::load(path))
+        .map(|path| {
+            let clip = playback::SoundClip::load(path)?;
+            playback::AudioPlayer::new(
+                &clip,
+                &config.audio.output_device,
+                config.audio.sound_volume,
+            )
+        })
         .transpose()
-        .context("Failed to load wake sound")?;
-
-    let main_player =
-        playback::AudioPlayer::new(&config.audio.output_device, config.audio.sound_volume)
-            .context("Failed to initialize main-thread audio playback")?;
+        .context("Failed to prepare the wake sound")?;
 
     let mut session = Session {
         pipeline: init_pipeline(&config)?,
-        player: main_player,
         wake_sound,
         dictation: 0,
     };
@@ -185,7 +185,7 @@ fn main() -> Result<()> {
     info!("Listening for wake word...");
     info!("Press Ctrl+C to exit");
 
-    run_main_loop(&mut audio_stream, &mut listener, &mut session, &shutdown);
+    run_main_loop(&audio_stream, &mut listener, &mut session, &shutdown);
 
     audio_stream.stop();
     info!("Røst v2 stopped.");
@@ -193,10 +193,8 @@ fn main() -> Result<()> {
 }
 
 fn run_probe_vad(path: &std::path::Path, config: &Config) -> Result<()> {
-    {
-        let mut v = vad::SileroVad::new(&config.vad)?;
-        v.synthetic_probe()?;
-    }
+    let silero = vad::load(&config.vad)?;
+    vad::synthetic_probe(&silero)?;
     let samples = read_wav_pcm16_mono_16k(path)?;
     let global_peak = samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
     let global_rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
@@ -207,8 +205,7 @@ fn run_probe_vad(path: &std::path::Path, config: &Config) -> Result<()> {
         global_rms,
         "Loaded WAV"
     );
-    let mut vad = vad::SileroVad::new(&config.vad)?;
-    let probs = vad.probe(&samples)?;
+    let probs = silero.probabilities(&samples)?;
     let n = probs.len();
     let max = probs.iter().copied().fold(0.0f32, f32::max);
     let min = probs.iter().copied().fold(1.0f32, f32::min);
@@ -440,7 +437,7 @@ fn set_ctrlc_handler(shutdown: Arc<AtomicBool>, main_thread: Thread) -> Result<(
 }
 
 fn run_main_loop(
-    audio_stream: &mut audio::AudioStream,
+    audio_stream: &audio::AudioStream,
     listener: &mut Listener,
     session: &mut Session,
     shutdown: &AtomicBool,
@@ -454,8 +451,8 @@ fn run_main_loop(
         match received {
             Ok(chunk) => listener.process(&chunk, |event| session.handle(event)),
             Err(e) => {
-                error!("Lost the microphone: {e}. Trying to open it again");
-                if let Some(event) = listener.audio_lost("the microphone was lost") {
+                error!("Audio interrupted: {e}. Opening the microphone again");
+                if let Some(event) = listener.audio_lost("the audio was interrupted") {
                     session.handle(event);
                 }
                 reopen(audio_stream, shutdown);
@@ -466,11 +463,23 @@ fn run_main_loop(
 }
 
 /// Keep trying to open the microphone until it works or røst is stopped.
-fn reopen(audio_stream: &mut audio::AudioStream, shutdown: &AtomicBool) {
+fn reopen(audio_stream: &audio::AudioStream, shutdown: &AtomicBool) {
+    let mut last_reason = String::new();
     while !shutdown.load(Ordering::SeqCst) {
         match audio_stream.reopen() {
-            Ok(()) => return,
-            Err(e) => debug!("Cannot open the microphone yet: {e:#}"),
+            Ok(()) => {
+                info!("The microphone is open again");
+                return;
+            }
+            Err(e) => {
+                let reason = format!("{e:#}");
+                if reason == last_reason {
+                    debug!("Cannot open the microphone yet: {reason}");
+                } else {
+                    warn!("Cannot open the microphone yet: {reason}");
+                    last_reason = reason;
+                }
+            }
         }
         std::thread::park_timeout(REOPEN_INTERVAL);
     }
@@ -479,8 +488,7 @@ fn reopen(audio_stream: &mut audio::AudioStream, shutdown: &AtomicBool) {
 /// Acts on what the listener hears.
 struct Session {
     pipeline: pipeline::Pipeline,
-    player: playback::AudioPlayer,
-    wake_sound: Option<playback::SoundClip>,
+    wake_sound: Option<playback::AudioPlayer>,
     /// Id of the current dictation.
     dictation: u64,
 }
@@ -492,8 +500,8 @@ impl Session {
             Event::Started => {
                 info!("Wake word detected! Listening...");
                 self.dictation = interrupt();
-                if let Some(clip) = &self.wake_sound {
-                    self.player.play_sound(clip);
+                if let Some(sound) = &mut self.wake_sound {
+                    sound.play();
                 }
                 true
             }
