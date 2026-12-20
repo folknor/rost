@@ -21,9 +21,35 @@ pub struct SpecialTokens {
 }
 
 impl SpecialTokens {
-    /// The special tokens of a model with `vocab` tokens. They follow from that number alone.
+    /// The special tokens of a model with `vocab` tokens. They follow from that number alone, and
+    /// only the three sizes that Whisper models have are known.
     pub fn for_vocab_size(vocab: usize) -> Result<Self> {
-        todo!("derive the special tokens of a vocabulary of {vocab}")
+        let (end_of_text, languages) = match vocab {
+            51_864 => (50_256, 0),
+            51_865 => (50_257, 99),
+            51_866 => (50_257, 100),
+            _ => {
+                return Err(Error::Model(format!(
+                    "a vocabulary of {vocab} tokens, which no Whisper model has"
+                )));
+            }
+        };
+        let start_of_transcript = end_of_text + 1;
+        // English-only models have ids for 99 languages too, but were not trained to use them.
+        let language_ids = if languages == 0 { 99 } else { languages };
+        let translate = start_of_transcript + 1 + language_ids;
+        Ok(Self {
+            end_of_text,
+            start_of_transcript,
+            languages,
+            translate,
+            transcribe: translate + 1,
+            start_of_lm: translate + 2,
+            previous_text: translate + 3,
+            no_speech: translate + 4,
+            no_timestamps: translate + 5,
+            timestamp_begin: translate + 6,
+        })
     }
 
     /// English-only models take no language and no task token in their prompt.
@@ -117,6 +143,40 @@ mod tests {
         assert_eq!(vocab.find(b"st"), Some(3));
         assert_eq!(vocab.find(b"<|endoftext|>"), None);
         assert_eq!(vocab.piece(1000), b"");
+    }
+
+    #[test]
+    fn special_tokens_follow_from_the_vocabulary_size() {
+        let ids = |vocab| {
+            let special = SpecialTokens::for_vocab_size(vocab).expect("a Whisper size");
+            // Timestamps from 0 to 30 s in steps of 20 ms fill the rest.
+            assert_eq!(special.timestamp_begin as usize + 1501, vocab);
+            [
+                special.end_of_text,
+                special.start_of_transcript,
+                special.languages,
+                special.translate,
+                special.transcribe,
+                special.no_speech,
+                special.no_timestamps,
+                special.timestamp_begin,
+            ]
+        };
+        assert_eq!(
+            ids(51_864),
+            [50_256, 50_257, 0, 50_357, 50_358, 50_361, 50_362, 50_363]
+        );
+        assert_eq!(
+            ids(51_865),
+            [50_257, 50_258, 99, 50_358, 50_359, 50_362, 50_363, 50_364]
+        );
+        assert_eq!(
+            ids(51_866),
+            [50_257, 50_258, 100, 50_359, 50_360, 50_363, 50_364, 50_365]
+        );
+        for vocab in [0, 51_863, 51_867] {
+            assert!(SpecialTokens::for_vocab_size(vocab).is_err());
+        }
     }
 
     #[test]

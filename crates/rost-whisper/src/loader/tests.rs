@@ -1,0 +1,605 @@
+use std::io::Cursor;
+use std::path::Path;
+
+use super::{frames_first, load, read};
+use crate::engine::WeightFormat::{self, AsStored, F32};
+use crate::error::{Error, Result};
+use crate::kernels::{Isa, LayerNorm, Linear, Matrix, dequantize, f16_to_f32};
+use crate::model::{Model, SelfAttention};
+
+const VOCAB: usize = 51_865;
+const STATE: usize = 32;
+const BINS: usize = 2;
+const TEXT_CONTEXT: usize = 6;
+
+const TYPE_F32: u32 = 0;
+const TYPE_F16: u32 = 1;
+const TYPE_Q5_0: u32 = 6;
+
+struct Tensor {
+    name: String,
+    kind: u32,
+    /// In the order of the file, the length of a row first.
+    extents: Vec<usize>,
+    data: Vec<u8>,
+}
+
+impl Tensor {
+    /// Fills it with numbers that differ from place to place and between tensors.
+    fn new(name: &str, kind: u32, extents: &[usize]) -> Self {
+        let count: usize = extents.iter().product();
+        let seed = name
+            .bytes()
+            .fold(7usize, |seed, byte| (seed * 31 + usize::from(byte)) % 9973);
+        let mixed = |i: usize| (seed + i).wrapping_mul(2_654_435_761) >> 7;
+        let data = match kind {
+            TYPE_F32 => (0..count)
+                .flat_map(|i| f32::from(low_bits(mixed(i))).to_le_bytes())
+                .collect(),
+            // Below the exponent of infinity.
+            TYPE_F16 => (0..count)
+                .flat_map(|i| (low_bits(mixed(i)) % 0x7c00).to_le_bytes())
+                .collect(),
+            TYPE_Q5_0 => (0..count / 32)
+                .flat_map(|block| {
+                    let mut bytes = [0; 22];
+                    for (i, byte) in bytes.iter_mut().enumerate() {
+                        *byte = low_bits(mixed(block * 22 + i)).to_le_bytes()[0];
+                    }
+                    bytes[1] = 0x3c; // a scale from 1 to 1.25
+                    bytes
+                })
+                .collect(),
+            _ => vec![0; count],
+        };
+        Self {
+            name: name.to_owned(),
+            kind,
+            extents: extents.to_vec(),
+            data,
+        }
+    }
+
+    /// The values as floats, decoded without the loader.
+    fn values(&self) -> Vec<f32> {
+        match self.kind {
+            TYPE_F32 => self
+                .data
+                .as_chunks()
+                .0
+                .iter()
+                .map(|&b| f32::from_le_bytes(b))
+                .collect(),
+            TYPE_F16 => self
+                .data
+                .as_chunks()
+                .0
+                .iter()
+                .map(|&b| f16_to_f32(u16::from_le_bytes(b)))
+                .collect(),
+            _ => {
+                let mut values = vec![0.0; self.data.len() / 22 * 32];
+                dequantize(&self.data, &mut values);
+                values
+            }
+        }
+    }
+}
+
+fn low_bits(number: usize) -> u16 {
+    u16::try_from(number & 0xffff).expect("16 bits")
+}
+
+struct Sample {
+    magic: [u8; 4],
+    header: [usize; 11],
+    filter_size: [usize; 2],
+    filter_value: f32,
+    pieces: usize,
+    tensors: Vec<Tensor>,
+}
+
+impl Sample {
+    /// A model with one layer on each side. `matrix` is the type of the matrices.
+    fn new(matrix: u32) -> Self {
+        let narrow = if matrix == TYPE_F32 {
+            TYPE_F32
+        } else {
+            TYPE_F16
+        };
+        let mut tensors = vec![
+            Tensor::new("encoder.conv1.weight", narrow, &[3, BINS, STATE]),
+            Tensor::new("encoder.conv1.bias", TYPE_F32, &[1, STATE]),
+            Tensor::new("encoder.conv2.weight", narrow, &[3, STATE, STATE]),
+            Tensor::new("encoder.conv2.bias", TYPE_F32, &[1, STATE]),
+            Tensor::new("encoder.positional_embedding", TYPE_F32, &[STATE, 1500]),
+            Tensor::new("decoder.token_embedding.weight", matrix, &[STATE, VOCAB]),
+            Tensor::new(
+                "decoder.positional_embedding",
+                TYPE_F32,
+                &[STATE, TEXT_CONTEXT],
+            ),
+        ];
+        let mut add = |name: &str, kind: u32, extents: &[usize]| {
+            tensors.push(Tensor::new(name, kind, extents));
+        };
+        let norms = [
+            "encoder.ln_post",
+            "encoder.blocks.0.attn_ln",
+            "encoder.blocks.0.mlp_ln",
+            "decoder.ln",
+            "decoder.blocks.0.attn_ln",
+            "decoder.blocks.0.cross_attn_ln",
+            "decoder.blocks.0.mlp_ln",
+        ];
+        for norm in norms {
+            add(&format!("{norm}.weight"), TYPE_F32, &[STATE]);
+            add(&format!("{norm}.bias"), TYPE_F32, &[STATE]);
+        }
+        for attention in [
+            "encoder.blocks.0.attn",
+            "decoder.blocks.0.attn",
+            "decoder.blocks.0.cross_attn",
+        ] {
+            for part in ["key", "value", "query", "out"] {
+                let name = format!("{attention}.{part}");
+                add(&format!("{name}.weight"), matrix, &[STATE, STATE]);
+                if part != "key" {
+                    add(&format!("{name}.bias"), TYPE_F32, &[STATE]);
+                }
+            }
+        }
+        for mlp in ["encoder.blocks.0.mlp", "decoder.blocks.0.mlp"] {
+            add(&format!("{mlp}.0.weight"), matrix, &[STATE, 4 * STATE]);
+            add(&format!("{mlp}.0.bias"), TYPE_F32, &[4 * STATE]);
+            add(&format!("{mlp}.2.weight"), matrix, &[4 * STATE, STATE]);
+            add(&format!("{mlp}.2.bias"), TYPE_F32, &[STATE]);
+        }
+        Self {
+            magic: *b"lmgg",
+            header: [
+                VOCAB,
+                1500,
+                STATE,
+                2,
+                1,
+                TEXT_CONTEXT,
+                STATE,
+                4,
+                1,
+                BINS,
+                2008,
+            ],
+            filter_size: [BINS, 201],
+            filter_value: 0.5,
+            pieces: 50_258,
+            tensors,
+        }
+    }
+
+    fn tensor(&mut self, name: &str) -> &mut Tensor {
+        self.tensors
+            .iter_mut()
+            .find(|tensor| tensor.name == name)
+            .expect("a tensor of the sample")
+    }
+
+    fn values(&self, name: &str) -> Vec<f32> {
+        self.tensors
+            .iter()
+            .find(|tensor| tensor.name == name)
+            .expect("a tensor of the sample")
+            .values()
+    }
+
+    /// Different everywhere, with `filter_value` at the end.
+    fn filters(&self) -> Vec<f32> {
+        let count = self.filter_size.iter().product::<usize>();
+        let mut filters: Vec<f32> = (0..count).map(|i| f32::from(low_bits(i))).collect();
+        filters[count - 1] = self.filter_value;
+        filters
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        fn put(out: &mut Vec<u8>, number: usize) {
+            let number = u32::try_from(number).expect("small");
+            out.extend(number.to_le_bytes());
+        }
+        let mut out = self.magic.to_vec();
+        for number in self.header.into_iter().chain(self.filter_size) {
+            put(&mut out, number);
+        }
+        for weight in self.filters() {
+            out.extend(weight.to_le_bytes());
+        }
+        put(&mut out, self.pieces);
+        for id in 0..self.pieces {
+            let piece = format!("<{id}>");
+            put(&mut out, piece.len());
+            out.extend(piece.bytes());
+        }
+        for tensor in &self.tensors {
+            put(&mut out, tensor.extents.len());
+            put(&mut out, tensor.name.len());
+            put(&mut out, tensor.kind.try_into().expect("small"));
+            for &extent in &tensor.extents {
+                put(&mut out, extent);
+            }
+            out.extend(tensor.name.bytes());
+            out.extend(&tensor.data);
+        }
+        out
+    }
+
+    fn load(&self, format: WeightFormat) -> Result<Model> {
+        parse(&self.bytes(), format)
+    }
+}
+
+fn parse(bytes: &[u8], format: WeightFormat) -> Result<Model> {
+    let path = Path::new("sample.bin");
+    read(Cursor::new(bytes), path, Isa::detect(), format, format)
+}
+
+/// What is wrong with a file that must be refused as a bad model.
+fn refusal(bytes: &[u8]) -> String {
+    match parse(bytes, AsStored) {
+        Err(Error::Model(what)) => what,
+        Err(other) => panic!("the wrong kind of error: {other}"),
+        Ok(_) => panic!("a bad file was loaded"),
+    }
+}
+
+fn rows(matrix: &Matrix) -> Vec<f32> {
+    let mut out = vec![0.0; matrix.rows() * matrix.cols()];
+    for (i, row) in out.chunks_exact_mut(matrix.cols()).enumerate() {
+        matrix.read_row(i, row);
+    }
+    out
+}
+
+fn is_quantized(matrix: &Matrix) -> bool {
+    format!("{matrix:?}").contains("Q5_0")
+}
+
+#[track_caller]
+fn assert_same(found: &[f32], expected: &[f32]) {
+    assert!(
+        found.len() == expected.len()
+            && found
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+    );
+}
+
+#[test]
+fn convolutions_get_whole_frames() {
+    let file = [
+        1.0, 2.0, 3.0, 10.0, 20.0, 30.0, 4.0, 5.0, 6.0, 40.0, 50.0, 60.0,
+    ];
+    let frames = [
+        1.0, 10.0, 2.0, 20.0, 3.0, 30.0, 4.0, 40.0, 5.0, 50.0, 6.0, 60.0,
+    ];
+    assert_same(&frames_first(&file, 2), &frames);
+}
+
+/// Compares every tensor of a loaded model with the sample it came from.
+fn check(sample: &Sample, model: &Model) {
+    let values = |name: &str| sample.values(name);
+
+    let encoder = &model.encoder;
+    let conv = values("encoder.conv1.weight");
+    assert_same(&rows(&encoder.conv1.weight), &frames_first(&conv, BINS));
+    let conv = values("encoder.conv2.weight");
+    let found = rows(&encoder.conv2.weight);
+    for (output, input, frame) in [(0, 0, 0), (3, 17, 2), (31, 30, 1)] {
+        assert_same(
+            &[found[output * 3 * STATE + frame * STATE + input]],
+            &[conv[(output * STATE + input) * 3 + frame]],
+        );
+    }
+    for (conv, name) in [
+        (&encoder.conv1, "encoder.conv1.bias"),
+        (&encoder.conv2, "encoder.conv2.bias"),
+    ] {
+        assert_same(conv.bias.as_deref().expect("a bias"), &values(name));
+    }
+    assert_same(&encoder.positions, &values("encoder.positional_embedding"));
+    check_norm(sample, &encoder.norm, "encoder.ln_post");
+
+    let decoder = &model.decoder;
+    let embedding = values("decoder.token_embedding.weight");
+    assert_same(&rows(&decoder.embedding.weight), &embedding);
+    assert!(decoder.embedding.bias.is_none());
+    assert_same(&decoder.positions, &values("decoder.positional_embedding"));
+    check_norm(sample, &decoder.norm, "decoder.ln");
+
+    let layer = &encoder.layers[0];
+    let name = |part: &str| format!("encoder.blocks.0.{part}");
+    check_norm(sample, &layer.attention_norm, &name("attn_ln"));
+    check_self_attention(sample, &layer.attention, &name("attn"));
+    check_norm(sample, &layer.feed_forward_norm, &name("mlp_ln"));
+    check_linear(sample, &layer.feed_forward.expand, &[&name("mlp.0")]);
+    check_linear(sample, &layer.feed_forward.contract, &[&name("mlp.2")]);
+
+    let layer = &decoder.layers[0];
+    let name = |part: &str| format!("decoder.blocks.0.{part}");
+    check_norm(sample, &layer.self_attention_norm, &name("attn_ln"));
+    check_self_attention(sample, &layer.self_attention, &name("attn"));
+    check_norm(sample, &layer.cross_attention_norm, &name("cross_attn_ln"));
+    let cross = &layer.cross_attention;
+    check_linear(sample, &cross.query, &[&name("cross_attn.query")]);
+    check_linear(
+        sample,
+        &cross.key_value,
+        &[&name("cross_attn.key"), &name("cross_attn.value")],
+    );
+    check_linear(sample, &cross.out, &[&name("cross_attn.out")]);
+    check_norm(sample, &layer.feed_forward_norm, &name("mlp_ln"));
+    check_linear(sample, &layer.feed_forward.expand, &[&name("mlp.0")]);
+    check_linear(sample, &layer.feed_forward.contract, &[&name("mlp.2")]);
+}
+
+fn check_norm(sample: &Sample, norm: &LayerNorm, name: &str) {
+    assert_same(&norm.gain, &sample.values(&format!("{name}.weight")));
+    assert_same(&norm.bias, &sample.values(&format!("{name}.bias")));
+}
+
+fn check_self_attention(sample: &Sample, attention: &SelfAttention, name: &str) {
+    let part = |part: &str| format!("{name}.{part}");
+    check_linear(
+        sample,
+        &attention.query_key_value,
+        &[&part("query"), &part("key"), &part("value")],
+    );
+    check_linear(sample, &attention.out, &[&part("out")]);
+}
+
+/// `names` are the tensors stacked in `layer`. Keys have no bias in the file.
+fn check_linear(sample: &Sample, layer: &Linear, names: &[&str]) {
+    let (mut weight, mut bias) = (Vec::new(), Vec::new());
+    for name in names {
+        weight.extend(sample.values(&format!("{name}.weight")));
+        if name.ends_with(".key") {
+            bias.extend([0.0; STATE]);
+        } else {
+            bias.extend(sample.values(&format!("{name}.bias")));
+        }
+    }
+    assert_same(&rows(&layer.weight), &weight);
+    assert_same(layer.bias.as_deref().expect("a bias"), &bias);
+}
+
+#[test]
+fn every_tensor_goes_to_its_place() {
+    for matrix in [TYPE_F32, TYPE_F16, TYPE_Q5_0] {
+        let mut sample = Sample::new(matrix);
+        for format in [AsStored, F32] {
+            let model = sample.load(format).expect("a good file");
+            check(&sample, &model);
+            let quantized = matrix == TYPE_Q5_0 && format == AsStored;
+            for part in [
+                &model.encoder.layers[0].attention.query_key_value,
+                &model.decoder.layers[0].cross_attention.key_value,
+            ] {
+                assert_eq!(is_quantized(&part.weight), quantized);
+            }
+            assert_eq!((model.encoder.heads, model.decoder.heads), (2, 4));
+            assert_same(&model.mel_filters.weights, &sample.filters());
+            assert_eq!(model.vocab.text(&[12, 50_256, 50_257]), "<12><50256>");
+        }
+        sample.tensors.reverse();
+        check(&sample, &sample.load(AsStored).expect("a good file"));
+    }
+}
+
+/// The expected weights are worked out by hand, since the other tests use the crate's own decoder.
+#[test]
+fn quantized_blocks_are_read_as_ggml_writes_them() {
+    let name = "encoder.blocks.0.attn.key.weight";
+    let mut sample = Sample::new(TYPE_Q5_0);
+    let block = &mut sample.tensor(name).data[22..44];
+    block.fill(0);
+    block[1] = 0x38; // 0.5
+    block[2] = 0b10; // the top bit of weight 1
+    block[5] = 0x80; // and of weight 31
+    block[6] = 0x52; // weight 16 is 5, weight 0 is 2
+    block[21] = 0xf0; // weight 31 is 15
+    let mut expected = [-8.0; 32];
+    expected[0] = -7.0;
+    expected[1] = 0.0;
+    expected[16] = -5.5;
+    expected[31] = 7.5;
+    for format in [AsStored, F32] {
+        let model = sample.load(format).expect("a good file");
+        let weight = &model.encoder.layers[0].attention.query_key_value.weight;
+        let mut row = [0.0; 32];
+        weight.read_row(STATE + 1, &mut row);
+        assert_same(&row, &expected);
+    }
+}
+
+#[test]
+fn half_and_full_precision_can_be_stacked() {
+    let name = "decoder.blocks.0.attn.value.weight";
+    let mut sample = Sample::new(TYPE_F16);
+    *sample.tensor(name) = Tensor::new(name, TYPE_F32, &[STATE, STATE]);
+    check(&sample, &sample.load(AsStored).expect("a good file"));
+}
+
+#[test]
+fn each_side_has_its_own_weight_format() {
+    let bytes = Sample::new(TYPE_Q5_0).bytes();
+    let path = Path::new("sample.bin");
+    let model = read(Cursor::new(bytes), path, Isa::detect(), F32, AsStored).expect("a good file");
+    let encoder = &model.encoder.layers[0].feed_forward.expand.weight;
+    let decoder = &model.decoder.layers[0].feed_forward.expand.weight;
+    assert!(!is_quantized(encoder) && is_quantized(decoder));
+}
+
+#[test]
+fn a_file_cut_short_anywhere_is_incomplete() {
+    let bytes = Sample::new(TYPE_Q5_0).bytes();
+    let early = 0..200;
+    let spread = (200..bytes.len()).step_by(9973);
+    let late = bytes.len() - 100..bytes.len();
+    for len in early.chain(spread).chain(late) {
+        let what = refusal(&bytes[..len]);
+        // A cut exactly between two tensors leaves a complete but smaller file.
+        assert!(
+            what.contains("incomplete") || what.contains("missing"),
+            "{len}: {what}"
+        );
+    }
+    let mut longer = bytes;
+    longer.push(0);
+    assert!(refusal(&longer).contains("incomplete"));
+}
+
+#[test]
+fn unusable_files_say_what_is_wrong() {
+    const NORM: &str = "decoder.ln.bias";
+    const QUERY: &str = "encoder.blocks.0.attn.query.weight";
+    type Change = fn(&mut Sample);
+    let cases: &[(&str, Change)] = &[
+        ("GGUF", |s| s.magic = *b"GGUF"),
+        ("not a legacy GGML", |s| s.magic = *b"RIFF"),
+        ("vocabulary of 51867", |s| s.header[0] = 51_867),
+        ("audio context of 750", |s| s.header[1] = 750),
+        ("64 wide but the decoder 32", |s| s.header[2] = 64),
+        ("3 heads", |s| s.header[3] = 3),
+        ("header contains a size of -1", |s| {
+            s.header[4] = 0xffff_ffff;
+        }),
+        ("audio layer count 999", |s| s.header[4] = 999),
+        ("text context of 4", |s| s.header[5] = 4),
+        ("version 1", |s| s.header[10] = 1008),
+        ("2 by 200 instead of 2 by 201", |s| s.filter_size[1] = 200),
+        ("not finite", |s| s.filter_value = f32::NAN),
+        ("negative", |s| s.filter_value = -0.5),
+        ("50256 entries", |s| s.pieces = 50_256),
+        ("51866 entries", |s| s.pieces = 51_866),
+        ("decoder.ln.bias is there twice", |s| {
+            s.tensors.push(Tensor::new(NORM, TYPE_F32, &[STATE]));
+        }),
+        ("decoder.ln.bias is missing", |s| {
+            s.tensors.retain(|tensor| tensor.name != NORM);
+        }),
+        ("encoder.blocks.1.mlp.0.bias does not belong", |s| {
+            let name = "encoder.blocks.1.mlp.0.bias";
+            s.tensors.push(Tensor::new(name, TYPE_F32, &[4 * STATE]));
+        }),
+        ("shape [8, 4] instead of [32]", |s| {
+            s.tensor(NORM).extents = vec![8, 4];
+        }),
+        ("type 8 (q8_0)", |s| s.tensor(NORM).kind = 8),
+        ("only supported for matrices", |s| {
+            *s.tensor(NORM) = Tensor::new(NORM, TYPE_Q5_0, &[STATE]);
+        }),
+        ("cannot have shape [3, 2, 32] as Q5_0", |s| {
+            s.tensor("encoder.conv1.weight").kind = TYPE_Q5_0;
+        }),
+        ("cannot have shape [0]", |s| {
+            s.tensor(NORM).extents = vec![0];
+        }),
+        ("5 axes", |s| {
+            s.tensor(NORM).extents = vec![STATE, 1, 1, 1, 1];
+        }),
+        ("string of 300 bytes", |s| {
+            s.tensor(NORM).name = "x".repeat(300);
+        }),
+        ("only some of the tensors", |s| {
+            *s.tensor(QUERY) = Tensor::new(QUERY, TYPE_F32, &[STATE, STATE]);
+        }),
+        ("decoder.ln.bias contains values that are not finite", |s| {
+            s.tensor(NORM).data[..4].copy_from_slice(&f32::INFINITY.to_le_bytes());
+        }),
+        ("query.weight contains values that are not finite", |s| {
+            s.tensor(QUERY).data[22..24].copy_from_slice(&0x7c00u16.to_le_bytes());
+        }),
+    ];
+    for (expected, change) in cases {
+        let mut sample = Sample::new(TYPE_Q5_0);
+        change(&mut sample);
+        let what = refusal(&sample.bytes());
+        assert!(what.starts_with("sample.bin: "), "{what}");
+        assert!(what.contains(expected), "{expected:?} is not in {what:?}");
+    }
+}
+
+#[test]
+fn damaged_lengths_allocate_nothing() {
+    let sample = Sample::new(TYPE_F32);
+    let mut bytes = sample.bytes();
+    // The length of the first piece, after 14 numbers, the filters and the vocabulary size.
+    let at = 4 * (14 + BINS * 201 + 1);
+    assert_eq!(bytes[at..at + 4], 3u32.to_le_bytes());
+    bytes[at..at + 4].copy_from_slice(&i32::MAX.to_le_bytes());
+    assert!(refusal(&bytes).contains("string of 2147483647 bytes"));
+}
+
+#[test]
+fn a_file_that_cannot_be_read_is_not_a_bad_model() {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for path in [directory.to_owned(), directory.join("no such file")] {
+        let result = load(&path, Isa::detect(), AsStored, AsStored);
+        assert!(matches!(result, Err(Error::Io { path: named, .. }) if named == path));
+    }
+}
+
+/// The expected numbers were read from the file by a separate program.
+#[test]
+#[ignore = "needs models/stt/nb-whisper-small-q5_0.bin, which is not in the repository"]
+fn the_norwegian_model_loads() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/stt/nb-whisper-small-q5_0.bin");
+    let Model {
+        dims,
+        vocab,
+        encoder,
+        decoder,
+        mel_filters,
+    } = load(&path, Isa::detect(), AsStored, AsStored).expect("a good file");
+    assert_eq!((dims.vocab, dims.state, dims.mel_bins), (51_865, 768, 80));
+    assert_eq!((encoder.layers.len(), decoder.layers.len()), (12, 12));
+    assert_eq!(vocab.find(b" og"), Some(5360));
+    assert_eq!(vocab.find(b" ikke"), Some(13_076));
+    assert_eq!(vocab.text(&[0, 220, 50_256, 50_257, 50_364]), "! ");
+
+    let at = |matrix: &Matrix, row: usize, col: usize| {
+        let mut out = vec![0.0; matrix.cols()];
+        matrix.read_row(row, &mut out);
+        out[col].to_bits()
+    };
+    let last = &encoder.layers[11].attention.query_key_value;
+    let cross = &decoder.layers[4].cross_attention.key_value;
+    let found = [
+        mel_filters.weights[203].to_bits(),
+        at(&encoder.conv1.weight, 5, 2 * 80 + 7),
+        at(&encoder.conv2.weight, 700, 768 + 301),
+        at(&last.weight, 768 + 3, 50),
+        at(&last.weight, 2 * 768 + 3, 50),
+        at(&cross.weight, 768 + 767, 13),
+        at(&decoder.embedding.weight, 51_864, 767),
+        at(&decoder.embedding.weight, 1000, 20),
+        cross.bias.as_deref().expect("a bias")[768 + 9].to_bits(),
+        encoder.positions[1499 * 768 + 100].to_bits(),
+        decoder.positions[447 * 768 + 2].to_bits(),
+    ];
+    let expected = [
+        0.022_871_772f32.to_bits(),
+        0x3ac9_a000,
+        0xbc88_4000,
+        0x3b67_8000,
+        0x3d86_5e00,
+        0x3c77_d000,
+        0x3c37_2000,
+        0x3c58_0000,
+        0x3dac_4000,
+        0xbe6c_4000,
+        0x3b1f_0000,
+    ];
+    assert_eq!(found, expected);
+    assert!(is_quantized(&last.weight) && is_quantized(&decoder.embedding.weight));
+}

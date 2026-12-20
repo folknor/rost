@@ -1,0 +1,451 @@
+//! The container: a header, the mel filters, the vocabulary, then one record per tensor until the
+//! end. All numbers are little-endian, and nothing is padded.
+
+use std::collections::HashMap;
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::path::Path;
+
+use crate::FRAMES_PER_POSITION;
+use crate::error::{Error, Result};
+use crate::kernels::{Q5_0_BLOCK, Q5_0_BLOCK_BYTES, f16_to_f32};
+use crate::mel::{FFT_SIZE, MelFilters};
+use crate::model::Dims;
+use crate::vocab::{SpecialTokens, Vocab};
+use crate::{SAMPLE_RATE, SAMPLES_PER_FRAME};
+
+/// `ggml` as a number, so the bytes are in the opposite order.
+const MAGIC: [u8; 4] = *b"lmgg";
+
+/// The header's type number is this times the version of the quantized formats, plus a number for
+/// the type of most matrices. The latter is not used, since every tensor states its own type.
+const VERSION_FACTOR: u32 = 1000;
+
+/// ggml raises its version whenever the layout of a quantized format changes. q5_0 blocks of any
+/// other version would load without an error and give nonsense.
+const QUANTIZATION_VERSION: u32 = 2;
+
+/// Seconds in a full window.
+const WINDOW_SECONDS: usize = 30;
+
+/// No real piece or tensor name comes near these. They keep a damaged length from allocating
+/// gigabytes.
+const LONGEST_PIECE: usize = 1024;
+const LONGEST_NAME: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TensorType {
+    F32,
+    F16,
+    Q5_0,
+}
+
+impl TensorType {
+    fn from_number(number: u32, tensor: &str) -> Result<Self> {
+        let name = match number {
+            0 => return Ok(Self::F32),
+            1 => return Ok(Self::F16),
+            6 => return Ok(Self::Q5_0),
+            2 => "q4_0",
+            3 => "q4_1",
+            7 => "q5_1",
+            8 => "q8_0",
+            _ => "unknown",
+        };
+        Err(Error::Model(format!(
+            "tensor {tensor} has type {number} ({name}); only f32, f16 and q5_0 are supported"
+        )))
+    }
+
+    /// The size of a tensor, or `None` if its rows are not whole blocks or it is absurdly large.
+    fn bytes(self, extents: &[usize]) -> Option<usize> {
+        let (block, block_bytes) = match self {
+            Self::F32 => (1, 4),
+            Self::F16 => (1, 2),
+            Self::Q5_0 => (Q5_0_BLOCK, Q5_0_BLOCK_BYTES),
+        };
+        let (&row, rest) = extents.split_first()?;
+        if !row.is_multiple_of(block) {
+            return None;
+        }
+        rest.iter()
+            .try_fold(row / block, |size, &extent| size.checked_mul(extent))?
+            .checked_mul(block_bytes)
+    }
+}
+
+/// Where a tensor is.
+struct Record {
+    kind: TensorType,
+    /// As ggml orders them, the length of a row first. Ones at the end are left out.
+    extents: Vec<usize>,
+    offset: u64,
+    bytes: usize,
+}
+
+/// A model file whose weights have been located but not read.
+pub(super) struct ModelFile<'p, R> {
+    pub dims: Dims,
+    mel_filters: MelFilters,
+    vocab: Vocab,
+    records: HashMap<String, Record>,
+    input: Input<'p, R>,
+}
+
+impl<'p, R: Read + Seek> ModelFile<'p, R> {
+    pub fn open(input: R, path: &'p Path) -> Result<Self> {
+        let mut input = Input::new(input, path)?;
+        let (dims, quantization_version) = read_header(&mut input)?;
+        let special = SpecialTokens::for_vocab_size(dims.vocab)?;
+        check_contexts(&dims, &special)?;
+        let mel_filters = read_mel_filters(&mut input, dims.mel_bins)?;
+        let vocab = read_vocab(&mut input, dims.vocab, special)?;
+        let mut records = HashMap::new();
+        while input.position < input.len {
+            let (name, record) = read_record(&mut input)?;
+            if record.kind == TensorType::Q5_0 && quantization_version != QUANTIZATION_VERSION {
+                return Err(Error::Model(format!(
+                    "quantization format version {quantization_version}; only \
+                     {QUANTIZATION_VERSION} is supported"
+                )));
+            }
+            if records.contains_key(&name) {
+                return Err(Error::Model(format!("tensor {name} is there twice")));
+            }
+            records.insert(name, record);
+        }
+        Ok(Self {
+            dims,
+            mel_filters,
+            vocab,
+            records,
+            input,
+        })
+    }
+
+    /// Reads the tensor `name`, which must have these extents, the length of a row first. Each can
+    /// be taken once.
+    pub fn take(&mut self, name: &str, extents: &[usize]) -> Result<(TensorType, Vec<u8>)> {
+        let record = self
+            .records
+            .remove(name)
+            .ok_or_else(|| Error::Model(format!("tensor {name} is missing")))?;
+        if record.extents != without_final_ones(extents) {
+            return Err(Error::Model(format!(
+                "tensor {name} has shape {:?} instead of {extents:?}",
+                record.extents
+            )));
+        }
+        self.input.seek(record.offset)?;
+        let bytes = self.input.bytes(record.bytes, name)?;
+        if record.kind == TensorType::Q5_0 {
+            let (blocks, _) = bytes.as_chunks::<Q5_0_BLOCK_BYTES>();
+            let scales = blocks.iter().map(|block| half([block[0], block[1]]));
+            check_finite(name, scales)?;
+        }
+        Ok((record.kind, bytes))
+    }
+
+    /// What is left once every tensor of the model has been taken.
+    pub fn finish(self) -> Result<(MelFilters, Vocab)> {
+        // The first by name, so that the message is the same every time.
+        if let Some(name) = self.records.keys().min() {
+            return Err(Error::Model(format!(
+                "tensor {name} does not belong in a Whisper model of this size"
+            )));
+        }
+        Ok((self.mel_filters, self.vocab))
+    }
+}
+
+/// The values of the tensor `name`, which must not be quantized.
+pub(super) fn floats(name: &str, kind: TensorType, bytes: &[u8]) -> Result<Vec<f32>> {
+    let values: Vec<f32> = match kind {
+        TensorType::F32 => bytes
+            .as_chunks()
+            .0
+            .iter()
+            .map(|&value| f32::from_le_bytes(value))
+            .collect(),
+        TensorType::F16 => bytes
+            .as_chunks()
+            .0
+            .iter()
+            .map(|&value| half(value))
+            .collect(),
+        TensorType::Q5_0 => {
+            return Err(Error::Model(format!(
+                "tensor {name} is q5_0, which is only supported for matrices"
+            )));
+        }
+    };
+    check_finite(name, values.iter().copied())?;
+    Ok(values)
+}
+
+fn half(bytes: [u8; 2]) -> f32 {
+    f16_to_f32(u16::from_le_bytes(bytes))
+}
+
+fn check_finite(name: &str, mut values: impl Iterator<Item = f32>) -> Result<()> {
+    if values.all(f32::is_finite) {
+        return Ok(());
+    }
+    Err(Error::Model(format!(
+        "{name} contains values that are not finite numbers"
+    )))
+}
+
+fn without_final_ones(extents: &[usize]) -> &[usize] {
+    let len = extents.iter().rposition(|&extent| extent != 1);
+    &extents[..len.map_or(0, |last| last + 1)]
+}
+
+/// The sizes, and the version of the quantized formats.
+fn read_header(input: &mut Input<'_, impl Read + Seek>) -> Result<(Dims, u32)> {
+    match input.array("the header")? {
+        MAGIC => {}
+        [b'G', b'G', b'U', b'F'] => {
+            return Err(Error::Model(
+                "a GGUF file; only legacy GGML Whisper files are supported".to_owned(),
+            ));
+        }
+        _ => return Err(Error::Model("not a legacy GGML Whisper file".to_owned())),
+    }
+    let mut next = || input.count("the header");
+    let vocab = next()?;
+    let audio_context = next()?;
+    let audio_state = next()?;
+    let audio_heads = next()?;
+    let audio_layers = next()?;
+    let text_context = next()?;
+    let text_state = next()?;
+    let text_heads = next()?;
+    let text_layers = next()?;
+    let mel_bins = next()?;
+    let file_type = input.number("the header")?;
+    if audio_state != text_state {
+        return Err(Error::Model(format!(
+            "the encoder is {audio_state} wide but the decoder {text_state}"
+        )));
+    }
+    let dims = Dims {
+        vocab,
+        audio_context,
+        audio_layers,
+        audio_heads,
+        text_context,
+        text_layers,
+        text_heads,
+        state: audio_state,
+        mel_bins,
+    };
+    dims.validate()?;
+    Ok((dims, file_type / VERSION_FACTOR))
+}
+
+fn check_contexts(dims: &Dims, special: &SpecialTokens) -> Result<()> {
+    let full = WINDOW_SECONDS * SAMPLE_RATE / SAMPLES_PER_FRAME / FRAMES_PER_POSITION;
+    if dims.audio_context != full {
+        return Err(Error::Model(format!(
+            "an audio context of {} positions instead of the {full} in {WINDOW_SECONDS} s",
+            dims.audio_context
+        )));
+    }
+    // The start, then the language and the task if there is a choice, then "no timestamps".
+    let prompt = if special.is_multilingual() { 4 } else { 2 };
+    if dims.text_context <= prompt {
+        return Err(Error::Model(format!(
+            "a text context of {} tokens, with no room for text after the prompt",
+            dims.text_context
+        )));
+    }
+    Ok(())
+}
+
+fn read_mel_filters(input: &mut Input<'_, impl Read + Seek>, bins: usize) -> Result<MelFilters> {
+    let what = "the mel filter bank";
+    let frequencies = FFT_SIZE / 2 + 1;
+    let found = (input.count(what)?, input.count(what)?);
+    if found != (bins, frequencies) {
+        return Err(Error::Model(format!(
+            "{what} is {} by {} instead of {bins} by {frequencies}",
+            found.0, found.1
+        )));
+    }
+    let bytes = input.bytes(bins * frequencies * size_of::<f32>(), what)?;
+    let weights = floats(what, TensorType::F32, &bytes)?;
+    if weights.iter().any(|&weight| weight < 0.0) {
+        return Err(Error::Model(format!("{what} contains negative weights")));
+    }
+    Ok(MelFilters {
+        bins,
+        frequencies,
+        weights,
+    })
+}
+
+/// `size` counts every token of the model. A file need not name the special ones, and most leave
+/// out all or nearly all of them.
+fn read_vocab(
+    input: &mut Input<'_, impl Read + Seek>,
+    size: usize,
+    special: SpecialTokens,
+) -> Result<Vocab> {
+    let what = "the vocabulary";
+    let count = input.count(what)?;
+    let has_all_text = u32::try_from(count).is_ok_and(|count| count >= special.end_of_text);
+    if !has_all_text || count > size {
+        return Err(Error::Model(format!(
+            "{what} has {count} entries instead of {} to {size}",
+            special.end_of_text
+        )));
+    }
+    let pieces = (0..count)
+        .map(|_| input.string(LONGEST_PIECE, what))
+        .collect::<Result<_>>()?;
+    Ok(Vocab::new(pieces, special))
+}
+
+/// Reads what comes before a tensor's data, and skips the data.
+fn read_record(input: &mut Input<'_, impl Read + Seek>) -> Result<(String, Record)> {
+    let what = "a tensor header";
+    let axes = input.count(what)?;
+    let name_len = input.count(what)?;
+    let kind = input.number(what)?;
+    if !(1..=4).contains(&axes) {
+        return Err(Error::Model(format!("a tensor with {axes} axes")));
+    }
+    let extents = (0..axes)
+        .map(|_| input.count(what))
+        .collect::<Result<Vec<_>>>()?;
+    let name = input.string_of(name_len, LONGEST_NAME, what)?;
+    let name = String::from_utf8(name)
+        .map_err(|error| Error::Model(format!("a tensor with a damaged name: {error}")))?;
+    let kind = TensorType::from_number(kind, &name)?;
+    let bytes = kind
+        .bytes(&extents)
+        .filter(|&bytes| bytes > 0)
+        .ok_or_else(|| {
+            Error::Model(format!(
+                "tensor {name} cannot have shape {extents:?} as {kind:?}"
+            ))
+        })?;
+    let record = Record {
+        kind,
+        extents: without_final_ones(&extents).to_vec(),
+        offset: input.position,
+        bytes,
+    };
+    input.skip(bytes, &name)?;
+    Ok((name, record))
+}
+
+/// Reads a file of known length, so that a damaged length is noticed before anything is allocated.
+struct Input<'p, R> {
+    inner: R,
+    path: &'p Path,
+    position: u64,
+    len: u64,
+}
+
+impl<'p, R: Read + Seek> Input<'p, R> {
+    fn new(mut inner: R, path: &'p Path) -> Result<Self> {
+        let len = inner
+            .seek(SeekFrom::End(0))
+            .and_then(|len| inner.rewind().map(|()| len))
+            .map_err(|source| Error::Io {
+                path: path.to_owned(),
+                source,
+            })?;
+        Ok(Self {
+            inner,
+            path,
+            position: 0,
+            len,
+        })
+    }
+
+    /// Where the next `count` bytes end.
+    fn end_of(&self, count: usize, what: &str) -> Result<u64> {
+        u64::try_from(count)
+            .ok()
+            .and_then(|count| self.position.checked_add(count))
+            .filter(|&end| end <= self.len)
+            .ok_or_else(|| ends_inside(what))
+    }
+
+    fn fill(&mut self, out: &mut [u8], what: &str) -> Result<()> {
+        let end = self.end_of(out.len(), what)?;
+        self.inner
+            .read_exact(out)
+            .map_err(|source| match source.kind() {
+                // It has become shorter since it was opened.
+                ErrorKind::UnexpectedEof => ends_inside(what),
+                _ => Error::Io {
+                    path: self.path.to_owned(),
+                    source,
+                },
+            })?;
+        self.position = end;
+        Ok(())
+    }
+
+    fn bytes(&mut self, count: usize, what: &str) -> Result<Vec<u8>> {
+        self.end_of(count, what)?;
+        let mut bytes = vec![0; count];
+        self.fill(&mut bytes, what)?;
+        Ok(bytes)
+    }
+
+    fn array(&mut self, what: &str) -> Result<[u8; 4]> {
+        let mut bytes = [0; 4];
+        self.fill(&mut bytes, what)?;
+        Ok(bytes)
+    }
+
+    fn number(&mut self, what: &str) -> Result<u32> {
+        self.array(what).map(u32::from_le_bytes)
+    }
+
+    /// A size, which files store as a signed number.
+    fn count(&mut self, what: &str) -> Result<usize> {
+        let number = self.array(what).map(i32::from_le_bytes)?;
+        usize::try_from(number)
+            .map_err(|_| Error::Model(format!("{what} contains a size of {number}")))
+    }
+
+    /// A length, then that many bytes.
+    fn string(&mut self, longest: usize, what: &str) -> Result<Vec<u8>> {
+        let len = self.count(what)?;
+        self.string_of(len, longest, what)
+    }
+
+    fn string_of(&mut self, len: usize, longest: usize, what: &str) -> Result<Vec<u8>> {
+        if len > longest {
+            return Err(Error::Model(format!(
+                "{what} contains a string of {len} bytes"
+            )));
+        }
+        self.bytes(len, what)
+    }
+
+    fn skip(&mut self, count: usize, what: &str) -> Result<()> {
+        let end = self.end_of(count, what)?;
+        self.seek(end)
+    }
+
+    fn seek(&mut self, position: u64) -> Result<()> {
+        self.inner
+            .seek(SeekFrom::Start(position))
+            .map_err(|source| Error::Io {
+                path: self.path.to_owned(),
+                source,
+            })?;
+        self.position = position;
+        Ok(())
+    }
+}
+
+fn ends_inside(what: &str) -> Error {
+    Error::Model(format!("the file is incomplete: it ends inside {what}"))
+}

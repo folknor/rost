@@ -2,15 +2,33 @@
 //!
 //! Everything about the file format stays in here: type numbers, tensor names, axis order. What
 //! comes out is checked, so the rest of the engine never meets a wrong size.
+//!
+//! The file is read in two passes. [`file`] reads what comes before the weights and notes where
+//! each tensor is. The functions here then build the model in its own order, taking one tensor
+//! after another by name. Every tensor must be there once, and none may be left over.
 
+mod file;
+#[cfg(test)]
+mod tests;
+
+use std::fs::File;
+use std::io::{BufReader, Read, Seek};
 use std::path::Path;
 
 use crate::engine::WeightFormat;
-use crate::error::Result;
-use crate::kernels::Isa;
-use crate::model::Model;
+use crate::error::{Error, Result};
+use crate::kernels::{Isa, LayerNorm, Linear, Matrix, Q5_0_BLOCK, Q5_0_BLOCK_BYTES, dequantize};
+use crate::model::{
+    CONV_KERNEL, CrossAttention, DecoderLayer, DecoderWeights, Dims, EncoderLayer, EncoderWeights,
+    FeedForward, Model, SelfAttention,
+};
+
+use file::{ModelFile, TensorType, floats};
 
 /// Loads the model at `path`, with its matrices packed for `isa`.
+///
+/// Tensors can be `f32` or `f16`, and matrices other than the convolutions also q5_0. Matrices that
+/// [`crate::model`] stacks into one must be all q5_0 or all floats.
 ///
 /// A damaged, truncated or unsupported file is an [`crate::Error::Model`] that says what is wrong.
 pub fn load(
@@ -19,8 +37,234 @@ pub fn load(
     encoder_weights: WeightFormat,
     decoder_weights: WeightFormat,
 ) -> Result<Model> {
-    todo!(
-        "read {} for {isa:?} as {encoder_weights:?} and {decoder_weights:?}",
-        path.display()
+    let file = File::open(path).map_err(|source| Error::Io {
+        path: path.to_owned(),
+        source,
+    })?;
+    read(
+        BufReader::new(file),
+        path,
+        isa,
+        encoder_weights,
+        decoder_weights,
     )
+}
+
+/// Loads a model from `input`. `path` is only for error messages.
+fn read(
+    input: impl Read + Seek,
+    path: &Path,
+    isa: Isa,
+    encoder_weights: WeightFormat,
+    decoder_weights: WeightFormat,
+) -> Result<Model> {
+    let build = || {
+        let mut file = ModelFile::open(input, path)?;
+        let dims = file.dims;
+        let encoder = Weights {
+            file: &mut file,
+            isa,
+            format: encoder_weights,
+        }
+        .encoder(&dims)?;
+        let decoder = Weights {
+            file: &mut file,
+            isa,
+            format: decoder_weights,
+        }
+        .decoder(&dims)?;
+        let (mel_filters, vocab) = file.finish()?;
+        Ok(Model {
+            dims,
+            mel_filters,
+            vocab,
+            encoder,
+            decoder,
+        })
+    };
+    build().map_err(|error| match error {
+        Error::Model(what) => Error::Model(format!("{}: {what}", path.display())),
+        other => other,
+    })
+}
+
+/// Builds the parts of a model from the tensors of a file.
+struct Weights<'a, 'p, R> {
+    file: &'a mut ModelFile<'p, R>,
+    isa: Isa,
+    format: WeightFormat,
+}
+
+impl<R: Read + Seek> Weights<'_, '_, R> {
+    fn encoder(mut self, dims: &Dims) -> Result<EncoderWeights> {
+        let state = dims.state;
+        Ok(EncoderWeights {
+            heads: dims.audio_heads,
+            conv1: self.convolution("encoder.conv1", state, dims.mel_bins)?,
+            conv2: self.convolution("encoder.conv2", state, state)?,
+            positions: self.floats("encoder.positional_embedding", &[state, dims.audio_context])?,
+            layers: (0..dims.audio_layers)
+                .map(|i| self.encoder_layer(&format!("encoder.blocks.{i}"), dims))
+                .collect::<Result<_>>()?,
+            norm: self.layer_norm("encoder.ln_post", state)?,
+        })
+    }
+
+    fn encoder_layer(&mut self, name: &str, dims: &Dims) -> Result<EncoderLayer> {
+        Ok(EncoderLayer {
+            attention_norm: self.layer_norm(&format!("{name}.attn_ln"), dims.state)?,
+            attention: self.self_attention(&format!("{name}.attn"), dims.state)?,
+            feed_forward_norm: self.layer_norm(&format!("{name}.mlp_ln"), dims.state)?,
+            feed_forward: self.feed_forward(&format!("{name}.mlp"), dims)?,
+        })
+    }
+
+    fn decoder(mut self, dims: &Dims) -> Result<DecoderWeights> {
+        let state = dims.state;
+        let embedding = self.matrix(&["decoder.token_embedding.weight"], dims.vocab, state)?;
+        Ok(DecoderWeights {
+            heads: dims.text_heads,
+            embedding: Linear {
+                weight: embedding,
+                bias: None,
+            },
+            positions: self.floats("decoder.positional_embedding", &[state, dims.text_context])?,
+            layers: (0..dims.text_layers)
+                .map(|i| self.decoder_layer(&format!("decoder.blocks.{i}"), dims))
+                .collect::<Result<_>>()?,
+            norm: self.layer_norm("decoder.ln", state)?,
+        })
+    }
+
+    fn decoder_layer(&mut self, name: &str, dims: &Dims) -> Result<DecoderLayer> {
+        let state = dims.state;
+        let cross = format!("{name}.cross_attn");
+        Ok(DecoderLayer {
+            self_attention_norm: self.layer_norm(&format!("{name}.attn_ln"), state)?,
+            self_attention: self.self_attention(&format!("{name}.attn"), state)?,
+            cross_attention_norm: self.layer_norm(&format!("{name}.cross_attn_ln"), state)?,
+            cross_attention: CrossAttention {
+                query: self.linear(&format!("{cross}.query"), state, state)?,
+                key_value: self.projections(&cross, &["key", "value"], state)?,
+                out: self.linear(&format!("{cross}.out"), state, state)?,
+            },
+            feed_forward_norm: self.layer_norm(&format!("{name}.mlp_ln"), state)?,
+            feed_forward: self.feed_forward(&format!("{name}.mlp"), dims)?,
+        })
+    }
+
+    fn self_attention(&mut self, name: &str, state: usize) -> Result<SelfAttention> {
+        Ok(SelfAttention {
+            query_key_value: self.projections(name, &["query", "key", "value"], state)?,
+            out: self.linear(&format!("{name}.out"), state, state)?,
+        })
+    }
+
+    fn feed_forward(&mut self, name: &str, dims: &Dims) -> Result<FeedForward> {
+        Ok(FeedForward {
+            expand: self.linear(&format!("{name}.0"), dims.hidden(), dims.state)?,
+            contract: self.linear(&format!("{name}.2"), dims.state, dims.hidden())?,
+        })
+    }
+
+    fn layer_norm(&mut self, name: &str, state: usize) -> Result<LayerNorm> {
+        Ok(LayerNorm {
+            gain: self.floats(&format!("{name}.weight"), &[state])?,
+            bias: self.floats(&format!("{name}.bias"), &[state])?,
+        })
+    }
+
+    fn linear(&mut self, name: &str, rows: usize, cols: usize) -> Result<Linear> {
+        Ok(Linear {
+            weight: self.matrix(&[&format!("{name}.weight")], rows, cols)?,
+            bias: Some(self.floats(&format!("{name}.bias"), &[rows])?),
+        })
+    }
+
+    /// The projections `parts` of an attention block, stacked. The key has no bias in the file.
+    fn projections(&mut self, name: &str, parts: &[&str], state: usize) -> Result<Linear> {
+        let names: Vec<String> = parts
+            .iter()
+            .map(|part| format!("{name}.{part}.weight"))
+            .collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let weight = self.matrix(&names, state, state)?;
+        let mut bias = Vec::with_capacity(parts.len() * state);
+        for &part in parts {
+            if part == "key" {
+                bias.resize(bias.len() + state, 0.0);
+            } else {
+                bias.extend(self.floats(&format!("{name}.{part}.bias"), &[state])?);
+            }
+        }
+        Ok(Linear {
+            weight,
+            bias: Some(bias),
+        })
+    }
+
+    /// The tensors `names`, each `[rows][cols]`, stacked in that order.
+    fn matrix(&mut self, names: &[&str], rows: usize, cols: usize) -> Result<Matrix> {
+        let mut parts = Vec::with_capacity(names.len());
+        for name in names {
+            parts.push(self.file.take(name, &[cols, rows])?);
+        }
+        let quantized = |kind: TensorType| kind == TensorType::Q5_0;
+        if parts
+            .iter()
+            .any(|(kind, _)| quantized(*kind) != quantized(parts[0].0))
+        {
+            return Err(Error::Model(format!(
+                "only some of the tensors {} are q5_0",
+                names.join(", ")
+            )));
+        }
+        let rows = rows * names.len();
+        if quantized(parts[0].0) {
+            let blocks = parts
+                .into_iter()
+                .map(|(_, bytes)| bytes)
+                .collect::<Vec<_>>()
+                .concat();
+            return match self.format {
+                WeightFormat::AsStored => Matrix::from_q5_0(self.isa, rows, cols, &blocks),
+                WeightFormat::F32 => {
+                    let mut weights = vec![0.0; blocks.len() / Q5_0_BLOCK_BYTES * Q5_0_BLOCK];
+                    dequantize(&blocks, &mut weights);
+                    Matrix::from_f32(self.isa, rows, cols, &weights)
+                }
+            };
+        }
+        let mut weights = Vec::with_capacity(rows * cols);
+        for (name, (kind, bytes)) in names.iter().zip(&parts) {
+            weights.extend(floats(name, *kind, bytes)?);
+        }
+        Matrix::from_f32(self.isa, rows, cols, &weights)
+    }
+
+    /// A convolution from `inputs` to `outputs` channels, as [`EncoderWeights::conv2`] describes.
+    fn convolution(&mut self, name: &str, outputs: usize, inputs: usize) -> Result<Linear> {
+        let weights = self.floats(&format!("{name}.weight"), &[CONV_KERNEL, inputs, outputs])?;
+        let weights = frames_first(&weights, inputs);
+        Ok(Linear {
+            weight: Matrix::from_f32(self.isa, outputs, CONV_KERNEL * inputs, &weights)?,
+            bias: Some(self.floats(&format!("{name}.bias"), &[1, outputs])?),
+        })
+    }
+
+    fn floats(&mut self, name: &str, extents: &[usize]) -> Result<Vec<f32>> {
+        let (kind, bytes) = self.file.take(name, extents)?;
+        floats(name, kind, &bytes)
+    }
+}
+
+/// From `[outputs][inputs][CONV_KERNEL]` to `[outputs][CONV_KERNEL][inputs]`.
+fn frames_first(weights: &[f32], inputs: usize) -> Vec<f32> {
+    let mut swapped = Vec::with_capacity(weights.len());
+    for output in weights.chunks_exact(inputs * CONV_KERNEL) {
+        for frame in 0..CONV_KERNEL {
+            swapped.extend(output.iter().skip(frame).step_by(CONV_KERNEL));
+        }
+    }
+    swapped
 }
