@@ -1,11 +1,12 @@
 //! What `brokkr bench` runs for this project. The benches are declared in `brokkr.d/bench.toml`.
 //!
-//! Each subcommand does a fixed amount of work and prints one JSON object of measurements on stdout,
+//! Each timed benchmark does a fixed amount of work and prints one JSON object of measurements on stdout,
 //! which the bench's script stores. A recording is someone's speech, so its text must not end up
 //! there, nor on stderr, which brokkr keeps as well: only a digest of it is printed.
 
 mod digest;
 mod kernel;
+mod score;
 mod transcribe;
 mod wav;
 
@@ -23,6 +24,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Transcribe and score the WAV clips listed in a folder's fasit.json
+    Score(score::Args),
     /// Load a model once and transcribe a recording several times
     Transcribe(transcribe::Args),
     /// Repeat one kernel on made-up input
@@ -31,6 +34,7 @@ enum Command {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
+        Command::Score(args) => score::run(&args),
         Command::Transcribe(args) => transcribe::run(&args),
         Command::Kernel(args) => kernel::run(&args),
     }

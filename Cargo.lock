@@ -1345,6 +1345,7 @@ dependencies = [
  "anyhow",
  "clap",
  "rost-whisper",
+ "serde",
  "serde_json",
  "whisper-rs",
 ]
