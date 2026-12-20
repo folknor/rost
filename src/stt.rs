@@ -38,6 +38,24 @@ const HALLUCINATION_PHRASES: &[&str] = &[
 /// Threshold above which a segment is considered non-speech and filtered out.
 const NO_SPEECH_PROB_THRESHOLD: f32 = 0.6;
 
+/// Samples covered by one encoder position: two 10 ms mel frames at 16 kHz.
+const SAMPLES_PER_POSITION: usize = 320;
+
+/// Encoder positions in whisper's full 30 s window, the most it accepts.
+const MAX_AUDIO_CTX: usize = 1500;
+
+/// Encoder positions of silence (up to 2 s) given to whisper after the audio.
+///
+/// With none, nb-whisper-small q5_0 at beam 5 often typed a phrase twice or
+/// looped. This was chosen by comparing margins on one speaker's recording and
+/// a few Norwegian FLEURS clips: complete phrases of about 1 to 6 s, with and
+/// without 2 s of room noise after them, and longer clips. Repeated phrases
+/// became rarer up to this margin and no rarer beyond it, but every margin
+/// tried had at least one: a 1 s phrase looped here and at each larger margin,
+/// though not at 50 or 75. Text that differs from the full 30 s context is not
+/// necessarily worse, since the full context sometimes skipped speech.
+const AUDIO_CTX_MARGIN: usize = 100;
+
 /// Minimum N-gram size for repetition detection.
 const NGRAM_SIZE: usize = 3;
 
@@ -102,8 +120,8 @@ impl Transcriber {
 
     /// Transcribe 16kHz mono f32 audio samples to text.
     ///
-    /// Applies the `audio_ctx` optimization for short audio (~30% speedup),
-    /// hallucination filtering, and repetition loop detection.
+    /// Shortens the encoder context to fit the audio, filters hallucinations and
+    /// removes repetition loops.
     pub fn transcribe(&self, audio: &[f32], config: &SttConfig) -> Result<String> {
         if audio.is_empty() {
             return Ok(String::new());
@@ -142,11 +160,8 @@ impl Transcriber {
         // Language
         params.set_language(Some(&config.language));
 
-        // audio_ctx optimization: only process mel frames covering actual audio length.
-        // Each mel frame covers 160 samples (10ms at 16kHz). Cap at 1500 (30s max).
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let audio_ctx = ((n_samples / 160) as i32).min(1500);
-        params.set_audio_ctx(audio_ctx);
+        params.set_audio_ctx(audio_ctx_for(n_samples) as i32);
 
         // Prevent cross-segment hallucination contamination
         params.set_no_context(true);
@@ -206,6 +221,11 @@ impl Transcriber {
         let cleaned = remove_repetition_loops(&joined);
         cleaned.trim().to_string()
     }
+}
+
+/// Encoder context for a clip: enough to cover it, plus `AUDIO_CTX_MARGIN`.
+fn audio_ctx_for(n_samples: usize) -> usize {
+    (n_samples.div_ceil(SAMPLES_PER_POSITION) + AUDIO_CTX_MARGIN).min(MAX_AUDIO_CTX)
 }
 
 /// Check if a text segment matches a known hallucination phrase.
@@ -281,6 +301,16 @@ fn remove_repetition_loops(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_audio_ctx_counts_20ms_positions() {
+        assert_eq!(audio_ctx_for(5 * 16_000), 250 + AUDIO_CTX_MARGIN);
+        // A partly filled position still needs covering
+        assert_eq!(audio_ctx_for(5 * 16_000 + 1), 251 + AUDIO_CTX_MARGIN);
+        // whisper.cpp rejects more than the model's full context
+        assert_eq!(audio_ctx_for(30 * 16_000), MAX_AUDIO_CTX);
+        assert_eq!(audio_ctx_for(60 * 16_000), MAX_AUDIO_CTX);
+    }
 
     #[test]
     fn test_hallucination_detection() {

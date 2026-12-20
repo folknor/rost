@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use ort::session::Session;
 use ort::value::Tensor;
 use std::collections::VecDeque;
@@ -58,7 +58,11 @@ pub struct SileroVad {
 }
 
 impl SileroVad {
-    /// Load the Silero VAD ONNX model.
+    /// Load the Silero VAD ONNX model and check that it has the v5 interface.
+    ///
+    /// A v4 file, such as the one openWakeWord publishes, loads without error
+    /// and only fails when it is run. The main loop logs VAD errors and carries
+    /// on, so a recording left to end on silence would run to its length limit.
     pub fn new(model_path: &str, config: &VadConfig) -> Result<Self> {
         info!("Loading Silero VAD model from {model_path}");
 
@@ -76,12 +80,7 @@ impl SileroVad {
         let silence_frame_limit = (config.silence_duration_ms / 32).max(1);
         let min_speech_frames = (config.min_speech_duration_ms / 32).max(1);
 
-        info!(
-            speech_threshold = config.speech_threshold,
-            silence_frame_limit, min_speech_frames, "Silero VAD loaded"
-        );
-
-        Ok(Self {
+        let mut vad = Self {
             session,
             state: vec![0.0; STATE_SIZE],
             context: vec![0.0; CONTEXT_SAMPLES],
@@ -97,7 +96,24 @@ impl SileroVad {
             silence_frames: 0,
             speech_frames: 0,
             pending: VecDeque::new(),
-        })
+        };
+        // Twice, so that the second run takes the state the first one returned.
+        for _ in 0..2 {
+            vad.infer_frame(&[0.0; FRAME_SAMPLES]).with_context(|| {
+                format!(
+                    "{model_path} does not work as a Silero VAD model of version 5 or later. \
+                     Version 6.2.1 is known to work; README.md has the download command"
+                )
+            })?;
+        }
+        vad.reset();
+
+        info!(
+            speech_threshold = config.speech_threshold,
+            silence_frame_limit, min_speech_frames, "Silero VAD loaded"
+        );
+
+        Ok(vad)
     }
 
     /// Feed audio samples and detect speech/silence transitions.
@@ -183,7 +199,7 @@ impl SileroVad {
     /// Returns speech probability 0.0-1.0.
     ///
     /// Silero v5 signature: inputs (input f32 [1, T], state f32 [2, 1, 128],
-    /// sr i64 scalar) -> outputs (probability f32 [1, 1], stateN f32 [2, 1, 128]).
+    /// sr i64 [1]) -> outputs (probability f32 [1, 1], stateN f32 [2, 1, 128]).
     fn infer_frame(&mut self, frame: &[f32]) -> Result<f32> {
         // Prepend the trailing 64 samples from the previous frame.
         let mut input_buf = Vec::with_capacity(CONTEXT_SAMPLES + FRAME_SAMPLES);
@@ -218,14 +234,33 @@ impl SileroVad {
             ])
             .map_err(|e| anyhow::anyhow!("Silero VAD inference failed: {e}"))?;
 
+        anyhow::ensure!(
+            outputs.len() == 2,
+            "Expected 2 VAD outputs, got {}",
+            outputs.len()
+        );
         let prob_view = outputs[0]
             .try_extract_array::<f32>()
             .map_err(|e| anyhow::anyhow!("Failed to extract VAD probability: {e}"))?;
-        let prob = prob_view.iter().copied().next().unwrap_or(0.0);
+        anyhow::ensure!(
+            prob_view.shape() == [1, 1],
+            "Unexpected VAD probability shape {:?}",
+            prob_view.shape()
+        );
+        let prob = prob_view[[0, 0]];
+        anyhow::ensure!(
+            (0.0..=1.0).contains(&prob),
+            "VAD probability {prob} is out of range"
+        );
 
         let state_view = outputs[1]
             .try_extract_array::<f32>()
             .map_err(|e| anyhow::anyhow!("Failed to extract VAD state: {e}"))?;
+        anyhow::ensure!(
+            state_view.shape() == [STATE_DIM_0, STATE_DIM_1, STATE_DIM_2],
+            "Unexpected VAD state shape {:?}",
+            state_view.shape()
+        );
         self.state = state_view.iter().copied().collect();
 
         Ok(prob)

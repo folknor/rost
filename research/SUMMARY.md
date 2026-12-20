@@ -71,7 +71,7 @@ Streaming-first engine with incremental Whisper.
 Uses PipeWire directly and loads whisper.cpp via `libloading`.
 
 **Steal:**
-- `audio_ctx` optimization: set whisper's `audio_ctx = n_samples/160` (capped at 1500 mel frames) - **~30% speedup for short audio**. Critical for voice assistant latency.
+- `audio_ctx` optimization: set whisper's `audio_ctx` from the audio length, for a speedup on short audio (vtx-engine claims ~30%). vtx-engine uses `n_samples/160`, about twice what covers the audio: the unit is 20 ms encoder positions (320 samples, at most 1500), not 10 ms mel frames. Too short a context makes whisper repeat itself, so add a margin.
 - `no_context = true` to prevent cross-segment hallucination contamination.
 - `max_tokens = 16` cap for short dictation to prevent repetition loops.
 - Repetition loop detector: find 3+ consecutive identical N-gram sequences, keep only first.

@@ -58,9 +58,9 @@ wget -P models/wake_word/ \
 wget -P models/wake_word/ \
   https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/hey_jarvis_v0.1.onnx
 
-# VAD - Silero VAD v5
+# VAD - Silero VAD v6.2.1 (needs the v5 or later interface; openWakeWord's copy is v4 and does not work)
 wget -O models/vad/silero_vad.onnx \
-  https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/silero_vad.onnx
+  https://github.com/snakers4/silero-vad/raw/v6.2.1/src/silero_vad/data/silero_vad.onnx
 ```
 
 Other nb-whisper models (larger = more accurate, slower):
