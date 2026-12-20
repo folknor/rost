@@ -70,7 +70,8 @@ impl Dictation {
         self.endpointer.qualified()
     }
 
-    /// Cut off a piece if there is enough audio for one.
+    /// Cut off a piece if there is enough audio for one. Discard wholly
+    /// quiet pieces just as in `finish`, while keeping the recording open.
     pub fn cut(&mut self) -> Option<Piece> {
         if self.probabilities.len() < PIECE_FRAMES {
             return None;
@@ -83,8 +84,12 @@ impl Dictation {
             .count();
         self.quiet_before = quiet;
         self.probabilities.drain(..cut.at);
+        let audio = self.audio.drain(..cut.at * FRAME_SAMPLES);
+        if quiet == cut.at {
+            return None;
+        }
         Some(Piece {
-            audio: self.audio.drain(..cut.at * FRAME_SAMPLES).collect(),
+            audio: audio.collect(),
             forced: !cut.in_pause,
         })
     }
@@ -285,6 +290,23 @@ mod tests {
         probabilities[PIECE_FRAMES - 30] = Some(0.6);
         assert!(feed(&mut dictation, &probabilities)[0].forced);
         assert!(!dictation.remove_last_word());
+    }
+
+    #[test]
+    fn quiet_cuts_are_discarded_while_waiting_for_speech() {
+        let mut dictation = Dictation::new(&VadConfig {
+            model_path: String::new(),
+            speech_threshold: Threshold::default(),
+            silence_duration_ms: 2000,
+            min_speech_duration_ms: 250,
+            no_speech_timeout_ms: 90_000,
+        });
+        assert!(feed(&mut dictation, &[QUIET; PIECE_FRAMES * 2]).is_empty());
+        assert!(dictation.audio.len() < LONGEST_CLIP);
+        assert!(!dictation.has_speech());
+        assert!(feed(&mut dictation, &[SPEECH; 10]).is_empty());
+        assert!(dictation.has_speech());
+        assert!(!dictation.finish(&[]).is_empty());
     }
 
     #[test]

@@ -104,9 +104,3 @@ Handy filters a transcript that is mostly the list in its order; such a guard wo
 were really said, so add one only if paired runs on non-speech audio show list words that come from the
 prompt.
 
-## F221. A dictation piece can be sent with no speech in it when the onset timeout is long
-
-`src/listener.rs`, `src/dictation.rs`. `Dictation::cut` emits a piece of 28 s without checking
-`has_speech`. With the default `no_speech_timeout_ms` of 5000 that cannot happen, since an attempt that has
-not qualified dies within a few frames after the timeout. With a timeout of 28 s or more, a piece that
-holds only noise is transcribed, and Whisper writes words for it. Found in review, not observed.
