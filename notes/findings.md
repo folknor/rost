@@ -53,6 +53,16 @@ final "Hei, Jarvis." that f32 heard. The stored transcribe invocation is
 `207892950ab2471897d7dee7ebcea25d`. Check whether the small-model changes matter on representative
 speech before switching the default.
 
+The performance hunt of a97b676 (decoder and kernels hunters) adds: at full context the f32 cross K/V of
+medium is 295 MB a step, larger than all the weights (about 250 MB plus a 37 MB logits matrix), and 20 to
+60 MB a step with Fit on short clips, so it adds 33 to 100 % to a memory-bound step. They estimate a 2x to
+4x smaller stream at about 25 to 40 % of a decoder step at 30 s on medium. Beyond bf16, int8 keys and
+values with one f32 scale per position and head would be a quarter of f32: q.K through the `maddubs` path
+with q quantized per head (two blocks), widened to f32 for the weighted V sum, as a third `Lines` variant.
+Per-head int8 keys are known to hold up in attention, but accuracy on nb-whisper must be shown. The format
+would be written by the encoder's projection, in the attention layout
+`[chunk][head]{keys [width][16], values [16][padded]}`. røst does not set `audio_cache`.
+
 ## F190. Check the remaining omissions against independent speech
 
 On the small model at beam five, 34 of 579 arbitrary cuts still fell below 60% of the
