@@ -1,5 +1,4 @@
 [audio]
-sample_rate = 16000
 input_device = "MXL"
 output_device = "default"
 # wake_sound = "./sounds/wake.wav"       # played on wake word detection

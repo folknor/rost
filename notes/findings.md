@@ -78,12 +78,6 @@ and repeated words separately, including single words. The overlapping cuts and 
 sentence proxies in `reference/whisper-omissions.md` cannot distinguish every substitution
 from an insertion. A retry from the last timestamp can repeat a whole passage.
 
-## F250. `config.toml` sets `sample_rate`, which nothing reads
-
-`config.toml` has `sample_rate = 16000` under `[audio]`, but `AudioConfig` in `src/config.rs` has no
-such field, so serde drops it without a word. Someone who edits the number expects it to matter. Remove
-the line, or add the field and use it. Read from the code, not observed.
-
 ## F220. Speech 40 dB below full scale is not detected
 
 `crates/rost-vad`. With the sentences and `dump.wav` scaled to 1%, Silero gave at most one frame above
