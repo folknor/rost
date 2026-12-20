@@ -1,0 +1,393 @@
+//! The vector instructions, behind one trait for both instruction sets.
+
+use super::buffer::Line;
+
+#[cfg(target_arch = "x86_64")]
+pub use x86::{Avx, Avx2};
+
+/// Operations on vectors of 256 bits. A value of an implementing type is proof that this CPU has the
+/// instructions, since it can only be made from an [`super::Isa`].
+///
+/// Everything is inlined into functions that are compiled for those instructions. See
+/// `vector::entry`.
+pub trait Simd: Copy {
+    /// Inputs that the float kernel takes at once: as many as the 16 registers have room for.
+    const FLOAT_INPUTS: usize;
+    /// The same for the integer kernel.
+    const INTEGER_INPUTS: usize;
+
+    /// Eight floats.
+    type F: Copy;
+    /// 32 bytes, as 8, 16 or 32-bit integers.
+    type I: Copy;
+
+    fn splat(self, x: f32) -> Self::F;
+    fn load(self, x: &[f32; 8]) -> Self::F;
+    /// Uses that the memory is aligned. Built for Sandy Bridge, every other 256-bit load is split.
+    fn load_line(self, x: &Line) -> [Self::F; 2];
+    fn store(self, x: Self::F, out: &mut [f32; 8]);
+    fn add(self, a: Self::F, b: Self::F) -> Self::F;
+    fn sub(self, a: Self::F, b: Self::F) -> Self::F;
+    fn mul(self, a: Self::F, b: Self::F) -> Self::F;
+    fn div(self, a: Self::F, b: Self::F) -> Self::F;
+    fn max(self, a: Self::F, b: Self::F) -> Self::F;
+    /// `a * b + c`, rounded once or twice.
+    fn mul_add(self, a: Self::F, b: Self::F, c: Self::F) -> Self::F;
+    /// To the nearest whole number.
+    fn round(self, x: Self::F) -> Self::F;
+    /// Zero where `a < b`, and `x` elsewhere, also if `a` is not a number.
+    fn zero_where_less(self, a: Self::F, b: Self::F, x: Self::F) -> Self::F;
+    /// `2^n` for whole `n` from -126 to 127.
+    fn power_of_two(self, n: Self::F) -> Self::F;
+
+    /// Rounds to nearest, ties to even. For values from -127 to 127.
+    fn to_bytes(self, x: [Self::F; 4]) -> [i8; 32];
+    fn bytes(self, x: &[u8; 32]) -> Self::I;
+    fn store_bytes(self, x: Self::I, out: &mut [u8; 32]);
+    fn and(self, a: Self::I, b: Self::I) -> Self::I;
+    fn or(self, a: Self::I, b: Self::I) -> Self::I;
+    /// Twice each byte, without what does not fit.
+    fn double_bytes(self, x: Self::I) -> Self::I;
+    /// Moves the bits of numbers of 16 bits down by `N`.
+    fn shift_right_16<const N: i32>(self, x: Self::I) -> Self::I;
+    /// The same four bytes eight times.
+    fn repeat(self, x: [i8; 4]) -> Self::I;
+    fn integers(self, x: i32) -> Self::I;
+    /// Products of bytes, with neighbours added: 16 sums of 16 bits. They must fit.
+    fn dot_pairs(self, unsigned: Self::I, signed: Self::I) -> Self::I;
+    fn add_16(self, a: Self::I, b: Self::I) -> Self::I;
+    /// Adds neighbours: 16 numbers of 16 bits become 8 of 32.
+    fn widen(self, x: Self::I) -> Self::I;
+    fn add_32(self, a: Self::I, b: Self::I) -> Self::I;
+    fn sub_32(self, a: Self::I, b: Self::I) -> Self::I;
+    fn to_floats(self, x: Self::I) -> Self::F;
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use std::arch::x86_64::*;
+
+    use super::super::isa::{Isa, Level};
+    use super::{Line, Simd};
+
+    /// AVX for floats, SSSE3 and SSE4.1 for integers.
+    #[derive(Clone, Copy)]
+    pub struct Avx(());
+
+    /// AVX2 and FMA.
+    #[derive(Clone, Copy)]
+    pub struct Avx2(());
+
+    impl Avx {
+        pub fn new(isa: Isa) -> Option<Self> {
+            (isa.level() >= Level::Avx).then_some(Self(()))
+        }
+    }
+
+    impl Avx2 {
+        pub fn new(isa: Isa) -> Option<Self> {
+            (isa.level() >= Level::Avx2).then_some(Self(()))
+        }
+    }
+
+    /// Calls an intrinsic. Only for the methods of [`Avx`] and [`Avx2`], and the functions they call.
+    macro_rules! cpu {
+        ($call:expr) => {
+            // SAFETY: a value of the type proves that the CPU has the instructions, and those that
+            // access memory get a reference to as many bytes as they access. They need
+            // no alignment, or say why they have it.
+            unsafe { $call }
+        };
+    }
+
+    /// What both instruction sets do with the same instructions.
+    macro_rules! floats {
+        () => {
+            type F = __m256;
+
+            #[inline(always)]
+            fn splat(self, x: f32) -> __m256 {
+                cpu!(_mm256_set1_ps(x))
+            }
+
+            #[inline(always)]
+            fn load(self, x: &[f32; 8]) -> __m256 {
+                cpu!(_mm256_loadu_ps(x.as_ptr()))
+            }
+
+            #[inline(always)]
+            fn load_line(self, x: &Line) -> [__m256; 2] {
+                let x = x.0.as_ptr();
+                // A line is aligned to 64 bytes, and these loads need 32.
+                cpu!([_mm256_load_ps(x), _mm256_load_ps(x.add(8))])
+            }
+
+            #[inline(always)]
+            fn store(self, x: __m256, out: &mut [f32; 8]) {
+                cpu!(_mm256_storeu_ps(out.as_mut_ptr(), x));
+            }
+
+            #[inline(always)]
+            fn add(self, a: __m256, b: __m256) -> __m256 {
+                cpu!(_mm256_add_ps(a, b))
+            }
+
+            #[inline(always)]
+            fn sub(self, a: __m256, b: __m256) -> __m256 {
+                cpu!(_mm256_sub_ps(a, b))
+            }
+
+            #[inline(always)]
+            fn mul(self, a: __m256, b: __m256) -> __m256 {
+                cpu!(_mm256_mul_ps(a, b))
+            }
+
+            #[inline(always)]
+            fn div(self, a: __m256, b: __m256) -> __m256 {
+                cpu!(_mm256_div_ps(a, b))
+            }
+
+            #[inline(always)]
+            fn max(self, a: __m256, b: __m256) -> __m256 {
+                cpu!(_mm256_max_ps(a, b))
+            }
+
+            #[inline(always)]
+            fn round(self, x: __m256) -> __m256 {
+                cpu!(_mm256_round_ps::<
+                    { _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC },
+                >(x))
+            }
+
+            #[inline(always)]
+            fn zero_where_less(self, a: __m256, b: __m256, x: __m256) -> __m256 {
+                cpu!(_mm256_and_ps(_mm256_cmp_ps::<_CMP_NLT_UQ>(a, b), x))
+            }
+
+            #[inline(always)]
+            fn to_bytes(self, x: [__m256; 4]) -> [i8; 32] {
+                // The rounding mode is always to nearest: Rust code may not change it.
+                let words = x.map(|x| {
+                    let (low, high) = halves(cpu!(_mm256_cvtps_epi32(x)));
+                    cpu!(_mm_packs_epi32(low, high))
+                });
+                let mut out = [[0; 16]; 2];
+                for (out, i) in out.iter_mut().zip([0, 2]) {
+                    let bytes = cpu!(_mm_packs_epi16(words[i], words[i + 1]));
+                    cpu!(_mm_storeu_si128(out.as_mut_ptr().cast(), bytes));
+                }
+                let mut joined = [0; 32];
+                joined[..16].copy_from_slice(&out[0]);
+                joined[16..].copy_from_slice(&out[1]);
+                joined
+            }
+        };
+    }
+
+    #[inline(always)]
+    fn halves(x: __m256i) -> (__m128i, __m128i) {
+        cpu!((_mm256_castsi256_si128(x), _mm256_extractf128_si256::<1>(x)))
+    }
+
+    #[inline(always)]
+    fn join(low: __m128i, high: __m128i) -> __m256i {
+        cpu!(_mm256_insertf128_si256::<1>(
+            _mm256_castsi128_si256(low),
+            high
+        ))
+    }
+
+    impl Simd for Avx {
+        const FLOAT_INPUTS: usize = 6;
+        const INTEGER_INPUTS: usize = 2;
+
+        floats!();
+
+        /// The low and the high half, since AVX has no integer arithmetic on 256 bits.
+        type I = (__m128i, __m128i);
+
+        #[inline(always)]
+        fn mul_add(self, a: __m256, b: __m256, c: __m256) -> __m256 {
+            self.add(self.mul(a, b), c)
+        }
+
+        #[inline(always)]
+        fn power_of_two(self, n: __m256) -> __m256 {
+            let (low, high) = halves(cpu!(_mm256_cvtps_epi32(n)));
+            let half = |n| cpu!(_mm_slli_epi32::<23>(_mm_add_epi32(n, _mm_set1_epi32(127))));
+            let bits = join(half(low), half(high));
+            cpu!(_mm256_castsi256_ps(bits))
+        }
+
+        #[inline(always)]
+        fn bytes(self, x: &[u8; 32]) -> Self::I {
+            let x = x.as_ptr().cast::<__m128i>();
+            cpu!((_mm_loadu_si128(x), _mm_loadu_si128(x.add(1))))
+        }
+
+        #[inline(always)]
+        fn store_bytes(self, x: Self::I, out: &mut [u8; 32]) {
+            let out = out.as_mut_ptr().cast::<__m128i>();
+            cpu!({
+                _mm_storeu_si128(out, x.0);
+                _mm_storeu_si128(out.add(1), x.1);
+            });
+        }
+
+        #[inline(always)]
+        fn and(self, a: Self::I, b: Self::I) -> Self::I {
+            cpu!((_mm_and_si128(a.0, b.0), _mm_and_si128(a.1, b.1)))
+        }
+
+        #[inline(always)]
+        fn or(self, a: Self::I, b: Self::I) -> Self::I {
+            cpu!((_mm_or_si128(a.0, b.0), _mm_or_si128(a.1, b.1)))
+        }
+
+        #[inline(always)]
+        fn double_bytes(self, x: Self::I) -> Self::I {
+            cpu!((_mm_add_epi8(x.0, x.0), _mm_add_epi8(x.1, x.1)))
+        }
+
+        #[inline(always)]
+        fn shift_right_16<const N: i32>(self, x: Self::I) -> Self::I {
+            cpu!((_mm_srli_epi16::<N>(x.0), _mm_srli_epi16::<N>(x.1)))
+        }
+
+        #[inline(always)]
+        fn repeat(self, x: [i8; 4]) -> Self::I {
+            self.integers(i32::from_le_bytes(x.map(i8::cast_unsigned)))
+        }
+
+        #[inline(always)]
+        fn integers(self, x: i32) -> Self::I {
+            let x = cpu!(_mm_set1_epi32(x));
+            (x, x)
+        }
+
+        #[inline(always)]
+        fn dot_pairs(self, unsigned: Self::I, signed: Self::I) -> Self::I {
+            cpu!((
+                _mm_maddubs_epi16(unsigned.0, signed.0),
+                _mm_maddubs_epi16(unsigned.1, signed.1)
+            ))
+        }
+
+        #[inline(always)]
+        fn add_16(self, a: Self::I, b: Self::I) -> Self::I {
+            cpu!((_mm_add_epi16(a.0, b.0), _mm_add_epi16(a.1, b.1)))
+        }
+
+        #[inline(always)]
+        fn widen(self, x: Self::I) -> Self::I {
+            let ones = cpu!(_mm_set1_epi16(1));
+            cpu!((_mm_madd_epi16(x.0, ones), _mm_madd_epi16(x.1, ones)))
+        }
+
+        #[inline(always)]
+        fn add_32(self, a: Self::I, b: Self::I) -> Self::I {
+            cpu!((_mm_add_epi32(a.0, b.0), _mm_add_epi32(a.1, b.1)))
+        }
+
+        #[inline(always)]
+        fn sub_32(self, a: Self::I, b: Self::I) -> Self::I {
+            cpu!((_mm_sub_epi32(a.0, b.0), _mm_sub_epi32(a.1, b.1)))
+        }
+
+        #[inline(always)]
+        fn to_floats(self, x: Self::I) -> __m256 {
+            cpu!(_mm256_cvtepi32_ps(join(x.0, x.1)))
+        }
+    }
+
+    impl Simd for Avx2 {
+        const FLOAT_INPUTS: usize = 6;
+        const INTEGER_INPUTS: usize = 4;
+
+        floats!();
+
+        type I = __m256i;
+
+        #[inline(always)]
+        fn mul_add(self, a: __m256, b: __m256, c: __m256) -> __m256 {
+            cpu!(_mm256_fmadd_ps(a, b, c))
+        }
+
+        #[inline(always)]
+        fn power_of_two(self, n: __m256) -> __m256 {
+            cpu!(_mm256_castsi256_ps(_mm256_slli_epi32::<23>(
+                _mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127))
+            )))
+        }
+
+        #[inline(always)]
+        fn bytes(self, x: &[u8; 32]) -> __m256i {
+            cpu!(_mm256_loadu_si256(x.as_ptr().cast()))
+        }
+
+        #[inline(always)]
+        fn store_bytes(self, x: __m256i, out: &mut [u8; 32]) {
+            cpu!(_mm256_storeu_si256(out.as_mut_ptr().cast(), x));
+        }
+
+        #[inline(always)]
+        fn and(self, a: __m256i, b: __m256i) -> __m256i {
+            cpu!(_mm256_and_si256(a, b))
+        }
+
+        #[inline(always)]
+        fn or(self, a: __m256i, b: __m256i) -> __m256i {
+            cpu!(_mm256_or_si256(a, b))
+        }
+
+        #[inline(always)]
+        fn double_bytes(self, x: __m256i) -> __m256i {
+            cpu!(_mm256_add_epi8(x, x))
+        }
+
+        #[inline(always)]
+        fn shift_right_16<const N: i32>(self, x: __m256i) -> __m256i {
+            cpu!(_mm256_srli_epi16::<N>(x))
+        }
+
+        #[inline(always)]
+        fn repeat(self, x: [i8; 4]) -> __m256i {
+            self.integers(i32::from_le_bytes(x.map(i8::cast_unsigned)))
+        }
+
+        #[inline(always)]
+        fn integers(self, x: i32) -> __m256i {
+            cpu!(_mm256_set1_epi32(x))
+        }
+
+        #[inline(always)]
+        fn dot_pairs(self, unsigned: __m256i, signed: __m256i) -> __m256i {
+            cpu!(_mm256_maddubs_epi16(unsigned, signed))
+        }
+
+        #[inline(always)]
+        fn add_16(self, a: __m256i, b: __m256i) -> __m256i {
+            cpu!(_mm256_add_epi16(a, b))
+        }
+
+        #[inline(always)]
+        fn widen(self, x: __m256i) -> __m256i {
+            cpu!(_mm256_madd_epi16(x, _mm256_set1_epi16(1)))
+        }
+
+        #[inline(always)]
+        fn add_32(self, a: __m256i, b: __m256i) -> __m256i {
+            cpu!(_mm256_add_epi32(a, b))
+        }
+
+        #[inline(always)]
+        fn sub_32(self, a: __m256i, b: __m256i) -> __m256i {
+            cpu!(_mm256_sub_epi32(a, b))
+        }
+
+        #[inline(always)]
+        fn to_floats(self, x: __m256i) -> __m256 {
+            cpu!(_mm256_cvtepi32_ps(x))
+        }
+    }
+}

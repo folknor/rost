@@ -87,7 +87,9 @@ impl<'a> Decoder<'a> {
         for (layer, cross) in self.weights.layers.iter().zip(&mut self.cross) {
             cancel.check()?;
             let weights = &layer.cross_attention.key_value;
-            cross.store(0, self.activations.product(self.compute, weights, audio));
+            let parts = cross.parts(0, positions).collect();
+            self.compute.project(None, weights, audio, &mut [], parts);
+            cross.finish(positions);
         }
         Ok(self)
     }

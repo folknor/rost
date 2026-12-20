@@ -11,6 +11,7 @@
 use std::any::Any;
 use std::cell::{Cell, UnsafeCell};
 use std::collections::BTreeSet;
+use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -314,15 +315,6 @@ impl Pool {
         size: usize,
         task: &(dyn Fn(usize, &mut [T]) + Sync),
     ) {
-        struct Base<T>(*mut T);
-        // SAFETY: every task takes a different piece, so this only moves `T`s between threads.
-        unsafe impl<T: Send> Sync for Base<T> {}
-        impl<T> Base<T> {
-            fn get(&self) -> *mut T {
-                self.0
-            }
-        }
-
         assert!(size > 0);
         let len = data.len();
         let base = Base(data.as_mut_ptr());
@@ -335,6 +327,74 @@ impl Pool {
             };
             task(i, chunk);
         });
+    }
+
+    /// Cuts `data`, rows of `width` values, into tiles of `size` rows and columns, the last ones
+    /// possibly smaller. Calls `task` with the first row, the first column and the contents of each,
+    /// spread over the threads.
+    pub fn for_each_tile<T: Send>(
+        &self,
+        data: &mut [T],
+        width: usize,
+        (rows, cols): (usize, usize),
+        task: &(dyn Fn(usize, usize, &mut Tile<'_, T>) + Sync),
+    ) {
+        assert!(width > 0 && rows > 0 && cols > 0 && data.len().is_multiple_of(width));
+        let count = data.len() / width;
+        let across = width.div_ceil(cols);
+        let base = Base(data.as_mut_ptr());
+        self.run(count.div_ceil(rows) * across, &|i| {
+            let (row, col) = (i / across * rows, i % across * cols);
+            let mut tile = Tile {
+                // SAFETY: row `row` and column `col` are inside `data`, which stays borrowed until
+                // `run` returns. Each `i` comes once and gives a tile of its own.
+                start: unsafe { base.get().add(row * width + col) },
+                width,
+                rows: rows.min(count - row),
+                cols: cols.min(width - col),
+                data: PhantomData,
+            };
+            task(row, col, &mut tile);
+        });
+    }
+}
+
+/// The start of data that tasks take different pieces of.
+struct Base<T>(*mut T);
+
+// SAFETY: every task takes a different piece, so this only moves `T`s between threads.
+unsafe impl<T: Send> Sync for Base<T> {}
+
+impl<T> Base<T> {
+    fn get(&self) -> *mut T {
+        self.0
+    }
+}
+
+/// Some columns of some rows. Neighbouring tiles lie between its rows in memory, so there is no
+/// slice of all of it.
+pub struct Tile<'a, T> {
+    start: *mut T,
+    width: usize,
+    rows: usize,
+    cols: usize,
+    data: PhantomData<&'a mut [T]>,
+}
+
+impl<T> Tile<'_, T> {
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    pub fn row(&mut self, i: usize) -> &mut [T] {
+        assert!(i < self.rows);
+        // SAFETY: the tile lies inside the data, has these columns to itself, and is borrowed for as
+        // long as the slice.
+        unsafe { std::slice::from_raw_parts_mut(self.start.add(i * self.width), self.cols) }
     }
 }
 
@@ -525,6 +585,28 @@ mod tests {
         });
         assert!(data.iter().enumerate().all(|(at, &i)| i == at / 10));
         pool.for_each_chunk(&mut data[..0], 10, &|_, _| panic!("no chunks"));
+    }
+
+    #[test]
+    fn tiles_cover_the_data() {
+        let pool = pool(3);
+        for (size, tiles) in [((2, 4), 9), ((5, 3), 4), ((9, 99), 1), ((1, 10), 5)] {
+            let mut data = vec![(0, 0, 0); 5 * 10];
+            let seen = AtomicUsize::new(0);
+            pool.for_each_tile(&mut data, 10, size, &|row, col, tile| {
+                seen.fetch_add(1, Ordering::Relaxed);
+                for i in 0..tile.rows() {
+                    assert_eq!(tile.row(i).len(), tile.cols());
+                    for (j, value) in tile.row(i).iter_mut().enumerate() {
+                        *value = (row + i, col + j, value.2 + 1);
+                    }
+                }
+            });
+            assert_eq!(seen.into_inner(), tiles);
+            for (at, &value) in data.iter().enumerate() {
+                assert_eq!(value, (at / 10, at % 10, 1));
+            }
+        }
     }
 
     #[test]

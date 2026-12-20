@@ -1,35 +1,85 @@
 use super::Rows;
-use super::isa::Isa;
+use super::buffer::{Buffer, LINE, Line};
+use super::isa::{Isa, Level};
 
 /// The keys and values that attention looks at: those of one layer for one text, or for the audio.
 ///
 /// It knows how many positions have been written, and attention cannot look past them.
+///
+/// Positions are kept in chunks: one by one for the scalar kernels, and 16 side by side for the
+/// others. A chunk is contiguous, so threads can write different ones at the same time.
 #[derive(Debug)]
 pub struct KeyValues {
     isa: Isa,
+    shape: Shape,
+    capacity: usize,
+    len: usize,
+    /// `[capacity / lanes][heads]`, each first keys as `[width][lanes]`, then values as
+    /// `[lanes][padded]`. All of it is initialized, also what lies past the length.
+    data: Buffer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Shape {
     heads: usize,
     /// Values per position and head.
     width: usize,
-    capacity: usize,
-    len: usize,
-    /// `[heads][capacity][width]`
-    keys: Vec<f32>,
-    values: Vec<f32>,
+    /// `width` filled up to a multiple of `lanes`.
+    padded: usize,
+    /// Positions per chunk.
+    lanes: usize,
+}
+
+impl Shape {
+    fn state(self) -> usize {
+        self.heads * self.width
+    }
+
+    /// Floats of one head in a chunk.
+    fn part(self) -> usize {
+        self.lanes * (self.width + self.padded)
+    }
+
+    fn chunk(self) -> usize {
+        self.heads * self.part()
+    }
+
+    /// Where the values begin among the floats of one head.
+    fn values(self) -> usize {
+        self.lanes * self.width
+    }
 }
 
 impl KeyValues {
     /// An empty cache for `capacity` positions of `state` values, split over `heads` heads.
     pub fn new(isa: Isa, heads: usize, state: usize, capacity: usize) -> Self {
         assert!(heads > 0 && state > 0 && state.is_multiple_of(heads) && capacity > 0);
-        let size = state.checked_mul(capacity).expect("a cache that fits");
+        let lanes = if isa.level() == Level::Scalar {
+            1
+        } else {
+            LINE
+        };
+        // As if every head were padded on both sides, so that nothing below can wrap.
+        let most = heads
+            .checked_mul(lanes)
+            .and_then(|padding| padding.checked_add(state))
+            .and_then(|state| state.checked_mul(2 * lanes))
+            .and_then(|chunk| chunk.checked_mul(capacity.div_ceil(lanes)));
+        assert!(most.is_some(), "a cache that cannot fit in memory");
+        let width = state / heads;
+        let shape = Shape {
+            heads,
+            width,
+            padded: width.next_multiple_of(lanes),
+            lanes,
+        };
+        let size = capacity.div_ceil(lanes) * shape.chunk();
         Self {
             isa,
-            heads,
-            width: state / heads,
+            shape,
             capacity,
             len: 0,
-            keys: vec![0.0; size],
-            values: vec![0.0; size],
+            data: Buffer::zeros(size),
         }
     }
 
@@ -38,12 +88,12 @@ impl KeyValues {
     }
 
     pub fn heads(&self) -> usize {
-        self.heads
+        self.shape.heads
     }
 
     /// Values per position over all heads.
     pub fn state(&self) -> usize {
-        self.heads * self.width
+        self.shape.state()
     }
 
     pub fn capacity(&self) -> usize {
@@ -67,49 +117,149 @@ impl KeyValues {
     /// Writes positions from `first` on, and forgets any after them. Each row is the `state` values
     /// of the key, then those of the value.
     pub fn store(&mut self, first: usize, rows: Rows<'_>) {
-        assert_eq!(rows.width(), 2 * self.state());
-        assert!(first <= self.len, "positions before {first} are missing");
-        assert!(rows.count() <= self.capacity - first, "the cache is full");
-        for i in 0..rows.count() {
-            let (key, value) = rows.row(i).split_at(self.state());
-            for head in 0..self.heads {
-                let to = self.at(head, first + i);
-                let from = head * self.width..(head + 1) * self.width;
-                self.keys[to.clone()].copy_from_slice(&key[from.clone()]);
-                self.values[to].copy_from_slice(&value[from]);
-            }
+        let mut done = 0;
+        for part in self.parts(first, rows.count()) {
+            let count = part.count();
+            part.write(rows.slice(done, count));
+            done += count;
         }
-        self.len = first + rows.count();
+        self.finish(first + rows.count());
+    }
+
+    /// The places of `count` positions from `first` on, in order. This forgets them and any after
+    /// them. Once all parts are written, [`Self::finish`] makes the positions count.
+    pub(crate) fn parts(
+        &mut self,
+        first: usize,
+        count: usize,
+    ) -> impl Iterator<Item = Part<'_>> + use<'_> {
+        assert!(first <= self.len, "positions before {first} are missing");
+        assert!(count <= self.capacity - first, "the cache is full");
+        self.len = first;
+        let (shape, end) = (self.shape, first + count);
+        let begin = first / shape.lanes;
+        let after = if count == 0 {
+            begin
+        } else {
+            end.div_ceil(shape.lanes)
+        };
+        let chunks = self.data.chunks_exact_mut(shape.chunk()).enumerate();
+        chunks.take(after).skip(begin).map(move |(i, data)| {
+            let start = i * shape.lanes;
+            Part {
+                shape,
+                data,
+                first: first.max(start) - start,
+                end: end.min(start + shape.lanes) - start,
+            }
+        })
+    }
+
+    /// Says that the first `len` positions are written.
+    pub(crate) fn finish(&mut self, len: usize) {
+        assert!((self.len..=self.capacity).contains(&len));
+        self.len = len;
     }
 
     /// Becomes the first `len` positions of `other`, given that the first `same` already are.
     pub fn copy_from(&mut self, other: &Self, same: usize, len: usize) {
-        assert_eq!(
-            (self.isa, self.heads, self.width),
-            (other.isa, other.heads, other.width)
-        );
+        assert_eq!((self.isa, self.shape), (other.isa, other.shape));
         assert!(same <= self.len && same <= len && len <= other.len && len <= self.capacity);
-        for head in 0..self.heads {
-            let count = (len - same) * self.width;
-            let to = self.at(head, same).start;
-            let from = other.at(head, same).start;
-            self.keys[to..][..count].copy_from_slice(&other.keys[from..][..count]);
-            self.values[to..][..count].copy_from_slice(&other.values[from..][..count]);
+        let shape = self.shape;
+        let from = other.data.chunks_exact(shape.chunk());
+        let chunks = self.data.chunks_exact_mut(shape.chunk()).zip(from);
+        for (i, (to, from)) in chunks.enumerate().take(len.div_ceil(shape.lanes)) {
+            let start = i * shape.lanes;
+            let range = same.max(start) - start..len.min(start + shape.lanes) - start;
+            if same >= start + shape.lanes {
+                continue;
+            }
+            let heads = from.chunks_exact(shape.part());
+            for (to, from) in to.chunks_exact_mut(shape.part()).zip(heads) {
+                let (to_keys, to_values) = to.split_at_mut(shape.values());
+                let (from_keys, from_values) = from.split_at(shape.values());
+                let keys = from_keys.chunks_exact(shape.lanes);
+                for (to, from) in to_keys.chunks_exact_mut(shape.lanes).zip(keys) {
+                    to[range.clone()].copy_from_slice(&from[range.clone()]);
+                }
+                let values = range.start * shape.padded..range.end * shape.padded;
+                to_values[values.clone()].copy_from_slice(&from_values[values]);
+            }
         }
         self.len = len;
     }
 
-    fn at(&self, head: usize, position: usize) -> std::ops::Range<usize> {
-        let start = (head * self.capacity + position) * self.width;
-        start..start + self.width
+    /// The key and the value of one position in one head, as the scalar kernels keep them.
+    pub(super) fn row(&self, head: usize, position: usize) -> (&[f32], &[f32]) {
+        assert!(position < self.len && self.shape.lanes == 1);
+        let at = position * self.shape.chunk() + head * self.shape.part();
+        self.data[at..][..self.shape.part()].split_at(self.shape.width)
     }
 
-    /// The keys and values of the first `count` positions in one head, `[count][width]` each.
-    pub(super) fn head(&self, head: usize, count: usize) -> (&[f32], &[f32]) {
-        assert!(count <= self.len);
-        let start = (head * self.capacity) * self.width;
-        let range = start..start + count * self.width;
-        (&self.keys[range.clone()], &self.values[range])
+    /// Values per position and head, with what they are filled up with.
+    pub(super) fn padded_width(&self) -> usize {
+        self.shape.padded
+    }
+
+    /// Lines from one chunk to the next.
+    pub(super) fn chunk_lines(&self) -> usize {
+        self.shape.chunk() / LINE
+    }
+
+    /// The keys of the chunk that begins at `position`, a line of 16 positions for each of the
+    /// `width` values.
+    pub(super) fn keys(&self, head: usize, position: usize) -> &[Line] {
+        &self.data.lines()[self.line(head, position)..][..self.shape.width]
+    }
+
+    /// The values from the chunk that begins at `position` on, with other things between the chunks.
+    pub(super) fn values(&self, head: usize, position: usize) -> &[Line] {
+        &self.data.lines()[self.line(head, position) + self.shape.width..]
+    }
+
+    fn line(&self, head: usize, position: usize) -> usize {
+        assert!(self.shape.lanes == LINE && position.is_multiple_of(LINE));
+        assert!(head < self.shape.heads && position < self.len);
+        position / LINE * self.chunk_lines() + head * self.shape.part() / LINE
+    }
+}
+
+/// Some positions next to each other in one chunk of a cache, to be written.
+pub(crate) struct Part<'a> {
+    shape: Shape,
+    /// The whole chunk. Its positions before `first` can hold something, and must stay.
+    data: &'a mut [f32],
+    first: usize,
+    end: usize,
+}
+
+impl Part<'_> {
+    pub fn count(&self) -> usize {
+        self.end - self.first
+    }
+
+    /// `rows` is laid out as for [`KeyValues::store`].
+    pub fn write(self, rows: Rows<'_>) {
+        let Shape {
+            width,
+            padded,
+            lanes,
+            ..
+        } = self.shape;
+        assert_eq!(rows.width(), 2 * self.shape.state());
+        assert_eq!(rows.count(), self.count());
+        for (i, lane) in (self.first..self.end).enumerate() {
+            let (key, value) = rows.row(i).split_at(self.shape.state());
+            let parts = self.data.chunks_exact_mut(self.shape.part());
+            let heads = key.chunks_exact(width).zip(value.chunks_exact(width));
+            for (part, (key, value)) in parts.zip(heads) {
+                let (keys, values) = part.split_at_mut(self.shape.values());
+                for (to, &from) in keys[lane..].iter_mut().step_by(lanes).zip(key) {
+                    *to = from;
+                }
+                values[lane * padded..][..width].copy_from_slice(value);
+            }
+        }
     }
 }
 
@@ -141,6 +291,30 @@ impl Run<'_> {
         }
     }
 
+    /// The part of `runs` for `count` query rows from `first` on.
+    pub(super) fn slice<'a>(runs: &[Run<'a>], first: usize, count: usize) -> Vec<Run<'a>> {
+        let mut start = 0;
+        let mut some = Vec::new();
+        for run in runs {
+            let skip = first.max(start) - start;
+            let end = (first + count).min(start + run.queries);
+            if start + skip < end {
+                some.push(Run {
+                    source: run.source,
+                    queries: end - start - skip,
+                    seen: match run.seen {
+                        Seen::First(count) => Seen::First(count),
+                        Seen::Causal { before } => Seen::Causal {
+                            before: before + skip,
+                        },
+                    },
+                });
+            }
+            start += run.queries;
+        }
+        some
+    }
+
     pub(super) fn most_seen(&self) -> usize {
         self.seen(self.queries.saturating_sub(1))
     }
@@ -150,34 +324,106 @@ impl Run<'_> {
 mod tests {
     use super::*;
 
-    fn numbers(count: u8) -> Vec<f32> {
-        (0..count).map(f32::from).collect()
+    /// Rows of 8 values, all different.
+    fn rows(count: u8) -> Vec<f32> {
+        (0..count * 8).map(f32::from).collect()
+    }
+
+    /// What `cache`, with two heads of two values, holds at `position`, laid out as it was stored.
+    fn read(cache: &KeyValues, position: usize) -> Vec<f32> {
+        let shape = cache.shape;
+        let (chunk, lane) = (position / shape.lanes, position % shape.lanes);
+        let head = |head| &cache.data[chunk * shape.chunk() + head * shape.part()..];
+        let keys = (0..4).map(|i| head(i / 2)[i % 2 * shape.lanes + lane]);
+        let values = (0..4).map(|i| head(i / 2)[shape.values() + lane * shape.padded + i % 2]);
+        keys.chain(values).collect()
+    }
+
+    fn check(cache: &KeyValues, expected: &[&[f32]]) {
+        let expected = expected.concat();
+        assert_eq!(cache.len() * 8, expected.len());
+        for (i, expected) in expected.as_chunks::<8>().0.iter().enumerate() {
+            assert_eq!(read(cache, i), expected, "position {i}");
+        }
     }
 
     #[test]
-    fn rows_are_split_into_heads() {
-        let mut cache = KeyValues::new(Isa::detect(), 2, 4, 3);
-        let rows = numbers(16);
-        cache.store(0, Rows::dense(&rows, 8));
-        assert_eq!((cache.len(), cache.state()), (2, 4));
-        let (keys, values) = cache.head(1, 2);
-        assert_eq!(keys, [2.0, 3.0, 10.0, 11.0]);
-        assert_eq!(values, [6.0, 7.0, 14.0, 15.0]);
+    fn rows_come_back_wherever_the_chunks_are_cut() {
+        let rows = rows(31);
+        for isa in Isa::all() {
+            for (first, count) in [(0, 31), (16, 15), (5, 7), (14, 17), (17, 1)] {
+                let mut cache = KeyValues::new(isa, 2, 4, 33);
+                cache.store(0, Rows::dense(&rows[..8 * first.max(1)], 8));
+                let new: Vec<f32> = rows[..8 * count].iter().map(|x| -x).collect();
+                cache.store(first, Rows::dense(&new, 8));
+                check(&cache, &[&rows[..8 * first], &new]);
+            }
+        }
     }
 
     #[test]
     fn storing_forgets_later_positions_and_copies_continue_a_prefix() {
-        let rows = numbers(24);
-        let mut a = KeyValues::new(Isa::detect(), 2, 4, 3);
-        a.store(0, Rows::dense(&rows, 8));
-        let mut b = KeyValues::new(Isa::detect(), 2, 4, 5);
-        b.store(0, Rows::dense(&rows[..8], 8));
-        b.copy_from(&a, 1, 3);
-        for head in 0..2 {
-            assert_eq!(a.head(head, 3), b.head(head, 3));
+        let rows = rows(31);
+        let other: Vec<f32> = rows.iter().map(|x| -x).collect();
+        for isa in Isa::all() {
+            let mut a = KeyValues::new(isa, 2, 4, 33);
+            a.store(0, Rows::dense(&rows, 8));
+            for (same, len) in [(0, 31), (1, 3), (17, 19), (15, 17), (16, 31), (20, 20)] {
+                let mut b = KeyValues::new(isa, 2, 4, 50);
+                // Where the two are the same is the caller's claim. That it stays shows it is used.
+                b.store(0, Rows::dense(&other, 8));
+                b.copy_from(&a, same, len);
+                check(&b, &[&other[..8 * same], &rows[8 * same..8 * len]]);
+            }
+            a.store(1, Rows::dense(&rows[..8], 8));
+            check(&a, &[&rows[..8], &rows[..8]]);
         }
-        b.store(1, Rows::dense(&rows[..8], 8));
-        assert_eq!(b.len(), 2);
+    }
+
+    #[test]
+    fn parts_that_were_not_finished_do_not_count() {
+        let rows = rows(20);
+        for isa in Isa::all() {
+            let mut cache = KeyValues::new(isa, 2, 4, 33);
+            cache.store(0, Rows::dense(&rows, 8));
+            assert!(cache.parts(18, 15).map(|part| part.count()).sum::<usize>() == 15);
+            check(&cache, &[&rows[..8 * 18]]);
+            assert_eq!(cache.parts(17, 0).count(), 0);
+            check(&cache, &[&rows[..8 * 17]]);
+        }
+    }
+
+    #[test]
+    fn runs_can_be_cut_anywhere() {
+        let cache = KeyValues::new(Isa::detect(), 1, 2, 3);
+        let run = |queries, seen| Run {
+            source: &cache,
+            queries,
+            seen,
+        };
+        let runs = [
+            run(3, Seen::Causal { before: 4 }),
+            run(0, Seen::First(9)),
+            run(2, Seen::First(7)),
+        ];
+        let seen = |runs: &[Run<'_>]| -> Vec<usize> {
+            let each = runs
+                .iter()
+                .flat_map(|run| (0..run.queries).map(|i| run.seen(i)));
+            each.collect()
+        };
+        for first in 0..5 {
+            for end in first..=5 {
+                let some = Run::slice(&runs, first, end - first);
+                assert_eq!(seen(&some), [5, 6, 7, 7, 7][first..end]);
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot fit")]
+    fn sizes_that_wrap_are_refused() {
+        KeyValues::new(Isa::detect(), 1, usize::MAX / 32 + 1, 1);
     }
 
     #[test]

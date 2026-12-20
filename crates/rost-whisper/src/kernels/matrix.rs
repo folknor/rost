@@ -1,8 +1,10 @@
-use super::isa::Isa;
+use super::buffer::{Buffer, LINE};
+use super::isa::{Isa, Level};
 use super::q5_0::{self, BLOCK, BLOCK_BYTES};
 use crate::error::{Error, Result};
 
-/// A weight matrix, packed for one [`Isa`].
+/// A weight matrix, packed for one [`Isa`]: in plain rows for the scalar kernels, and with several
+/// rows side by side for the others.
 ///
 /// Products with `f32` weights are ordinary sums of products.
 ///
@@ -29,12 +31,40 @@ pub(super) enum Weights {
     F32(Vec<f32>),
     /// `[rows][cols / 32]`
     Q5_0(Vec<Block>),
+    /// `[rows / 16][cols][16]`, with zeros for the rows that the last panel lacks.
+    F32Panels(Buffer),
+    /// `[rows / 8][cols / 32]`, filled up in the same way.
+    Q5_0Panels(Vec<Packed>),
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct Block {
     pub scale: f32,
     pub weights: [i8; BLOCK],
+}
+
+/// Rows per [`Group`].
+pub(super) const GROUP: usize = 8;
+
+/// One block from each of eight rows, as the kernels read it.
+#[derive(Clone, Debug, Default)]
+#[repr(C, align(32))]
+pub(super) struct Group {
+    pub scales: [f32; GROUP],
+    /// `[cols / 4][rows][4]`, and 16 more than the weights, so that none is negative.
+    pub weights: [[u8; 4 * GROUP]; BLOCK / 4],
+}
+
+/// A [`Group`] in two thirds of the memory. The decoder reads all its weights from memory at every
+/// step, which takes longer than unpacking them. With many rows of input the unpacking does not count.
+#[derive(Clone, Debug, Default)]
+#[repr(C, align(64))]
+pub(super) struct Packed {
+    pub scales: [f32; GROUP],
+    /// Bit `i` is the fifth bit of the same byte in `weights[i]` of the group.
+    pub high: [u8; 4 * GROUP],
+    /// The other bits: of `weights[2 * i]` in the low half of a byte, of the next one in the high half.
+    pub low: [[u8; 4 * GROUP]; BLOCK / 8],
 }
 
 impl Matrix {
@@ -47,11 +77,23 @@ impl Matrix {
     /// From `rows` rows of `cols` floats.
     pub fn from_f32(isa: Isa, rows: usize, cols: usize, weights: &[f32]) -> Result<Self> {
         check(rows, cols, weights.len(), rows.checked_mul(cols))?;
+        let weights = if isa.level() == Level::Scalar {
+            Weights::F32(weights.to_vec())
+        } else {
+            let mut panels = Buffer::zeros(rows.next_multiple_of(LINE) * cols);
+            for (row, weights) in weights.chunks_exact(cols).enumerate() {
+                let panel = &mut panels[row / LINE * LINE * cols..];
+                for (to, &weight) in panel[row % LINE..].iter_mut().step_by(LINE).zip(weights) {
+                    *to = weight;
+                }
+            }
+            Weights::F32Panels(panels)
+        };
         Ok(Self {
             isa,
             rows,
             cols,
-            weights: Weights::F32(weights.to_vec()),
+            weights,
         })
     }
 
@@ -68,18 +110,26 @@ impl Matrix {
             .and_then(|n| n.checked_mul(BLOCK_BYTES));
         check(rows, cols, blocks.len(), bytes)?;
         let (blocks, _) = blocks.as_chunks::<BLOCK_BYTES>();
-        let blocks = blocks
-            .iter()
-            .map(|block| {
-                let (scale, weights) = q5_0::unpack(block);
-                Block { scale, weights }
-            })
-            .collect();
+        let blocks = blocks.iter().map(|block| {
+            let (scale, weights) = q5_0::unpack(block);
+            Block { scale, weights }
+        });
+        let weights = if isa.level() == Level::Scalar {
+            Weights::Q5_0(blocks.collect())
+        } else {
+            let per_row = cols / BLOCK;
+            let mut groups = vec![Packed::default(); rows.div_ceil(GROUP) * per_row];
+            for (i, block) in blocks.enumerate() {
+                let (row, col) = (i / per_row, i % per_row);
+                groups[row / GROUP * per_row + col].set(row % GROUP, &block);
+            }
+            Weights::Q5_0Panels(groups)
+        };
         Ok(Self {
             isa,
             rows,
             cols,
-            weights: Weights::Q5_0(blocks),
+            weights,
         })
     }
 
@@ -99,14 +149,26 @@ impl Matrix {
     pub fn read_row(&self, row: usize, out: &mut [f32]) {
         assert!(row < self.rows);
         assert_eq!(out.len(), self.cols);
+        let per_row = self.cols / BLOCK;
+        let blocks = out.as_chunks_mut::<BLOCK>().0.iter_mut();
         match &self.weights {
-            Weights::F32(weights) => out.copy_from_slice(&weights[row * self.cols..][..self.cols]),
-            Weights::Q5_0(blocks) => {
-                let blocks = &blocks[row * (self.cols / BLOCK)..];
-                for (out, block) in out.as_chunks_mut::<BLOCK>().0.iter_mut().zip(blocks) {
-                    for (out, &weight) in out.iter_mut().zip(&block.weights) {
-                        *out = f32::from(weight) * block.scale;
-                    }
+            Weights::F32(weights) => {
+                out.copy_from_slice(&weights[row * self.cols..][..self.cols]);
+            }
+            Weights::Q5_0(all) => {
+                for (out, block) in blocks.zip(&all[row * per_row..]) {
+                    block.read(out);
+                }
+            }
+            Weights::F32Panels(panels) => {
+                let panel = &panels[row / LINE * LINE * self.cols..];
+                for (out, &weight) in out.iter_mut().zip(panel[row % LINE..].iter().step_by(LINE)) {
+                    *out = weight;
+                }
+            }
+            Weights::Q5_0Panels(groups) => {
+                for (out, group) in blocks.zip(&groups[row / GROUP * per_row..]) {
+                    group.get(row % GROUP).read(out);
                 }
             }
         }
@@ -114,6 +176,39 @@ impl Matrix {
 
     pub(super) fn weights(&self) -> &Weights {
         &self.weights
+    }
+}
+
+impl Block {
+    fn read(&self, out: &mut [f32; BLOCK]) {
+        for (out, &weight) in out.iter_mut().zip(&self.weights) {
+            *out = f32::from(weight) * self.scale;
+        }
+    }
+}
+
+impl Packed {
+    fn set(&mut self, row: usize, block: &Block) {
+        self.scales[row] = block.scale;
+        for (i, weight) in block.weights.iter().enumerate() {
+            let (quad, at) = (i / 4, 4 * row + i % 4);
+            let weight = (weight + 16).cast_unsigned();
+            self.high[at] |= weight >> 4 << quad;
+            self.low[quad / 2][at] |= (weight & 15) << (4 * (quad % 2));
+        }
+    }
+
+    fn get(&self, row: usize) -> Block {
+        let mut weights = [0; BLOCK];
+        for (i, weight) in weights.iter_mut().enumerate() {
+            let (quad, at) = (i / 4, 4 * row + i % 4);
+            let low = self.low[quad / 2][at] >> (4 * (quad % 2)) & 15;
+            *weight = (low | (self.high[at] >> quad & 1) << 4).cast_signed() - 16;
+        }
+        Block {
+            scale: self.scales[row],
+            weights,
+        }
     }
 }
 
@@ -143,21 +238,35 @@ mod tests {
     }
 
     #[test]
-    fn rows_read_back() {
-        let isa = Isa::detect();
-        let matrix = Matrix::from_f32(isa, 2, 2, &[1.0, 2.0, 3.0, 4.0]).expect("right size");
-        let mut row = [0.0; 2];
-        matrix.read_row(1, &mut row);
-        assert_eq!(row.map(f32::to_bits), [3.0, 4.0].map(f32::to_bits));
+    fn rows_read_back_from_every_layout() {
+        for isa in Isa::all() {
+            // One row more than a panel holds, then fewer.
+            for rows in [17, 3] {
+                let weights: Vec<f32> = (0..rows * 5u8).map(f32::from).collect();
+                let rows = usize::from(rows);
+                let matrix = Matrix::from_f32(isa, rows, 5, &weights).expect("right size");
+                for (i, expected) in weights.as_chunks::<5>().0.iter().enumerate() {
+                    let mut row = [0.5; 5];
+                    matrix.read_row(i, &mut row);
+                    assert_eq!(row.map(f32::to_bits).as_slice(), bits(expected));
+                }
 
-        let bytes: Vec<u8> = (0..4 * BLOCK_BYTES)
-            .map(|i| u8::try_from(i * 37 % 120).expect("small"))
-            .collect();
-        let matrix = Matrix::from_q5_0(isa, 2, 64, &bytes).expect("right size");
-        let mut expected = [0.0; 64];
-        q5_0::dequantize(&bytes[2 * BLOCK_BYTES..], &mut expected);
-        let mut row = [0.0; 64];
-        matrix.read_row(1, &mut row);
-        assert_eq!(row.map(f32::to_bits), expected.map(f32::to_bits));
+                let bytes: Vec<u8> = (0..rows * 2 * BLOCK_BYTES)
+                    .map(|i| u8::try_from(i * 37 % 120).expect("small"))
+                    .collect();
+                let mut weights = vec![0.0; rows * 64];
+                q5_0::dequantize(&bytes, &mut weights);
+                let matrix = Matrix::from_q5_0(isa, rows, 64, &bytes).expect("right size");
+                for (i, expected) in weights.as_chunks::<64>().0.iter().enumerate() {
+                    let mut row = [0.5; 64];
+                    matrix.read_row(i, &mut row);
+                    assert_eq!(row.map(f32::to_bits).as_slice(), bits(expected));
+                }
+            }
+        }
+    }
+
+    fn bits(x: &[f32]) -> Vec<u32> {
+        x.iter().map(|x| x.to_bits()).collect()
     }
 }

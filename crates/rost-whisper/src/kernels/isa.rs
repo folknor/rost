@@ -31,6 +31,14 @@ impl Isa {
         supported(level).then_some(Self(level))
     }
 
+    /// Every one this CPU has, so that tests can compare them.
+    #[cfg(test)]
+    pub fn all() -> impl Iterator<Item = Self> {
+        [Level::Scalar, Level::Avx, Level::Avx2]
+            .into_iter()
+            .filter_map(Self::new)
+    }
+
     pub fn level(self) -> Level {
         self.0
     }

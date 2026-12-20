@@ -54,6 +54,9 @@ enum Kernel {
     LogitsQ5_0,
     #[value(name = "logits-f32")]
     LogitsF32,
+    /// The same for one text, as in a greedy search. Reading the weights takes most of the time
+    #[value(name = "logits-one-q5_0")]
+    LogitsOneQ5_0,
     /// The encoder's self-attention over a full window
     AttentionEncoder,
     /// One step of every beam, each looking at its own short text
@@ -116,6 +119,10 @@ fn measure(kernel: Kernel, count: u32, compute: &Compute) -> Result<Timed> {
         Kernel::LogitsQ5_0 => {
             let weight = q5_0(isa, VOCAB, STATE)?;
             linear(compute, count, weight, BEAMS, Epilogue::Store)
+        }
+        Kernel::LogitsOneQ5_0 => {
+            let weight = q5_0(isa, VOCAB, STATE)?;
+            linear(compute, count, weight, 1, Epilogue::Store)
         }
         Kernel::LogitsF32 => {
             let weight = Matrix::from_f32(isa, VOCAB, STATE, &noise(VOCAB * STATE, 1))?;

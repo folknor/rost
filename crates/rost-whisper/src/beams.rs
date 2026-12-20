@@ -1,6 +1,6 @@
 //! The self-attention cache of several texts that keep branching off each other.
 
-use crate::kernels::{Isa, KeyValues, Rows};
+use crate::kernels::{Isa, KeyValues, Part};
 
 /// Keys and values for up to `max_beams` texts of equal length, in every decoder layer.
 ///
@@ -14,7 +14,7 @@ use crate::kernels::{Isa, KeyValues, Rows};
 /// - they copy only the positions where the two slots differ. Texts usually share all but their
 ///   last few tokens.
 ///
-/// One step is [`Self::begin`], then for every layer a [`Tail::write`] to each of [`Self::tails`],
+/// One step is [`Self::begin`], then for every layer new positions for each of [`Self::tails`],
 /// then [`Self::commit`]. If it is abandoned half way, [`Self::reset`] has to come next.
 #[derive(Debug)]
 pub struct BeamCache {
@@ -182,7 +182,7 @@ impl BeamCache {
 
 /// The end of a cache, where new positions go.
 ///
-/// It can be written once, and only that gives access to the cache. So positions that were complete
+/// It can be finished once, and only that gives access to the cache. So positions that were complete
 /// before cannot change, and attention sees the new ones as they will stay.
 #[derive(Debug)]
 pub struct Tail<'a> {
@@ -196,9 +196,16 @@ impl<'a> Tail<'a> {
         Self { cache, first: 0 }
     }
 
-    /// Adds `rows`, laid out as for [`KeyValues::store`], and returns the whole cache.
-    pub fn write(self, rows: Rows<'_>) -> &'a KeyValues {
-        self.cache.store(self.first, rows);
+    /// The places of `count` new positions, in order, for [`Compute::project`] to write.
+    ///
+    /// [`Compute::project`]: crate::kernels::Compute
+    pub(crate) fn parts(&mut self, count: usize) -> impl Iterator<Item = Part<'_>> {
+        self.cache.parts(self.first, count)
+    }
+
+    /// The whole cache, once all [`Self::parts`] are written.
+    pub(crate) fn finish(self, count: usize) -> &'a KeyValues {
+        self.cache.finish(self.first + count);
         self.cache
     }
 }
@@ -208,7 +215,7 @@ mod tests {
     use std::num::NonZeroUsize;
 
     use super::*;
-    use crate::kernels::{Compute, Run, Seen};
+    use crate::kernels::{Compute, Rows, Run, Seen};
 
     const LAYERS: usize = 2;
 
@@ -226,8 +233,7 @@ mod tests {
             cache.reset();
             for layer in 0..LAYERS {
                 let rows: Vec<f32> = prompt.iter().flat_map(|&t| row(layer, t)).collect();
-                let tail = cache.tails(layer).swap_remove(0);
-                tail.write(Rows::dense(&rows, 4));
+                add(cache.tails(layer).swap_remove(0), &rows);
             }
             cache.commit(prompt.len());
             Self {
@@ -282,10 +288,22 @@ mod tests {
         [value(layer, token); 4]
     }
 
+    /// Adds rows of four values to a tail.
+    fn add(mut tail: Tail<'_>, rows: &[f32]) {
+        let rows = Rows::dense(rows, 4);
+        let mut done = 0;
+        for part in tail.parts(rows.count()) {
+            let count = part.count();
+            part.write(rows.slice(done, count));
+            done += count;
+        }
+        tail.finish(rows.count());
+    }
+
     /// Adds one position to the first texts, as many as there are `tokens`.
     fn write(cache: &mut BeamCache, layer: usize, tokens: &[u8]) {
         for (tail, &token) in cache.tails(layer).into_iter().zip(tokens) {
-            tail.write(Rows::dense(&row(layer, token), 4));
+            add(tail, &row(layer, token));
         }
     }
 

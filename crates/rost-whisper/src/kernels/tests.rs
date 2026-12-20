@@ -1,0 +1,579 @@
+//! The scalar kernels against known results, and the vector kernels against the scalar ones.
+
+use std::num::NonZeroUsize;
+
+use super::*;
+
+/// Numbers from -1 to 1 that look random and are always the same.
+fn noise(count: usize, seed: u32) -> Vec<f32> {
+    let mut state = seed.wrapping_mul(2_654_435_761) | 1;
+    (0..count)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let [_, _, low, high] = state.to_le_bytes();
+            f32::from(i16::from_le_bytes([low, high])) / 32768.0
+        })
+        .collect()
+}
+
+fn compute(isa: Isa, threads: usize) -> Compute {
+    Compute::new(isa, NonZeroUsize::new(threads).expect("not zero")).expect("threads start")
+}
+
+fn assert_close(got: &[f32], expected: &[f32], tolerance: f32) {
+    assert_eq!(got.len(), expected.len());
+    for (i, (g, e)) in got.iter().zip(expected).enumerate() {
+        assert!((g - e).abs() <= tolerance, "{i}: {g} is not {e}");
+    }
+}
+
+/// `[rows][cols]` times each row of `input`, plus bias.
+fn products(weights: &[f32], bias: &[f32], input: Rows<'_>) -> Vec<f32> {
+    let mut out = Vec::new();
+    for i in 0..input.count() {
+        for (row, bias) in weights.chunks_exact(input.width()).zip(bias) {
+            let sum: f32 = row.iter().zip(input.row(i)).map(|(a, b)| a * b).sum();
+            out.push(sum + bias);
+        }
+    }
+    out
+}
+
+#[test]
+fn float_products_with_every_epilogue() {
+    for isa in Isa::all() {
+        let (rows, cols) = (37, 19);
+        let weights = noise(rows * cols, 1);
+        let bias = noise(rows, 2);
+        let data = noise(60, 3);
+        // Overlapping windows, as in a convolution.
+        let input = Rows::new(&data, 5, cols, 8);
+        let expected = products(&weights, &bias, input);
+        let compute = compute(isa, 3);
+        let layer = Linear {
+            weight: Matrix::from_f32(compute.isa(), rows, cols, &weights).expect("right size"),
+            bias: Some(bias),
+        };
+
+        let mut out = vec![5.0; expected.len()];
+        compute.linear(&layer, input, &mut out, Epilogue::Store);
+        assert_close(&out, &expected, 1e-5);
+
+        compute.linear(&layer, input, &mut out, Epilogue::Add);
+        let doubled: Vec<f32> = expected.iter().map(|x| 2.0 * x).collect();
+        assert_close(&out, &doubled, 1e-5);
+
+        compute.linear(&layer, input, &mut out, Epilogue::Gelu);
+        let mut curved = expected;
+        compute.isa().gelu(&mut curved);
+        assert_close(&out, &curved, 1e-5);
+    }
+}
+
+#[test]
+fn quantized_products_are_close_to_exact_ones() {
+    for isa in Isa::all() {
+        let (rows, cols) = (9, 96);
+        let mut bytes: Vec<u8> = noise(rows * cols / Q5_0_BLOCK * Q5_0_BLOCK_BYTES, 4)
+            .iter()
+            .map(|x| x.to_le_bytes()[2])
+            .collect();
+        for block in bytes.as_chunks_mut::<Q5_0_BLOCK_BYTES>().0 {
+            block[..2].copy_from_slice(&0x2c00u16.to_le_bytes()); // 1/16
+        }
+        let mut weights = vec![0.0; rows * cols];
+        dequantize(&bytes, &mut weights);
+        let mut data = noise(3 * cols, 5);
+        data[..Q5_0_BLOCK].fill(0.0);
+        data[Q5_0_BLOCK..2 * Q5_0_BLOCK].fill(1e-42);
+        let input = Rows::dense(&data, cols);
+        let expected = products(&weights, &[0.0; 9], input);
+        let compute = compute(isa, 2);
+        let layer = Linear {
+            weight: Matrix::from_q5_0(compute.isa(), rows, cols, &bytes).expect("right size"),
+            bias: None,
+        };
+        let mut out = vec![0.0; expected.len()];
+        compute.linear(&layer, input, &mut out, Epilogue::Store);
+        // Rounding moves each activation by at most 1/254, and weights are at most 1.
+        assert_close(&out, &expected, 96.0 / 254.0);
+        let error: f32 = out.iter().zip(&expected).map(|(a, b)| (a - b).abs()).sum();
+        assert!(error > 0.0 && error / 27.0 < 0.05, "{error}");
+    }
+}
+
+#[test]
+fn attention_gives_each_run_its_own_view() {
+    for isa in Isa::all() {
+        let (heads, width) = (2, 3);
+        let state = heads * width;
+        let compute = compute(isa, 3);
+        let source = |seed: u32| {
+            let mut cache = KeyValues::new(compute.isa(), heads, state, 8);
+            let rows = noise(5 * 2 * state, seed);
+            cache.store(0, Rows::dense(&rows, 2 * state));
+            (cache, rows)
+        };
+        let (a, a_rows) = source(6);
+        let (b, b_rows) = source(7);
+        let queries = noise(4 * state, 8);
+        let runs = [
+            Run {
+                source: &a,
+                queries: 3,
+                seen: Seen::Causal { before: 1 },
+            },
+            Run {
+                source: &b,
+                queries: 1,
+                seen: Seen::First(5),
+            },
+        ];
+        let mut out = vec![9.0; 4 * state];
+        compute.attention(Rows::dense(&queries, state), &runs, &mut out);
+
+        let mut expected = Vec::new();
+        let seen = [(&a_rows, 2), (&a_rows, 3), (&a_rows, 4), (&b_rows, 5)];
+        for (query, (rows, seen)) in queries.chunks_exact(state).zip(seen) {
+            for head in 0..heads {
+                let part = head * width..(head + 1) * width;
+                let q = &query[part.clone()];
+                let rows: Vec<_> = rows.chunks_exact(2 * state).take(seen).collect();
+                let weight = |row: &&[f32]| {
+                    let k = &row[part.clone()];
+                    let dot: f32 = q.iter().zip(k).map(|(a, b)| a * b).sum();
+                    (dot / 3.0f32.sqrt()).exp()
+                };
+                let total: f32 = rows.iter().map(weight).sum();
+                for i in part.clone() {
+                    let sum: f32 = rows.iter().map(|r| weight(r) * r[state + i]).sum();
+                    expected.push(sum / total);
+                }
+            }
+        }
+        assert_close(&out, &expected, 1e-5);
+    }
+}
+
+#[test]
+#[should_panic(expected = "of 2 positions")]
+fn attention_cannot_see_unwritten_positions() {
+    let compute = compute(Isa::detect(), 1);
+    let mut cache = KeyValues::new(compute.isa(), 1, 2, 8);
+    cache.store(0, Rows::dense(&[0.0; 8], 4));
+    let run = Run {
+        source: &cache,
+        queries: 1,
+        seen: Seen::First(3),
+    };
+    compute.attention(Rows::dense(&[0.0; 2], 2), &[run], &mut [0.0; 2]);
+}
+
+#[test]
+fn layer_norm_centres_and_scales() {
+    for isa in Isa::all() {
+        let norm = LayerNorm {
+            gain: vec![1.0, 1.0, 2.0, 2.0],
+            bias: vec![0.0, 0.0, 0.0, 1.0],
+        };
+        let mut out = [0.0; 8];
+        let input = [1.0, 3.0, 1.0, 3.0, 7.0, 7.0, 7.0, 7.0];
+        compute(isa, 2).layer_norm(&norm, &input, &mut out);
+        let expected = [-1.0, 1.0, -2.0, 3.0, 0.0, 0.0, 0.0, 1.0];
+        assert_close(&out, &expected, 1e-4);
+    }
+}
+
+#[test]
+fn gelu_matches_known_values() {
+    for isa in Isa::all() {
+        // x * normal_cdf(x), from a table of the normal distribution.
+        let mut x = [0.0, 1.0, -1.0, 2.0, -3.0, 40.0, -40.0];
+        isa.gelu(&mut x);
+        let expected = [
+            0.0,
+            0.841_344_7,
+            -0.158_655_25,
+            1.954_499_7,
+            -0.004_049_694,
+            40.0,
+            0.0,
+        ];
+        assert_close(&x, &expected, 5e-7);
+    }
+}
+
+#[test]
+fn softmax_and_log_sum_exp_handle_masked_and_large_scores() {
+    for isa in Isa::all() {
+        let mut x = [1000.0, f32::NEG_INFINITY, 1000.0 + 3.0f32.ln()];
+        assert!((isa.log_sum_exp(&x) - (1000.0 + 4.0f32.ln())).abs() < 1e-3);
+        isa.softmax(&mut x);
+        assert_close(&x, &[0.25, 0.0, 0.75], 1e-4);
+        for nothing in [&[][..], &[f32::NEG_INFINITY; 3], &[f32::NEG_INFINITY; 9]] {
+            let sum = isa.log_sum_exp(nothing);
+            assert_eq!(sum.to_bits(), f32::NEG_INFINITY.to_bits());
+        }
+        for bad in [f32::NAN, f32::INFINITY] {
+            for at in 0..20 {
+                let mut x = [1.0; 20];
+                x[at] = bad;
+                assert!(!isa.log_sum_exp(&x).is_finite());
+            }
+        }
+    }
+}
+
+fn reference() -> Isa {
+    Isa::new(Level::Scalar).expect("always there")
+}
+
+fn vectors() -> impl Iterator<Item = Isa> {
+    Isa::all().filter(|isa| isa.level() != Level::Scalar)
+}
+
+fn bits(x: &[f32]) -> Vec<u32> {
+    x.iter().map(|x| x.to_bits()).collect()
+}
+
+#[test]
+fn slices_of_any_length_match_the_scalar_kernels() {
+    for isa in vectors() {
+        for len in (1..=41).chain([768, 3001]) {
+            let x: Vec<f32> = noise(len, 11).iter().map(|x| 9.0 * x).collect();
+            let close = |operation: fn(Isa, &mut [f32])| {
+                let (mut got, mut expected) = (x.clone(), x.clone());
+                operation(isa, &mut got);
+                operation(reference(), &mut expected);
+                assert_close(&got, &expected, 1e-6);
+            };
+            close(Isa::gelu);
+            close(Isa::softmax);
+            assert!((isa.log_sum_exp(&x) - reference().log_sum_exp(&x)).abs() < 2e-6);
+
+            let norm = LayerNorm {
+                gain: noise(len, 12),
+                bias: noise(len, 13),
+            };
+            let [got, expected] = [isa, reference()].map(|isa| {
+                let mut out = vec![0.0; len];
+                compute(isa, 1).layer_norm(&norm, &x, &mut out);
+                out
+            });
+            assert_close(&got, &expected, 1e-5);
+        }
+    }
+}
+
+#[test]
+fn exponentials_are_right_over_their_whole_range() {
+    for isa in vectors() {
+        for step in 0..9000u16 {
+            let x = -f32::from(step) / 100.0;
+            let mut scores = [0.0, x, f32::NEG_INFINITY];
+            isa.softmax(&mut scores);
+            let exact = f64::from(x).exp() / (1.0 + f64::from(x).exp());
+            if x < -87.0 {
+                assert_eq!(scores[1].to_bits(), 0);
+            } else {
+                let error = f64::from(scores[1]) / exact - 1.0;
+                assert!(error.abs() < 4e-7, "{x}: {error}");
+            }
+            assert_eq!(scores[2].to_bits(), 0);
+        }
+    }
+}
+
+/// A layer whose q5_0 weights use every value, with scales of both signs that differ by block.
+fn quantized(isa: Isa, rows: usize, cols: usize) -> Linear {
+    let mut bytes: Vec<u8> = noise(rows * cols / Q5_0_BLOCK * Q5_0_BLOCK_BYTES, 14)
+        .iter()
+        .map(|x| x.to_le_bytes()[2])
+        .collect();
+    let (blocks, _) = bytes.as_chunks_mut::<Q5_0_BLOCK_BYTES>();
+    for (i, block) in blocks.iter_mut().enumerate() {
+        block[1] = [0x2c, 0xac, 0x28, 0x30][i % 4];
+        // All weights as large as they get, where the sums in 16 bits are nearest to overflow.
+        if i % 5 == 0 {
+            block[2..].fill(0xff);
+        }
+    }
+    Linear {
+        weight: Matrix::from_q5_0(isa, rows, cols, &bytes).expect("right size"),
+        bias: Some(noise(rows, 15)),
+    }
+}
+
+fn floats(isa: Isa, rows: usize, cols: usize) -> Linear {
+    Linear {
+        weight: Matrix::from_f32(isa, rows, cols, &noise(rows * cols, 16)).expect("right size"),
+        bias: Some(noise(rows, 17)),
+    }
+}
+
+const LAYERS: [fn(Isa, usize, usize) -> Linear; 2] = [floats, quantized];
+
+/// Compares the products of `count` rows in every layout, epilogue and instruction set.
+fn check_products(rows: usize, cols: usize, count: usize) {
+    let mut data = noise(count * cols, 18);
+    // Values that round as ties, and blocks at the largest value of either sign and at 0.
+    data[..8].copy_from_slice(&[127.0, 0.5, 1.5, 2.5, -0.5, -1.5, -2.5, 126.5]);
+    if count > 2 {
+        data[2 * cols - 32..2 * cols].fill(0.0);
+        data[cols..cols + 32].fill(1.0);
+        data[2 * cols..2 * cols + 32].fill(-1.0);
+    }
+    let input = Rows::dense(&data, cols);
+    for layer in LAYERS {
+        for epilogue in [Epilogue::Store, Epilogue::Gelu, Epilogue::Add] {
+            let run = |isa, threads| {
+                let mut out = vec![0.25; count * rows];
+                let layer = layer(isa, rows, cols);
+                compute(isa, threads).linear(&layer, input, &mut out, epilogue);
+                out
+            };
+            let expected = run(reference(), 1);
+            let size = expected.iter().fold(1.0f32, |max, x| max.max(x.abs()));
+            for isa in vectors() {
+                let got = run(isa, 1);
+                assert_close(&got, &expected, 2e-6 * size);
+                assert_eq!(bits(&got), bits(&run(isa, 3)));
+            }
+        }
+    }
+}
+
+#[test]
+fn products_of_any_shape_match_the_scalar_kernels() {
+    // More columns than the kernels take at a time, and rows that do not fill a panel.
+    for (rows, cols) in [(1, 32), (8, 64), (35, 1120), (65, 96)] {
+        for count in [1, 2, 3, 4, 5, 6, 7, 13, 50] {
+            check_products(rows, cols, count);
+        }
+    }
+}
+
+#[test]
+fn attention_of_any_shape_matches_the_scalar_kernels() {
+    for (heads, width) in [(3, 20), (2, 64), (1, 1)] {
+        for (count, len) in [(1, 1), (5, 16), (7, 17), (30, 150), (200, 33), (3, 280)] {
+            check_attention(heads, heads * width, count, len);
+        }
+    }
+}
+
+fn check_attention(heads: usize, state: usize, count: usize, len: usize) {
+    let queries = noise(count * state, 19);
+    let queries = Rows::dense(&queries, state);
+    let rows = noise(2 * state * len, 20);
+    let run = |isa, threads, seen| {
+        let mut cache = KeyValues::new(isa, heads, state, 300);
+        // What an earlier use left behind must not be seen.
+        let old = vec![f32::NAN; 2 * state * 300];
+        cache.store(0, Rows::dense(&old, 2 * state));
+        cache.store(0, Rows::dense(&rows, 2 * state));
+        let run = Run {
+            source: &cache,
+            queries: count,
+            seen,
+        };
+        let mut out = vec![9.0; count * state];
+        compute(isa, threads).attention(queries, &[run], &mut out);
+        out
+    };
+    let causal = len.checked_sub(count).map(|before| Seen::Causal { before });
+    for seen in [Seen::First(len)].into_iter().chain(causal) {
+        let expected = run(reference(), 1, seen);
+        for isa in vectors() {
+            let got = run(isa, 1, seen);
+            assert_close(&got, &expected, 1e-6);
+            for threads in [2, 5] {
+                assert_eq!(bits(&got), bits(&run(isa, threads, seen)));
+            }
+        }
+    }
+}
+
+const HEADS: usize = 2;
+const STATE: usize = 64;
+
+fn norm() -> LayerNorm {
+    LayerNorm {
+        gain: noise(STATE, 21),
+        bias: noise(STATE, 22),
+    }
+}
+
+/// Calls `check` with numbers of rows that are cut into blocks in different ways.
+fn joined(check: impl Fn(&Compute, fn(Isa, usize, usize) -> Linear, usize)) {
+    for isa in Isa::all() {
+        for threads in [1, 4] {
+            let compute = compute(isa, threads);
+            for layer in LAYERS {
+                for count in [1, 5, 13, 31, 33, 100, 200] {
+                    check(&compute, layer, count);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn feed_forward_is_its_steps_one_by_one() {
+    joined(|compute, layer, count| {
+        let expand = layer(compute.isa(), 160, STATE);
+        let contract = layer(compute.isa(), STATE, 160);
+        let before = noise(count * STATE, 23);
+        let mut normed = before.clone();
+        compute.layer_norm(&norm(), &before, &mut normed);
+        let mut wide = vec![0.0; count * 160];
+        let input = Rows::dense(&normed, STATE);
+        compute.linear(&expand, input, &mut wide, Epilogue::Gelu);
+        let mut expected = before.clone();
+        let input = Rows::dense(&wide, 160);
+        compute.linear(&contract, input, &mut expected, Epilogue::Add);
+
+        let mut got = before;
+        compute.feed_forward(&norm(), &expand, &contract, &mut got);
+        assert_eq!(bits(&got), bits(&expected));
+    });
+}
+
+#[test]
+fn projection_and_attention_are_their_steps_one_by_one() {
+    joined(|compute, layer, count| {
+        let isa = compute.isa();
+        let wide = layer(isa, 3 * STATE, STATE);
+        let out = layer(isa, STATE, STATE);
+        let before = noise(count * STATE, 23);
+        // The caches begin with three rows, so the new ones start in the middle of a chunk.
+        let old = noise(3 * 2 * STATE, 24);
+        let [mut plain, mut joined] = [(); 2].map(|()| {
+            let mut cache = KeyValues::new(isa, HEADS, STATE, 203);
+            cache.store(0, Rows::dense(&old, 2 * STATE));
+            cache
+        });
+
+        let mut normed = before.clone();
+        compute.layer_norm(&norm(), &before, &mut normed);
+        let mut products = vec![0.0; count * 3 * STATE];
+        let input = Rows::dense(&normed, STATE);
+        compute.linear(&wide, input, &mut products, Epilogue::Store);
+        let products = Rows::dense(&products, 3 * STATE);
+        plain.store(3, products.columns(STATE, 2 * STATE));
+        let run = |source| Run {
+            source,
+            queries: count,
+            seen: Seen::Causal { before: 3 },
+        };
+        let mut found = vec![0.0; count * STATE];
+        compute.attention(products.columns(0, STATE), &[run(&plain)], &mut found);
+        let mut expected = before.clone();
+        let input = Rows::dense(&found, STATE);
+        compute.linear(&out, input, &mut expected, Epilogue::Add);
+
+        let mut queries = vec![0.0; count * STATE];
+        let parts = joined.parts(3, count).collect();
+        let input = Rows::dense(&before, STATE);
+        compute.project(Some(&norm()), &wide, input, &mut queries, parts);
+        joined.finish(3 + count);
+        let mut got = before;
+        let queries = Rows::dense(&queries, STATE);
+        compute.add_attention(queries, &[run(&joined)], &out, &mut got);
+        assert_eq!(bits(&got), bits(&expected));
+    });
+}
+
+/// Rows of several texts whose caches all start in the middle of a chunk, in batches that end inside
+/// a text and between two.
+#[test]
+fn projections_go_to_the_right_text_and_leave_old_positions() {
+    let before = noise(5 * 21 * STATE, 25);
+    for isa in Isa::all() {
+        for each in [1, 7, 16, 21] {
+            let layer = quantized(isa, 3 * STATE, STATE);
+            let input = Rows::dense(&before[..5 * each * STATE], STATE);
+            let mut results = [1, 2, 6].map(|threads| {
+                let compute = compute(isa, threads);
+                let mut caches = [0, 1, 2, 3, 4].map(|text| {
+                    let mut cache = KeyValues::new(isa, HEADS, STATE, 40);
+                    let old = noise(17 * 2 * STATE, 30 + text);
+                    cache.store(0, Rows::dense(&old, 2 * STATE));
+                    cache
+                });
+                let mut queries = vec![0.0; 5 * each * STATE];
+                let parts = caches.iter_mut().flat_map(|c| c.parts(17, each)).collect();
+                compute.project(Some(&norm()), &layer, input, &mut queries, parts);
+                let look = |cache: &KeyValues| {
+                    let run = Run {
+                        source: cache,
+                        queries: 17 + each,
+                        seen: Seen::Causal { before: 0 },
+                    };
+                    // Queries so large that each gets little but the position it likes best.
+                    let probes: Vec<f32> = noise((17 + each) * STATE, 26)
+                        .iter()
+                        .map(|x| 40.0 * x)
+                        .collect();
+                    let mut out = vec![0.0; probes.len()];
+                    compute.attention(Rows::dense(&probes, STATE), &[run], &mut out);
+                    bits(&out)
+                };
+                let found = caches.each_mut().map(|cache| {
+                    cache.finish(17 + each);
+                    look(cache)
+                });
+
+                let mut normed = vec![0.0; 5 * each * STATE];
+                compute.layer_norm(&norm(), &before[..5 * each * STATE], &mut normed);
+                let mut products = vec![0.0; 5 * each * 3 * STATE];
+                let normed = Rows::dense(&normed, STATE);
+                compute.linear(&layer, normed, &mut products, Epilogue::Store);
+                let products = Rows::dense(&products, 3 * STATE);
+                for (text, found) in found.iter().enumerate() {
+                    let mut cache = KeyValues::new(isa, HEADS, STATE, 40);
+                    let seed = 30 + u32::try_from(text).expect("small");
+                    cache.store(0, Rows::dense(&noise(17 * 2 * STATE, seed), 2 * STATE));
+                    let rows = products.slice(text * each, each);
+                    cache.store(17, rows.columns(STATE, 2 * STATE));
+                    assert_eq!(*found, look(&cache), "text {text}");
+                    for i in 0..each {
+                        let at = (text * each + i) * STATE;
+                        assert_eq!(bits(&queries[at..at + STATE]), bits(&rows.row(i)[..STATE]));
+                    }
+                }
+                (found, bits(&queries))
+            });
+            results.sort();
+            assert_eq!(results[0], results[2], "the threads changed something");
+        }
+    }
+}
+
+#[test]
+fn every_kernel_quantizes_activations_alike() {
+    let mut row = noise(6 * Q5_0_BLOCK, 27);
+    let (blocks, _) = row.as_chunks_mut::<Q5_0_BLOCK>();
+    for (i, x) in (0u8..).zip(&mut blocks[0]) {
+        *x = f32::from(i) - 15.5;
+    }
+    blocks[0][0] = -127.0;
+    blocks[1].fill(-3.0);
+    blocks[2].fill(Matrix::SMALLEST_ACTIVATION);
+    blocks[3].fill(Matrix::SMALLEST_ACTIVATION * 0.99);
+    blocks[4].fill(-Matrix::LARGEST_ACTIVATION);
+    for isa in vectors() {
+        let mut out = [super::products::InputBlock::default(); 6];
+        vector::quantize(isa, &row, &mut out);
+        for (block, expected) in out.iter().zip(scalar::quantize(&row)) {
+            assert_eq!(*block.values.as_flattened(), expected.weights);
+            assert_eq!(block.scale.to_bits(), expected.scale.to_bits());
+            let sum: i32 = expected.weights.iter().map(|&x| i32::from(x)).sum();
+            assert_eq!(block.offset, 16 * sum);
+        }
+        assert_eq!(out[0].values[0], [-127, -14, -14, -12]);
+        assert_eq!(out[3].scale.to_bits(), 0);
+    }
+}

@@ -1,7 +1,7 @@
 //! What the layers of the encoder and the decoder have in common.
 
 use crate::beams::Tail;
-use crate::kernels::{Compute, Epilogue, KeyValues, LayerNorm, Linear, Rows, Run, Seen};
+use crate::kernels::{Compute, Epilogue, KeyValues, LayerNorm, Rows, Run, Seen};
 use crate::model::{CrossAttention, FeedForward, SelfAttention};
 
 /// The rows that travel through the layers, with buffers to reuse. Every part of a layer reads them
@@ -10,10 +10,10 @@ use crate::model::{CrossAttention, FeedForward, SelfAttention};
 pub struct Activations {
     /// `[count][state]`
     rows: Vec<f32>,
-    /// `[count][state]`, first the normalized rows, then what attention makes of them.
+    /// `[count][state]`
+    queries: Vec<f32>,
+    /// `[count][state]`
     normed: Vec<f32>,
-    /// `[count][several times state]`, for products that are wider than the rows.
-    wide: Vec<f32>,
 }
 
 /// The first `len` values of a buffer that only grows. They hold whatever was there before.
@@ -43,32 +43,23 @@ impl Activations {
         seen: Seen,
     ) {
         let state = norm.gain.len();
-        let count = self.rows.len() / state;
-        let each = count / tails.len();
-        let normed = part(&mut self.normed, self.rows.len());
-        compute.layer_norm(norm, &self.rows, normed);
-
-        // Each row is a query, then its key and value.
-        let width = 3 * state;
-        let wide = part(&mut self.wide, count * width);
-        let input = Rows::dense(normed, state);
-        compute.linear(&weights.query_key_value, input, wide, Epilogue::Store);
-        let wide = &*wide;
+        let each = self.rows.len() / state / tails.len();
+        let queries = part(&mut self.queries, self.rows.len());
+        let mut tails = tails;
+        let parts = tails.iter_mut().flat_map(|tail| tail.parts(each)).collect();
+        let input = Rows::dense(&self.rows, state);
+        // Each row of the product is a query, then its key and value.
+        compute.project(Some(norm), &weights.query_key_value, input, queries, parts);
         let runs: Vec<Run<'_>> = tails
             .into_iter()
-            .enumerate()
-            .map(|(i, tail)| {
-                let rows = &wide[i * each * width + state..];
-                Run {
-                    source: tail.write(Rows::new(rows, each, 2 * state, width)),
-                    queries: each,
-                    seen,
-                }
+            .map(|tail| Run {
+                source: tail.finish(each),
+                queries: each,
+                seen,
             })
             .collect();
-        compute.attention(Rows::new(wide, count, state, width), &runs, normed);
-        let input = Rows::dense(normed, state);
-        compute.linear(&weights.out, input, &mut self.rows, Epilogue::Add);
+        let queries = Rows::dense(queries, state);
+        compute.add_attention(queries, &runs, &weights.out, &mut self.rows);
     }
 
     /// Attention from every row to all of `audio`. It is a single run whatever texts the rows
@@ -83,7 +74,7 @@ impl Activations {
         let state = norm.gain.len();
         let normed = part(&mut self.normed, self.rows.len());
         compute.layer_norm(norm, &self.rows, normed);
-        let queries = part(&mut self.wide, self.rows.len());
+        let queries = part(&mut self.queries, self.rows.len());
         let input = Rows::dense(normed, state);
         compute.linear(&weights.query, input, queries, Epilogue::Store);
         let queries = Rows::dense(queries, state);
@@ -92,21 +83,11 @@ impl Activations {
             queries: queries.count(),
             seen: Seen::First(audio.len()),
         };
-        compute.attention(queries, &[run], normed);
-        let input = Rows::dense(normed, state);
-        compute.linear(&weights.out, input, &mut self.rows, Epilogue::Add);
+        compute.add_attention(queries, &[run], &weights.out, &mut self.rows);
     }
 
     pub fn feed_forward(&mut self, compute: &Compute, norm: &LayerNorm, weights: &FeedForward) {
-        let state = norm.gain.len();
-        let hidden = weights.expand.weight.rows();
-        let normed = part(&mut self.normed, self.rows.len());
-        compute.layer_norm(norm, &self.rows, normed);
-        let wide = part(&mut self.wide, self.rows.len() / state * hidden);
-        let input = Rows::dense(normed, state);
-        compute.linear(&weights.expand, input, wide, Epilogue::Gelu);
-        let input = Rows::dense(wide, hidden);
-        compute.linear(&weights.contract, input, &mut self.rows, Epilogue::Add);
+        compute.feed_forward(norm, &weights.expand, &weights.contract, &mut self.rows);
     }
 
     /// Writes every row, normalized, to `out`.
@@ -123,20 +104,12 @@ impl Activations {
     ) -> &[f32] {
         let state = norm.gain.len();
         let len = want.len() * state;
-        let wanted = part(&mut self.wide, len);
+        let wanted = part(&mut self.queries, len);
         for (out, row) in wanted.chunks_exact_mut(state).zip(want) {
             out.copy_from_slice(&self.rows[row * state..][..state]);
         }
         let normed = part(&mut self.normed, len);
         compute.layer_norm(norm, wanted, normed);
         normed
-    }
-
-    /// The product of `input` with `weights`, in a buffer that the next use of `self` overwrites.
-    pub fn product(&mut self, compute: &Compute, weights: &Linear, input: Rows<'_>) -> Rows<'_> {
-        let width = weights.weight.rows();
-        let out = part(&mut self.wide, input.count() * width);
-        compute.linear(weights, input, out, Epilogue::Store);
-        Rows::dense(out, width)
     }
 }

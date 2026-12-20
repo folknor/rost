@@ -59,7 +59,7 @@ params.passes = { integer = "u32", min = 1, default = "3", help = "how many time
 #
 #   brokkr bench --rounds 6 --commit OLD --commit NEW kernel --kernel all --isa avx2
 #
-# kdbrain has avx but not avx2. An instruction set without kernels of its own runs the scalar ones.
+# kdbrain has avx but not avx2.
 # The result is the wall of the whole process. `kernel_us` in the record leaves out the setup. The
 # verdict is a digest of the output, which shows that a change altered the arithmetic, not whether
 # it is right: the engine's tests do that.
@@ -90,6 +90,7 @@ expand-q5_0 = { count = 12 }
 expand-f32 = { count = 12 }
 logits-q5_0 = { count = 300 }
 logits-f32 = { count = 200 }
+logits-one-q5_0 = { count = 1500 }
 attention-encoder = { count = 10 }
 attention-text = { count = 100000 }
 attention-audio = { count = 3000 }
