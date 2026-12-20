@@ -217,6 +217,20 @@ An `AtomicU64` interrupt counter enables cancellation. Its value identifies the 
 
 The old Python prototype (WebSocket server, phone UI, faster-whisper) is archived in `v1/`.
 
+## Acknowledgements
+
+- [The National Library of Norway](https://www.nb.no/) (Nasjonalbiblioteket): the
+  [nb-whisper](https://huggingface.co/NbAiLab) models røst transcribes with, and the Norwegian
+  Parliamentary Speech Corpus ([NPSC](https://www.nb.no/sprakbanken/en/resource-catalogue/oai-nb-no-sbr-58/),
+  CC0), from which the Norwegian benchmark clips in `brokkr.d/speech/` are cut.
+- [OpenAI Whisper](https://github.com/openai/whisper) and [whisper.cpp](https://github.com/ggml-org/whisper.cpp):
+  the model, its decoding rules and the GGML file format.
+- [Silero VAD](https://github.com/snakers4/silero-vad): the speech detection model.
+- [openWakeWord](https://github.com/dscripka/openWakeWord): the wake word models and their front end.
+- [CMU Flite](http://www.festvox.org/flite/): the synthetic English benchmark speech.
+- oxinfer, kjarni, svod, wavo and pulseaudio-rs, whose code parts of røst are adapted from. What came from
+  each, and under which terms, is in the notices files listed below.
+
 ## License
 
 Copyright (c) 2026 folknor. All rights reserved.

@@ -9,6 +9,14 @@ was not run. Enroll a word, run `detect --verbose`, and compare distances for th
 speech. `README.md` should also say that words enrolled before format version 2 must be recorded
 again; `load` already refuses them with that message.
 
+## F360. Each wake word should carry its own threshold
+
+`config.toml` gives one threshold per configured word, set by hand, and `detect --threshold` one default of 0.4
+for every enrolled word. microWakeWord ships each model with a manifest that holds its own
+`probability_cutoff` and window rule, so a model's threshold travels with it. røst could do the same: store a
+measured threshold in each enrollment file, and read one from a manifest beside a downloaded classifier when
+there is one. From `research/platypush.md`; not measured.
+
 ## F72. Losing and reopening a real microphone is untested
 
 `src/audio.rs` and `src/pulse.rs` are tested against a fake server, and against PulseAudio 17 and
@@ -46,15 +54,19 @@ letters are lost, røst needs another way to type, and the README is wrong eithe
 Time `rost,rost-bf16` on kdbrain at beams 1 and 5 for small and medium, on the `short` and `window`
 recordings, and `encode --audio-cache f32,bf16` for what writing the caches costs. Compare the
 corresponding `attention-audio-{small,medium}-beam{1,5}-{f32,bf16}` kernel cases on AVX, using
-`kernel_us`. The f32 default stays until both the speed and text tradeoff are settled. The benches'
-speech is made up and English, so their digests only say whether the two formats wrote the same: the
-text half needs real Norwegian speech, which is not in git and so not bench input.
+`kernel_us`; the `npsc-` recordings are real Norwegian for the same timings. The f32 default stays
+until the speed half is settled.
 
-On bygg with fallback off, the medium texts on `dump.wav` matched at both beam widths. Small differed
-at both. At beam 1 bf16 recovered a final "Hei, Jarvis." that f32 omitted. At beam 5 bf16 omitted the
-final "Hei, Jarvis." that f32 heard. The stored transcribe invocation is
-`207892950ab2471897d7dee7ebcea25d`. Check whether the small-model changes matter on representative
-speech before switching the default.
+The text half is answered on bygg for the five NPSC clips in `brokkr.d/speech` (85 s of Stortinget
+speech, five speakers and dialects), scored by `rost-bench score` against the human transcripts.
+Small wrote the same text with f32 and bf16 at beam 5 with fallback and at beam 1 without: 13 wrong,
+4 missing, 0 invented in total, all on `npsc-long` except one wrong word on `npsc-short-south`.
+Medium was identical at beam 1 without fallback (7 wrong, 9 missing, 0 invented). At beam 5 with
+fallback, bf16 dropped one word that f32 kept ("kunne" in `npsc-long`): f32 7 wrong, 8 missing, bf16
+7 wrong, 9 missing, no inventions; bf16's text there equals greedy's. The other four clips came out
+word for word the same in all eight runs. So bf16 moves at most a near tie of one word, as on
+`dump.wav` before, where small swapped a final "Hei, Jarvis." between the formats (stored invocation
+`207892950ab2471897d7dee7ebcea25d`). Text is no reason to keep f32.
 
 The performance hunt of a97b676 (decoder and kernels hunters) adds: at full context the f32 cross K/V of
 medium is 295 MB a step, larger than all the weights (about 250 MB plus a 37 MB logits matrix), and 20 to
@@ -97,8 +109,8 @@ unrelated list of Oslo places gave one more error on both small and medium, and 
 the rest of clip 24 the same way (7 missing words became 2, 18 wrong became 24) and turned "100" in clip 27
 into "173". On `recordings/second` the Jæren list cost small one word (clip 10) and saved medium six.
 Of the names, Vigrestad was fixed on both, Pollestad on medium, Horpestad and Undheim on neither. Four
-dialect clips are too few to say which way small goes. Measured with `brokkr run --release rost-bench --
-score --prompt`.
+dialect clips are too few to say which way small goes. Measured with `brokkr run rost-bench -- score
+--prompt`.
 
 Not looked into: whether a prompted model types the list back on noise. On the one silent clip it did not.
 Handy filters a transcript that is mostly the list in its order; such a guard would also remove names that
@@ -130,12 +142,12 @@ text, would change nothing it measures. Measuring that needs a second replay, wi
 delivered on their own clock while a worker runs the job, as røst's threads do. It must exist, under its
 own name, before the cancellation lands, or that change has no before.
 
-## F331. The benches' models are not in git
+## F331. A tool that downloads the models
 
-The user's rule is that every bench input comes from a file in git. The whisper models (190 MB to 1 GB)
-and the Silero detector are pinned by digest in `brokkr.d/bench.toml` and must be at the same path on
-every machine, but they are not committed. Git LFS, a download step or an accepted exception: the user
-decides.
+The whisper models (190 MB to 1 GB) and the Silero detector are pinned by digest in `brokkr.d/bench.toml`
+and must be at the same path on every machine, but they are not in git, and nothing fetches them. The
+user's decision: write a download tool that fetches each model and checks its digest. Not now, there is
+more important work first.
 
 ## F332. What the benches cannot see: windows, retries and recovery
 

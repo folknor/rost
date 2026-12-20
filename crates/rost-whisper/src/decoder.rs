@@ -1,13 +1,15 @@
 //! The text decoder.
 
+mod activations;
+
 use crate::beams::BeamCache;
 use crate::cancel::Cancel;
 use crate::encoder::EncoderState;
-use crate::encoder::activations::Activations;
 use crate::error::Result;
 use crate::kernels::{Compute, Epilogue, Format, KeyValues, Rows, Seen};
 use crate::model::DecoderWeights;
 use crate::token_model::TokenModel;
+use activations::Activations;
 
 /// What a decoder computes in, kept from one transcription to the next so that it is allocated,
 /// and its pages touched, only once. It holds no window: a [`Decoder`] made with it projects the

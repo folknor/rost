@@ -18,98 +18,24 @@ with live text. The hunters' numbers are worked out from the code, not measured.
    and they are never deduplicated through git history. Carry the context
    inline instead.
 
-## PERF-001 - The encoder streams every weight matrix once per row block: make it weight-stationary GEMMs
-
-Reported by the encoder and the kernels hunters, each calling it the largest win in the crate. Both call it
-a full rewrite.
-
-**Bottleneck.** The encoder uses the same `Compute` entry points as the decoder, built around blocks of
-activation rows. `for_blocks` cuts the P positions into blocks of `PRODUCT_BLOCK = 12` (feed-forward),
-`ATTENTION_BLOCK = 24` (attention plus out projection) and `LINEAR_BLOCK = 48` (convolutions), and
-`products::linear` walks the whole weight matrix for every block. So each weight matrix is read P/12 to
-P/48 times per layer, 30 to 125 passes. For q5_0, `integers` calls `vector::unpack` on every `Packed` group
-into thread-local scratch for every block again, about 10 to 15 % on top of the `maddubs` work at 12 rows,
-and on AVX `INTEGER_INPUTS = 2` means each 32-byte weight quad serves two inputs, with a `_mm_set1_epi32`
-broadcast per input per quad competing with the multiply-adds. For f32 weights the 6x16 float tile is
-good, but the feed-forward pair is 18.9 MB per layer on small, more than the L3, so the threads stream it
-from DRAM about 30 times per layer at different offsets: about 6 flops per DRAM byte, on the memory roof.
-The encoder hunter: "The F32 option is currently handicapped by the blocking, not by its arithmetic." The
-kernels hunter's figure for large: 2 x 5120 x 1280 q5_0 weights at 0.75 B is 9.8 MB, read 125 times is
-1.2 GB per layer and about 39 GB per 30 s window, DRAM-bound, on the order of a second or more per window
-just to move weights. Medium sits at the edge of L3, small mostly fits but pays L3 bandwidth and the
-unpack.
-
-The fused feed-forward (`Compute::feed_forward`: norm, expand, GELU, contract per 12-row block, the hidden
-in a thread-local buffer) exists to keep the 3072-wide hidden in L2. Right for the decoder, wrong for the
-encoder: it saves a P x 4d materialization (4 MB f32 at P 350, 18 to 30 MB at 1500) by re-reading 5 to
-19 MB of weights a hundred times. The encoder hunter's arithmetic: dense products are 90 % or more of a
-short dictation's encoder work (5 s on small is about 64 GFLOP; medium about 220; large over 400; the
-Xeon's peak about 300 GFLOPS).
-
-**Redesign.**
-- One product is one GEMM over all P rows. Threads take 2-D tiles of weight rows x positions, a weight
-  panel held in L2 while all positions stream through it (the kernels hunter: a task owns 64 to 128 weight
-  rows, K split into L1-sized slices of about 256 columns, unpacked once). Only M and N are tiled, the K
-  order inside each output stays fixed, so results stay independent of the thread count, which
-  `vector.rs`'s rule already guarantees.
-- Activations travel between producers and q5_0 consumers as int8 `InputBlock`s, prepared once per
-  product and shared by all threads: layer norm with a normalize-then-quantize epilogue (QKV, cross Q, FF
-  inputs), the expand product with a GELU-then-quantize epilogue, attention output quantized per head
-  (64 wide is two blocks). The quantizer gives the same bits in every kernel, so the consumer sees
-  exactly today's values. Residual adds stay f32. The int8 hidden of large at 1500 positions is about
-  8 MB, written once and read once. Today `normalized` in `project` calls `Compute::layer_norm` per single
-  row.
-- Weight-row tiles must cover multiples of 32 output columns (four 8-row panels) so a quantization block
-  never straddles a tile. That becomes a new invariant to keep explicit.
-- Encoder weights in the encoder's layout at load: for q5_0, unpacked `Group`s (1.125 B per weight
-  against 0.75 for `Packed`), about 30 MB more on small and 100 MB on medium, while the memory-bound
-  decoder keeps `Packed`. A loader change whose output layout this asks for.
-- The encoder hunter's hypothesis: with the blocking fixed, the encoder should run on f32 weights on the
-  Xeon (DRAM once per layer, about 340 MB per encode on small, and the float tile at its port bound of 8
-  MAC per cycle per core; the 128-bit integer path with `pmaddwd` widening may be no faster), and q5_0 on
-  the 5900X. `EngineOptions::encoder_weights` exists; benchmark both after the rewrite and default by `Isa`.
-- The middle ground the encoder hunter would actually build: feed-forward as expand-tile then
-  contract-tile over position blocks of 64 to 128, which keeps those positions' hidden in L2 and reuses
-  weights 64 to 128 times.
-- `feed_forward` and `add_attention` become sequences of whole-window calls joined by int8 buffers.
-  Afterwards, if this works, `for_blocks` and the fused entry points can go.
-
-**Payoff.** The encoder hunter expects 1.5x to 2.5x on the encoder's products on the Xeon, from the gap
-between today's effective rate and the port bound. The kernels hunter: large goes from DRAM-bound weight
-streaming to a compute-bound integer kernel, the largest win for medium and large, and real for small.
-Both hypotheses from arithmetic. Live text re-encodes a growing piece in full every update (the encoder is
-bidirectional), so this is also the lever for live.
-
-**Risks.** Two executors, encoder GEMM and decoder small-M, instead of one shared path, and `Activations`
-stops being shared. The `Rows` stride trick of the convolutions (conv2 reads overlapping windows at stride
-`2 * width`) must survive: pack those windows (2.25 MB at P 350) or read strided. The q5_0 test tolerance
-of 0.1 in `Format::WITH_TOLERANCE` could hide a subtly wrong rewrite; test the new path bit for bit against
-the existing vector and scalar products, since the integer sums are exact. The fusion tests
-(`feed_forward_is_its_steps_one_by_one` and the projection one) change shape but should hold bit for bit.
-Keep a K slice of 64 rows x 256 columns (about 18 KB unpacked) in L1 for the micro-kernel.
-
-**Local stopgaps both hunters name.** Make the encoder's block size a parameter of `feed_forward` and raise
-it to 48 to 96 rows: a one-constant probe of how much of this is blocking. Pre-unpack the encoder's q5_0
-weights at load, independent of the rest.
-
 ## PERF-002 - Encoder attention re-reads all heads' keys and values per query block: head-major flash attention
 
 Reported by the kernels hunter as a high-conviction rewrite and by the encoder hunter as a medium-value
 change. They read the payoff differently.
 
-**Bottleneck.** `add_attention` runs `for_blocks` over 24-query blocks, each walking all heads and reading
+**Bottleneck.** `Inputs::attend` handles up to 24 queries together, each batch walking all heads and reading
 each head's whole K and V. Per layer that is P / 24, about 63 passes over the audio K/V (12 MB for medium at
 1500 positions: about 770 MB per layer, about 18 GB per 30 s window for medium, by the kernels hunter). Six
 threads on six blocks touch all heads at once, so the working set is the whole K/V and it falls out of L3.
 Scores go through a `count x seen` f32 scratch (24 x 1500 x 4 = 144 KB, L2 only), then a three-pass softmax,
-then the weighted sum. The fusion with the out projection is what forces block-major order, since the
-projection needs all heads of a row.
+then the weighted sum. The out projection already runs separately, so attention can change its traversal
+without changing how the weights are read.
 
 **Redesign.** Tasks are (head, query block), ordered head-major, so concurrent threads share one or two
 heads' K/V (768 KB f32 per head). Flash-style tiles: 24 to 48 queries (the encoder hunter: 48 to 96) times
 64 to 256 positions, online max and sum, scores never leaving L1, value sums in registers. Tile boundaries
 are a function of position only, so the result is thread-independent. Output written per head as quantized
-blocks for the out projection, which then runs as its own GEMM (PERF-001). The QKV epilogue could write keys
+blocks for the out projection's GEMM. The QKV epilogue could write keys
 already transposed: `Part::write` is a scalar strided scatter of `P x 2d` values per layer today.
 
 **Payoff, as each hunter read it.** Kernels: K/V traffic drops about 60x, attention goes from memory-bound to
@@ -366,8 +292,7 @@ The encoder's cost is linear in P for short clips. `CONTEXT_MARGIN = 100` positi
 silence: a 3 s dictation encodes 250 positions instead of 150, so 40 % of its encoder is margin. Any change
 must be measured for accuracy. In the same spirit, the impossibly-long re-transcription in `src/stt.rs` encodes
 at P 1500, about 5 times a Fit encode plus a quarter of attention on top; it is rare. Recovery's two pieces
-could be one batched GEMM (rows of both, attention block-diagonal), worth it only after PERF-001, since it buys
-weight reuse, not flops.
+could share the encoder GEMMs (rows of both, attention block-diagonal) to reuse weights across pieces.
 
 ## PERF-014 - The spectrogram is recomputed from scratch on every job
 
@@ -397,8 +322,7 @@ Collected from the decoder and kernels hunters, each local and small.
   `Run::slice` allocates per block, `project` builds two `Vec`s.
 - `Search::run` clones `live[candidate.parent]` for every surviving candidate every step, O(len x width); with
   parent indices and a shared token arena a text is materialised only when it ends.
-- The encoder allocates a `vec![Tail::replacing(..)]` per layer and `self_attention` collects two `Vec`s;
-  negligible.
+- The encoder collects cache chunks into a `Vec` per layer in `store_window`.
 - `Compute::normalized` (used by `project`) calls `self.layer_norm` per row, each a `pool.for_each_chunk`,
   correct only because it is nested in a task and runs in place; unspread, it runs on the caller and each row
   becomes a one-chunk loop that `run` short-circuits. Normalize the whole batch in one call.

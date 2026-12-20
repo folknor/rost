@@ -1,16 +1,12 @@
 //! The audio encoder.
 
-pub(crate) mod activations;
 #[cfg(test)]
 pub(crate) mod reference;
 
-use activations::Activations;
-
 use crate::FRAMES_PER_POSITION;
-use crate::beams::Tail;
 use crate::cancel::Cancel;
 use crate::error::Result;
-use crate::kernels::{Compute, Epilogue, KeyValues, Rows, Seen};
+use crate::kernels::{Compute, KeyValues, Rows, Window};
 use crate::mel::Mel;
 use crate::model::{CONV_KERNEL, EncoderWeights};
 
@@ -25,7 +21,9 @@ pub struct EncoderState {
     frames: Vec<f32>,
     /// What the first convolution makes of them, also between rows of zeros.
     convolved: Vec<f32>,
-    activations: Activations,
+    /// Residual stream, one row per audio position.
+    rows: Vec<f32>,
+    window: Window,
     /// The keys and values of one layer at a time, with room for the model's whole audio context.
     keys_values: Option<KeyValues>,
     /// The model's audio context, once a window was encoded.
@@ -72,19 +70,18 @@ pub fn encode(
 
     let frames = FRAMES_PER_POSITION * positions;
     mel.copy_window(first_frame, between_zeros(&mut state.frames, frames, bins));
-    compute.linear(
+    compute.convolve(
         &weights.conv1,
         Rows::new(&state.frames, frames, CONV_KERNEL * bins, bins),
         between_zeros(&mut state.convolved, frames, width),
-        Epilogue::Gelu,
     );
-    let rows = state.activations.start(positions * width);
+    state.rows.resize(positions * width, 0.0);
+    let rows = &mut state.rows;
     let stride = FRAMES_PER_POSITION * width;
-    compute.linear(
+    compute.convolve(
         &weights.conv2,
         Rows::new(&state.convolved, positions, CONV_KERNEL * width, stride),
         rows,
-        Epilogue::Gelu,
     );
     for (x, position) in rows.iter_mut().zip(&weights.positions) {
         *x += position;
@@ -104,22 +101,20 @@ pub fn encode(
     let keys_values = state.keys_values.as_mut().expect("made above");
     for layer in &weights.layers {
         cancel.check()?;
-        state.activations.self_attention(
+        state.window.self_attention(
             compute,
             &layer.attention_norm,
             &layer.attention,
-            vec![Tail::replacing(keys_values)],
-            Seen::First(positions),
+            rows,
+            keys_values,
         );
         state
-            .activations
-            .feed_forward(compute, &layer.feed_forward_norm, &layer.feed_forward);
+            .window
+            .feed_forward(compute, &layer.feed_forward_norm, &layer.feed_forward, rows);
     }
 
     state.output.resize(positions * width, 0.0);
-    state
-        .activations
-        .finish(compute, &weights.norm, &mut state.output);
+    compute.layer_norm(&weights.norm, rows, &mut state.output);
     state.positions = positions;
     Ok(())
 }

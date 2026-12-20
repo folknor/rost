@@ -9,13 +9,14 @@
 //!
 //! # How work spreads over threads
 //!
-//! Many rows, as in the encoder, are cut into blocks. A thread takes a block through several
-//! operations in a row, so what is between them stays in its cache. Few rows, as in the decoder, would
-//! leave threads without work. They are one block, and the threads divide each operation: products by
-//! rows of the weights, attention by heads. Both run the same code, since a loop of the pool inside
-//! a task runs in place.
+//! In the encoder a task owns a strip of a matrix for the whole window.
+//! The decoder usually has only a few input rows. Its threads divide each
+//! product by weight rows and attention by heads. With a long prompt the
+//! threads take separate blocks of input rows through several operations,
+//! since a loop of the pool inside a task runs in place.
 
 mod buffer;
+mod gemm;
 mod isa;
 mod key_values;
 mod matrix;
@@ -26,6 +27,9 @@ mod simd;
 #[cfg(test)]
 mod tests;
 mod vector;
+mod window;
+
+pub(crate) use window::Window;
 
 use std::num::NonZeroUsize;
 

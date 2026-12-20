@@ -63,8 +63,12 @@ entry! {
     unpack => unpack_body(packed: &[Packed], groups: &mut [Group])
 }
 entry! {
-    /// Quantizes the activations of one row as [`Matrix`] describes.
+    /// Quantizes whole blocks as [`Matrix`] describes. Dense rows can be joined.
     quantize => quantize_body(row: &[f32], out: &mut [InputBlock])
+}
+entry! {
+    /// Finish one whole hidden block in the form that the contraction reads.
+    gelu_blocks => gelu_blocks_body(sums: &[f32], bias: Option<&[f32]>, out: &mut [InputBlock])
 }
 entry! {
     /// Adds the bias to `sums` and combines them with `out`.
@@ -339,6 +343,13 @@ fn quantize_body<S: Simd>(s: S, row: &[f32], out: &mut [InputBlock]) {
         out.offset = 16 * sum;
         out.values.copy_from_slice(bytes.as_chunks().0);
     }
+}
+
+#[inline(always)]
+fn gelu_blocks_body<S: Simd>(s: S, sums: &[f32], bias: Option<&[f32]>, out: &mut [InputBlock]) {
+    let mut row = [0.0; BLOCK];
+    finish_body(s, sums, bias, Epilogue::Gelu, &mut row);
+    quantize_body(s, &row, out);
 }
 
 #[inline(always)]

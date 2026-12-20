@@ -618,3 +618,110 @@ fn every_kernel_quantizes_activations_alike() {
         assert_eq!(out[3].scale.to_bits(), 0);
     }
 }
+
+/// Contrast the two executors directly, including the tails of position,
+/// weight and K tiles and the overlapping stride of the second convolution.
+#[test]
+fn window_products_match_row_blocks_bit_for_bit() {
+    use super::gemm::{Gemm, Input, takes_blocks};
+    use super::products::InputBlock;
+
+    let (count, cols, width) = (101, 1056, 69);
+    let data = noise(count * cols, 32);
+    let input = Rows::dense(&data, cols);
+    for isa in Isa::all() {
+        let serial = compute(isa, 1);
+        let parallel = compute(isa, 5);
+        for make in LAYERS {
+            let layer = make(isa, width, cols);
+            let mut blocks = vec![InputBlock::default(); data.len() / Q5_0_BLOCK];
+            let x = if takes_blocks(&layer) {
+                vector::quantize(isa, &data, &mut blocks);
+                Input::Blocks(&blocks)
+            } else {
+                Input::Floats(input)
+            };
+            for op in [Epilogue::Store, Epilogue::Gelu, Epilogue::Add] {
+                let mut expected = vec![0.25; count * width];
+                serial.linear(&layer, input, &mut expected, op);
+                for compute in [&serial, &parallel] {
+                    let mut got = vec![0.25; expected.len()];
+                    Gemm::new(compute, &layer, x).write(&mut got, op);
+                    assert_eq!(bits(&got), bits(&expected));
+                }
+            }
+        }
+        let layer = floats(isa, width, 3 * 97);
+        let input = Rows::new(&data, count, 3 * 97, 2 * 97);
+        let mut expected = vec![0.0; count * width];
+        let mut got = expected.clone();
+        serial.linear(&layer, input, &mut expected, Epilogue::Gelu);
+        parallel.convolve(&layer, input, &mut got);
+        assert_eq!(bits(&got), bits(&expected));
+    }
+}
+
+/// Adjacent matrices can have different weight formats. Include heads
+/// narrower than a quantization block.
+#[test]
+fn window_layers_match_the_decoder_operations_bit_for_bit() {
+    use crate::model::{FeedForward, SelfAttention};
+
+    for isa in Isa::all() {
+        let serial = compute(isa, 1);
+        let parallel = compute(isa, 4);
+        let mut window = Window::default();
+        for first in LAYERS {
+            for second in LAYERS {
+                let ff = FeedForward {
+                    expand: first(isa, 544, STATE),
+                    contract: second(isa, STATE, 544),
+                };
+                let attention = SelfAttention {
+                    query_key_value: first(isa, 3 * STATE, STATE),
+                    out: second(isa, STATE, STATE),
+                };
+                for heads in [1, 4] {
+                    let mut cache = KeyValues::new(isa, heads, STATE, 101);
+                    for count in [101, 1, 17] {
+                        let before = noise(count * STATE, 33);
+                        let mut expected = before.clone();
+                        let mut queries = vec![0.0; before.len()];
+                        let mut old = KeyValues::new(isa, heads, STATE, count);
+                        let parts = old.parts(0, count).collect();
+                        serial.project(
+                            Some(&norm()),
+                            &attention.query_key_value,
+                            Rows::dense(&before, STATE),
+                            &mut queries,
+                            parts,
+                        );
+                        old.finish(count);
+                        let run = Run {
+                            source: &old,
+                            queries: count,
+                            seen: Seen::First(count),
+                        };
+                        serial.add_attention(
+                            Rows::dense(&queries, STATE),
+                            &[run],
+                            &attention.out,
+                            &mut expected,
+                        );
+                        let mut got = before;
+                        window.self_attention(&parallel, &norm(), &attention, &mut got, &mut cache);
+                        assert_eq!(cache.len(), count);
+                        assert_eq!(bits(&got), bits(&expected));
+
+                        // Start from well-scaled inputs in both paths.
+                        let mut got = noise(count * STATE, 34);
+                        let mut expected = got.clone();
+                        serial.feed_forward(&norm(), &ff.expand, &ff.contract, &mut expected);
+                        window.feed_forward(&parallel, &norm(), &ff, &mut got);
+                        assert_eq!(bits(&got), bits(&expected));
+                    }
+                }
+            }
+        }
+    }
+}

@@ -26,6 +26,9 @@ pub struct EngineOptions {
     /// Threads that compute, the calling one included. By default one per physical core: a second
     /// thread on a core adds nothing to kernels that keep its arithmetic units busy.
     pub threads: Option<NonZeroUsize>,
+    /// Defaults to the stored format on every CPU. Expanding q5_0 also skips
+    /// activation quantization and can change the text. Choosing f32 on AVX
+    /// needs timings and a text comparison on that CPU.
     pub encoder_weights: WeightFormat,
     pub decoder_weights: WeightFormat,
     /// Storage for decoder cross-attention keys and values. Defaults to [`Format::F32`].

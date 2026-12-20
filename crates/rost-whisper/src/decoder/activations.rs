@@ -1,4 +1,4 @@
-//! What the layers of the encoder and the decoder have in common.
+//! The rows of a prompt or a decoding step.
 
 use crate::beams::Tail;
 use crate::kernels::{Compute, Epilogue, KeyValues, LayerNorm, Rows, Run, Seen};
@@ -88,11 +88,6 @@ impl Activations {
 
     pub fn feed_forward(&mut self, compute: &Compute, norm: &LayerNorm, weights: &FeedForward) {
         compute.feed_forward(norm, &weights.expand, &weights.contract, &mut self.rows);
-    }
-
-    /// Writes every row, normalized, to `out`.
-    pub fn finish(&self, compute: &Compute, norm: &LayerNorm, out: &mut [f32]) {
-        compute.layer_norm(norm, &self.rows, out);
     }
 
     /// The rows numbered in `want`, normalized. They can come in any order and repeat.

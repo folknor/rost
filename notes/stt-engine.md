@@ -47,12 +47,12 @@ and a phone ringing, each from three starting points. What is left:
 
 ### P6. Words shown while the person speaks
 
-`crates/rost-live` gives the text while someone speaks, and `brokkr run --release rost-bench -- live` replays
+`crates/rost-live` gives the text while someone speaks, and `brokkr run rost-bench -- live` replays
 recordings through it on a clock. Estimated from bygg, small keeps up on kdbrain and medium does not. What is
 left:
 
 - Time it on kdbrain, small and medium, at 6 threads:
-  `brokkr run --release rost-bench -- live --model models/stt/nb-whisper-small-q5_0.bin --recording
+  `brokkr run rost-bench -- live --model models/stt/nb-whisper-small-q5_0.bin --recording
   recordings/second/20.wav --recording recordings/second/21.wav --recording recordings/dialect/24.wav
   --recording dump.wav`, then the same with `nb-whisper-medium-q5_0.bin`. Slowdown stays at its default of 1.
 - Medium on kdbrain, estimated: an update every 2 s, text up to 7 s behind, the final text up to 15 s after
