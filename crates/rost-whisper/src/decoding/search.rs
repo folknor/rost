@@ -15,7 +15,15 @@ use crate::kernels::Isa;
 use crate::options::TranscribeOptions;
 use crate::token_model::TokenModel;
 
-/// The last tokens of a text, where repetition is looked for.
+/// The last tokens of a text, where repetition is looked for. A text of 32 counted tokens or fewer
+/// passes both the repetition stop and the entropy test, and that is on purpose: token repetition
+/// alone cannot tell a loop from something really said several times, and in a short text the two
+/// look the same. "Hallo, hører du meg?" said three times and then a closing sentence is about 25
+/// tokens, and must survive. Lowering this limit for short texts was considered and refused.
+///
+/// So a short, confident repetition gets through here. What can catch it is time, not tokens: røst
+/// decodes a whole clip again at the full context when it has more letters than can be said in its
+/// length. A repetition that fits under that rate is not caught by either.
 const TAIL: usize = 32;
 
 /// The longest phrase whose repetition stops a text. A tail of at most this many different tokens

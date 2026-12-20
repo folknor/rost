@@ -19,14 +19,26 @@ Ctrl+C should work in between, and a `ROST_DUMP_WAV` file from that session shou
 devices matching `input_device`, unplugging the one in use moves røst to the other for good.
 `brokkr test -p rost a_real_server` exercises capture and playback against the running server alone.
 
-## F40. The engine does not notice repetition in a text of 32 tokens or fewer
+## F300. røst's repeat cleanup deletes what was really said three times
 
-`crates/rost-whisper/src/decoding/search.rs`. Both the early stop and the entropy threshold need more
-than 32 tokens, as in whisper.cpp. A short clip typed three times over stays below that and
-passes if the model is confident. A lower limit for short clips would catch it, but must not reject
-something that was really said several times. `Transcriber::transcribe` in `src/stt.rs` decodes a clip
-again if it gives more letters than can be said in its length. Read from the code, not observed with
-the engine.
+`remove_repetition_loops` in `src/stt.rs` keeps one copy of any block of 3 to 10 words that comes
+three or more times in a row, whatever the clip's length. The engine gets clip 16 of
+`recordings/second` right with small and medium: "Hallo, hører du meg? Hallo, hører du meg? Hallo,
+hører du meg? Nå hører jeg deg." The cleanup turns that into one copy, as read from the code
+(`NGRAM_SIZE` 3, `MAX_REPETITIONS` 2). As a regression test, that text in should be the same text
+out. The ledger's ruling that the cleanup stays (F22+F70+F71+F90, 3) and the one that repetition
+alone never justifies deleting speech (F190, 4) disagree on this input. The user decides which
+changes.
+
+## F301. Callers of the engine do not get røst's retry of over-long text
+
+`Transcriber::transcribe` in `src/stt.rs` decodes a whole clip again at the full context when it has
+more letters than can be said in its length. That is røst's, not the engine's, so a program that
+calls `Engine::transcribe` directly has no such retry; whether the second program of
+`notes/stt-engine.md` has its own was not checked. Moving it into the engine is a separate decision.
+Per window it needs one audio span to judge both candidates by and a rule for where the next window
+starts, since a retry could otherwise pass by claiming more audio. A whole-clip policy in the engine
+is the other shape.
 
 ## F211. Where the code outside the engine came from is not established
 
