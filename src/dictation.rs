@@ -145,7 +145,7 @@ impl Dictation {
     /// End the dictation. Returns the audio not yet cut off, with `tail` (less
     /// than a frame) after it, or nothing if every whole frame is quiet, since
     /// whisper tends to make up text for silence. The tail does not count: it
-    /// is too short for whisper to accept alone.
+    /// is too short for whisper to find words in.
     pub fn finish(mut self, tail: &[f32]) -> Vec<f32> {
         if self.probabilities.iter().all(|&p| self.is_quiet(p)) {
             return Vec::new();

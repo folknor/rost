@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use rost_whisper::Cancel;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -286,7 +287,7 @@ fn run_transcribe(path: &std::path::Path, config: &Config) -> Result<()> {
         "Loaded WAV"
     );
     let transcriber = stt::Transcriber::new(&config.stt)?;
-    let text = transcriber.transcribe(&samples)?;
+    let text = transcriber.transcribe(&samples, Cancel::never())?;
     info!("Transcription: {text:?}");
     println!("{text}");
     Ok(())
@@ -301,7 +302,7 @@ fn run_probe_dictation(path: &std::path::Path, config: &Config) -> Result<()> {
     let mut report = |event: Event, at: f32| {
         let mut transcribe = |audio: &[f32]| {
             if !audio.is_empty() {
-                let text = pipeline::transcribe(audio, &transcriber);
+                let text = pipeline::transcribe(audio, &transcriber, Cancel::never());
                 println!("           {:.2}s: {text:?}", audio.len() as f32 / 16_000.0);
                 texts.push(text);
             }

@@ -20,7 +20,7 @@ mic → wake word (ONNX) → VAD (Silero) → STT (nb-whisper) → ydotool type 
 
 A **cancel word** can discard captured speech mid-sentence and return to idle.
 
-A dictation can last up to 5 minutes. Whisper handles at most 30 seconds at a time, so a longer one is cut, at a pause if there is one, and transcribed while you speak. Nothing is typed before the dictation is over. If part of it could not be transcribed, `[...]` is typed in its place.
+A dictation can last up to 5 minutes. Whisper hears at most 30 seconds at a time, so a longer one is cut, at a pause if there is one, and transcribed while you speak. Nothing is typed before the dictation is over. If part of it could not be transcribed, `[...]` is typed in its place.
 
 If the microphone disappears, røst types what it heard until then and keeps trying to open the microphone again.
 
@@ -36,11 +36,13 @@ Note: `ydotool` does not respect your keyboard layout; it sends raw keycodes as 
 
 ```bash
 # System dependencies (Ubuntu/Debian)
-sudo apt install libasound2-dev libopenblas-dev ydotool
+sudo apt install libasound2-dev ydotool
 
 # Build
-cargo build --release
+cargo build --release -p rost
 ```
+
+Without `-p rost`, cargo also builds the benchmarks. They compare røst's speech-to-text engine with whisper.cpp, so they need a C++ compiler, cmake, libclang and `libopenblas-dev`.
 
 ## Models
 
@@ -74,6 +76,8 @@ Other nb-whisper models (larger = more accurate, slower):
 | nb-whisper-small q5_0 | ~200MB | `NbAiLab/nb-whisper-small/ggml-model-q5_0.bin` |
 | nb-whisper-medium q5_0 | ~500MB | `NbAiLab/nb-whisper-medium/ggml-model-q5_0.bin` |
 | nb-whisper-large q5_0 | ~1.1GB | `NbAiLab/nb-whisper-large/ggml-model-q5_0.bin` |
+
+The file must be in whisper.cpp's GGML format, as q5_0 or without quantization. Other quantizations do not load.
 
 Other wake word classifiers: [community collection](https://github.com/fwartner/home-assistant-wakewords-collection/tree/main/en/) (100+ words, .onnx + .tflite).
 
@@ -180,8 +184,8 @@ Listens on mic and prints detections. Use `--verbose` to see continuous DTW dist
 ```toml
 [stt]
 model_path = "./models/stt/nb-whisper-small-q5_0.bin"
-language = "no"
-beam_size = 5
+language = "no"   # Whisper's code: "no" is Bokmål, "nn" Nynorsk
+beam_size = 5     # texts the search keeps at a time (1-255); 1 is fastest
 ```
 
 ## Architecture

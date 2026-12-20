@@ -1,5 +1,6 @@
 use anyhow::Context;
 use crossbeam_channel::{Receiver, Sender};
+use rost_whisper::{Cancel, Error};
 use tracing::{debug, error, info};
 
 use crate::stt::Transcriber;
@@ -59,7 +60,14 @@ fn worker_loop(jobs: &Receiver<Job>, transcriber: &Transcriber) {
             continue;
         }
         if !job.audio.is_empty() {
-            texts.push(transcribe(&job.audio, transcriber));
+            let interrupted = || crate::is_interrupted(dictation);
+            let text = transcribe(&job.audio, transcriber, Cancel::when(&interrupted));
+            // Asked again, since the interrupt can come too late to stop it.
+            if interrupted() {
+                debug!("Interrupted while transcribing");
+                continue;
+            }
+            texts.push(text);
         }
         if !job.last {
             continue;
@@ -77,15 +85,16 @@ fn worker_loop(jobs: &Receiver<Job>, transcriber: &Transcriber) {
     }
 }
 
-/// `None` if whisper failed.
-pub fn transcribe(audio: &[f32], transcriber: &Transcriber) -> Option<String> {
+/// `None` if whisper failed or `cancel` stopped it.
+pub fn transcribe(audio: &[f32], transcriber: &Transcriber, cancel: Cancel<'_>) -> Option<String> {
     let duration = audio.len() as f32 / 16000.0;
     info!("Transcribing {duration:.1}s");
-    match transcriber.transcribe(audio) {
+    match transcriber.transcribe(audio, cancel) {
         Ok(text) => {
             info!("Transcribed: {text:?}");
             Some(text)
         }
+        Err(Error::Cancelled) => None,
         Err(e) => {
             error!("STT failed: {e}");
             None

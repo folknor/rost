@@ -1,17 +1,5 @@
 # Findings
 
-## F1. røst's no-speech filter can hardly ever fire
-
-`src/stt.rs` drops segments whose no-speech probability is above 0.6, but whisper.cpp (as vendored by
-whisper-rs-sys 0.15.0) reports a wrong one. `whisper_full_with_state` reads it from the first row of
-logits after decoding the prompt, while `whisper_decode_internal` fills only the last row. With the
-fresh state røst makes for every clip, the first row is all zeros, so the first window always gets
-one divided by the vocabulary size. Later windows get leftovers of the previous one. whisper.cpp's own
-silence check and its temperature fallback use the same number. Read from the code, not run.
-
-The engine in `crates/rost-whisper` uses the right row. The filter will then start working, and may
-drop speech, because it looks at that probability alone.
-
 ## F10. Custom word matching has not been tried since the embeddings changed
 
 `src/detect.rs`, `src/enroll.rs`. The extractor now gives 12.5 embeddings per second instead of 7.8,
@@ -61,22 +49,6 @@ a US layout, so some punctuation comes out wrong on a Norwegian one. Read from t
 Find out which version or patch is installed where røst runs, and what arrives in the window. If the
 letters are lost, røst needs another way to type, and the README is wrong either way.
 
-## F130. røst still transcribes with whisper.cpp
-
-`src/stt.rs` uses whisper-rs. `rost_whisper::Engine` transcribes whole clips now, so røst can switch
-once the engine is fast enough. F1 comes with it. With greedy decoding and no fallback the engine gave
-the same text as whisper.cpp on all ten recordings under 30 s that were tried. What will differ:
-
-- Clips that take more than one window. whisper.cpp gives each window the text of the one before, also
-  with `no_context`, and the engine never does. røst cuts speech into pieces of at most 28 s, so this
-  does not reach it today.
-- The search with several beams. whisper.cpp draws candidates at random, the engine takes the likeliest.
-  With beam 5 and fallback, `dump.wav` came out 4 words different. Nobody has judged which is better.
-- Places where two tokens are nearly as likely. After the same tokens, the two engines' log-probabilities
-  were up to 0.7 apart.
-- A timestamp that ends a segment is always later than its start, the average log-probability counts the
-  end token, and music notes split over two tokens are suppressed too.
-
 ## F120. Cross-attention reads the keys and values of the whole audio at every decoder step
 
 `crates/rost-whisper/src/kernels/key_values.rs` keeps them as `f32`. With the small model and a full
@@ -84,3 +56,22 @@ window that is 110 MB over the twelve layers, read once per step for all beams t
 100 MB of weights. It should cost a good part of each step wherever the caches do not hold it. Keeping
 them in 16 bits would halve it, but changes the arithmetic, and the Xeon cannot convert half precision
 in hardware. Sizes calculated, the share of the time not measured.
+
+## F190. Whisper can end its text early, and the rest of the piece is lost
+
+The model sometimes ends its text after a finished segment, long before the audio ends.
+`segments::cut` in `crates/rost-whisper/src/decoding/segments.rs` then skips the rest of the window, as
+whisper.cpp and OpenAI's code do. What is typed looks complete. `brokkr run -- probe-dictation dump.wav`
+shows it: the dictation is cut off by the end of the file, and what follows the first three phrases is
+missing. whisper.cpp got that one right, but has the same fault on other cuts.
+
+Measured with the small model and beam 5 at ea9b63c. Of 579 cuts of 15 to 27 s at arbitrary places, 64
+gave under 60% of the words that neighbouring cuts gave, and 57 with whisper.cpp, mostly the same ones. Of
+194 made like real dictations, from the wake word or a pause to the end of the speech plus about 2 s of room
+sound, 8 and 7 gave under 75% of the words due, and none under 60%. So it matters most where a piece ends without silence:
+at a forced cut, a submit word, a lost microphone. One speaker and eight sentences read aloud.
+
+Candidate: if røst's VAD heard speech well after the last segment ends, transcribe the rest again. To
+test first: words typed twice when the last timestamp is too early, and text made up when the VAD took
+noise for speech, since nb-whisper makes up text for silence and never reports it.
+`reference/whisper-omissions.md` describes a different loss, inside a text.

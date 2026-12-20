@@ -44,7 +44,7 @@ cpal mic → [crossbeam bounded(64)] → Wake Word (ONNX/ort)
                                      VAD + Capture
                                           │ silence / submit word / cancel word
                                           ▼
-                                     nb-whisper STT (whisper-rs + openblas)
+                                     nb-whisper STT (crates/rost-whisper)
                                           │
                                           ▼
                                      ydotool type → focused window
@@ -53,7 +53,8 @@ cpal mic → [crossbeam bounded(64)] → Wake Word (ONNX/ort)
 ## Project Layout
 
 - **src/** - Rust source (the v2 project)
-- **crates/rost-whisper/** - Whisper speech-to-text library in pure Rust, shared with a second program on a CPU without AVX2. No dependencies, no C. Under construction, not used by røst yet
+- **crates/rost-whisper/** - Whisper speech-to-text library in pure Rust, shared with a second program on a CPU without AVX2. No dependencies, no C
+- **crates/rost-bench/** - What `brokkr bench` runs. The only crate that uses whisper.cpp, to compare with
 - **research/** - Analysis of 15 Rust voice/STT projects, `SUMMARY.md` has consolidated findings
 - **v1/** - Old Python prototype (WebSocket server, phone UI, faster-whisper). Archived, not actively developed.
 
@@ -73,8 +74,8 @@ The main loop also logs a `Wake word diag` line per configured word every 3 seco
 
 `brokkr run -- probe-dictation recording.wav` feeds a 16 kHz mono PCM-16 WAV through the dictation pipeline. It reports wake-word detections, recording cuts and how dictations end, then prints the text that would be typed. It bypasses the microphone and `ydotool`.
 
-Requires system packages: `libasound2-dev`, `libopenblas-dev`, `ydotool`.
-BLAS include path is set in `.cargo/config.toml`.
+Requires system packages: `libasound2-dev`, `ydotool`. `crates/rost-bench`, and so `brokkr check`, also needs
+`libopenblas-dev`, cmake and libclang for whisper.cpp. Its BLAS include path is set in `.cargo/config.toml`.
 Runtime requires `ydotoold` running and the user in the `input` group (or some other path to `/dev/uinput`).
 
 ## Key Concepts

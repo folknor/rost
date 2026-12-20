@@ -1,3 +1,5 @@
+use std::num::NonZeroU8;
+
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -65,13 +67,15 @@ impl VadConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Deserialize)]
 pub struct SttConfig {
     pub model_path: String,
+    /// Whisper's code for it.
     #[serde(default = "default_language")]
     pub language: String,
     #[serde(default = "default_beam_size")]
-    pub beam_size: i32,
+    /// Texts that the search keeps at a time. 1 is greedy decoding.
+    pub beam_size: NonZeroU8,
 }
 
 fn default_volume() -> f32 {
@@ -104,6 +108,6 @@ fn default_no_speech_timeout_ms() -> u32 {
 fn default_language() -> String {
     "no".into()
 }
-fn default_beam_size() -> i32 {
-    5
+fn default_beam_size() -> NonZeroU8 {
+    const { NonZeroU8::new(5).expect("not zero") }
 }

@@ -72,13 +72,13 @@ Consequences:
    needs AVX2, so the Xeon needs kernels of its own.
 5. **libasound can go**, by speaking the PulseAudio protocol from Rust. This also reaches
    PipeWire.
-6. **`cc` cannot go in the short term.** It leaves only when both `whisper-rs` and `ort` are
-   replaced. The earlier claim that `tls-rustls` was a quick win is wrong.
+6. **`cc` cannot go in the short term.** røst itself still gets it through `ort`, for a
+   download at build time. `whisper-rs` is left in the benchmarks only, to compare with. The earlier claim that `tls-rustls` was a quick win is wrong.
 7. **røst has bugs to fix first.** Whisper is asked for twice the encoder work it needs. Today's output is not a safe reference.
 
 | Part | Today | Replacement |
 |---|---|---|
-| Whisper | whisper-rs, OpenBLAS | Own implementation, own kernels |
+| Whisper | `crates/rost-whisper` | Done |
 | Mel, embedding, wake word | ort | Handwritten, weights read from the ONNX files |
 | VAD | ort | Handwritten Silero, based on kjarni's version |
 | Capture and playback | cpal, rodio | `pulseaudio` crate |
@@ -88,14 +88,14 @@ Consequences:
 
 | Dependency | Native code | Leaves when |
 |---|---|---|
-| `whisper-rs-sys` | Compiles whisper.cpp with cmake (which uses `cc`), runs bindgen, needs OpenBLAS | whisper-rs is replaced |
+| `whisper-rs-sys` | Compiles whisper.cpp with cmake (which uses `cc`), runs bindgen, needs OpenBLAS. Only for `crates/rost-bench` | nobody needs the comparison |
 | `clang-sys`, `prettyplease` | Through that bindgen step | same |
 | `ort-sys` | Links a downloaded onnxruntime | ort is replaced |
 | `openssl-sys` | Uses `cc`, links OpenSSL. Only for ort's build-time download | ort is replaced, or its download is turned off |
 | `alsa-sys` | Links libasound, through cpal and rodio | cpal is replaced |
 
-`cargo tree -i cc` shows exactly two paths to `cc`: whisper-rs-sys and openssl-sys. Use that
-command to check progress. Searching `Cargo.lock` gives false alarms, because it also lists
+There are two paths to `cc`: openssl-sys, and for the benchmarks whisper-rs-sys. `cargo tree -p rost -i cc`
+shows røst's own. Use that command to check progress. Searching `Cargo.lock` gives false alarms, because it also lists
 packages that are never built.
 
 ### Why `tls-rustls` is not a fix
@@ -120,7 +120,6 @@ Both still run the C++ library, so this is only worth doing if OpenSSL is a prob
 
 | Where | Problem |
 |---|---|
-| `src/stt.rs` | Segments are dropped on no-speech probability alone. wavo, svod and oxinfer also require low average log-probability, which protects confident speech |
 | `src/endpoint.rs` | One threshold for both start and stop. Silero's own code stops 0.15 lower than it starts |
 | `src/playback.rs` | Comments describe old rodio and cpal versions |
 | `AGENTS.md`, `README.md` | They name the 5900X, and refer to `v1/`, which is not tracked |
@@ -494,8 +493,8 @@ Their dependency advice is obsolete: cpal, ort, whisper-rs and OpenBLAS all link
 3. **Record reference outputs** from onnxruntime and whisper.cpp, stage by stage.
 4. **Replace audio.** Independent of the rest. Removes alsa-sys and cpal.
 5. **Handwrite the small networks.** Removes ort, OpenSSL and one path to `cc`.
-6. **Write Whisper:** GGML loader, kernels, encoder, decoder, then beam search. Removes whisper-rs,
-   cmake, bindgen, OpenBLAS and the last of `cc`.
+6. **Write Whisper:** GGML loader, kernels, encoder, decoder, then beam search. Done. røst no longer
+   needs whisper-rs, cmake, bindgen or OpenBLAS.
 
 Compare each new part with the old engine on **identical input tensors** before removing the old
 one. Comparing with røst's live output would copy its bugs.

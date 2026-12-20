@@ -1328,6 +1328,7 @@ dependencies = [
  "ndarray",
  "ort",
  "rodio",
+ "rost-whisper",
  "rubato",
  "serde",
  "serde_json",
@@ -1335,7 +1336,6 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
- "whisper-rs",
 ]
 
 [[package]]

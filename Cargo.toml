@@ -3,10 +3,6 @@ members = ["crates/*"]
 # Without this, cargo commands at the root would only cover the røst package.
 default-members = [".", "crates/*"]
 
-[workspace.dependencies]
-# Shared, so that the benchmarks measure the whisper.cpp that røst ships.
-whisper-rs = { version = "0.16", features = ["openblas"] }
-
 [package]
 name = "rost"
 version = "0.1.0"
@@ -61,7 +57,7 @@ audioadapter-buffers = "5.1.0"
 # ML inference
 ort = { version = "2.0.0-rc.12", features = ["ndarray"] }
 ndarray = "0.17"
-whisper-rs = { workspace = true }
+rost-whisper = { path = "crates/rost-whisper" }
 
 # Concurrency
 crossbeam-channel = "0.5"

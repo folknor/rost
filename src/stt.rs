@@ -1,6 +1,11 @@
+use std::path::Path;
+
 use anyhow::{Context, Result};
+use rost_whisper::{
+    AudioContext, Cancel, Engine, EngineOptions, Error, FRAMES_PER_POSITION, SAMPLE_RATE,
+    SAMPLES_PER_FRAME, Search, Segment, TranscribeOptions,
+};
 use tracing::{debug, info, warn};
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
 use crate::config::SttConfig;
 
@@ -35,35 +40,30 @@ const HALLUCINATION_PHRASES: &[&str] = &[
     "You",
 ];
 
-/// Threshold above which a segment is considered non-speech and filtered out.
-const NO_SPEECH_PROB_THRESHOLD: f32 = 0.6;
+/// Samples covered by one encoder position (20 ms).
+const SAMPLES_PER_POSITION: usize = SAMPLES_PER_FRAME * FRAMES_PER_POSITION;
 
-/// Samples covered by one encoder position: two 10 ms mel frames at 16 kHz.
-const SAMPLES_PER_POSITION: usize = 320;
-
-/// Encoder positions in whisper's full 30 s window, the most it accepts.
-const MAX_AUDIO_CTX: usize = 1500;
+/// Encoder positions in whisper's full 30 s window.
+const FULL_CONTEXT: usize = 1500;
 
 /// Encoder positions of silence (up to 2 s) given to whisper after the audio.
 ///
 /// With none, nb-whisper-small q5_0 at beam 5 often typed a phrase twice or
 /// looped. This was chosen by comparing margins on one speaker's recording and
 /// a few Norwegian FLEURS clips: complete phrases of about 1 to 6 s, with and
-/// without 2 s of room noise after them, and longer clips. Repeated phrases
-/// became rarer up to this margin and no rarer beyond it, but every margin
-/// tried had at least one: a 1 s phrase looped here and at each larger margin,
-/// though not at 50 or 75. Text that differs from the full 30 s context is not
-/// necessarily worse, since the full context sometimes skipped speech.
-const AUDIO_CTX_MARGIN: usize = 100;
+/// without 2 s of room noise after them, and longer clips. Loops became rarer
+/// up to about 75 and no rarer beyond this, while larger margins changed more
+/// of the text of long clips. Text that differs from the full 30 s context is
+/// not necessarily worse, since the full context sometimes skipped speech.
+const CONTEXT_MARGIN: usize = 100;
 
-/// The most samples (28 s) that still leave room for `AUDIO_CTX_MARGIN`.
+/// The most samples (28 s) that still leave room for `CONTEXT_MARGIN`.
 ///
-/// Longer audio is accepted, but whisper.cpp then splits it into windows where
-/// its own timestamps say, and that can lose speech: from 8 FLEURS clips in a
-/// row (96 s, with a second or more of silence between some) it dropped a
-/// sentence that it got right from the clip alone. With the silences trimmed
-/// to 0.7 s it kept everything.
-pub const LONGEST_CLIP: usize = (MAX_AUDIO_CTX - AUDIO_CTX_MARGIN) * SAMPLES_PER_POSITION;
+/// Longer audio is accepted, but then takes several windows, divided where
+/// whisper's own timestamps say, and that can lose speech: from 8 FLEURS clips
+/// in a row (69 s) half a sentence was missing that it got right from the clip
+/// alone.
+pub const LONGEST_CLIP: usize = (FULL_CONTEXT - CONTEXT_MARGIN) * SAMPLES_PER_POSITION;
 
 /// Minimum N-gram size for repetition detection.
 const NGRAM_SIZE: usize = 3;
@@ -72,38 +72,32 @@ const NGRAM_SIZE: usize = 3;
 const MAX_REPETITIONS: usize = 2;
 
 /// Letters and digits per second of audio that nobody says. The fastest clips
-/// behind `AUDIO_CTX_MARGIN` had about 16.
+/// behind `CONTEXT_MARGIN` had about 16.
 const MAX_LETTERS_PER_SECOND: usize = 20;
 
-/// Speech-to-text transcriber backed by whisper-rs (whisper.cpp).
+/// Speech-to-text with the engine in `rost-whisper`, and røst's own filters.
 pub struct Transcriber {
-    ctx: WhisperContext,
-    config: SttConfig,
+    engine: Engine,
+    options: TranscribeOptions,
 }
 
 impl Transcriber {
     /// Load a GGML whisper model and try it on a second of silence.
     ///
     /// That runs the same code with the same settings as a short dictation. If
-    /// it fails, røst does not start, and what is only set up once is ready
-    /// for the first dictation.
+    /// it fails, røst does not start, and the first dictation does not wait for
+    /// anything that is only set up once.
     pub fn new(config: &SttConfig) -> Result<Self> {
-        // Suppress whisper.cpp / GGML log noise before loading the model
-        whisper_rs::install_logging_hooks();
-
+        let options = options(config)?;
         let model_path = &config.model_path;
         info!("Loading whisper model from {model_path}");
-        let ctx = WhisperContext::new_with_params(model_path, WhisperContextParameters::default())
+        let engine = Engine::load(Path::new(model_path), &EngineOptions::default())
             .context("Failed to load whisper model")?;
-        let transcriber = Self {
-            ctx,
-            config: config.clone(),
-        };
+        let transcriber = Self { engine, options };
 
         info!("Warming up whisper model with 1s of silence");
-        let silence = vec![0.0f32; 16_000];
         transcriber
-            .decode(&silence, audio_ctx_for(silence.len()))
+            .decode(&[0.0; SAMPLE_RATE], &transcriber.options, Cancel::never())
             .context("The whisper model does not work")?;
         info!("Whisper model ready");
         Ok(transcriber)
@@ -111,25 +105,27 @@ impl Transcriber {
 
     /// Transcribe 16kHz mono f32 audio samples to text.
     ///
-    /// Shortens the encoder context to fit the audio, filters hallucinations and
-    /// removes repetition loops.
+    /// Filters hallucinations and removes repetition loops.
     ///
     /// In a short clip whisper can repeat what was said until there is more
     /// text than fits in the time. Such a clip is decoded once more with the
     /// full context. Fewer repeats are left alone: they cannot be told from
     /// something said several times, as "Hei, Jarvis. Hei, Jarvis." often is.
-    pub fn transcribe(&self, audio: &[f32]) -> Result<String> {
-        if audio.is_empty() {
-            return Ok(String::new());
-        }
-
-        let audio_ctx = audio_ctx_for(audio.len());
-        let mut text = self.decode(audio, audio_ctx)?;
-        if audio_ctx < MAX_AUDIO_CTX && is_impossibly_long(&text, audio.len()) {
+    ///
+    /// Fails with `Error::Cancelled` if `cancel` stops it. It can also succeed
+    /// just after the caller has changed its mind.
+    pub fn transcribe(&self, audio: &[f32], cancel: Cancel<'_>) -> rost_whisper::Result<String> {
+        let mut text = self.decode(audio, &self.options, cancel)?;
+        if is_impossibly_long(&text, audio.len()) {
             warn!("More text than fits in the audio, transcribing it again");
-            match self.decode(audio, MAX_AUDIO_CTX) {
+            let options = TranscribeOptions {
+                audio_context: AudioContext::Full,
+                ..self.options.clone()
+            };
+            match self.decode(audio, &options, cancel) {
                 Ok(second) => text = better_of(text, second, audio.len()),
-                Err(e) => warn!("The second transcription failed: {e:#}"),
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(e) => warn!("The second transcription failed: {e}"),
             }
         }
 
@@ -138,94 +134,60 @@ impl Transcriber {
         Ok(text)
     }
 
-    /// Run whisper once and return the text of the segments that pass the filters.
-    fn decode(&self, audio: &[f32], audio_ctx: usize) -> Result<String> {
-        let mut state = self
-            .ctx
-            .create_state()
-            .context("Failed to create whisper state")?;
-        state
-            .full(self.build_params(audio_ctx), audio)
-            .context("Whisper inference failed")?;
-        Ok(extract_and_filter(&state))
-    }
-
-    /// Build whisper inference parameters with all optimizations applied.
-    fn build_params(&self, audio_ctx: usize) -> FullParams<'_, '_> {
-        let config = &self.config;
-        let strategy = if config.beam_size > 1 {
-            SamplingStrategy::BeamSearch {
-                beam_size: config.beam_size,
-                patience: -1.0,
-            }
-        } else {
-            SamplingStrategy::Greedy { best_of: 1 }
-        };
-
-        let mut params = FullParams::new(strategy);
-
-        // Language
-        params.set_language(Some(&config.language));
-
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        params.set_audio_ctx(audio_ctx as i32);
-
-        // Prevent cross-segment hallucination contamination
-        params.set_no_context(true);
-
-        // Suppress non-speech tokens
-        params.set_suppress_nst(true);
-
-        // Suppress printing to stdout/stderr
-        params.set_print_special(false);
-        params.set_print_progress(false);
-        params.set_print_realtime(false);
-        params.set_print_timestamps(false);
-
-        params
+    /// Run whisper once and return the text of the segments that pass the filter.
+    fn decode(
+        &self,
+        audio: &[f32],
+        options: &TranscribeOptions,
+        cancel: Cancel<'_>,
+    ) -> rost_whisper::Result<String> {
+        let transcript = self.engine.transcribe(audio, options, cancel)?;
+        Ok(join_and_filter(&transcript.segments))
     }
 }
 
-/// Extract text from whisper segments, applying hallucination and quality filters.
-fn extract_and_filter(state: &whisper_rs::WhisperState) -> String {
-    let n_segments = state.full_n_segments();
-    let mut segments: Vec<String> = Vec::new();
+/// How røst wants its audio transcribed.
+///
+/// Nobody reads the timestamps, and nb-whisper would rather not write them. But
+/// without them it lost and repeated more, here and with whisper.cpp.
+fn options(config: &SttConfig) -> Result<TranscribeOptions> {
+    let language = config
+        .language
+        .parse()
+        .context("Cannot use the language in [stt]")?;
+    Ok(TranscribeOptions {
+        search: Search::Beam {
+            width: config.beam_size.get().into(),
+        },
+        audio_context: AudioContext::Fit {
+            margin: CONTEXT_MARGIN,
+            minimum: 0,
+        },
+        suppress_non_speech: true,
+        ..TranscribeOptions::new(language)
+    })
+}
 
-    for i in 0..n_segments {
-        let Some(segment) = state.get_segment(i) else {
-            continue;
-        };
-
-        // Skip segments with high non-speech probability
-        let no_speech_prob = segment.no_speech_probability();
-        if no_speech_prob > NO_SPEECH_PROB_THRESHOLD {
-            debug!("Skipping segment {i}: no_speech_prob={no_speech_prob:.3}");
-            continue;
-        }
-
-        let text = match segment.to_str_lossy() {
-            Ok(cow) => cow.to_string(),
-            Err(e) => {
-                warn!("Failed to decode segment {i} text: {e}");
-                continue;
+/// Join the segments that are not known hallucinations.
+///
+/// `no_speech_prob` is no help here. nb-whisper small and medium put it near
+/// zero for digital silence and room noise too. With a model that does use it,
+/// it is sometimes high for speech, so the engine itself drops a window only if
+/// its text is unlikely as well. `avg_logprob` alone does not separate them
+/// either: that of a real short phrase can be lower than that of made-up text.
+fn join_and_filter(segments: &[Segment]) -> String {
+    let texts: Vec<&str> = segments
+        .iter()
+        .map(|segment| segment.text.trim())
+        .filter(|text| {
+            let filtered = is_hallucination(text);
+            if filtered {
+                debug!("Filtered hallucination: {text:?}");
             }
-        };
-
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        // Filter known hallucination phrases
-        if is_hallucination(trimmed) {
-            debug!("Filtered hallucination segment {i}: {trimmed:?}");
-            continue;
-        }
-
-        segments.push(trimmed.to_string());
-    }
-
-    segments.join(" ")
+            !filtered && !text.is_empty()
+        })
+        .collect();
+    texts.join(" ")
 }
 
 /// Whether a text has more letters and digits than can be said in a clip.
@@ -243,11 +205,6 @@ fn better_of(first: String, second: String, n_samples: usize) -> String {
     let better = !second.is_empty()
         && (!is_impossibly_long(&second, n_samples) || letters(&second) < letters(&first));
     if better { second } else { first }
-}
-
-/// Encoder context for a clip: enough to cover it, plus `AUDIO_CTX_MARGIN`.
-fn audio_ctx_for(n_samples: usize) -> usize {
-    (n_samples.div_ceil(SAMPLES_PER_POSITION) + AUDIO_CTX_MARGIN).min(MAX_AUDIO_CTX)
 }
 
 /// Check if a text segment matches a known hallucination phrase.
@@ -323,16 +280,49 @@ fn remove_repetition_loops(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
+    fn config(language: &str, beam_size: u8) -> SttConfig {
+        SttConfig {
+            model_path: String::new(),
+            language: language.into(),
+            beam_size: beam_size.try_into().expect("not zero"),
+        }
+    }
+
     #[test]
-    fn test_audio_ctx_counts_20ms_positions() {
-        assert_eq!(audio_ctx_for(5 * 16_000), 250 + AUDIO_CTX_MARGIN);
+    fn the_longest_clip_keeps_its_margin() {
+        let context = options(&config("no", 5)).expect("options").audio_context;
+        let positions = |samples: usize| {
+            let frames = samples.div_ceil(SAMPLES_PER_FRAME);
+            context.positions(frames, FULL_CONTEXT).expect("a context")
+        };
+        assert_eq!(LONGEST_CLIP, 28 * SAMPLE_RATE);
+        assert_eq!(positions(LONGEST_CLIP), FULL_CONTEXT);
+        assert_eq!(positions(5 * SAMPLE_RATE), 250 + CONTEXT_MARGIN);
         // A partly filled position still needs covering
-        assert_eq!(audio_ctx_for(5 * 16_000 + 1), 251 + AUDIO_CTX_MARGIN);
-        // whisper.cpp rejects more than the model's full context
-        assert_eq!(audio_ctx_for(30 * 16_000), MAX_AUDIO_CTX);
-        assert_eq!(audio_ctx_for(60 * 16_000), MAX_AUDIO_CTX);
+        assert_eq!(positions(5 * SAMPLE_RATE + 1), 251 + CONTEXT_MARGIN);
+    }
+
+    #[test]
+    fn unknown_languages_are_refused() {
+        assert!(options(&config("nb", 5)).is_err());
+    }
+
+    #[test]
+    fn segments_are_filtered_one_by_one_and_spaced() {
+        let segment = |text: &str| Segment {
+            start: Duration::ZERO,
+            end: Duration::ZERO,
+            text: text.into(),
+            no_speech_prob: 0.9,
+            avg_logprob: -0.2,
+        };
+        let segments = [" Hei.", " ", " Takk for at du så på.", "Ha det. "].map(segment);
+        assert_eq!(join_and_filter(&segments), "Hei. Ha det.");
+        assert_eq!(join_and_filter(&[]), "");
     }
 
     #[test]
