@@ -1,0 +1,56 @@
+//! Whisper speech-to-text on the CPU, in pure Rust.
+//!
+//! The input is 16 kHz mono `f32` audio, the output text segments. The crate knows nothing about
+//! audio devices, wake words, voice detection or any program's configuration.
+//!
+//! One binary runs on every x86-64 CPU: [`kernels::Isa`] picks the vector instructions at run
+//! time, and nothing may depend on `target-cpu`.
+//!
+//! How a transcription flows:
+//!
+//! 1. [`loader`] reads a model file into a [`model::Model`]. Weights are packed by [`kernels`].
+//! 2. [`mel`] turns the clip into a log-mel spectrogram.
+//! 3. [`encoder`] encodes a window of it.
+//! 4. [`decoder`] runs the text decoder over that window, behind [`token_model::TokenModel`].
+//! 5. [`decoding`] searches for the best text through that trait.
+//! 6. [`Engine`] loops over the windows of the clip.
+//!
+//! The modules are public so that benchmarks and comparisons can run one stage at a time. Programs
+//! need only what is re-exported here.
+
+#![deny(clippy::undocumented_unsafe_blocks)]
+
+pub mod beams;
+pub mod cancel;
+pub mod decoder;
+pub mod decoding;
+pub mod encoder;
+pub mod engine;
+pub mod error;
+pub mod kernels;
+pub mod language;
+pub mod loader;
+pub mod mel;
+pub mod model;
+pub mod options;
+pub mod pool;
+pub mod token_model;
+pub mod transcript;
+pub mod vocab;
+
+pub use cancel::Cancel;
+pub use engine::{Engine, EngineOptions, WeightFormat};
+pub use error::{Error, Result};
+pub use language::Language;
+pub use options::{AudioContext, Search, Thresholds, TranscribeOptions};
+pub use transcript::{Segment, Transcript};
+
+/// Samples per second of the input audio.
+pub const SAMPLE_RATE: usize = 16_000;
+
+/// Samples between two mel frames: 10 ms.
+pub const SAMPLES_PER_FRAME: usize = 160;
+
+/// Mel frames per encoder position, so a position covers 20 ms. The unit of a model's audio
+/// context is positions, not frames.
+pub const FRAMES_PER_POSITION: usize = 2;

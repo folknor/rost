@@ -1,10 +1,18 @@
+[workspace]
+members = ["crates/*"]
+# Without this, cargo commands at the root would only cover the røst package.
+default-members = [".", "crates/*"]
+
 [package]
 name = "rost"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.97"
 
-[lints.clippy]
+[lints]
+workspace = true
+
+[workspace.lints.clippy]
 uninlined_format_args = "deny"
 cloned_instead_of_copied = "deny"
 redundant_closure_for_method_calls = "deny"
@@ -70,3 +78,8 @@ clap = { version = "4.6.1", features = ["derive"] }
 
 [dev-dependencies]
 tempfile = "3"
+
+# Speech-to-text does billions of operations per second of audio, which an unoptimized build turns
+# into minutes. Debug assertions and overflow checks stay on.
+[profile.dev.package.rost-whisper]
+opt-level = 3

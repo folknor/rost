@@ -1,0 +1,45 @@
+//! The seam between the search for the best text and the network that scores it.
+
+use crate::cancel::Cancel;
+use crate::error::Result;
+
+/// A model that continues several texts at once.
+///
+/// The search only needs this much of the decoder, so it can be tested with a scripted model.
+///
+/// The model holds a batch of live texts. [`Self::prefill`] replaces it with one, and each
+/// [`Self::step`] replaces it with continuations of the ones that were live before. After an error
+/// nothing is live, and only `prefill` may follow.
+pub trait TokenModel {
+    fn vocab_size(&self) -> usize;
+
+    /// The most tokens the model can be given per text, prompt included. The scores after the last
+    /// of them are still good for choosing one more, which then cannot be continued.
+    fn context_limit(&self) -> usize;
+
+    /// The most texts that can be live.
+    fn max_beams(&self) -> usize;
+
+    /// Forgets every text and starts a single one with `prompt`. The audio stays, so decoding a
+    /// window again needs no new encoding.
+    ///
+    /// Afterwards `logits(i)` scores what follows position `want[i]` of the prompt. The positions
+    /// can come in any order and repeat.
+    ///
+    /// Panics if the prompt is empty or longer than [`Self::context_limit`], or if a wanted
+    /// position is outside it.
+    fn prefill(&mut self, prompt: &[u32], want: &[usize], cancel: Cancel<'_>) -> Result<()>;
+
+    /// Replaces the live texts: text `i` becomes what text `parents[i]` was before this call,
+    /// followed by `tokens[i]`. A parent can be used several times, or not at all.
+    ///
+    /// Afterwards `logits(i)` scores what follows the new text `i`.
+    ///
+    /// Panics if the lengths differ, are zero or exceed [`Self::max_beams`], if a parent was not
+    /// live, or if the texts are already at [`Self::context_limit`].
+    fn step(&mut self, parents: &[usize], tokens: &[u32], cancel: Cancel<'_>) -> Result<()>;
+
+    /// The raw scores of every token for row `row` of the last call. Nothing has been suppressed
+    /// or normalized.
+    fn logits(&self, row: usize) -> &[f32];
+}

@@ -1,0 +1,537 @@
+//! A thread pool for many short parallel loops.
+//!
+//! Decoding one token takes a hundred or so parallel loops of a few dozen microseconds each, so
+//! starting threads, or waking sleeping ones, for every loop would cost more than the work. Workers
+//! therefore keep spinning for a moment after each loop. After that they sleep until there is work,
+//! without any timeout, so an idle engine uses no CPU time at all.
+//!
+//! The caller takes part in its own loop and finishes it alone if it must: it waits only for workers
+//! that have joined, never for one that has not been scheduled yet.
+
+use std::any::Any;
+use std::cell::{Cell, UnsafeCell};
+use std::collections::BTreeSet;
+use std::num::NonZeroUsize;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crate::error::{Error, Result};
+
+/// How long an idle worker keeps looking for work before it sleeps. Long enough to cover what the
+/// decoder does on one thread between two steps.
+const SPIN: Duration = Duration::from_millis(2);
+
+/// How long it, or a caller waiting for the last worker, does so without yielding its core.
+const SPIN_HARD: Duration = Duration::from_micros(50);
+
+type Task<'a> = dyn Fn(usize) + Sync + 'a;
+
+/// A parallel loop. Valid only while the pool's word says it is open or workers are inside.
+#[derive(Clone, Copy)]
+struct Job {
+    task: *const Task<'static>,
+    count: usize,
+}
+
+/// The state of the current loop in one word, so that joining it and finding it open is one step:
+/// the loop's number in the upper half, then a bit that is set while workers may join, then how many
+/// are inside.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Word(u64);
+
+impl Word {
+    const OPEN: u64 = 1 << 31;
+    const INSIDE: u64 = Self::OPEN - 1;
+
+    fn number(self) -> u64 {
+        self.0 >> 32
+    }
+
+    fn is_open(self) -> bool {
+        self.0 & Self::OPEN != 0
+    }
+
+    fn inside(self) -> u64 {
+        self.0 & Self::INSIDE
+    }
+
+    fn next_open(self) -> Self {
+        Self((self.number() + 1) << 32 | Self::OPEN)
+    }
+
+    /// Whether a worker that last joined loop `last` should join.
+    fn wants(self, last: u64) -> bool {
+        self.is_open() && self.number() != last
+    }
+}
+
+struct Shared {
+    word: AtomicU64,
+    job: UnsafeCell<Job>,
+    /// The next index of the loop to hand out.
+    next: AtomicUsize,
+    /// What the first task to panic panicked with.
+    panic: Mutex<Option<Box<dyn Any + Send>>>,
+    /// For the caller, to wait until the workers inside have left. Parking it instead would swallow
+    /// wakeups that the program around it sends to its thread.
+    leave: Mutex<()>,
+    left: Condvar,
+    shutdown: AtomicBool,
+    sleepers: AtomicUsize,
+    sleep: Mutex<()>,
+    wake: Condvar,
+}
+
+// SAFETY: `job` is the only field that is not already safe to share. It is written only while the
+// word is closed with nobody inside, by the one caller that holds `Pool::turn`, and read only by a
+// worker that has joined, which needs the word to be open. The task it points to is `Sync`.
+unsafe impl Sync for Shared {}
+// SAFETY: as above. The pointer in `job` is not tied to a thread.
+unsafe impl Send for Shared {}
+
+thread_local! {
+    /// Set while this thread runs tasks, of any pool.
+    static IN_TASK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Nothing that can panic runs under the pool's own locks, so a poisoned one is still good.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Shared {
+    fn word(&self, order: Ordering) -> Word {
+        Word(self.word.load(order))
+    }
+
+    /// Runs tasks until none are left. A panic is kept for the caller and ends the loop early.
+    fn work(&self, task: &Task<'_>, count: usize) {
+        IN_TASK.set(true);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            loop {
+                let index = self.next.fetch_add(1, Ordering::Relaxed);
+                if index >= count {
+                    break;
+                }
+                task(index);
+            }
+        }));
+        IN_TASK.set(false);
+        if let Err(payload) = result {
+            self.next.store(count, Ordering::Relaxed);
+            let mut first = lock(&self.panic);
+            if first.is_none() {
+                *first = Some(payload);
+            } else {
+                // Dropping it could panic again, past the code that has to run when a loop ends.
+                std::mem::forget(payload);
+            }
+        }
+    }
+
+    /// Joins the loop of `word` if it is still open, and helps to finish it.
+    fn join(&self, word: Word) -> bool {
+        // The SeqCst store that opened the loop comes before this in the word's order, so the job
+        // written before it is visible.
+        let joined =
+            self.word
+                .compare_exchange(word.0, word.0 + 1, Ordering::Acquire, Ordering::Relaxed);
+        if joined.is_err() {
+            return false;
+        }
+        // SAFETY: this thread is counted as inside, so the caller neither returns nor writes `job`.
+        let Job { task, count } = unsafe { *self.job.get() };
+        // SAFETY: as above, so what the task borrows is still alive.
+        self.work(unsafe { &*task }, count);
+        let before = Word(self.word.fetch_sub(1, Ordering::AcqRel));
+        if !before.is_open() && before.inside() == 1 {
+            // The caller may be waiting for exactly this. If it has not seen it yet, it holds this
+            // lock until it waits.
+            drop(lock(&self.leave));
+            self.left.notify_all();
+        }
+        true
+    }
+
+    fn worker(&self) {
+        let mut last = 0;
+        let mut idle_since = None;
+        while !self.shutdown.load(Ordering::Relaxed) {
+            let word = self.word(Ordering::Relaxed);
+            if word.wants(last) {
+                if self.join(word) {
+                    last = word.number();
+                    idle_since = None;
+                }
+                continue;
+            }
+            for _ in 0..32 {
+                std::hint::spin_loop();
+            }
+            let idle = idle_since.get_or_insert_with(Instant::now).elapsed();
+            if idle > SPIN {
+                self.sleep_until_wanted(last);
+                idle_since = None;
+            } else if idle > SPIN_HARD {
+                thread::yield_now();
+            }
+        }
+    }
+
+    fn sleep_until_wanted(&self, last: u64) {
+        let mut guard = lock(&self.sleep);
+        // Either the caller that opens a loop sees this thread among the sleepers and takes the lock
+        // to wake it, or the load below sees the open loop. Both sides are SeqCst for that.
+        self.sleepers.fetch_add(1, Ordering::SeqCst);
+        while !self.shutdown.load(Ordering::Relaxed) && !self.word(Ordering::SeqCst).wants(last) {
+            guard = self
+                .wake
+                .wait(guard)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        self.sleepers.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// Lets no more workers into the loop, and waits for those inside to leave.
+    fn close(&self) {
+        self.word.fetch_and(!Word::OPEN, Ordering::Relaxed);
+        let busy = || self.word(Ordering::Acquire).inside() != 0;
+        let mut waiting_since = None;
+        while busy() {
+            if waiting_since.get_or_insert_with(Instant::now).elapsed() > SPIN_HARD {
+                let mut guard = lock(&self.leave);
+                while busy() {
+                    guard = self
+                        .left
+                        .wait(guard)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                return;
+            }
+            std::hint::spin_loop();
+        }
+    }
+}
+
+/// Threads that share the work of a loop with the thread that calls it.
+pub struct Pool {
+    shared: Arc<Shared>,
+    workers: Vec<JoinHandle<()>>,
+    /// Held for the length of a loop: callers on different threads take turns.
+    turn: Mutex<()>,
+}
+
+impl Pool {
+    /// A pool of `threads` threads, the caller of each loop counted as one.
+    pub fn new(threads: NonZeroUsize) -> Result<Self> {
+        let shared = Arc::new(Shared {
+            word: AtomicU64::new(0),
+            job: UnsafeCell::new(Job {
+                task: &|_| {},
+                count: 0,
+            }),
+            next: AtomicUsize::new(0),
+            panic: Mutex::new(None),
+            leave: Mutex::new(()),
+            left: Condvar::new(),
+            shutdown: AtomicBool::new(false),
+            sleepers: AtomicUsize::new(0),
+            sleep: Mutex::new(()),
+            wake: Condvar::new(),
+        });
+        let mut pool = Self {
+            shared,
+            workers: Vec::with_capacity(threads.get() - 1),
+            turn: Mutex::new(()),
+        };
+        for i in 1..threads.get() {
+            let shared = Arc::clone(&pool.shared);
+            let worker = thread::Builder::new()
+                .name(format!("whisper-{i}"))
+                .spawn(move || shared.worker())
+                .map_err(Error::Threads)?;
+            pool.workers.push(worker);
+        }
+        Ok(pool)
+    }
+
+    pub fn threads(&self) -> usize {
+        self.workers.len() + 1
+    }
+
+    /// Calls `task` with every number below `count`, spread over the threads, and returns when all
+    /// calls have.
+    ///
+    /// If a task panics, no new ones are started and this panics the same way. Called from inside a
+    /// task it runs everything on the current thread.
+    pub fn run(&self, count: usize, task: &Task<'_>) {
+        if count <= 1 || self.workers.is_empty() || IN_TASK.get() {
+            (0..count).for_each(task);
+            return;
+        }
+        // Each thread takes one index too many to learn that none are left, which must not wrap.
+        assert!(count <= usize::MAX / 2, "too many tasks");
+        let turn = lock(&self.turn);
+        let shared = &*self.shared;
+        // SAFETY: only the lifetime changes. `close` below returns once no worker is inside and
+        // none can join, so the task is not used after this function, which cannot unwind before
+        // that: `work` catches every panic of the task.
+        let task_forever =
+            unsafe { std::mem::transmute::<*const Task<'_>, *const Task<'static>>(task) };
+        // SAFETY: the last loop was closed with nobody inside, and `turn` keeps other callers out,
+        // so nobody else looks at `job`.
+        unsafe {
+            *shared.job.get() = Job {
+                task: task_forever,
+                count,
+            };
+        }
+        shared.next.store(0, Ordering::Relaxed);
+        let open = shared.word(Ordering::Acquire).next_open();
+        shared.word.store(open.0, Ordering::SeqCst);
+        if shared.sleepers.load(Ordering::SeqCst) > 0 {
+            // A sleeper that has not seen the open loop holds this lock until it waits.
+            drop(lock(&shared.sleep));
+            shared.wake.notify_all();
+        }
+        shared.work(task, count);
+        shared.close();
+        let panic = lock(&shared.panic).take();
+        drop(turn);
+        if let Some(payload) = panic {
+            resume_unwind(payload);
+        }
+    }
+
+    /// Cuts `data` into pieces of `size`, the last one possibly shorter, and calls `task` with the
+    /// number and the contents of each, spread over the threads.
+    pub fn for_each_chunk<T: Send>(
+        &self,
+        data: &mut [T],
+        size: usize,
+        task: &(dyn Fn(usize, &mut [T]) + Sync),
+    ) {
+        struct Base<T>(*mut T);
+        // SAFETY: every task takes a different piece, so this only moves `T`s between threads.
+        unsafe impl<T: Send> Sync for Base<T> {}
+        impl<T> Base<T> {
+            fn get(&self) -> *mut T {
+                self.0
+            }
+        }
+
+        assert!(size > 0);
+        let len = data.len();
+        let base = Base(data.as_mut_ptr());
+        self.run(len.div_ceil(size), &|i| {
+            let start = i * size;
+            // SAFETY: each `i` comes once and gives a range of its own inside `data`, which stays
+            // borrowed until `run` returns.
+            let chunk = unsafe {
+                std::slice::from_raw_parts_mut(base.get().add(start), size.min(len - start))
+            };
+            task(i, chunk);
+        });
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        {
+            let _guard = lock(&self.shared.sleep);
+            self.shared.shutdown.store(true, Ordering::Relaxed);
+        }
+        self.shared.wake.notify_all();
+        for worker in self.workers.drain(..) {
+            // Workers catch what tasks panic with, so there is nothing to report.
+            drop(worker.join());
+        }
+    }
+}
+
+/// The physical cores this process may use, or the logical ones where that cannot be found out.
+pub fn physical_cores() -> NonZeroUsize {
+    let logical = thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
+    // A CPU quota can allow less than the affinity mask does, hence the minimum.
+    linux_cores().map_or(logical, |cores| cores.min(logical))
+}
+
+/// The cores behind the CPUs in this process's affinity mask, from procfs and sysfs.
+fn linux_cores() -> Option<NonZeroUsize> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let allowed = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))?;
+    let mut cores = BTreeSet::new();
+    for cpu in cpu_list(allowed)? {
+        // CPUs on the same core list the same siblings.
+        let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
+        cores.insert(std::fs::read_to_string(path).ok()?);
+    }
+    NonZeroUsize::new(cores.len())
+}
+
+/// Parses the kernel's list format, such as `0-3,8`.
+fn cpu_list(list: &str) -> Option<Vec<usize>> {
+    let mut cpus = Vec::new();
+    for part in list.trim().split(',') {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        cpus.extend(first.parse::<usize>().ok()?..=last.parse().ok()?);
+    }
+    Some(cpus)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pool(threads: usize) -> Pool {
+        Pool::new(NonZeroUsize::new(threads).expect("not zero")).expect("threads start")
+    }
+
+    /// Runs a loop and checks that every index came exactly once.
+    fn check(pool: &Pool, count: usize) {
+        let hits: Vec<AtomicUsize> = (0..count).map(|_| AtomicUsize::new(0)).collect();
+        pool.run(count, &|i| {
+            hits[i].fetch_add(1, Ordering::Relaxed);
+        });
+        assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1));
+    }
+
+    #[test]
+    fn every_index_runs_once() {
+        for threads in [1, 2, 5] {
+            let pool = pool(threads);
+            assert_eq!(pool.threads(), threads);
+            for round in 0..2000 {
+                check(&pool, round % 23);
+            }
+        }
+    }
+
+    #[test]
+    fn sleeping_workers_come_back() {
+        let pool = pool(4);
+        for _ in 0..5 {
+            check(&pool, 100);
+            // Wait until all three workers sleep, then see that each of them takes part again:
+            // the tasks below only end once four threads are in one.
+            while pool.shared.sleepers.load(Ordering::SeqCst) < 3 {
+                thread::yield_now();
+            }
+            let barrier = std::sync::Barrier::new(4);
+            pool.run(4, &|_| {
+                barrier.wait();
+            });
+        }
+    }
+
+    #[test]
+    fn a_panic_reaches_the_caller_and_the_pool_survives() {
+        let pool = pool(4);
+        for bad in [0, 50, 99] {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                pool.run(100, &|i| assert!(i != bad, "task {i}"));
+            }));
+            let payload = result.expect_err("a task panicked");
+            let message = payload.downcast_ref::<String>().expect("a message");
+            assert_eq!(*message, format!("task {bad}"));
+            assert!(!IN_TASK.get());
+            check(&pool, 100);
+        }
+    }
+
+    #[test]
+    fn a_caller_waits_for_a_slow_worker_and_keeps_its_own_wakeups() {
+        let pool = pool(2);
+        let caller = thread::current().id();
+        let done = AtomicBool::new(false);
+        let barrier = std::sync::Barrier::new(2);
+        thread::current().unpark();
+        pool.run(2, &|_| {
+            barrier.wait();
+            if thread::current().id() != caller {
+                thread::sleep(Duration::from_millis(20));
+                done.store(true, Ordering::Relaxed);
+            }
+        });
+        assert!(done.load(Ordering::Relaxed));
+        let before = Instant::now();
+        thread::park_timeout(Duration::from_secs(5));
+        assert!(before.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn payloads_that_panic_when_dropped_do_no_harm() {
+        struct Bomb;
+        impl Drop for Bomb {
+            fn drop(&mut self) {
+                panic!("dropped");
+            }
+        }
+        let pool = pool(4);
+        for _ in 0..50 {
+            let barrier = std::sync::Barrier::new(4);
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                pool.run(4, &|_| {
+                    barrier.wait();
+                    std::panic::panic_any(Bomb);
+                });
+            }));
+            let payload = result.expect_err("every task panicked");
+            assert!(payload.is::<Bomb>());
+            std::mem::forget(payload);
+            check(&pool, 100);
+        }
+    }
+
+    #[test]
+    fn nested_loops_run_in_place() {
+        let outer = pool(3);
+        let inner = pool(3);
+        let total = AtomicUsize::new(0);
+        outer.run(10, &|_| {
+            for pool in [&outer, &inner] {
+                let here = thread::current().id();
+                pool.run(10, &|_| {
+                    assert_eq!(thread::current().id(), here);
+                    total.fetch_add(1, Ordering::Relaxed);
+                });
+            }
+        });
+        assert_eq!(total.load(Ordering::Relaxed), 200);
+    }
+
+    #[test]
+    fn callers_take_turns() {
+        let pool = pool(3);
+        thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| (0..500).for_each(|n| check(&pool, n % 17)));
+            }
+        });
+    }
+
+    #[test]
+    fn chunks_cover_the_data() {
+        let pool = pool(3);
+        let mut data = vec![0usize; 103];
+        pool.for_each_chunk(&mut data, 10, &|i, chunk| {
+            assert_eq!(chunk.len(), if i == 10 { 3 } else { 10 });
+            chunk.fill(i);
+        });
+        assert!(data.iter().enumerate().all(|(at, &i)| i == at / 10));
+        pool.for_each_chunk(&mut data[..0], 10, &|_, _| panic!("no chunks"));
+    }
+
+    #[test]
+    fn cpu_lists_parse() {
+        assert_eq!(cpu_list(" 0-2,5\n"), Some(vec![0, 1, 2, 5]));
+        assert_eq!(cpu_list("x"), None);
+        let all = thread::available_parallelism().expect("a CPU count");
+        assert!(physical_cores() <= all);
+    }
+}

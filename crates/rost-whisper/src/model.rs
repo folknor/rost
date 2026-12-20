@@ -1,0 +1,185 @@
+//! The shape of a Whisper model and its weights, independent of any file format.
+//!
+//! Vectors and activations are dense and row-major, one row per mel frame, audio position or token.
+
+use crate::error::{Error, Result};
+use crate::kernels::{LayerNorm, Linear};
+use crate::mel::MelFilters;
+use crate::vocab::Vocab;
+
+/// Mel frames that each convolution sees at once.
+pub const CONV_KERNEL: usize = 3;
+
+/// The sizes of a model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dims {
+    /// Tokens, special ones and timestamps included.
+    pub vocab: usize,
+    /// Encoder positions of a full 30 s window.
+    pub audio_context: usize,
+    pub audio_layers: usize,
+    pub audio_heads: usize,
+    /// Decoder positions, prompt included.
+    pub text_context: usize,
+    pub text_layers: usize,
+    pub text_heads: usize,
+    /// Width of the activations, the same in the encoder and the decoder.
+    pub state: usize,
+    pub mel_bins: usize,
+}
+
+impl Dims {
+    /// Width of the hidden layer in each feed-forward block.
+    pub fn hidden(&self) -> usize {
+        4 * self.state
+    }
+
+    /// Refuses sizes no Whisper model has, so that the rest of the engine can rely on them.
+    pub fn validate(&self) -> Result<()> {
+        let limits = [
+            ("vocabulary size", self.vocab, 1 << 20),
+            ("audio context", self.audio_context, 1 << 16),
+            ("audio layer count", self.audio_layers, 256),
+            ("audio head count", self.audio_heads, 256),
+            ("text context", self.text_context, 1 << 16),
+            ("text layer count", self.text_layers, 256),
+            ("text head count", self.text_heads, 256),
+            ("state width", self.state, 1 << 14),
+            ("mel bin count", self.mel_bins, 1024),
+        ];
+        for (what, value, limit) in limits {
+            if !(1..=limit).contains(&value) {
+                return Err(Error::Model(format!("{what} {value}")));
+            }
+        }
+        for heads in [self.audio_heads, self.text_heads] {
+            if !self.state.is_multiple_of(heads) {
+                return Err(Error::Model(format!(
+                    "state width {} does not divide into {heads} heads",
+                    self.state
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct Model {
+    pub dims: Dims,
+    pub mel_filters: MelFilters,
+    pub vocab: Vocab,
+    pub encoder: EncoderWeights,
+    pub decoder: DecoderWeights,
+}
+
+pub struct EncoderWeights {
+    pub heads: usize,
+    /// `[state][CONV_KERNEL * mel_bins]`, moving one frame at a time.
+    pub conv1: Linear,
+    /// `[state][CONV_KERNEL * state]`, moving two frames at a time.
+    ///
+    /// Both convolutions are kept as matrices whose input is [`CONV_KERNEL`] consecutive frames,
+    /// oldest first, each frame complete. A frame-major input then needs no rearranging: every
+    /// output row is the product with one window of it, and neighbouring windows overlap, which
+    /// the row stride of [`crate::kernels::Rows`] expresses. Files store `[out][in][kernel]`, so a
+    /// loader swaps the last two axes.
+    pub conv2: Linear,
+    /// `[audio_context][state]`
+    pub positions: Vec<f32>,
+    pub layers: Vec<EncoderLayer>,
+    pub norm: LayerNorm,
+}
+
+pub struct EncoderLayer {
+    pub attention_norm: LayerNorm,
+    pub attention: SelfAttention,
+    pub feed_forward_norm: LayerNorm,
+    pub feed_forward: FeedForward,
+}
+
+pub struct DecoderWeights {
+    pub heads: usize,
+    /// `[vocab][state]`, without bias. Reading a row embeds a token; the product with a row of
+    /// activations gives the logits.
+    pub embedding: Linear,
+    /// `[text_context][state]`
+    pub positions: Vec<f32>,
+    pub layers: Vec<DecoderLayer>,
+    pub norm: LayerNorm,
+}
+
+pub struct DecoderLayer {
+    pub self_attention_norm: LayerNorm,
+    pub self_attention: SelfAttention,
+    pub cross_attention_norm: LayerNorm,
+    pub cross_attention: CrossAttention,
+    pub feed_forward_norm: LayerNorm,
+    pub feed_forward: FeedForward,
+}
+
+/// Attention where queries, keys and values come from the same rows, so one matrix makes all three
+/// and the activations are prepared only once.
+pub struct SelfAttention {
+    /// `[3 * state][state]`: the rows of the query, key and value matrices in that order. Whisper's
+    /// key projection has no bias, so that part of the bias is zero.
+    pub query_key_value: Linear,
+    /// `[state][state]`
+    pub out: Linear,
+}
+
+/// Attention from the text to the encoded audio.
+pub struct CrossAttention {
+    /// `[state][state]`, applied to the text.
+    pub query: Linear,
+    /// `[2 * state][state]`, applied to the audio once per window: the rows of the key and value
+    /// matrices, with zero bias for the keys.
+    pub key_value: Linear,
+    /// `[state][state]`
+    pub out: Linear,
+}
+
+/// Two products with a GELU between them.
+pub struct FeedForward {
+    /// `[4 * state][state]`
+    pub expand: Linear,
+    /// `[state][4 * state]`
+    pub contract: Linear,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SMALL: Dims = Dims {
+        vocab: 51_865,
+        audio_context: 1500,
+        audio_layers: 12,
+        audio_heads: 12,
+        text_context: 448,
+        text_layers: 12,
+        text_heads: 12,
+        state: 768,
+        mel_bins: 80,
+    };
+
+    #[test]
+    fn only_possible_sizes_pass() {
+        assert!(SMALL.validate().is_ok());
+        assert_eq!(SMALL.hidden(), 3072);
+        let no_layers = Dims {
+            text_layers: 0,
+            ..SMALL
+        };
+        let odd_heads = Dims {
+            audio_heads: 7,
+            ..SMALL
+        };
+        let huge = Dims {
+            vocab: usize::MAX,
+            ..SMALL
+        };
+        for dims in [no_layers, odd_heads, huge] {
+            assert!(matches!(dims.validate(), Err(Error::Model(_))));
+        }
+    }
+}
