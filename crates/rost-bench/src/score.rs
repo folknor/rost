@@ -1,6 +1,9 @@
+use std::num::NonZeroU16;
 use std::path::{Component, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use clap::ValueEnum;
+use rost_whisper::kernels::Format;
 use rost_whisper::{
     AudioContext, Cancel, Engine, EngineOptions, Language, Search, TranscribeOptions,
 };
@@ -24,12 +27,58 @@ pub struct Args {
     /// in the pieces of `rost_live`, without the parts it leaves out
     #[arg(long)]
     live: Option<PathBuf>,
+    /// Beams to search with. 1 is greedy decoding
+    #[arg(long, default_value = "5")]
+    beam: NonZeroU16,
+    /// Whether to decode a bad window again at higher temperatures, as røst does
+    #[arg(long, default_value = "on")]
+    fallback: Switch,
+    /// The storage of the audio's keys and values
+    #[arg(long, default_value = "f32")]
+    audio_cache: Cache,
 }
 
-/// How every clip is transcribed, here and in `live`.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Switch {
+    On,
+    Off,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Cache {
+    F32,
+    Bf16,
+}
+
+fn name(value: &impl ValueEnum) -> String {
+    value
+        .to_possible_value()
+        .map_or_else(String::new, |v| v.get_name().to_owned())
+}
+
+/// The options of one prompt's run, from the command line.
+fn run_options(args: &Args, prompt: String) -> TranscribeOptions {
+    let search = match args.beam.get() {
+        1 => Search::Greedy,
+        beams => Search::Beam {
+            width: beams.into(),
+        },
+    };
+    let mut options = with_search(prompt, search);
+    if args.fallback == Switch::Off {
+        options.fallback_temperatures.clear();
+    }
+    options
+}
+
+/// How every clip is transcribed in `live`, and here at the defaults: beam 5 with fallback.
 pub fn options(prompt: String) -> TranscribeOptions {
+    with_search(prompt, Search::Beam { width: 5 })
+}
+
+fn with_search(prompt: String, search: Search) -> TranscribeOptions {
     TranscribeOptions {
-        search: Search::Beam { width: 5 },
+        search,
         audio_context: AudioContext::Fit {
             margin: 100,
             minimum: 0,
@@ -203,6 +252,12 @@ pub fn run(args: &Args) -> Result<()> {
         .with_context(|| format!("cannot parse {}", key_path.display()))?;
 
     println!("Language: {}", key.language);
+    println!(
+        "Beam {}, fallback {}, audio cache {}",
+        args.beam,
+        name(&args.fallback),
+        name(&args.audio_cache)
+    );
     let mut available = Vec::new();
     for clip in &key.clips {
         let name = clip.file.display();
@@ -243,13 +298,20 @@ pub fn run(args: &Args) -> Result<()> {
         let engine = if available.is_empty() {
             None
         } else {
-            let loaded = Engine::load(model, &EngineOptions::default())
+            let options = EngineOptions {
+                audio_cache: match args.audio_cache {
+                    Cache::F32 => Format::F32,
+                    Cache::Bf16 => Format::Bf16,
+                },
+                ..EngineOptions::default()
+            };
+            let loaded = Engine::load(model, &options)
                 .with_context(|| format!("cannot load {}", model.display()))?;
             Some(loaded)
         };
         for prompt in &prompts {
             println!("\nPrompt: {prompt:?}");
-            let options = options(prompt.clone());
+            let options = run_options(args, prompt.clone());
             let mut total = Counts::default();
             for (engine, (clip, samples, reference)) in engine
                 .iter()

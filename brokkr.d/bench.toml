@@ -14,9 +14,10 @@
 # and several times that on kdbrain: a change of a few percent must stand clear of the noise between
 # rounds, which can be some hundred milliseconds. A faster engine still leaves more than 30 seconds.
 #
-# The input is made-up speech in speech/, committed, so that every run on every machine hears the
-# same. speech/make.sh says how it was made. The models are too large for git: they are pinned below
-# and must be at the same path on every machine.
+# The input is speech in speech/, committed, so that every run on every machine hears the same:
+# made-up English from flite (speech/make.sh) and real Norwegian from Stortinget, the `npsc-`
+# recordings (speech/npsc.sh and speech/NPSC.md). The models are too large for git: they are pinned
+# below and must be at the same path on every machine.
 
 bench_scripts = "."
 bench_tests = "bench_tests"
@@ -49,9 +50,20 @@ capture_env = ["OPENBLAS*", "GGML*", "WHISPER*"]
 # audio. `--margin` is røst's silence after the audio, in positions; compare margins with
 # `--versus margin`.
 #
-# The verdict is a digest of the text, before røst's filters. The recordings are made-up speech in
-# English, which nb-whisper writes down in Norwegian, so a digest says whether two engines wrote the
-# same, not which is right. Two engines heard the same if all their runs in the table of
+# The `npsc-` recordings are the same three uses in real Norwegian, each from one speaker:
+# `npsc-short` one sentence, `npsc-window` short enough for one window and `npsc-long` too long for
+# one. How many windows an engine decodes still depends on the timestamps it writes.
+#
+# The verdict is a digest of the text, before røst's filters. The flite recordings are English, which
+# nb-whisper writes down in Norwegian, so a digest says whether two engines wrote the same, not which
+# is right. For which is right, outside brokkr and only for rost-whisper:
+#
+#   brokkr run rost-bench -- score --folder brokkr.d/speech --model models/stt/nb-whisper-small-q5_0.bin
+#
+# scores the `npsc-` clips against their human transcripts in speech/fasit.json. It takes `--beam`
+# and `--fallback` as this bench does, and `--audio-cache f32` or `bf16` for the engines `rost` and
+# `rost-bf16`. It fits each window's context to the audio left, where this bench gives every window
+# the same, so on a clip it decodes in more than one window its text may differ from the verdict's. Two engines heard the same if all their runs in the table of
 # `brokkr results` have the same verdict. whisper.cpp's beam search and its retries at higher
 # temperatures draw at random, so ask that question with `--beam 1 --fallback off`. To read the
 # texts, run `brokkr run rost-bench -- transcribe --show-text` with the arguments of a stored run.
@@ -172,8 +184,8 @@ xxhash = "aca06d52318b541abab57e6adf4ee32c"
 file = "models/vad/silero_vad.onnx"
 xxhash = "fc0f0c9f559c25fd91107915b1b08d12"
 
-# `passes` is how many times each bench goes through the recording in one process: a minute or so
-# on bygg with the small model at 4 threads.
+# `passes` is how many times each bench goes through the recording in one process: at least 30 s,
+# and up to a minute or so, on bygg with the small model at 4 threads.
 [data.recordings.short]
 file = "brokkr.d/speech/short.wav"
 xxhash = "bb9123e0dd5643210770c02d9d36d6ff"
@@ -193,6 +205,21 @@ passes = { transcribe = 18, encode = 120, live = 2 }
 file = "brokkr.d/speech/repeat.wav"
 xxhash = "9db9b5f51048f15798ae370e2cee54bf"
 passes = { transcribe = 120, encode = 240, live = 6 }
+
+[data.recordings.npsc-short]
+file = "brokkr.d/speech/npsc-short.wav"
+xxhash = "5bdd313aa0e1dd6647e24732412b4b0a"
+passes = { transcribe = 300, encode = 550, live = 14 }
+
+[data.recordings.npsc-window]
+file = "brokkr.d/speech/npsc-window.wav"
+xxhash = "77a6ba32b6cc8213bbb6f385be2a30aa"
+passes = { transcribe = 50, encode = 135, live = 2 }
+
+[data.recordings.npsc-long]
+file = "brokkr.d/speech/npsc-long.wav"
+xxhash = "711b3ea0aa78fde27f783a50a0f73bc9"
+passes = { transcribe = 20, encode = 100, live = 1 }
 
 # Text the model reads before the speech. `words` is a made-up list of names and words to listen for,
 # close to the longest prompt the model takes.
