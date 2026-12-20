@@ -1,0 +1,678 @@
+use std::cell::Cell;
+use std::time::Duration;
+
+use super::*;
+use crate::language::Language;
+use crate::options::Search as Width;
+use crate::vocab::SpecialTokens;
+
+const BLANK: u32 = 0;
+const A: u32 = 1;
+const B: u32 = 2;
+const C: u32 = 3;
+const D: u32 = 4;
+const PAREN: u32 = 5;
+/// The first half of a letter.
+const HALF: u32 = 6;
+const END: u32 = 10;
+const SPECIAL: SpecialTokens = SpecialTokens {
+    end_of_text: END,
+    start_of_transcript: 11,
+    languages: 30,
+    translate: 42,
+    transcribe: 43,
+    start_of_lm: 44,
+    previous_text: 45,
+    no_speech: 46,
+    no_timestamps: 47,
+    timestamp_begin: 48,
+};
+const NORWEGIAN: u32 = 41;
+/// Timestamps up to 3 s.
+const VOCAB: usize = 48 + 151;
+
+/// The timestamp at `frame`.
+fn t(frame: u32) -> u32 {
+    SPECIAL.timestamp_begin + frame / 2
+}
+
+fn vocab() -> Vocab {
+    let pieces = [
+        &b" "[..],
+        b" a",
+        b" b",
+        b" c",
+        b" d",
+        b" (",
+        b" r\xc3",
+        b"\xe2\x99",
+        b" -",
+        b"-",
+    ];
+    Vocab::new(pieces.map(<[u8]>::to_vec).to_vec(), SPECIAL)
+}
+
+/// A model whose probabilities follow from the text so far. What the script leaves out is next to
+/// impossible.
+struct Scripted<F> {
+    script: F,
+    context: usize,
+    live: Vec<Vec<u32>>,
+    logits: Vec<Vec<f32>>,
+    no_speech: f32,
+    prompts: Vec<Vec<u32>>,
+    widest: usize,
+    steps: usize,
+}
+
+impl<F: Fn(&[u32]) -> Vec<(u32, f32)>> Scripted<F> {
+    fn new(script: F) -> Self {
+        Self {
+            script,
+            context: 448,
+            live: Vec::new(),
+            logits: Vec::new(),
+            no_speech: 0.1,
+            prompts: Vec::new(),
+            widest: 0,
+            steps: 0,
+        }
+    }
+
+    fn scores(likely: &[(u32, f32)]) -> Vec<f32> {
+        let mut scores = vec![1e-9f32.ln(); VOCAB];
+        for &(token, p) in likely {
+            scores[index(token)] = p.ln();
+        }
+        scores
+    }
+}
+
+impl<F: Fn(&[u32]) -> Vec<(u32, f32)>> TokenModel for Scripted<F> {
+    fn vocab_size(&self) -> usize {
+        VOCAB
+    }
+
+    fn context_limit(&self) -> usize {
+        self.context
+    }
+
+    fn max_beams(&self) -> usize {
+        5
+    }
+
+    fn prefill(&mut self, prompt: &[u32], want: &[usize], cancel: Cancel<'_>) -> Result<()> {
+        cancel.check()?;
+        assert!(!prompt.is_empty() && prompt.len() <= self.context);
+        self.prompts.push(prompt.to_vec());
+        self.live = vec![Vec::new()];
+        self.logits = want
+            .iter()
+            .map(|&at| {
+                if at == prompt.len() - 1 {
+                    Self::scores(&(self.script)(&[]))
+                } else {
+                    assert_eq!(at, 0);
+                    Self::scores(&[
+                        (SPECIAL.no_speech, self.no_speech),
+                        (A, 1.0 - self.no_speech),
+                    ])
+                }
+            })
+            .collect();
+        Ok(())
+    }
+
+    fn step(&mut self, parents: &[usize], tokens: &[u32], cancel: Cancel<'_>) -> Result<()> {
+        cancel.check()?;
+        assert_eq!(parents.len(), tokens.len());
+        assert!((1..=5).contains(&parents.len()));
+        let prompt = self.prompts.last().expect("a prompt").len();
+        assert!(prompt + self.live[0].len() < self.context, "no room");
+        self.live = parents
+            .iter()
+            .zip(tokens)
+            .map(|(&parent, &token)| [&self.live[parent][..], &[token]].concat())
+            .collect();
+        self.logits = self
+            .live
+            .iter()
+            .map(|text| Self::scores(&(self.script)(text)))
+            .collect();
+        self.widest = self.widest.max(parents.len());
+        self.steps += 1;
+        Ok(())
+    }
+
+    fn logits(&self, row: usize) -> &[f32] {
+        &self.logits[row]
+    }
+}
+
+fn options() -> TranscribeOptions {
+    TranscribeOptions {
+        fallback_temperatures: Vec::new(),
+        ..TranscribeOptions::new(Language::NORWEGIAN)
+    }
+}
+
+fn beam(width: usize) -> TranscribeOptions {
+    TranscribeOptions {
+        search: Width::Beam { width },
+        ..options()
+    }
+}
+
+const WINDOW: Window = Window {
+    encoded: 300,
+    remaining: 300,
+};
+
+fn decode(
+    model: &mut dyn TokenModel,
+    options: &TranscribeOptions,
+    window: Window,
+) -> DecodedWindow {
+    let cancel = Cancel::never();
+    decode_window(model, &vocab(), Isa::detect(), options, window, cancel).expect("it decodes")
+}
+
+/// Says `tokens` one after another, then ends.
+fn says(tokens: &[u32]) -> impl Fn(&[u32]) -> Vec<(u32, f32)> + '_ {
+    |text| vec![(tokens.get(text.len()).copied().unwrap_or(END), 0.99)]
+}
+
+/// Each segment as its start and end in frames, and its text.
+fn pieces(decoded: &DecodedWindow) -> Vec<(u128, u128, &str)> {
+    let frames = |time: Duration| time.as_millis() / 10;
+    decoded
+        .segments
+        .iter()
+        .map(|s| (frames(s.start), frames(s.end), s.text.as_str()))
+        .collect()
+}
+
+#[test]
+fn finished_segments_and_where_the_next_window_starts() {
+    let wide = Window {
+        encoded: 100,
+        remaining: 240,
+    };
+    // Frames, tokens, the segments, and the advance.
+    type Case<'a> = (Window, &'a [u32], &'a [(u128, u128, &'a str)], usize);
+    let cases: [Case<'_>; 8] = [
+        (
+            WINDOW,
+            &[t(0), A, B, t(40), t(60), C, t(90)],
+            &[(0, 40, " a b"), (60, 90, " c")],
+            300,
+        ),
+        // Unfinished after a finished one: again in the next window, the gap included.
+        (WINDOW, &[t(0), A, t(40), t(60), B], &[(0, 40, " a")], 40),
+        (WINDOW, &[t(0), A, t(40), t(40)], &[(0, 40, " a")], 40),
+        // Unfinished, but the only one.
+        (WINDOW, &[t(20), A], &[(20, 300, " a")], 300),
+        (WINDOW, &[A, t(40)], &[(0, 40, " a")], 300),
+        (wide, &[t(0), A, t(100), t(100), B], &[(0, 100, " a")], 100),
+        (wide, &[t(100), A], &[(100, 100, " a")], 100),
+        (WINDOW, &[t(0)], &[], 300),
+    ];
+    for (window, tokens, segments, advance) in cases {
+        let mut model = Scripted::new(says(tokens));
+        let decoded = decode(&mut model, &options(), window);
+        assert_eq!(pieces(&decoded), segments, "{tokens:?}");
+        assert_eq!(decoded.advance, advance, "{tokens:?}");
+        assert_eq!(decoded.tokens, [tokens, &[END]].concat());
+    }
+}
+
+#[test]
+fn a_timestamp_at_the_end_of_the_clip_ends_the_text() {
+    let window = Window {
+        encoded: 300,
+        remaining: 61,
+    };
+    for (said, kept, end) in [
+        // In the last 100 ms, and in the silence after the clip.
+        (&[t(0), A, t(52), t(52), B][..], 3, 52),
+        (&[t(0), A, t(200), t(200), B], 3, 61),
+        (&[A, t(52), t(52), B], 2, 52),
+        // The next segment would start too late.
+        (&[t(0), A, t(40), t(52), B], 4, 40),
+    ] {
+        let decoded = decode(&mut Scripted::new(says(said)), &options(), window);
+        assert_eq!(decoded.tokens, said[..kept]);
+        assert_eq!(pieces(&decoded), [(0, end, " a")]);
+        assert_eq!(decoded.advance, 61);
+    }
+    // The first one is no reason to give up on the words.
+    let decoded = decode(&mut Scripted::new(says(&[t(60), A])), &options(), window);
+    assert_eq!(pieces(&decoded), [(60, 61, " a")]);
+}
+
+#[test]
+fn rules_overrule_the_model() {
+    let first = |likely: Vec<(u32, f32)>, options: &TranscribeOptions, window: Window| {
+        let script = |text: &[u32]| {
+            if text.is_empty() {
+                likely.clone()
+            } else {
+                vec![(END, 1.0)]
+            }
+        };
+        decode(&mut Scripted::new(script), options, window).tokens[0]
+    };
+    let usual = options();
+    assert_eq!(first(vec![(BLANK, 0.5), (A, 0.1)], &usual, WINDOW), A);
+    assert_eq!(first(vec![(END, 0.5), (A, 0.1)], &usual, WINDOW), A);
+    assert_eq!(first(vec![(NORWEGIAN, 0.5), (A, 0.1)], &usual, WINDOW), A);
+    assert_eq!(first(vec![(t(102), 0.5), (A, 0.1)], &usual, WINDOW), A);
+    assert_eq!(first(vec![(t(100), 0.5), (A, 0.1)], &usual, WINDOW), t(100));
+    let short = Window {
+        encoded: 80,
+        remaining: 300,
+    };
+    assert_eq!(first(vec![(t(82), 0.5), (A, 0.1)], &usual, short), A);
+    assert_eq!(first(vec![(t(80), 0.5), (A, 0.1)], &usual, short), t(80));
+    // Timestamps win together.
+    let split = vec![(A, 0.4), (t(0), 0.25), (t(2), 0.3)];
+    assert_eq!(first(split.clone(), &usual, WINDOW), t(2));
+    let untimed = TranscribeOptions {
+        timestamps: false,
+        ..options()
+    };
+    assert_eq!(first(split, &untimed, WINDOW), A);
+    // Symbols only go when asked.
+    let sounds = vec![(PAREN, 0.4), (7, 0.3), (8, 0.2), (9, 0.1)];
+    assert_eq!(first(sounds.clone(), &usual, WINDOW), PAREN);
+    let speech = TranscribeOptions {
+        suppress_non_speech: true,
+        ..options()
+    };
+    assert_eq!(first(sounds, &speech, WINDOW), 9);
+}
+
+#[test]
+fn every_segment_takes_time() {
+    // The model wants to close at the start, with and without an opening timestamp.
+    for opening in [&[][..], &[t(0)]] {
+        let script = |text: &[u32]| match text.len() - opening.len().min(text.len()) {
+            0 if text.len() < opening.len() => vec![(opening[text.len()], 0.9)],
+            0 => vec![(A, 0.9)],
+            1 => vec![(t(0), 0.9), (t(2), 0.05)],
+            2 => vec![(t(2), 0.9)],
+            _ => vec![(B, 0.5), (END, 0.4)],
+        };
+        let limited = TranscribeOptions {
+            max_tokens: Some(5),
+            ..options()
+        };
+        let decoded = decode(&mut Scripted::new(script), &limited, WINDOW);
+        assert_eq!(pieces(&decoded), [(0, 2, " a")]);
+        assert_eq!(decoded.advance, 2);
+    }
+}
+
+#[test]
+fn prompts_follow_the_options_and_the_model() {
+    let mut model = Scripted::new(says(&[A]));
+    decode(&mut model, &options(), WINDOW);
+    assert_eq!(model.prompts, [[11, NORWEGIAN, SPECIAL.transcribe]]);
+
+    let untimed = TranscribeOptions {
+        timestamps: false,
+        ..options()
+    };
+    let mut model = Scripted::new(says(&[A, B]));
+    let decoded = decode(&mut model, &untimed, WINDOW);
+    let expected = [11, NORWEGIAN, SPECIAL.transcribe, SPECIAL.no_timestamps];
+    assert_eq!(model.prompts, [expected]);
+    assert_eq!(pieces(&decoded), [(0, 300, " a b")]);
+
+    let special = SpecialTokens {
+        languages: 0,
+        ..SPECIAL
+    };
+    let pieces = (0..END).map(|id| vocab().piece(id).to_vec()).collect();
+    let english = Vocab::new(pieces, special);
+    let run = |language: Language| {
+        // The start of the transcript is also the last position here.
+        let mut model = Scripted::new(says(&[A]));
+        let options = TranscribeOptions {
+            language,
+            ..options()
+        };
+        let isa = Isa::detect();
+        let cancel = Cancel::never();
+        decode_window(&mut model, &english, isa, &options, WINDOW, cancel).map(|_| model.prompts)
+    };
+    assert_eq!(run(Language::ENGLISH).ok(), Some(vec![vec![11]]));
+    assert!(matches!(run(Language::NORWEGIAN), Err(Error::Options(_))));
+}
+
+#[test]
+fn limits_keep_the_token_that_reached_them() {
+    let endless = |text: &[u32]| vec![(if text.len() % 2 == 0 { A } else { B }, 0.9)];
+    for width in [1, 3] {
+        let limited = TranscribeOptions {
+            max_tokens: Some(3),
+            ..beam(width)
+        };
+        let decoded = decode(&mut Scripted::new(endless), &limited, WINDOW);
+        assert_eq!(decoded.tokens, [A, B, A]);
+        assert_eq!(decoded.advance, 300);
+
+        // Three of the prompt and four more fit, and the last scores still give one.
+        let mut model = Scripted::new(endless);
+        model.context = 7;
+        assert_eq!(decode(&mut model, &beam(width), WINDOW).tokens.len(), 5);
+        model.context = 3;
+        assert_eq!(decode(&mut model, &beam(width), WINDOW).tokens, [A]);
+    }
+    // Half a letter is not text.
+    let limited = TranscribeOptions {
+        max_tokens: Some(2),
+        ..options()
+    };
+    let decoded = decode(&mut Scripted::new(says(&[A, HALF, A])), &limited, WINDOW);
+    assert_eq!(pieces(&decoded), [(0, 300, " a r")]);
+}
+
+#[test]
+fn a_beam_keeps_looking_when_a_text_ends() {
+    let script = |text: &[u32]| match text {
+        [] => vec![(A, 0.55), (B, 0.45)],
+        [A] => vec![(END, 0.40), (C, 0.39)],
+        [B] => vec![(C, 0.47), (D, 0.46)],
+        [B, C] => vec![(END, 0.99)],
+        _ => vec![(A, 0.1), (B, 0.1), (C, 0.1), (D, 0.1)],
+    };
+    let mut model = Scripted::new(script);
+    assert_eq!(decode(&mut model, &options(), WINDOW).tokens, [A, END]);
+    assert_eq!(model.widest, 1);
+    let mut model = Scripted::new(script);
+    assert_eq!(decode(&mut model, &beam(2), WINDOW).tokens, [B, C, END]);
+    assert_eq!(model.widest, 2);
+}
+
+#[test]
+fn a_beam_of_one_is_greedy() {
+    // The second choice would rank higher, as it has words, also where the limit ends every text.
+    let script = |text: &[u32]| match text {
+        [] => vec![(t(0), 0.9)],
+        [_] => vec![(END, 0.5), (C, 0.45)],
+        _ => vec![(END, 1.0)],
+    };
+    for max_tokens in [None, Some(2)] {
+        let one = TranscribeOptions {
+            max_tokens,
+            ..beam(1)
+        };
+        let decoded = decode(&mut Scripted::new(script), &one, WINDOW);
+        assert_eq!(decoded.tokens, [t(0), END]);
+    }
+}
+
+#[test]
+fn saying_nothing_does_not_win_by_being_short() {
+    let script = |text: &[u32]| match text {
+        [] => vec![(t(0), 0.9)],
+        [_] => vec![(A, 0.35), (END, 0.3), (B, 0.1), (C, 0.1), (D, 0.1)],
+        [_, A] => vec![(t(40), 0.4), (B, 0.2), (C, 0.2)],
+        [_, A, time] if *time == t(40) => (0..34)
+            .map(|i| (t(60 + 2 * i), 0.01))
+            .chain([(END, 0.35)])
+            .collect(),
+        _ => vec![(A, 0.1), (B, 0.1), (C, 0.1), (D, 0.1)],
+    };
+    // The averages are -0.58 for nothing, and -0.61 for the words.
+    let decoded = decode(&mut Scripted::new(script), &beam(2), WINDOW);
+    assert_eq!(pieces(&decoded), [(0, 40, " a")]);
+}
+
+#[test]
+fn times_at_the_end_of_the_clip_do_not_fill_the_beam() {
+    let window = Window {
+        encoded: 300,
+        remaining: 61,
+    };
+    let script = |text: &[u32]| match text {
+        [] => vec![(A, 0.6), (B, 0.4)],
+        // All end the same text in the same way.
+        [A] => vec![(t(52), 0.2), (t(54), 0.2), (t(60), 0.2), (END, 0.2)],
+        [B] => vec![(C, 0.99)],
+        _ => vec![(END, 0.99)],
+    };
+    let decoded = decode(&mut Scripted::new(script), &beam(2), window);
+    assert_eq!(decoded.tokens, [B, C, END]);
+
+    // Nor do they crowd out the way on of the same text.
+    let said = [A, C, B, D, B];
+    let script = |text: &[u32]| match text {
+        [A] => vec![
+            (END, 0.3),
+            (t(52), 0.1),
+            (t(54), 0.1),
+            (t(56), 0.09),
+            (C, 0.08),
+        ],
+        _ if said.starts_with(text) => says(&said)(text),
+        _ => vec![(A, 0.99)],
+    };
+    let decoded = decode(&mut Scripted::new(script), &beam(2), window);
+    assert_eq!(decoded.tokens, [A, C, B, D, B, END]);
+}
+
+#[test]
+fn at_a_limit_the_best_text_wins_and_not_the_likeliest() {
+    // Words win from saying nothing, although that is likelier in two ways.
+    let script = |text: &[u32]| match text {
+        [] => vec![(t(0), 0.55), (t(2), 0.45)],
+        _ => vec![(END, 0.6), (A, 0.4)],
+    };
+    let limited = TranscribeOptions {
+        max_tokens: Some(2),
+        ..beam(2)
+    };
+    let decoded = decode(&mut Scripted::new(script), &limited, WINDOW);
+    assert_eq!(decoded.tokens, [t(0), A]);
+
+    // A loop can end in several equal ways, and loses all the same.
+    let script = |text: &[u32]| match text {
+        [] => vec![(A, 0.6), (B, 0.4)],
+        [A, ..] => match text.len() {
+            31 => vec![(t(40), 1.0)],
+            32 => vec![(t(40), 0.55), (t(42), 0.45)],
+            _ => vec![(A, 1.0)],
+        },
+        _ if text.len() == 32 => vec![(END, 0.6), (C, 0.4)],
+        _ => vec![([A, B, C, D][text.len() * text.len() % 7 % 4], 1.0)],
+    };
+    let limited = TranscribeOptions {
+        max_tokens: Some(33),
+        ..beam(2)
+    };
+    let decoded = decode(&mut Scripted::new(script), &limited, WINDOW);
+    assert_eq!((decoded.tokens[0], decoded.tokens.last()), (B, Some(&END)));
+}
+
+#[test]
+fn an_ending_that_finishes_the_segment_stays_next_to_one_that_does_not() {
+    let window = Window {
+        encoded: 100,
+        remaining: 100,
+    };
+    let said = [t(0), A, t(40), t(40), B];
+    let script = |text: &[u32]| match said.get(text.len()) {
+        Some(&next) => vec![(next, 0.99)],
+        None => vec![(END, 0.55), (t(92), 0.44)],
+    };
+    let rules = Rules::new(&vocab(), &options(), window);
+    let mut progress = rules::Progress::default();
+    for token in said {
+        progress.push(rules.time(token));
+    }
+    let mut scores = Scripted::<fn(&[u32]) -> Vec<(u32, f32)>>::scores(&script(&said));
+    rules.merge_endings(&mut scores, &progress);
+    assert!(scores[index(END)].is_finite() && scores[index(t(92))].is_finite());
+    assert!(!scores[index(t(94))].is_finite());
+}
+
+/// Bad at first, and good when sampled: the first token is uncertain either way, but `B` goes on
+/// with confidence.
+fn better_when_sampled(text: &[u32]) -> Vec<(u32, f32)> {
+    match text {
+        [] => vec![(A, 0.5), (B, 0.49)],
+        [A] => (0..30).map(|i| (t(20 + 2 * i), 0.03)).collect(),
+        [A, ..] => vec![(END, 0.02), (t(200), 0.001)],
+        [B, C] => vec![(END, 0.99)],
+        _ => vec![(C, 0.99)],
+    }
+}
+
+#[test]
+fn a_bad_text_is_tried_again_at_each_temperature() {
+    let retries = TranscribeOptions {
+        fallback_temperatures: vec![1.0; 40],
+        ..options()
+    };
+    let once = decode(&mut Scripted::new(better_when_sampled), &options(), WINDOW);
+    assert_eq!(once.tokens[0], A);
+    assert!(once.segments[0].avg_logprob < -1.0);
+
+    let mut model = Scripted::new(better_when_sampled);
+    let decoded = decode(&mut model, &retries, WINDOW);
+    assert_eq!(decoded.tokens, [B, C, END]);
+    assert!(decoded.segments[0].avg_logprob > -1.0);
+    assert!(
+        (2..41).contains(&model.prompts.len()),
+        "{} attempts",
+        model.prompts.len()
+    );
+    let again = decode(&mut Scripted::new(better_when_sampled), &retries, WINDOW);
+    assert_eq!(again, decoded);
+
+    // A good text is not tried again.
+    let mut model = Scripted::new(says(&[A]));
+    decode(&mut model, &retries, WINDOW);
+    assert_eq!(model.prompts.len(), 1);
+}
+
+#[test]
+fn silence_needs_both_signs() {
+    let retries = TranscribeOptions {
+        fallback_temperatures: vec![1.0; 3],
+        ..options()
+    };
+    // Unlikely text in a silent window is dropped, without trying again.
+    let mut model = Scripted::new(better_when_sampled);
+    model.no_speech = 0.7;
+    let decoded = decode(&mut model, &retries, WINDOW);
+    assert_eq!((decoded.segments.len(), decoded.advance), (0, 300));
+    assert_eq!(decoded.tokens[0], A);
+    assert_eq!(model.prompts.len(), 1);
+
+    // Confident text is kept.
+    let mut model = Scripted::new(says(&[A]));
+    model.no_speech = 0.7;
+    let decoded = decode(&mut model, &retries, WINDOW);
+    assert!((decoded.segments[0].no_speech_prob - 0.7).abs() < 1e-3);
+}
+
+#[test]
+fn repetition_stops_early_and_is_tried_again() {
+    let endless = |text: &[u32]| vec![([A, B, C][text.len() % 3], 0.99)];
+    let mut model = Scripted::new(endless);
+    let decoded = decode(&mut model, &options(), WINDOW);
+    assert_eq!((decoded.tokens.len(), model.steps), (33, 32));
+
+    let retries = TranscribeOptions {
+        fallback_temperatures: vec![0.5, 1.0],
+        ..options()
+    };
+    let mut model = Scripted::new(endless);
+    model.no_speech = 0.9;
+    decode(&mut model, &retries, WINDOW);
+    assert_eq!(model.prompts.len(), 3, "confident, but a loop every time");
+
+    let unchecked = TranscribeOptions {
+        stop_on_repetition: false,
+        max_tokens: Some(100),
+        ..options()
+    };
+    let decoded = decode(&mut Scripted::new(endless), &unchecked, WINDOW);
+    assert_eq!(decoded.tokens.len(), 100);
+}
+
+#[test]
+fn a_beam_prefers_a_less_likely_text_to_a_loop() {
+    let script = |text: &[u32]| match text {
+        [] => vec![(A, 0.6), (B, 0.4)],
+        [A, ..] => vec![(A, 0.99)],
+        [.., B] => vec![(C, 0.6)],
+        [.., C] => vec![(END, 0.6)],
+        _ => vec![(END, 0.6)],
+    };
+    let decoded = decode(&mut Scripted::new(script), &beam(2), WINDOW);
+    assert_eq!(decoded.tokens, [B, C, END]);
+}
+
+#[test]
+fn broken_scores_are_an_error() {
+    for bad in [f32::NAN, f32::INFINITY] {
+        let script = |text: &[u32]| vec![(A, if text.len() == 1 { bad } else { 0.9 })];
+        let mut model = Scripted::new(script);
+        let isa = Isa::detect();
+        let cancel = Cancel::never();
+        let result = decode_window(&mut model, &vocab(), isa, &options(), WINDOW, cancel);
+        assert!(matches!(result, Err(Error::Model(_))));
+    }
+    let mut model = Scripted::new(says(&[A]));
+    model.no_speech = f32::NAN;
+    let (isa, cancel) = (Isa::detect(), Cancel::never());
+    let result = decode_window(&mut model, &vocab(), isa, &options(), WINDOW, cancel);
+    assert!(matches!(result, Err(Error::Model(_))));
+}
+
+#[test]
+fn a_context_without_room_for_the_prompt_is_an_error() {
+    let mut model = Scripted::new(says(&[A]));
+    model.context = 2;
+    let (isa, cancel) = (Isa::detect(), Cancel::never());
+    let result = decode_window(&mut model, &vocab(), isa, &options(), WINDOW, cancel);
+    assert!(matches!(result, Err(Error::Model(_))));
+}
+
+#[test]
+fn it_can_be_cancelled_at_every_token() {
+    // As many questions as it takes to finish, then one fewer each time.
+    let asked = Cell::new(0);
+    let run = |limit: usize| {
+        asked.set(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            asked.get() > limit
+        };
+        let mut model = Scripted::new(better_when_sampled);
+        let retries = TranscribeOptions {
+            fallback_temperatures: vec![1.0; 3],
+            ..options()
+        };
+        let cancel = Cancel::when(&stop);
+        decode_window(
+            &mut model,
+            &vocab(),
+            Isa::detect(),
+            &retries,
+            WINDOW,
+            cancel,
+        )
+        .map(|_| ())
+    };
+    assert!(run(usize::MAX).is_ok());
+    let total = asked.get();
+    assert!(total > 4);
+    for limit in 0..total {
+        assert!(matches!(run(limit), Err(Error::Cancelled)), "{limit}");
+    }
+}

@@ -1,12 +1,20 @@
 //! The search for the text of one window.
 
+mod rules;
+mod search;
+mod segments;
+#[cfg(test)]
+mod tests;
+
 use crate::cancel::Cancel;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::kernels::Isa;
 use crate::options::TranscribeOptions;
 use crate::token_model::TokenModel;
 use crate::transcript::Segment;
 use crate::vocab::Vocab;
+use rules::{Rules, index, not_numbers};
+use search::{Choice, Random, Search};
 
 /// The audio a window covers, in mel frames of 10 ms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,24 +46,33 @@ pub struct DecodedWindow {
     /// Frames to move on before the next window starts.
     ///
     /// Always from 1 to [`Window::longest_advance`], so that a clip ends and no audio is skipped.
-    /// It is the last timestamp if the model started a segment there that it did not finish. In
-    /// every other case, such as no timestamps, no text, or a timestamp at zero, it is the longest
-    /// advance.
+    /// If the model started a segment after a finished one, but did not finish it, this is where
+    /// the finished one ends. The unfinished one is then not in `segments`, as the next window
+    /// decodes it again. In every other case it is the longest advance: no timestamps, silence, or a
+    /// text that came to the end of the clip.
     pub advance: usize,
 }
 
 /// Finds the text of a window, including the retries of
 /// [`TranscribeOptions::fallback_temperatures`].
 ///
-/// As whisper.cpp does by default, a text cannot begin with a blank or end at once, and its first
-/// timestamp is at most one second. Unlike there, no timestamp can be later than the audio the
-/// encoder saw ([`Window::encoded`]). One that falls in the silence after the clip is allowed, and
-/// counts as the end of the clip for segment times and for [`DecodedWindow::advance`].
+/// As whisper.cpp does by default, a text cannot begin with a blank or end at once, and a timestamp
+/// it begins with is at most one second. Unlike there, a timestamp that ends a segment is always
+/// later than its start, and no timestamp can be later than the audio the encoder saw
+/// ([`Window::encoded`]). One that falls in the silence after the clip is allowed, and counts as the
+/// end of the clip for segment times and for [`DecodedWindow::advance`].
+///
+/// A timestamp in the last 100 ms of the clip or after it ends the text, unless it is the first
+/// token. If it ends a segment, what is left is too short for another. If it starts one, the model
+/// is trusted that nothing is said between the segment before and this one.
 ///
 /// A text that reaches a limit is kept as it is, including the token that reached it. That limit is
 /// [`TranscribeOptions::max_tokens`], or having no room left to give the model the next token.
 ///
-/// `window` must have audio remaining. `isa` is for the vector functions over the scores.
+/// Log-probabilities are the model's own at every temperature, out of the tokens that could follow.
+///
+/// `options` must pass [`TranscribeOptions::validate`], `window` must have encoded audio, and `model`
+/// must know the tokens of `vocab` and allow as many beams as the search is wide. `isa` is for the vector functions over the scores.
 pub fn decode_window(
     model: &mut dyn TokenModel,
     vocab: &Vocab,
@@ -65,11 +82,97 @@ pub fn decode_window(
     cancel: Cancel<'_>,
 ) -> Result<DecodedWindow> {
     assert!(window.longest_advance() > 0, "a window without audio");
-    let language = vocab.special().language(options.language)?;
-    cancel.check()?;
-    todo!(
-        "decode with language token {language:?}, {:?} and {isa:?} over {} tokens",
-        options.search,
-        model.vocab_size()
-    )
+    let width = options.search.width();
+    assert!(
+        (1..=model.max_beams()).contains(&width),
+        "a search {width} wide with a model for {} beams",
+        model.max_beams()
+    );
+    let prompt = prompt(vocab, options)?;
+    if prompt.len() > model.context_limit() {
+        return Err(Error::Model(format!(
+            "a text context of {}, too short to start a text",
+            model.context_limit()
+        )));
+    }
+    let last = prompt.len() - 1;
+    let rules = Rules::new(vocab, options, window);
+    let search = Search {
+        isa,
+        rules: &rules,
+        options,
+        prompt: prompt.len(),
+    };
+    let thresholds = &options.thresholds;
+
+    // The model was trained to say at the start of the transcript whether there is speech.
+    model.prefill(&prompt, &[last, 0], cancel)?;
+    let no_speech_prob = probability(isa, model.logits(1), vocab.special().no_speech)?;
+    let looks_silent = no_speech_prob > thresholds.no_speech_prob;
+    let is_unlikely = |avg_logprob: f64| avg_logprob < f64::from(thresholds.avg_logprob);
+
+    let mut text = search.run(model, Choice::Likeliest { width }, cancel)?;
+    let mut random = Random::new(0);
+    for &temperature in &options.fallback_temperatures {
+        let is_bad = search.is_loop(&text) || (is_unlikely(text.avg_logprob()) && !looks_silent);
+        if !is_bad {
+            break;
+        }
+        model.prefill(&prompt, &[last], cancel)?;
+        let choice = Choice::Draw {
+            temperature,
+            random: &mut random,
+        };
+        text = search.run(model, choice, cancel)?;
+    }
+
+    let avg_logprob = text.avg_logprob();
+    let (segments, advance) = if looks_silent && is_unlikely(avg_logprob) {
+        (Vec::new(), window.longest_advance())
+    } else {
+        // A log-probability needs no more than single precision.
+        #[allow(clippy::cast_possible_truncation)]
+        let avg_logprob = avg_logprob as f32;
+        segments::cut(
+            text.counted(&rules),
+            &rules,
+            vocab,
+            window,
+            |start, end, text| Segment {
+                start,
+                end,
+                text,
+                no_speech_prob,
+                avg_logprob,
+            },
+        )
+    };
+    Ok(DecodedWindow {
+        segments,
+        tokens: text.tokens,
+        advance,
+    })
+}
+
+/// What the model is given before its first token of text.
+fn prompt(vocab: &Vocab, options: &TranscribeOptions) -> Result<Vec<u32>> {
+    let special = vocab.special();
+    let mut prompt = vec![special.start_of_transcript];
+    if let Some(language) = special.language(options.language)? {
+        prompt.extend([language, special.transcribe]);
+    }
+    if !options.timestamps {
+        prompt.push(special.no_timestamps);
+    }
+    Ok(prompt)
+}
+
+/// The probability of `token`, out of all tokens.
+fn probability(isa: Isa, scores: &[f32], token: u32) -> Result<f32> {
+    let total = isa.log_sum_exp(scores);
+    if total.is_finite() {
+        Ok((scores[index(token)] - total).exp())
+    } else {
+        Err(not_numbers())
+    }
 }
