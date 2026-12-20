@@ -50,6 +50,7 @@ cpal mic → [crossbeam bounded(64)] → Wake Word (ONNX/ort)
 ## Project Layout
 
 - **src/** - Rust source (the v2 project)
+- **crates/rost-whisper/** - Whisper speech-to-text library in pure Rust, shared with a second program on a CPU without AVX2. No dependencies, no C. Under construction, not used by røst yet
 - **research/** - Analysis of 15 Rust voice/STT projects, `SUMMARY.md` has consolidated findings
 - **v1/** - Old Python prototype (WebSocket server, phone UI, faster-whisper). Archived, not actively developed.
 
@@ -61,11 +62,11 @@ When the wake word doesn't fire or STT looks off, work from the bottom of the pi
 
 `brokkr run -- transcribe ./dump.wav` runs that WAV through the loaded whisper model and prints the transcription. Useful when you suspect STT is misbehaving (or to confirm you really said what you think you said). The Norwegian nb-whisper model will romanize English phonetically (English "Hey Jarvis" → "Hei Jarvis") - that's not a bug, just the language model doing its job.
 
-`brokkr run -- probe-wakeword ./dump.wav` feeds the WAV through the wake-word pipeline and prints per-classification confidences. Anything >0.01 is logged with its index. Use it to confirm the wake-word model sees the configured phrase in the recording. A clean utterance should peak >0.9; if you see flat noise (max <0.05), the pipeline is broken upstream of the classifier (mel scaling, embedding step, channel layout).
+`brokkr run -- probe-wakeword ./dump.wav` feeds the WAV through the wake-word pipeline and prints per-classification confidences. Anything >0.01 is printed with its time in the recording, and each rise across the threshold is marked: a rise while idle is what wakes røst. One phrase can dip and rise twice, which is harmless live because the first rise already starts listening. Use it to confirm the wake-word model sees the configured phrase in the recording. A clean utterance should peak >0.9; if you see flat noise (max <0.05), the pipeline is broken upstream of the classifier (mel scaling, embedding step, channel layout).
 
 `brokkr run -- probe-vad ./dump.wav` feeds the WAV through Silero VAD and prints per-frame speech probabilities for any frame >0.05. It also runs three synthetic frames (silence, sine, noise) first so you can sanity-check that the model is loaded correctly even without a recording. Clean speech should peak at 1.0; if all frames are near zero, the model invocation is wrong (input shape, context buffer, sr tensor type or shape).
 
-The main loop also logs a `Wake word diag` line every 3 seconds at info level with `max_confidence`, `max_audio_peak`, and `classifications` for the window - quick way to see whether audio is reaching the detector and how close it's getting to threshold.
+The main loop also logs a `Wake word diag` line per configured word every 3 seconds at info level with `max_confidence`, `max_audio_peak`, and `classifications` for the window - quick way to see whether audio is reaching the detector and how close it's getting to threshold.
 
 Requires system packages: `libasound2-dev`, `libopenblas-dev`, `ydotool`.
 BLAS include path is set in `.cargo/config.toml`.
@@ -79,7 +80,8 @@ Runtime requires `ydotoold` running and the user in the `input` group (or some o
 - **Models**: nb-whisper GGML on HuggingFace, openWakeWord ONNX, Silero VAD ONNX
 - **Submit/cancel words** (optional): openWakeWord detectors that end listening early or discard speech
 - **Custom word enrollment**: record samples → extract embeddings → DTW matching (no ML training)
-- **`EmbeddingExtractor`** in `embedding.rs`: reusable mel+embedding pipeline (stages 1-2 of openWakeWord), shared by `WakeWordDetector` and enrollment/detection CLI
+- **`EmbeddingExtractor`** in `embedding.rs`: reusable mel+embedding pipeline (stages 1-2 of openWakeWord), used by `WakeWords` and the enrollment/detection CLI. Each mel call gets 1760 samples, 480 of them history. If its output changes, bump `ENROLLMENT_FORMAT_VERSION` in `enroll.rs`
+- **`WakeWords`** in `wakeword.rs`: one extractor feeds the wake, submit and cancel classifiers. It gets all audio in every state and is never reset between states, so no word starts out deaf. A word is heard when its score rises across the threshold
 - **Output**: transcribed text is typed into whatever window has focus via `ydotool type`
 
 ## Style

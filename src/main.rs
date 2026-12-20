@@ -142,20 +142,8 @@ fn main() -> Result<()> {
         audio::AudioStream::start(&config.audio).context("Failed to start audio capture")?;
     info!("Audio capture started");
 
-    let mut detector = wakeword::WakeWordDetector::new(&config.wake_word)
-        .context("Failed to initialize wake word detector")?;
-    let mut submit_detector = config
-        .submit_word
-        .as_ref()
-        .map(wakeword::WakeWordDetector::new)
-        .transpose()
-        .context("Failed to initialize submit word detector")?;
-    let mut cancel_detector = config
-        .cancel_word
-        .as_ref()
-        .map(wakeword::WakeWordDetector::new)
-        .transpose()
-        .context("Failed to initialize cancel word detector")?;
+    let mut wake_words = wakeword::WakeWords::new(&config)
+        .context("Failed to initialize wake, submit and cancel word detection")?;
     let mut silero_vad = vad::SileroVad::new(&config.vad.model_path, &config.vad)
         .context("Failed to initialize Silero VAD")?;
 
@@ -189,9 +177,7 @@ fn main() -> Result<()> {
         &audio_stream,
         &pipeline_handle,
         &shutdown_flag,
-        &mut detector,
-        &mut submit_detector,
-        &mut cancel_detector,
+        &mut wake_words,
         &mut silero_vad,
         &wake_sound,
         &main_player,
@@ -252,24 +238,39 @@ fn run_probe_wakeword(path: &std::path::Path, config: &Config) -> Result<()> {
         seconds = samples.len() as f32 / 16_000.0,
         "Loaded WAV"
     );
+    let models_dir = std::path::Path::new(&config.wake_word.models_dir);
+    let mut extractor = embedding::EmbeddingExtractor::new(models_dir)?;
     let mut detector = wakeword::WakeWordDetector::new(&config.wake_word)?;
-    let confidences = detector.probe(&samples)?;
-    let n = confidences.len();
-    let max_c = confidences.iter().copied().fold(0.0f32, f32::max);
-    let avg_c = if n > 0 {
-        confidences.iter().sum::<f32>() / n as f32
-    } else {
-        0.0
-    };
-    info!("Probed {n} classifications, max={max_c:.4}, avg={avg_c:.4}");
-    // Print every confidence with its approximate time offset.
-    // Each classification slides ~MEL_STEP*16ms after the window fills.
-    for (i, c) in confidences.iter().enumerate() {
-        if *c > 0.01 {
-            println!("  [{i:4}] confidence = {c:.4}");
+
+    // Feed 10ms at a time, so that the audio fed so far is the time of each
+    // score. The detector sees the same embeddings whatever the chunk size.
+    let mut fed = 0usize;
+    let mut classifications = 0usize;
+    let mut rises = 0usize;
+    let mut max_confidence = 0.0f32;
+    for chunk in samples.chunks(160) {
+        fed += chunk.len();
+        for embedding in extractor.process(chunk)? {
+            let Some(score) = detector.score(&embedding)? else {
+                continue;
+            };
+            classifications += 1;
+            max_confidence = max_confidence.max(score.confidence);
+            if score.rose {
+                rises += 1;
+            }
+            if score.rose || score.confidence > 0.01 {
+                let t = fed as f32 / 16_000.0;
+                let mark = if score.rose { "  <- rose" } else { "" };
+                println!("  t={t:6.2}s confidence = {:.4}{mark}", score.confidence);
+            }
         }
     }
-    println!("MAX confidence: {max_c:.4}");
+    println!("Classifications: {classifications}");
+    println!("MAX confidence: {max_confidence:.4}");
+    // Only a rise while idle wakes røst. One phrase can dip and rise again,
+    // but by then the main loop is listening.
+    println!("Rises across the threshold: {rises}");
     Ok(())
 }
 
@@ -378,9 +379,7 @@ fn run_main_loop(
     audio_stream: &audio::AudioStream,
     pipeline_handle: &pipeline::Pipeline,
     shutdown_flag: &AtomicBool,
-    detector: &mut wakeword::WakeWordDetector,
-    submit_detector: &mut Option<wakeword::WakeWordDetector>,
-    cancel_detector: &mut Option<wakeword::WakeWordDetector>,
+    wake_words: &mut wakeword::WakeWords,
     silero_vad: &mut vad::SileroVad,
     wake_sound: &Option<playback::SoundClip>,
     main_player: &playback::AudioPlayer,
@@ -410,100 +409,62 @@ fn run_main_loop(
         }
 
         match audio_stream.recv() {
-            Ok(chunk) => match state {
-                LoopState::Idle => match detector.process(&chunk) {
-                    Ok(true) => {
-                        info!("Wake word detected! Listening...");
-                        interrupt();
-                        if let Some(clip) = wake_sound {
-                            main_player.play_sound(clip);
-                        }
-                        state = LoopState::Listening;
-                        speech_buffer.clear();
-                    }
-                    Ok(false) => {}
-                    Err(e) => {
-                        warn!("Wake word error: {e}");
-                    }
-                },
-                LoopState::Listening => {
-                    speech_buffer.extend_from_slice(&chunk);
-
-                    if let Some(d) = submit_detector.as_mut() {
-                        match d.process(&chunk) {
-                            Ok(true) => {
-                                info!("Submit word detected, submitting speech");
-                                send_speech(
-                                    &mut speech_buffer,
-                                    pipeline_handle,
-                                    detector,
-                                    submit_detector.as_mut(),
-                                    cancel_detector.as_mut(),
-                                    silero_vad,
-                                );
-                                state = LoopState::Idle;
-                                continue;
+            Ok(chunk) => {
+                // In every state, so that no word starts from an empty window.
+                let heard = wake_words.process(&chunk);
+                match state {
+                    LoopState::Idle => {
+                        if heard.wake {
+                            info!("Wake word detected! Listening...");
+                            interrupt();
+                            if let Some(clip) = wake_sound {
+                                main_player.play_sound(clip);
                             }
-                            Err(e) => warn!("Submit word error: {e}"),
-                            _ => {}
+                            state = LoopState::Listening;
+                            speech_buffer.clear();
                         }
                     }
+                    LoopState::Listening => {
+                        speech_buffer.extend_from_slice(&chunk);
 
-                    if let Some(d) = cancel_detector.as_mut() {
-                        match d.process(&chunk) {
-                            Ok(true) => {
-                                info!("Cancel word detected, discarding speech");
-                                speech_buffer.clear();
-                                detector.reset();
-                                if let Some(d) = submit_detector.as_mut() {
-                                    d.reset();
-                                }
-                                d.reset();
-                                silero_vad.reset();
-                                state = LoopState::Idle;
-                                info!("Listening for wake word...");
-                                continue;
-                            }
-                            Err(e) => warn!("Cancel word error: {e}"),
-                            _ => {}
+                        if heard.submit {
+                            info!("Submit word detected, submitting speech");
+                            send_speech(&mut speech_buffer, pipeline_handle, silero_vad);
+                            state = LoopState::Idle;
+                            continue;
                         }
-                    }
 
-                    let vad_result = silero_vad.process(&chunk);
-                    let speech_ended = matches!(vad_result, Ok(Some(false)));
-
-                    if let Err(e) = vad_result {
-                        warn!("VAD error: {e}");
-                    }
-
-                    if speech_ended {
-                        send_speech(
-                            &mut speech_buffer,
-                            pipeline_handle,
-                            detector,
-                            submit_detector.as_mut(),
-                            cancel_detector.as_mut(),
-                            silero_vad,
-                        );
-                        state = LoopState::Idle;
-                    }
-
-                    if speech_buffer.len() > 16000 * 30 {
-                        warn!("Speech buffer exceeded 30s, discarding");
-                        speech_buffer.clear();
-                        detector.reset();
-                        if let Some(d) = submit_detector.as_mut() {
-                            d.reset();
+                        if heard.cancel {
+                            info!("Cancel word detected, discarding speech");
+                            speech_buffer.clear();
+                            silero_vad.reset();
+                            state = LoopState::Idle;
+                            info!("Listening for wake word...");
+                            continue;
                         }
-                        if let Some(d) = cancel_detector.as_mut() {
-                            d.reset();
+
+                        let vad_result = silero_vad.process(&chunk);
+                        let speech_ended = matches!(vad_result, Ok(Some(false)));
+
+                        if let Err(e) = vad_result {
+                            warn!("VAD error: {e}");
                         }
-                        silero_vad.reset();
-                        state = LoopState::Idle;
-                        info!("Listening for wake word...");
+
+                        if speech_ended {
+                            send_speech(&mut speech_buffer, pipeline_handle, silero_vad);
+                            state = LoopState::Idle;
+                        }
+
+                        if speech_buffer.len() > 16000 * 30 {
+                            warn!("Speech buffer exceeded 30s, discarding");
+                            speech_buffer.clear();
+                            silero_vad.reset();
+                            state = LoopState::Idle;
+                            info!("Listening for wake word...");
+                        }
                     }
                 }
-            },
+            }
             Err(e) => {
                 error!("Audio stream error: {e}");
                 break;
@@ -515,9 +476,6 @@ fn run_main_loop(
 fn send_speech(
     speech_buffer: &mut Vec<f32>,
     pipeline_handle: &pipeline::Pipeline,
-    detector: &mut wakeword::WakeWordDetector,
-    submit_detector: Option<&mut wakeword::WakeWordDetector>,
-    cancel_detector: Option<&mut wakeword::WakeWordDetector>,
     silero_vad: &mut vad::SileroVad,
 ) {
     let duration = speech_buffer.len() as f32 / 16000.0;
@@ -528,13 +486,6 @@ fn send_speech(
         tracing::warn!("Pipeline worker busy, dropping speech");
     }
 
-    detector.reset();
-    if let Some(d) = submit_detector {
-        d.reset();
-    }
-    if let Some(d) = cancel_detector {
-        d.reset();
-    }
     silero_vad.reset();
     info!("Listening for wake word...");
 }

@@ -9,6 +9,10 @@ use crate::dtw;
 use crate::embedding::{EMBEDDING_DIM, EmbeddingExtractor};
 use crate::enroll::EnrollmentData;
 
+/// How many embeddings (80ms each) a spoken word may be shorter or longer
+/// than the enrolled samples.
+const LENGTH_SLACK: usize = 3;
+
 /// Run live detection against enrolled templates.
 pub fn run(
     name: &str,
@@ -40,10 +44,10 @@ pub fn run(
     let audio_stream = AudioStream::start(audio_config).context("Failed to start audio capture")?;
 
     // Sliding window of recent embeddings
-    let window_capacity = max_len + 4; // some headroom
-    let mut window: Vec<[f32; EMBEDDING_DIM]> = Vec::with_capacity(window_capacity);
+    let window_capacity = max_len + LENGTH_SLACK;
+    let mut window: Vec<[f32; EMBEDDING_DIM]> = Vec::with_capacity(window_capacity + 1);
 
-    let mut last_detection = Instant::now();
+    let mut last_detection: Option<Instant> = None;
     let refractory_period = std::time::Duration::from_millis(1500);
     let mut check_counter = 0u32;
 
@@ -61,17 +65,12 @@ pub fn run(
 
             check_counter += 1;
 
-            // Check every embedding (they arrive ~every 640ms worth of audio)
-            if window.len() >= min_len {
-                // Try different query window sizes around the template lengths
-                let query_min = min_len.saturating_sub(2).max(1);
-                let query_max = (max_len + 2).min(window.len());
-
+            // Check every embedding (one per 80ms of audio), trying different
+            // query window sizes around the template lengths
+            let query_min = min_len.saturating_sub(LENGTH_SLACK).max(1);
+            if window.len() >= query_min {
                 let mut best_dist = f32::INFINITY;
-                for query_len in query_min..=query_max {
-                    if query_len > window.len() {
-                        continue;
-                    }
+                for query_len in query_min..=window.len() {
                     let start = window.len() - query_len;
                     let query = &window[start..];
                     let dist = dtw::best_match_distance(query, &templates);
@@ -80,15 +79,15 @@ pub fn run(
                     }
                 }
 
-                if verbose && check_counter.is_multiple_of(4) {
+                if verbose && check_counter.is_multiple_of(6) {
                     println!("  distance: {best_dist:.4}");
                 }
 
-                if best_dist < threshold && last_detection.elapsed() >= refractory_period {
+                let rested = last_detection.is_none_or(|t| t.elapsed() >= refractory_period);
+                if best_dist < threshold && rested {
                     println!(">>> DETECTED '{name}' (distance: {best_dist:.4})");
-                    last_detection = Instant::now();
+                    last_detection = Some(Instant::now());
                     window.clear();
-                    extractor.reset();
                 }
             }
         }

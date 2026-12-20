@@ -1,7 +1,7 @@
 use std::io::Write;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::audio::AudioStream;
@@ -9,20 +9,32 @@ use crate::config::AudioConfig;
 use crate::embedding::{EMBEDDING_DIM, EmbeddingExtractor};
 use crate::vad::SileroVad;
 
-/// Current on-disk format version. Bump when changing the schema in an
-/// incompatible way; older files without `version` default to 1.
-pub const ENROLLMENT_FORMAT_VERSION: u32 = 1;
+/// Current on-disk format version. Bump when the schema changes in an
+/// incompatible way, and when `EmbeddingExtractor` starts producing different
+/// values or a different rate, since saved embeddings are compared with live
+/// ones. Files without `version` are version 1. The audio is not saved, so an
+/// old file cannot be converted and `load` refuses it.
+///
+/// 1: 5 mel frames per 80ms, and repeated embeddings at the start of a sample.
+/// 2: 8 mel frames per 80ms, one embedding per 80ms.
+const ENROLLMENT_FORMAT_VERSION: u32 = 2;
 
 fn default_format_version() -> u32 {
     1
+}
+
+/// The part of the file that is readable whatever its version.
+#[derive(Deserialize)]
+struct Header {
+    #[serde(default = "default_format_version")]
+    version: u32,
 }
 
 /// Persisted enrollment data: a set of embedding sequences for a named word.
 /// Uses `Vec<Vec<Vec<f32>>>` for serde compatibility (arrays > 32 aren't auto-supported).
 #[derive(Debug, Serialize, Deserialize)]
 pub struct EnrollmentData {
-    #[serde(default = "default_format_version")]
-    pub version: u32,
+    version: u32,
     pub name: String,
     pub samples: Vec<Vec<Vec<f32>>>,
 }
@@ -61,8 +73,29 @@ impl EnrollmentData {
     pub fn load(path: &Path) -> Result<Self> {
         let contents = std::fs::read_to_string(path)
             .with_context(|| format!("Failed to read enrollment file: {path:?}"))?;
-        serde_json::from_str(&contents)
-            .with_context(|| format!("Failed to parse enrollment file: {path:?}"))
+        Self::parse(&contents).with_context(|| format!("Cannot use enrollment file {path:?}"))
+    }
+
+    fn parse(contents: &str) -> Result<Self> {
+        let Header { version } = serde_json::from_str(contents)?;
+        ensure!(
+            version == ENROLLMENT_FORMAT_VERSION,
+            "it has format version {version}, but this build needs version \
+             {ENROLLMENT_FORMAT_VERSION}. Record the word again with `rost enroll`"
+        );
+        let data: Self = serde_json::from_str(contents)?;
+        ensure!(
+            !data.samples.is_empty() && data.samples.iter().all(|seq| !seq.is_empty()),
+            "it has no samples, or an empty one"
+        );
+        ensure!(
+            data.samples
+                .iter()
+                .flatten()
+                .all(|e| e.len() == EMBEDDING_DIM),
+            "it has embeddings that are not {EMBEDDING_DIM} values long"
+        );
+        Ok(data)
     }
 
     /// Save enrollment data to a JSON file. Writes atomically via a `.tmp`
@@ -192,4 +225,43 @@ pub fn run(
 
     audio_stream.stop();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_error(json: &str) -> String {
+        EnrollmentData::parse(json).map_or_else(|e| format!("{e:#}"), |_| "parsed".into())
+    }
+
+    #[test]
+    fn current_version_round_trips() -> Result<()> {
+        let samples = vec![vec![[0.5; EMBEDDING_DIM]; 3]];
+        let data = EnrollmentData::from_arrays("submit".into(), samples.clone());
+        let parsed = EnrollmentData::parse(&serde_json::to_string(&data)?)?;
+        assert_eq!(parsed.name, "submit");
+        assert_eq!(parsed.to_arrays(), samples);
+        Ok(())
+    }
+
+    #[test]
+    fn other_versions_are_refused_before_the_rest_is_read() {
+        let unversioned = parse_error(r#"{"name": "submit", "samples": []}"#);
+        assert!(unversioned.contains("format version 1"), "{unversioned}");
+        assert!(unversioned.contains("rost enroll"), "{unversioned}");
+
+        let newer = parse_error(r#"{"samples": "a new schema", "version": 99}"#);
+        assert!(newer.contains("format version 99"), "{newer}");
+    }
+
+    #[test]
+    fn malformed_samples_are_refused() {
+        for samples in ["[]", "[[]]", "[[[1.0, 2.0]]]"] {
+            let json = format!(
+                r#"{{"version": {ENROLLMENT_FORMAT_VERSION}, "name": "x", "samples": {samples}}}"#
+            );
+            assert!(parse_error(&json).contains("it has"), "{samples}");
+        }
+    }
 }

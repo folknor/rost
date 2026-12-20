@@ -30,6 +30,8 @@ pub struct WakeWordConfig {
     pub model: String,
     #[serde(default = "default_wakeword_threshold")]
     pub threshold: f32,
+    /// Directory holding the classifier. The shared mel and embedding models
+    /// are loaded from the wake word's directory only.
     #[serde(default = "default_models_dir")]
     pub models_dir: String,
 }
