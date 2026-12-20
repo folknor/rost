@@ -28,50 +28,6 @@ fails. `EmbeddingExtractor` then treats the audio on both sides as consecutive, 
 the gap. The effect is a possible missed or false wake word just after an overload. Read from the
 code, not observed.
 
-## F50. The kernel API makes the encoder write large intermediates to memory and read them back
-
-For E3 in `notes/stt-engine.md`, which may change the API of `crates/rost-whisper/src/kernels/`.
-Read from the code, not timed. At the full context of nb-whisper small, per encoder layer:
-
-- The feed-forward block is two `Compute::linear` calls, so the 18 MB between them leave the cache.
-  One call for both products could take a block of rows through both. It would replace
-  `Activations::feed_forward`, the only place with this pair.
-- The query, key and value product writes 14 MB, and `KeyValues::store` then copies the keys and
-  values into the cache on one thread. A product that writes into the cache directly avoids that. In
-  `Activations::self_attention` the caches are known before the product for this reason.
-  `Decoder::next_window` does the same for the audio, 9 MB per decoder layer.
-
-Cross-attention gets the rows of all beams as one run, so that a kernel can go through the audio's
-keys and values once for all of them. The scalar kernel goes through them once per row.
-
-## F22. Short phrases can still be typed several times
-
-`src/stt.rs`. At the audio context røst uses, nb-whisper-small turned a 1 s clip of "Ble godtatt."
-into "Ble godtatt.ble godtatt.ble godtatt." and so on. Other margins moved the failure to other
-clips. `remove_repetition_loops` misses these: it splits on spaces only, needs three repeats, and
-needs phrases of three words or more. "Hei, Jovis. Hei, Jovis." passes for the same reasons. A fix
-could improve that function, or decode again with the full context when the result looks looped.
-
-## F80. The engine's crate doc still promises one binary for every machine
-
-`crates/rost-whisper/src/lib.rs` says one binary runs on every x86-64 CPU and nothing may depend on
-`target-cpu`. The Goal in `notes/stt-engine.md` now says each machine builds its own binary and
-`target-cpu=native` is fine. The sentence should say what still holds: kernels are chosen at run time.
-
-## F70. The submit word is typed with the rest
-
-`Listener` in `src/listener.rs` hands over all audio up to the frame in which the submit word is
-heard, so whisper transcribes the word too. Read from the code. No submit word is configured today.
-The score rises only around the end of the word, so a fix must guess where it began, and the word may
-already be in a piece that was cut off and sent.
-
-## F71. A ydotool that hangs blocks all typing until røst is restarted
-
-`type_text` in `src/ydotool.rs` waits for `ydotool` without a time limit. The worker thread then does
-nothing more. røst keeps listening and reports dictations as lost when the queue is full, which takes
-64 pieces. A limit must allow for long texts, since `ydotool` pauses between keys. Read from the code,
-not observed.
-
 ## F72. Losing and reopening a real microphone is untested
 
 `AudioStream` in `src/audio.rs` is tested with a fake device only. Unplug the microphone during a
@@ -82,6 +38,56 @@ from that session opens.
 ## F40. The engine does not notice repetition in a text of 32 tokens or fewer
 
 `crates/rost-whisper/src/decoding/search.rs`. Both the early stop and the entropy threshold need more
-than 32 tokens, as in whisper.cpp. A short clip typed three times over, as in F22, stays below that and
+than 32 tokens, as in whisper.cpp. A short clip typed three times over stays below that and
 passes if the model is confident. A lower limit for short clips would catch it, but must not reject
-something that was really said several times. Read from the code, not observed with the engine.
+something that was really said several times. `Transcriber::transcribe` in `src/stt.rs` decodes a clip
+again if it gives more letters than can be said in its length. Read from the code, not observed with
+the engine.
+
+## F91. Medium and large nb-whisper files have never been loaded by the engine
+
+`crates/rost-whisper/src/loader.rs`. The README lists q5_0 downloads for small, medium and large, but
+only the small file was ever read, and checked against an independent reader. The vocabulary sizes
+51865 and 51866 and the larger dimensions are covered by unit tests only. Download the other two and
+load them; natle#104 names medium.
+
+## F92. The engine crate carries no license notices
+
+`crates/rost-whisper` has no license file or source credit, and nothing in its sources names the
+clones in `research/`. The Goal in `notes/stt-engine.md` says notices are kept for code taken from
+them. Establish whether anything was ported (the q5_0 layout, the mel, the beam bookkeeping), and add
+the notices that apply.
+
+## F140. ydotool does not type Norwegian letters, as far as its source shows
+
+`README.md` says `ydotool type` falls back to Unicode keysym injection for them. The upstream source
+of 1.0.4 (and of its main branch) has no such fallback. It looks every byte up in a table of 128 ASCII
+keys, and the bytes of "æ", "ø" and "å" are outside it: a negative index where `char` is signed. 0.1.8
+drops the rest of the 128 bytes it has read when it meets an unknown character. The table also assumes
+a US layout, so some punctuation comes out wrong on a Norwegian one. Read from the source, not run.
+Find out which version or patch is installed where røst runs, and what arrives in the window. If the
+letters are lost, røst needs another way to type, and the README is wrong either way.
+
+## F130. røst still transcribes with whisper.cpp
+
+`src/stt.rs` uses whisper-rs. `rost_whisper::Engine` transcribes whole clips now, so røst can switch
+once the engine is fast enough. F1 comes with it. With greedy decoding and no fallback the engine gave
+the same text as whisper.cpp on all ten recordings under 30 s that were tried. What will differ:
+
+- Clips that take more than one window. whisper.cpp gives each window the text of the one before, also
+  with `no_context`, and the engine never does. røst cuts speech into pieces of at most 28 s, so this
+  does not reach it today.
+- The search with several beams. whisper.cpp draws candidates at random, the engine takes the likeliest.
+  With beam 5 and fallback, `dump.wav` came out 4 words different. Nobody has judged which is better.
+- Places where two tokens are nearly as likely. After the same tokens, the two engines' log-probabilities
+  were up to 0.7 apart.
+- A timestamp that ends a segment is always later than its start, the average log-probability counts the
+  end token, and music notes split over two tokens are suppressed too.
+
+## F120. Cross-attention reads the keys and values of the whole audio at every decoder step
+
+`crates/rost-whisper/src/kernels/key_values.rs` keeps them as `f32`. With the small model and a full
+window that is 110 MB over the twelve layers, read once per step for all beams together, next to about
+100 MB of weights. It should cost a good part of each step wherever the caches do not hold it. Keeping
+them in 16 bits would halve it, but changes the arithmetic, and the Xeon cannot convert half precision
+in hardware. Sizes calculated, the share of the time not measured.

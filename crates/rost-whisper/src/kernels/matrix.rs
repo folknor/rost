@@ -110,18 +110,24 @@ impl Matrix {
             .and_then(|n| n.checked_mul(BLOCK_BYTES));
         check(rows, cols, blocks.len(), bytes)?;
         let (blocks, _) = blocks.as_chunks::<BLOCK_BYTES>();
-        let blocks = blocks.iter().map(|block| {
-            let (scale, weights) = q5_0::unpack(block);
-            Block { scale, weights }
-        });
         let weights = if isa.level() == Level::Scalar {
-            Weights::Q5_0(blocks.collect())
+            Weights::Q5_0(
+                blocks
+                    .iter()
+                    .map(|block| {
+                        let (scale, weights) = q5_0::unpack(block);
+                        Block { scale, weights }
+                    })
+                    .collect(),
+            )
         } else {
             let per_row = cols / BLOCK;
             let mut groups = vec![Packed::default(); rows.div_ceil(GROUP) * per_row];
-            for (i, block) in blocks.enumerate() {
-                let (row, col) = (i / per_row, i % per_row);
-                groups[row / GROUP * per_row + col].set(row % GROUP, &block);
+            for (row, blocks) in blocks.chunks_exact(per_row).enumerate() {
+                let panel = &mut groups[row / GROUP * per_row..][..per_row];
+                for (group, block) in panel.iter_mut().zip(blocks) {
+                    group.set_file_block(row % GROUP, block);
+                }
             }
             Weights::Q5_0Panels(groups)
         };
@@ -188,6 +194,28 @@ impl Block {
 }
 
 impl Packed {
+    fn set_file_block(&mut self, row: usize, block: &[u8; BLOCK_BYTES]) {
+        let [low_scale, high_scale, h0, h1, h2, h3, low @ ..] = *block;
+        self.scales[row] = q5_0::f16_to_f32(u16::from_le_bytes([low_scale, high_scale]));
+        let high = u32::from_le_bytes([h0, h1, h2, h3]);
+        for lane in 0..4 {
+            let at = 4 * row + lane;
+            // Gather this lane's bit from each successive group of four weights.
+            let bits = (high >> lane) & 0x1111_1111;
+            let pairs = (bits | bits >> 3) & 0x0303_0303;
+            let quads = (pairs | pairs >> 6) & 0x000f_000f;
+            self.high[at] = (quads | quads >> 12).to_le_bytes()[0];
+
+            // The file pairs weights 16 apart. The panel pairs weights four apart.
+            let [a, b, c, d] = [low[lane], low[lane + 4], low[lane + 8], low[lane + 12]];
+            self.low[0][at] = (a & 15) | (b << 4);
+            self.low[1][at] = (c & 15) | (d << 4);
+            self.low[2][at] = (a >> 4) | (b & 0xf0);
+            self.low[3][at] = (c >> 4) | (d & 0xf0);
+        }
+    }
+
+    #[cfg(test)]
     fn set(&mut self, row: usize, block: &Block) {
         self.scales[row] = block.scale;
         for (i, weight) in block.weights.iter().enumerate() {
@@ -235,6 +263,36 @@ mod tests {
         assert!(Matrix::from_q5_0(isa, 2, 64, &[0; 4 * BLOCK_BYTES]).is_ok());
         assert!(Matrix::from_q5_0(isa, 2, 64, &[0; 4 * BLOCK_BYTES + 1]).is_err());
         assert!(Matrix::from_q5_0(isa, 2, 33, &[0; 4 * BLOCK_BYTES]).is_err());
+    }
+
+    #[test]
+    fn packed_file_blocks_match_unpack_then_pack_bit_for_bit() {
+        for scale in 0..=u16::MAX {
+            let mut group = Packed::default();
+            let mut expected = Packed::default();
+            let mut bytes = [0; BLOCK_BYTES];
+            bytes[..2].copy_from_slice(&scale.to_le_bytes());
+            for row in 0..GROUP {
+                let high = u32::from(scale)
+                    .wrapping_mul(0x9e37_79b9)
+                    .rotate_left(u32::try_from(row).expect("panel row"));
+                bytes[2..6].copy_from_slice(&high.to_le_bytes());
+                for (i, byte) in bytes[6..].iter_mut().enumerate() {
+                    *byte = scale
+                        .wrapping_add(u16::try_from(i * 37 + row).expect("block index"))
+                        .to_le_bytes()[0];
+                }
+                group.set_file_block(row, &bytes);
+                let (scale, weights) = q5_0::unpack(&bytes);
+                expected.set(row, &Block { scale, weights });
+                assert_eq!(
+                    group.scales.map(f32::to_bits),
+                    expected.scales.map(f32::to_bits)
+                );
+                assert_eq!(group.high, expected.high);
+                assert_eq!(group.low, expected.low);
+            }
+        }
     }
 
     #[test]

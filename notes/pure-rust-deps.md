@@ -58,7 +58,7 @@ Consequences:
 - AVX1 has 256-bit float instructions but only 128-bit integer ones.
 - Benchmarks count only on the two target machines. The development machine takes faster code paths.
 - The Quadro is no help: 2 GB of memory and no Vulkan support. This is CPU-only.
-- Never build with `target-cpu=native` on a newer machine and run the result on the Xeon.
+- Each machine builds its own binary from source, so `target-cpu=native` is fine.
 
 ## 2. Conclusions
 
@@ -511,8 +511,6 @@ items are in `notes/stt-engine.md`.
 - Is f32 or q5_0 faster there, for the encoder and for the decoder?
 - Does beam size 5 pay for itself on six old cores?
 - Which sound server does it run?
-- Does a build made on a newer machine run there at all? From memory, whisper.cpp targets the build
-  machine's CPU by default, so check before copying a binary over.
 
 **Needs a test**
 

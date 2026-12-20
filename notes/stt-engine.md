@@ -23,49 +23,6 @@ Requirements that hold for every engine item:
 
 ## Engine
 
-The crate is `crates/rost-whisper`. Its shared types, thread pool and scalar kernels are done, and
-the doc comments state what each part promises the others. The items below fill in the `todo!()`
-bodies. Files per item, under `src/`:
-
-| Item | Files |
-|---|---|
-| E3 | `kernels/` |
-| E7 | `engine.rs` |
-
-The rest is shared: `lib.rs`, `model.rs`, `options.rs`, `transcript.rs`, `token_model.rs`,
-`pool.rs`, `cancel.rs`, `error.rs`, `language.rs`. A module can become a directory.
-
-### E3. Kernels
-
-Vector versions of the scalar kernels in `kernels/scalar.rs`, tested against them: matrix products
-for f32 and for q5_0 weights, attention, softmax, log-sum-exp, GELU and layer norm. One set for AVX
-without AVX2 or FMA (with SSSE3/SSE4.1 integer code), one for AVX2 with FMA. Each can pack `Matrix`
-and `KeyValues` as it likes. Speed is measured with `brokkr bench kernel`, on both target machines.
-
-### E7. Put it together and match whisper.cpp
-
-Wire the parts of the engine into one transcription call, and compare with whisper.cpp through whisper-rs on
-identical audio and settings: text, and speed at equal context and thread count. `dump.wav` in the
-repository root (ignored by git) is a real recording. The comparison is `brokkr bench transcribe`
-(`brokkr.d/bench.toml`), which so far runs only whisper.cpp: add `rost` to its `engine` param and to
-`crates/rost-bench/src/transcribe.rs`. Switching røst over to the engine is a separate, later item.
-
-Known differences, from reading whisper.cpp: its beam search draws candidates at random, so only
-greedy decoding can match token for token. Its no-speech probability is wrong (F1 in
-`notes/findings.md`). It approximates GELU. It can move past audio that a short context did not
-cover, and allows timestamps there. It counts `(samples - 40) / 160` frames of audio where the engine
-counts `samples / 160`, so its clip can end one frame earlier, and it refuses a clip of exactly 100 ms.
-
-Decoding differs on purpose in these ways, so a comparison should look at the first attempt, without
-fallback temperatures. The list of the engine has two more non-speech tokens, the halves of split music
-notes. A timestamp that ends a segment must be later than its start. A clip whose first timestamp is
-in its last 100 ms keeps its text. After an unfinished segment the next window starts where the last
-finished one ended, not at the start of the unfinished one. The average log-probability counts the end
-token, and at higher temperatures it is still that of the model at temperature 1. A window may use the
-whole text context, not half of it. The engine returns the end token and any unfinished text in
-`DecodedWindow::tokens`, which whisper.cpp leaves out.
-
-With the q5_0 model, logits are no measure of small errors, and even greedy text can differ where two
-tokens are close. Adding 1e-6 to every value of the spectrogram moved whisper.cpp's own logits by up to
-0.6, on a scale of 40 to 90. The engine's spectrogram is within 2e-5 of whisper.cpp's on three
-recordings, and that alone moved them by 0.3 to 1.1, with the same best first token each time.
+The crate is `crates/rost-whisper`. It transcribes whole clips, with vector kernels for both CPUs, and
+the doc comments state what each part promises the others. No item of the engine is open. What is
+left to look into is in `notes/findings.md`.
