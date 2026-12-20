@@ -5,6 +5,16 @@
 local FIELDS = { "engine", "build", "threads", "beam", "fallback", "audio_context", "samples",
     "load_us", "best_pass_us", "pass_us" }
 
+function validate(params, keys)
+    if params.engine ~= "whisper.cpp" then return end
+    if keys.prompt ~= "none" or params["encoder-weights"] ~= "as-stored" then
+        fail("whisper.cpp takes no --prompt or --encoder-weights here")
+    end
+    if params.context == "fit-then-full" then
+        fail("whisper.cpp has no retry at the full context here")
+    end
+end
+
 function preflight(params)
     for _, file in ipairs({ params.model.file, params.recording.file }) do
         local why = page_cache(file, "warm")
@@ -14,23 +24,29 @@ end
 
 function bench(params)
     local inputs = { params.model.file, params.recording.file }
-    local r = binary_with({ warm = inputs, measured = true }, "transcribe", {
+    local passes = params.recording.passes.transcribe
+    local flags = {
         engine = params.engine,
         model = params.model.file,
         recording = params.recording.file,
         beam = params.beam,
         threads = params.threads,
         fallback = params.fallback,
-        passes = params.passes,
-    }):ok()
+        passes = passes,
+        context = params.context,
+        margin = params.margin,
+        ["encoder-weights"] = params["encoder-weights"],
+    }
+    if params.prompt.text ~= "" then flags.prompt = params.prompt.text end
+    local r = binary_with({ warm = inputs, measured = true }, "transcribe", flags):ok()
     local report = json.decode(r.stdout)
     -- Only these, so that nothing the harness may print one day is stored by accident.
     for _, field in ipairs(FIELDS) do
         if report[field] == nil then fail("the harness reported no " .. field) end
         record[field] = report[field]
     end
-    if #report.pass_us ~= tonumber(params.passes) then
-        fail("the harness reported " .. #report.pass_us .. " passes, not " .. params.passes)
+    if #report.pass_us ~= passes then
+        fail("the harness reported " .. #report.pass_us .. " passes, not " .. passes)
     end
     if report.text == nil then fail("the harness reported no digest of the text") end
     return report.text

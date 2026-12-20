@@ -2,17 +2,23 @@
 //!
 //! Each job is timed for real on this machine and takes `--slowdown` times as long on the clock,
 //! so that a faster machine can estimate a slower one. One job runs at a time, and before each all
-//! audio that has arrived by then is pushed, as a caller with one worker thread would.
+//! audio that has arrived by then is pushed, as a caller with one worker thread would. The clock
+//! does not wait: a replay takes as long as its jobs.
+//!
+//! With `--json` it replays one recording `--passes` times and prints one JSON object of
+//! measurements, with a digest of the final text in place of the text, for `brokkr bench live`.
 
-use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::num::{NonZeroU32, NonZeroUsize};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use rost_live::Live;
 use rost_vad::{Silero, Threshold};
-use rost_whisper::{Cancel, Engine, EngineOptions};
+use rost_whisper::{Cancel, Engine, EngineOptions, TranscribeOptions};
+use serde_json::json;
 
+use crate::digest::digest;
 use crate::score::options;
 use crate::wav;
 
@@ -35,6 +41,12 @@ pub struct Args {
     /// Print each update's text
     #[arg(long)]
     show_text: bool,
+    /// Print measurements as JSON, without any text, for one recording
+    #[arg(long)]
+    json: bool,
+    /// How many times to replay each recording
+    #[arg(long, default_value = "1")]
+    passes: NonZeroU32,
 }
 
 const RATE: f64 = 16_000.0;
@@ -46,6 +58,44 @@ struct Update {
     shown_to: f64,
     /// Words that were on screen before and are gone now, with none for them yet.
     withdrawn: bool,
+    /// Whether the text on screen changed.
+    changed: bool,
+}
+
+/// One replay of a recording.
+struct Replay {
+    length: f64,
+    updates: Vec<Update>,
+    /// When the final text was there, on the clock.
+    done: f64,
+    /// Seconds spent in jobs, on this machine.
+    busy: f64,
+    slowdown: f64,
+    jobs: usize,
+    pieces: usize,
+    text: String,
+}
+
+impl Replay {
+    /// The updates while audio still arrives that changed what is on screen.
+    fn live(&self) -> Vec<&Update> {
+        self.updates
+            .iter()
+            .filter(|u| u.at <= self.length && u.changed)
+            .collect()
+    }
+
+    fn gaps(&self) -> Vec<f64> {
+        self.live().windows(2).map(|w| w[1].at - w[0].at).collect()
+    }
+
+    fn ages(&self) -> Vec<f64> {
+        self.live().iter().map(|u| u.at - u.shown_to).collect()
+    }
+
+    fn withdrawals(&self) -> usize {
+        self.updates.iter().filter(|u| u.withdrawn).count()
+    }
 }
 
 pub fn run(args: &Args) -> Result<()> {
@@ -60,6 +110,9 @@ pub fn run(args: &Args) -> Result<()> {
     let silero = Silero::load(&args.silero)
         .with_context(|| format!("cannot load {}", args.silero.display()))?;
     let options = options(String::new());
+    if args.json {
+        return json_report(args, &engine, &silero, &options);
+    }
     println!(
         "model {}, slowdown {}, threads {}",
         args.model.display(),
@@ -68,117 +121,170 @@ pub fn run(args: &Args) -> Result<()> {
     );
     for path in &args.recording {
         let samples = wav::read(path)?;
-        let length = samples.len() as f64 / RATE;
-        let mut live = Live::new(Some(silero.stream()), Threshold::default());
-        let mut clock = 0.0f64;
-        let mut pushed = 0;
-        let mut updates: Vec<Update> = Vec::new();
-        let mut shown = 0.0f64;
-        let mut busy = 0.0f64;
-        let mut jobs = 0;
-        loop {
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "the clock is positive and far below the limit"
-            )]
-            let arrived = ((clock * RATE) as usize).min(samples.len());
-            live.push(&samples[pushed..arrived]);
-            pushed = arrived;
-            if pushed == samples.len() {
-                live.end();
-            }
-            let Some(job) = live.job() else {
-                if live.snapshot().done {
-                    break;
-                }
-                // Wait for the next frame of audio.
-                clock = clock.max(pushed as f64 / RATE) + 0.032;
-                continue;
-            };
+        for _ in 0..args.passes.get() {
+            let replay = replay(args, &engine, &silero, &options, &samples)?;
             let started = Instant::now();
-            let transcript = job.run(&engine, &options, Cancel::never())?;
-            let took = started.elapsed().as_secs_f64() * args.slowdown;
-            busy += took;
-            jobs += 1;
-            clock += took;
-            let before = live.snapshot();
-            live.apply(&job.range, &transcript);
-            let after = live.snapshot();
-            let had = before.committed.len() + before.tentative.len();
-            let has = after.committed.len() + after.tentative.len();
-            if let Some(range) = &after.tentative_range {
-                shown = range.end as f64 / RATE;
-            } else if after.committed != before.committed {
-                shown = live.pieces().map(|p| p.end).max().unwrap_or(0) as f64 / RATE;
+            let whole = engine
+                .transcribe(&samples, &options, Cancel::never())?
+                .text();
+            let whole_took = started.elapsed().as_secs_f64() * args.slowdown;
+            report(path, &replay, replay.text == whole, whole_took);
+            if replay.text != whole {
+                println!("  live:  {:?}\n  whole: {whole:?}", replay.text);
             }
-            updates.push(Update {
-                at: clock,
-                shown_to: shown,
-                withdrawn: has < had,
-            });
-            if args.show_text {
-                println!(
-                    "  {clock:6.2} s, audio to {shown:6.2} s: [{}] {}",
-                    after.committed, after.tentative
-                );
-            }
-        }
-        let text = live.text().unwrap_or_default();
-        let started = Instant::now();
-        let whole = engine
-            .transcribe(&samples, &options, Cancel::never())?
-            .text();
-        let whole_took = started.elapsed().as_secs_f64() * args.slowdown;
-        report(
-            path,
-            length,
-            &updates,
-            clock,
-            busy,
-            jobs,
-            live.pieces().count(),
-            text == whole,
-            whole_took,
-        );
-        if text != whole {
-            println!("  live:  {text:?}\n  whole: {whole:?}");
         }
     }
     Ok(())
 }
 
-#[expect(clippy::too_many_arguments, reason = "one line of numbers")]
-fn report(
-    path: &std::path::Path,
-    length: f64,
-    updates: &[Update],
-    done: f64,
-    busy: f64,
-    jobs: usize,
-    pieces: usize,
-    same: bool,
-    whole: f64,
-) {
-    // While audio still arrives.
-    let live: Vec<&Update> = updates.iter().filter(|u| u.at <= length).collect();
-    let mut gaps: Vec<f64> = live.windows(2).map(|w| w[1].at - w[0].at).collect();
-    let mut ages: Vec<f64> = live.iter().map(|u| u.at - u.shown_to).collect();
+fn json_report(
+    args: &Args,
+    engine: &Engine,
+    silero: &Silero,
+    options: &TranscribeOptions,
+) -> Result<()> {
+    let [path] = args.recording.as_slice() else {
+        anyhow::bail!("--json takes one recording");
+    };
+    let samples = wav::read(path)?;
+    let micros = |seconds: f64| (seconds * 1e6).round();
+    let mut passes = Vec::new();
+    let mut text: Option<String> = None;
+    for _ in 0..args.passes.get() {
+        let replay = replay(args, engine, silero, options, &samples)?;
+        // The pieces are cut by the detector alone, so the final text does not depend on timing.
+        if let Some(text) = &text {
+            ensure!(
+                *text == replay.text,
+                "the replays gave different final texts"
+            );
+        }
+        let (mut gaps, mut ages) = (replay.gaps(), replay.ages());
+        passes.push(json!({
+            "jobs": replay.jobs,
+            "busy_us": micros(replay.busy),
+            "updates": replay.live().len(),
+            "first_update_us": micros(replay.live().first().map_or(f64::NAN, |u| u.at)),
+            "gap_median_us": micros(median(&mut gaps)),
+            "gap_max_us": micros(max(&gaps)),
+            "age_median_us": micros(median(&mut ages)),
+            "age_max_us": micros(max(&ages)),
+            "final_after_end_us": micros(replay.done - replay.length),
+            "pieces": replay.pieces,
+            "withdrawals": replay.withdrawals(),
+        }));
+        text.get_or_insert(replay.text);
+    }
+    let text = text.unwrap_or_default();
+    let report = json!({
+        "build": format!("rost-whisper, {:?}", engine.compute().isa().level()),
+        "threads": engine.compute().threads(),
+        "slowdown": args.slowdown,
+        "samples": samples.len(),
+        "passes": passes,
+        "text": if text.is_empty() { "no text".to_owned() } else { digest(text.bytes()) },
+    });
+    println!("{report}");
+    Ok(())
+}
+
+fn replay(
+    args: &Args,
+    engine: &Engine,
+    silero: &Silero,
+    options: &TranscribeOptions,
+    samples: &[f32],
+) -> Result<Replay> {
+    let length = samples.len() as f64 / RATE;
+    let mut live = Live::new(Some(silero.stream()), Threshold::default());
+    let mut clock = 0.0f64;
+    let mut pushed = 0;
+    let mut updates: Vec<Update> = Vec::new();
+    let mut shown = 0.0f64;
+    let mut busy = 0.0f64;
+    let mut jobs = 0;
+    loop {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "the clock is positive and far below the limit"
+        )]
+        let arrived = ((clock * RATE) as usize).min(samples.len());
+        live.push(&samples[pushed..arrived]);
+        pushed = arrived;
+        if pushed == samples.len() {
+            live.end();
+        }
+        let Some(job) = live.job() else {
+            if live.snapshot().done {
+                break;
+            }
+            // Wait for the next frame of audio.
+            clock = clock.max(pushed as f64 / RATE) + 0.032;
+            continue;
+        };
+        let started = Instant::now();
+        let transcript = job.run(engine, options, Cancel::never())?;
+        let took = started.elapsed().as_secs_f64();
+        busy += took;
+        jobs += 1;
+        clock += took * args.slowdown;
+        let before = live.snapshot();
+        live.apply(&job.range, &transcript);
+        let after = live.snapshot();
+        let had = before.committed.len() + before.tentative.len();
+        let has = after.committed.len() + after.tentative.len();
+        if let Some(range) = &after.tentative_range {
+            shown = range.end as f64 / RATE;
+        } else if after.committed != before.committed {
+            shown = live.pieces().map(|p| p.end).max().unwrap_or(0) as f64 / RATE;
+        }
+        updates.push(Update {
+            at: clock,
+            shown_to: shown,
+            withdrawn: has < had,
+            changed: after.committed != before.committed || after.tentative != before.tentative,
+        });
+        if args.show_text {
+            println!(
+                "  {clock:6.2} s, audio to {shown:6.2} s: [{}] {}",
+                after.committed, after.tentative
+            );
+        }
+    }
+    Ok(Replay {
+        length,
+        updates,
+        done: clock,
+        busy,
+        slowdown: args.slowdown,
+        jobs,
+        pieces: live.pieces().count(),
+        text: live.text().unwrap_or_default(),
+    })
+}
+
+fn report(path: &Path, replay: &Replay, same: bool, whole: f64) {
+    let (mut gaps, mut ages) = (replay.gaps(), replay.ages());
+    let live = replay.live();
     let first = live.first().map_or(f64::NAN, |u| u.at);
-    let withdrawn = updates.iter().filter(|u| u.withdrawn).count();
     println!(
-        "{}: {length:.1} s, {jobs} jobs, {} updates while speaking, first at {first:.2} s, \
+        "{}: {:.1} s, {} jobs, {} updates while speaking, first at {first:.2} s, \
          gap median {:.2} max {:.2} s, age of newest shown audio median {:.2} max {:.2} s, \
-         final {:.2} s after the end, busy {:.0}%, {pieces} pieces, {withdrawn} withdrawals, \
+         final {:.2} s after the end, busy {:.0}%, {} pieces, {} withdrawals, \
          final {} the whole transcription ({whole:.2} s)",
         path.display(),
+        replay.length,
+        replay.jobs,
         live.len(),
         median(&mut gaps),
         max(&gaps),
         median(&mut ages),
         max(&ages),
-        done - length,
-        100.0 * busy / done.max(length),
+        replay.done - replay.length,
+        100.0 * replay.busy * replay.slowdown / replay.done.max(replay.length),
+        replay.pieces,
+        replay.withdrawals(),
         if same { "equals" } else { "differs from" },
     );
 }

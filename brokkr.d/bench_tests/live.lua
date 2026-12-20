@@ -1,0 +1,50 @@
+local vad = project_root .. "/models/vad/silero_vad.onnx"
+
+local function replay()
+    return {
+        jobs = 77, busy_us = 28000000, updates = 75, first_update_us = 368000,
+        gap_median_us = 228000, gap_max_us = 1549000, age_median_us = 227000,
+        age_max_us = 1549000, final_after_end_us = 1338000, pieces = 1, withdrawals = 24,
+    }
+end
+
+local function report(passes)
+    local list = {}
+    for i = 1, passes do list[i] = replay() end
+    return {
+        build = "rost-whisper, Avx2", threads = 4, slowdown = 1, samples = 430960,
+        passes = list, text = "00112233445566ff",
+    }
+end
+
+local function live(response, params)
+    return run { bench = "live", params = params or {}, calls = { response } }
+end
+
+test("the replays reach the harness with the detector, and the verdict is the digest", function()
+    local r = live({ stdout = json.encode(report(2)) })
+    assert(r.outcome == "completed", r.reason)
+    local argv = " " .. table.concat(r.calls[1].argv, " ") .. " "
+    assert(string.find(argv, " %-%-json ") and string.find(argv, " %-%-passes 2 "), argv)
+    assert(string.find(argv, vad, 1, true), argv)
+    assert(r.calls[1].measured, "the process is not measured")
+    assert(r.verdict == "00112233445566ff", r.verdict)
+    assert(r.record.passes[2].final_after_end_us == 1338000, "wrong record")
+end)
+
+test("only known fields of a replay are stored", function()
+    local all = report(2)
+    all.passes[1].text = "noe noen sa"
+    local r = live({ stdout = json.encode(all) })
+    assert(r.outcome == "completed", r.reason)
+    assert(not string.find(json.encode(r.record), "noe noen sa", 1, true), "speech was stored")
+end)
+
+test("too few replays or a missing field fail the run", function()
+    local r = live({ stdout = json.encode(report(1)) })
+    assert(r.outcome == "failed" and string.find(r.reason, "1 replays, not 2", 1, true), r.reason)
+    local cut = report(2)
+    cut.passes[2].jobs = nil
+    r = live({ stdout = json.encode(cut) })
+    assert(r.outcome == "failed" and string.find(r.reason, "no jobs", 1, true), r.reason)
+end)

@@ -27,6 +27,10 @@ const AUDIO: usize = 1500;
 const BEAMS: usize = 5;
 /// Tokens that the short decoder case has behind it.
 const TEXT: usize = 32;
+/// Tokens that the long decoder case has behind it: a long text after a prompt.
+const LONG_TEXT: usize = 400;
+/// Tokens of a prompt, decoded in one call.
+const PROMPT: usize = 224;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -37,7 +41,7 @@ pub struct Args {
     isa: IsaLevel,
     #[arg(long)]
     threads: NonZeroU16,
-    /// How many times to run the kernel
+    /// How many times to run the kernel per thread, or in all for one that uses one thread
     #[arg(long)]
     count: NonZeroU32,
 }
@@ -61,6 +65,10 @@ enum Kernel {
     AttentionEncoder,
     /// One step of every beam, each looking at its own short text
     AttentionText,
+    /// The same with a long text behind every beam
+    AttentionTextLong,
+    /// A prompt read in one call: every token sees those before it
+    AttentionPrefill,
     /// One step of every beam, all looking at a full window of audio
     AttentionAudio,
     #[value(name = "attention-audio-small-beam1-f32")]
@@ -87,6 +95,12 @@ enum Kernel {
     LogSumExp,
 }
 
+impl Kernel {
+    fn single_threaded(self) -> bool {
+        matches!(self, Self::Gelu | Self::Softmax | Self::LogSumExp)
+    }
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum IsaLevel {
     Scalar,
@@ -108,11 +122,21 @@ pub fn run(args: &Args) -> Result<()> {
     })
     .context("this CPU does not have the instructions asked for")?;
     let compute = Compute::new(isa, args.threads.into())?;
-    let timed = measure(args.kernel, args.count.get(), &compute)?;
+    // A kernel that shares its work runs once more per thread, so that every thread count takes
+    // about as long and stays long enough to measure.
+    let count = if args.kernel.single_threaded() {
+        args.count.get()
+    } else {
+        args.count
+            .get()
+            .checked_mul(u32::from(args.threads.get()))
+            .context("too many repeats for this many threads")?
+    };
+    let timed = measure(args.kernel, count, &compute)?;
     let report = json!({
         "isa": args.isa.to_possible_value().map(|v| v.get_name().to_owned()),
         "threads": compute.threads(),
-        "count": args.count,
+        "count": count,
         "setup_us": micros(start.elapsed().saturating_sub(timed.time)),
         "kernel_us": micros(timed.time),
         "output": digest(timed.out.iter().flat_map(|x| x.to_bits().to_le_bytes())),
@@ -156,17 +180,16 @@ fn measure(kernel: Kernel, count: u32, compute: &Compute) -> Result<Timed> {
             };
             attention(compute, count, &[run])
         }
-        Kernel::AttentionText => {
-            let sources: Vec<KeyValues> = (3..).take(BEAMS).map(|s| cache(isa, TEXT, s)).collect();
-            let runs: Vec<Run<'_>> = sources
-                .iter()
-                .map(|source| Run {
-                    source,
-                    queries: 1,
-                    seen: Seen::Causal { before: TEXT - 1 },
-                })
-                .collect();
-            attention(compute, count, &runs)
+        Kernel::AttentionText => attention_text(compute, count, TEXT),
+        Kernel::AttentionTextLong => attention_text(compute, count, LONG_TEXT),
+        Kernel::AttentionPrefill => {
+            let source = cache(isa, PROMPT, 3);
+            let run = Run {
+                source: &source,
+                queries: PROMPT,
+                seen: Seen::Causal { before: 0 },
+            };
+            attention(compute, count, &[run])
         }
         Kernel::AttentionAudio => {
             let source = cache(isa, AUDIO, 3);
@@ -251,6 +274,21 @@ fn attention(compute: &Compute, count: u32, runs: &[Run<'_>]) -> Timed {
     repeat(count, rows * STATE, |out| {
         compute.attention(black_box(queries), runs, out);
     })
+}
+
+/// One step of every beam, each with `text` tokens of its own behind it.
+fn attention_text(compute: &Compute, count: u32, text: usize) -> Timed {
+    let isa = compute.isa();
+    let sources: Vec<KeyValues> = (3..).take(BEAMS).map(|s| cache(isa, text, s)).collect();
+    let runs: Vec<Run<'_>> = sources
+        .iter()
+        .map(|source| Run {
+            source,
+            queries: 1,
+            seen: Seen::Causal { before: text - 1 },
+        })
+        .collect();
+    attention(compute, count, &runs)
 }
 
 /// A full decoder step's worth of cross-attention, with independently populated layer caches.

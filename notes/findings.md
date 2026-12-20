@@ -43,9 +43,12 @@ letters are lost, røst needs another way to type, and the README is wrong eithe
 
 ## F120. Settle the speed and text tradeoff of bf16 audio caches on the Xeon
 
-Time `rost,rost-bf16` on kdbrain at beams 1 and 5 for small and medium. Compare the corresponding
-`attention-audio-{small,medium}-beam{1,5}-{f32,bf16}` kernel cases on AVX, using `kernel_us`.
-The f32 default stays until both the speed and text tradeoff are settled.
+Time `rost,rost-bf16` on kdbrain at beams 1 and 5 for small and medium, on the `short` and `window`
+recordings, and `encode --audio-cache f32,bf16` for what writing the caches costs. Compare the
+corresponding `attention-audio-{small,medium}-beam{1,5}-{f32,bf16}` kernel cases on AVX, using
+`kernel_us`. The f32 default stays until both the speed and text tradeoff are settled. The benches'
+speech is made up and English, so their digests only say whether the two formats wrote the same: the
+text half needs real Norwegian speech, which is not in git and so not bench input.
 
 On bygg with fallback off, the medium texts on `dump.wav` matched at both beam widths. Small differed
 at both. At beam 1 bf16 recovered a final "Hei, Jarvis." that f32 omitted. At beam 5 bf16 omitted the
@@ -118,4 +121,28 @@ whole, 29 in live pieces (`score --live`); medium 26 and 29. The pieces recover 
 and lose others. One clip says little. Every clip under 28 s gives the same text both ways, except silence:
 clip 22 of `recordings/second` gets no text in pieces, against "Au!" from small and a sentence from medium as a
 whole.
+
+## F330. The live bench cannot show a job stopped halfway
+
+`brokkr bench live` replays with one job at a time, run to its end before the audio, the cut or the end
+after it reaches `Live`. A cancellation of a stale job, as the performance notes propose for the final
+text, would change nothing it measures. Measuring that needs a second replay, with audio and events
+delivered on their own clock while a worker runs the job, as røst's threads do. It must exist, under its
+own name, before the cancellation lands, or that change has no before.
+
+## F331. The benches' models are not in git
+
+The user's rule is that every bench input comes from a file in git. The whisper models (190 MB to 1 GB)
+and the Silero detector are pinned by digest in `brokkr.d/bench.toml` and must be at the same path on
+every machine, but they are not committed. Git LFS, a download step or an accepted exception: the user
+decides.
+
+## F332. What the benches cannot see: windows, retries and recovery
+
+The engine reports no count of windows, fallback temperatures tried or recovery halves decoded, so the
+benches cannot say how much of that work a pass did. `repeat` takes the fallback path (on against off at
+beam 5 on small: 1.40 against 0.60 s a pass, different text), but how many temperatures it reaches is
+not known. Whether `long` makes the second window encode audio the first had seen, and whether any
+recording makes the engine split a window and decode both halves, is not shown. A change that batches
+the temperatures or the halves, or stops re-encoding, needs that known on the input first.
 

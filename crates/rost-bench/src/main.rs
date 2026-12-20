@@ -5,6 +5,7 @@
 //! there, nor on stderr, which brokkr keeps as well: only a digest of it is printed.
 
 mod digest;
+mod encode;
 mod kernel;
 mod live;
 mod score;
@@ -29,6 +30,8 @@ enum Command {
     Score(score::Args),
     /// Load a model once and transcribe a recording several times
     Transcribe(transcribe::Args),
+    /// Load a model once and make it ready for the first token of a recording several times
+    Encode(encode::Args),
     /// Repeat one kernel on made-up input
     Kernel(kernel::Args),
     /// Replay recordings as if spoken now, and time the text shown while speaking
@@ -39,6 +42,7 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Score(args) => score::run(&args),
         Command::Transcribe(args) => transcribe::run(&args),
+        Command::Encode(args) => encode::run(&args),
         Command::Kernel(args) => kernel::run(&args),
         Command::Live(args) => live::run(&args),
     }

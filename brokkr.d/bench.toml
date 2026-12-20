@@ -9,6 +9,14 @@
 # A bench, recording or kernel keeps its name only as long as its work stays the same, since stored
 # runs are compared by name. Work that changes gets a new name, or the bench a new version with a
 # changelog entry.
+#
+# Every bench does enough work that what it measures takes a minute or so on bygg at its defaults,
+# and several times that on kdbrain: a change of a few percent must stand clear of the noise between
+# rounds, which can be some hundred milliseconds. A faster engine still leaves more than 30 seconds.
+#
+# The input is made-up speech in speech/, committed, so that every run on every machine hears the
+# same. speech/make.sh says how it was made. The models are too large for git: they are pinned below
+# and must be at the same path on every machine.
 
 bench_scripts = "."
 bench_tests = "bench_tests"
@@ -27,12 +35,23 @@ capture_env = ["OPENBLAS*", "GGML*", "WHISPER*"]
 #   brokkr bench --rounds 6 --commit OLD --commit NEW transcribe --engine rost
 #
 # `brokkr results --invocation ID` then compares the results. A result is the wall of a new process
-# that loads the model once and transcribes the recording `passes` times. røst keeps its model
-# loaded, so what it waits for is in the record: `pass_us` has the time of each pass, and `load_us`
-# that of the load.
+# that loads the model once and transcribes the recording as many times as its `passes.transcribe`
+# says. røst keeps its model loaded, so what it waits for is in the record: `pass_us` has the time of
+# each pass, and `load_us` that of the load. The first pass also pays for what the engine sets up
+# once and keeps.
 #
-# The verdict is a digest of the text, before røst's filters. The recordings are someone's speech, so
-# the text itself is never stored. Two engines heard the same if all their runs in the table of
+# What each recording is for: `short` is a dictation, where the costs of each call show. `window` is
+# all one window can hold, with a long text. `long` takes two windows. `repeat` looks like a loop to the
+# engine, so it is decoded again at higher temperatures: it shows what a bad window costs, and
+# `--fallback on` against `off` shows how much of it is the retries. `--prompt words` gives the model
+# a long list of words to read first, which each retry reads again. `--context full` encodes 30 s for any clip, and `fit-then-full` transcribes the clip
+# once as røst does and then again at the full context, as røst does with a text too long for its
+# audio. `--margin` is røst's silence after the audio, in positions; compare margins with
+# `--versus margin`.
+#
+# The verdict is a digest of the text, before røst's filters. The recordings are made-up speech in
+# English, which nb-whisper writes down in Norwegian, so a digest says whether two engines wrote the
+# same, not which is right. Two engines heard the same if all their runs in the table of
 # `brokkr results` have the same verdict. whisper.cpp's beam search and its retries at higher
 # temperatures draw at random, so ask that question with `--beam 1 --fallback off`. To read the
 # texts, run `brokkr run rost-bench -- transcribe --show-text` with the arguments of a stored run.
@@ -44,17 +63,76 @@ capture_env = ["OPENBLAS*", "GGML*", "WHISPER*"]
 # with `no_context`, and can place it elsewhere. How many tokens each decodes can still differ.
 [bench.transcribe]
 script_file = "transcribe.lua"
-description = "Load a speech-to-text model and transcribe a recording several times"
-version = 1
+description = "Load a speech-to-text model and transcribe a recording many times"
+version = 2
+changelog = [
+  { version = 2, note = "Committed made-up speech instead of dump.wav, passes per recording, and the context, margin, prompt and encoder weights as params" },
+]
 target = "rost-bench"
 profile = "release"
 params.engine = { choices = ["whisper.cpp", "rost", "rost-bf16"], required = true, help = "the engine to run" }
 params.model = { from = "data.models", default = "nb-whisper-small-q5_0", help = "the model" }
-params.recording = { from = "data.recordings", default = "dump", help = "the speech to transcribe" }
+params.recording = { from = "data.recordings", default = "window", help = "the speech to transcribe" }
 params.beam = { integer = "u16", min = 1, default = "5", help = "beams to search with; 1 is greedy decoding" }
 params.threads = { integer = "u16", min = 1, default = "4", help = "threads to compute with" }
 params.fallback = { choices = ["on", "off"], default = "on", help = "on: decode a bad window again at higher temperatures, as røst does" }
-params.passes = { integer = "u32", min = 1, default = "3", help = "how many times to transcribe the recording" }
+params.context = { choices = ["fit", "full", "fit-then-full"], default = "fit", help = "the audio context of a window" }
+params.margin = { integer = "u16", default = "100", help = "positions of silence after the audio with --context fit" }
+params.prompt = { from = "data.prompts", default = "none", help = "text the model reads first; only rost" }
+params.encoder-weights = { choices = ["as-stored", "f32"], default = "as-stored", help = "the form of the encoder's weights; only rost" }
+
+# The engine from a recording to the moment it could decode the first token of the first window: the
+# spectrogram, the encoder, and the audio's keys and values for every decoder layer. Nothing is
+# decoded. Where the encoder ends and the decoder begins may move; the work stays the same as long as
+# the next step could be the first token. Before and after a change:
+#
+#   brokkr bench --rounds 6 --commit OLD --commit NEW encode --recording short,window
+#
+# The result is the wall of a process that loads the model once and does this `passes.encode`
+# times. `pass_us` has each pass, and `mel_us` the spectrogram's part of it. There is no verdict:
+# the transcribe bench and the engine's tests say whether the result is right.
+[bench.encode]
+script_file = "encode.lua"
+description = "Load a speech-to-text model and make it ready for the first token of a recording many times"
+version = 1
+target = "rost-bench"
+profile = "release"
+params.model = { from = "data.models", default = "nb-whisper-small-q5_0", help = "the model" }
+params.recording = { from = "data.recordings", default = "window", help = "the speech to encode" }
+params.context = { choices = ["fit", "full"], default = "fit", help = "fit: what the audio covers plus the margin; full: 30 s" }
+params.margin = { integer = "u16", default = "100", help = "positions of silence after the audio with --context fit" }
+params.beam = { integer = "u16", min = 1, default = "5", help = "beams the decoder is made ready for" }
+params.threads = { integer = "u16", min = 1, default = "4", help = "threads to compute with" }
+params.encoder-weights = { choices = ["as-stored", "f32"], default = "as-stored", help = "the form of the encoder's weights" }
+params.audio-cache = { choices = ["f32", "bf16"], default = "f32", help = "the storage of the audio's keys and values" }
+
+# Text while someone speaks: crates/rost-live on a recording replayed as if spoken now, on a clock of
+# audio time. One job runs at a time and takes as long on the clock as it took here; the clock does
+# not wait, so a replay takes as long as its jobs. A process replays the recording
+# `passes.live` times.
+#
+#   brokkr bench --rounds 6 --commit OLD --commit NEW live --recording window
+#
+# The wall is not what to read: a faster engine runs more jobs in the same audio, and brokkr keeps
+# the record of the fastest round, which may be one where a slow job held back later ones. Read the
+# records of all rounds: per replay `final_after_end_us` (how long after the end of the speech the
+# final text was there), `gap_median_us` and `gap_max_us` between changes of the text on screen
+# while speaking, `age_median_us` and `age_max_us` (how old the newest audio on screen was),
+# `busy_us` (time in jobs on this machine), `jobs` and `withdrawals`. `--slowdown 4` makes every job
+# take four times as long on the clock, to guess at a slower machine; on kdbrain use 1. The verdict
+# is a digest of the final text, which does not depend on timing. One job runs to its end before
+# the audio after it arrives, so the replay cannot show a job stopped halfway.
+[bench.live]
+script_file = "live.lua"
+description = "Replay a recording through live text many times"
+version = 1
+target = "rost-bench"
+profile = "release"
+params.model = { from = "data.models", default = "nb-whisper-small-q5_0", help = "the model" }
+params.recording = { from = "data.recordings", default = "window", help = "the speech to replay" }
+params.threads = { integer = "u16", min = 1, default = "4", help = "threads to compute with" }
+params.slowdown = { number = true, min = 1, default = "1", help = "how many times longer each job takes on the clock" }
+params.vad = { from = "data.vad", default_only = true, help = "the speech detector" }
 
 # One of the engine's kernels, on made-up input: no model or recording needed. Before and after a
 # change:
@@ -62,13 +140,19 @@ params.passes = { integer = "u32", min = 1, default = "3", help = "how many time
 #   brokkr bench --rounds 6 --commit OLD --commit NEW kernel --kernel all --isa avx2
 #
 # kdbrain has avx but not avx2.
-# The result is the wall of the whole process. `kernel_us` in the record leaves out the setup. The
-# verdict is a digest of the output, which shows that a change altered the arithmetic, not whether
-# it is right: the engine's tests do that.
+# The result is the wall of the whole process. `kernel_us` in the record leaves out the setup. A
+# kernel that shares its work between threads runs `count` times per thread, so that more threads
+# still run long enough; `count` in the record is how often it ran. Between thread counts compare
+# `kernel_us / count`, since the work differs. The verdict is a digest of the
+# output, which shows that a change altered the arithmetic, not whether it is right: the engine's
+# tests do that.
 [bench.kernel]
 script_file = "kernel.lua"
 description = "Repeat one kernel of the engine"
-version = 1
+version = 2
+changelog = [
+  { version = 2, note = "Counts for a minute on bygg with avx2, per thread for kernels that share their work; attention-text-long and attention-prefill" },
+]
 target = "rost-bench"
 profile = "release"
 params.kernel = { from = "data.kernels", required = true, help = "the kernel" }
@@ -84,32 +168,65 @@ xxhash = "d01e8407d8270fb3d474e9775954e6e6"
 file = "models/stt/nb-whisper-medium-q5_0.bin"
 xxhash = "aca06d52318b541abab57e6adf4ee32c"
 
-# 24 seconds: "Hey Jarvis" several times, and some other speech.
-[data.recordings.dump]
-file = "dump.wav"
-xxhash = "00b960a93e4892b6c86e82f4ea52be4d"
+[data.vad.silero]
+file = "models/vad/silero_vad.onnx"
+xxhash = "fc0f0c9f559c25fd91107915b1b08d12"
 
-# `count` is how many times a process runs the kernel: enough to take seconds with the scalar kernels,
-# so that setup stays small beside faster ones. crates/rost-bench/src/kernel.rs has the rest.
+# `passes` is how many times each bench goes through the recording in one process: a minute or so
+# on bygg with the small model at 4 threads.
+[data.recordings.short]
+file = "brokkr.d/speech/short.wav"
+xxhash = "bb9123e0dd5643210770c02d9d36d6ff"
+passes = { transcribe = 360, encode = 650, live = 16 }
+
+[data.recordings.window]
+file = "brokkr.d/speech/window.wav"
+xxhash = "857aa2452572d0bbd18f437c307938ff"
+passes = { transcribe = 50, encode = 130, live = 2 }
+
+[data.recordings.long]
+file = "brokkr.d/speech/long.wav"
+xxhash = "be199e167925bcdaf8ddd77b5c1d27cd"
+passes = { transcribe = 18, encode = 120, live = 2 }
+
+[data.recordings.repeat]
+file = "brokkr.d/speech/repeat.wav"
+xxhash = "9db9b5f51048f15798ae370e2cee54bf"
+passes = { transcribe = 120, encode = 240, live = 6 }
+
+# Text the model reads before the speech. `words` is a made-up list of names and words to listen for,
+# close to the longest prompt the model takes.
+[data.prompts]
+none = { text = "" }
+words = { text = "Anna, Bjørn, Kari, Ola, Ingrid, Lars, Sigrid, Magnus, Astrid, Torbjørn, Solveig, Halvard, Ragnhild, Eirik, Gunnhild, Stavanger, Sandnes, Bryne, Klepp, Time, Hå, Gjesdal, Sola, Randaberg, Jæren, Ålgård, Nærbø, Varhaug, Vigrestad, Orre, Hålandsvatnet, Sandnesfjorden, Gandsfjorden, kontoret, møterommet, nøkkelkort, flyplassen, togstasjonen, fiskebåten, havnelageret, båtbyggerskolen, værmeldingen, torskeprisen, fiskeplassene, kafeen, regnskapet, budsjettet, prosjektplanen, leveransen" }
+
+# `count` is how many times a process runs the kernel, per thread where it shares its work: a minute
+# or so on bygg with avx2, and several minutes with the scalar kernels or on kdbrain.
+# crates/rost-bench/src/kernel.rs has the rest.
 [data.kernels]
-expand-q5_0 = { count = 12 }
-expand-f32 = { count = 12 }
-logits-q5_0 = { count = 300 }
-logits-f32 = { count = 200 }
-logits-one-q5_0 = { count = 1500 }
-attention-encoder = { count = 10 }
-attention-text = { count = 100000 }
-attention-audio = { count = 3000 }
-# One repeat walks every decoder layer, with a full audio window in each cache.
-attention-audio-small-beam1-f32 = { count = 32 }
-attention-audio-small-beam1-bf16 = { count = 32 }
-attention-audio-small-beam5-f32 = { count = 32 }
-attention-audio-small-beam5-bf16 = { count = 32 }
-attention-audio-medium-beam1-f32 = { count = 32 }
-attention-audio-medium-beam1-bf16 = { count = 32 }
-attention-audio-medium-beam5-f32 = { count = 32 }
-attention-audio-medium-beam5-bf16 = { count = 32 }
-layer-norm = { count = 2500 }
-gelu = { count = 500000 }
-softmax = { count = 16000 }
-log-sum-exp = { count = 16000 }
+expand-q5_0 = { count = 2500 }
+expand-f32 = { count = 1300 }
+logits-q5_0 = { count = 40000 }
+logits-f32 = { count = 16000 }
+logits-one-q5_0 = { count = 100000 }
+attention-encoder = { count = 1000 }
+attention-text = { count = 4000000 }
+# Five beams, each one step after 400 tokens of text.
+attention-text-long = { count = 420000 }
+# 224 tokens of a prompt, each seeing those before it.
+attention-prefill = { count = 32000 }
+attention-audio = { count = 250000 }
+# One repeat walks every decoder layer, with a full audio window in each cache. Both formats of a
+# size and width run equally often.
+attention-audio-small-beam1-f32 = { count = 40000 }
+attention-audio-small-beam1-bf16 = { count = 40000 }
+attention-audio-small-beam5-f32 = { count = 20000 }
+attention-audio-small-beam5-bf16 = { count = 20000 }
+attention-audio-medium-beam1-f32 = { count = 8000 }
+attention-audio-medium-beam1-bf16 = { count = 8000 }
+attention-audio-medium-beam5-f32 = { count = 6000 }
+attention-audio-medium-beam5-bf16 = { count = 6000 }
+layer-norm = { count = 400000 }
+gelu = { count = 44000000 }
+softmax = { count = 2500000 }
+log-sum-exp = { count = 4200000 }

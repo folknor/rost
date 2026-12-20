@@ -1,18 +1,25 @@
 local model = project_root .. "/models/stt/nb-whisper-small-q5_0.bin"
-local recording = project_root .. "/dump.wav"
+local recording = project_root .. "/brokkr.d/speech/window.wav"
+local PASSES = 50
+
+local function pass_list(n)
+    local list = {}
+    for i = 1, n do list[i] = 1000 + i end
+    return list
+end
 
 local function report(changes)
     local all = {
         engine = "whisper.cpp", build = "whisper.cpp 1", threads = 4, beam = 5, fallback = true,
-        audio_context = 1285, samples = 379320, load_us = 100, best_pass_us = 900,
-        pass_us = { 1000, 900, 950 }, text = "00112233445566ff",
+        audio_context = 1447, samples = 430960, load_us = 100, best_pass_us = 900,
+        pass_us = pass_list(PASSES), text = "00112233445566ff",
     }
     for key, value in pairs(changes or {}) do all[key] = value end
     return all
 end
 
-local function transcribe(response, params)
-    local words = { "--engine", "whisper.cpp" }
+local function transcribe(response, params, engine)
+    local words = { "--engine", engine or "whisper.cpp" }
     for _, word in ipairs(params or {}) do words[#words + 1] = word end
     return run { bench = "transcribe", params = words, calls = { response } }
 end
@@ -35,40 +42,54 @@ test("the defaults are what røst runs, on warm files, and the process is what c
     assert(call.argv[1] == "transcribe", call.argv[1])
     local expected = {
         ["--engine"] = "whisper.cpp", ["--model"] = model, ["--recording"] = recording,
-        ["--beam"] = "5", ["--threads"] = "4", ["--fallback"] = "on", ["--passes"] = "3",
+        ["--beam"] = "5", ["--threads"] = "4", ["--fallback"] = "on", ["--passes"] = "50",
+        ["--context"] = "fit", ["--margin"] = "100", ["--encoder-weights"] = "as-stored",
     }
     for flag, value in pairs(expected) do
         assert(value_of(call.argv, flag) == value, flag)
     end
-    assert(#call.argv == 15, "unexpected arguments")
+    assert(value_of(call.argv, "--prompt") == nil, "an empty prompt was passed")
+    assert(#call.argv == 21, "unexpected arguments")
     assert(call.measured, "the process is not measured")
     assert(call.warm[1] == model and call.warm[2] == recording, "the files are not warm")
 end)
 
-test("params reach the harness", function()
-    local r = transcribe({ stdout = json.encode(report({ pass_us = { 7 } })) },
-        { "--threads", "12", "--beam", "1", "--fallback", "off", "--passes", "1" })
+test("params reach the harness, and the recording decides the passes", function()
+    local r = transcribe({ stdout = json.encode(report({ pass_us = pass_list(360) })) },
+        { "--threads", "12", "--beam", "1", "--fallback", "off", "--recording", "short",
+          "--context", "full", "--margin", "50" })
     assert(r.outcome == "completed", r.reason)
     local argv = r.calls[1].argv
     assert(value_of(argv, "--threads") == "12" and value_of(argv, "--beam") == "1")
-    assert(value_of(argv, "--fallback") == "off" and value_of(argv, "--passes") == "1")
+    assert(value_of(argv, "--fallback") == "off" and value_of(argv, "--passes") == "360")
+    assert(value_of(argv, "--context") == "full" and value_of(argv, "--margin") == "50")
 end)
 
-test("the other engine is asked for by its name, and stored under it", function()
-    local r = run {
-        bench = "transcribe",
-        params = { "--engine", "rost" },
-        calls = { { stdout = json.encode(report({ engine = "rost" })) } },
-    }
+test("the other engine is asked for by its name, with a prompt and weights", function()
+    local r = transcribe({ stdout = json.encode(report({ engine = "rost" })) },
+        { "--prompt", "words", "--encoder-weights", "f32" }, "rost")
     assert(r.outcome == "completed", r.reason)
-    assert(value_of(r.calls[1].argv, "--engine") == "rost")
+    local argv = r.calls[1].argv
+    assert(value_of(argv, "--engine") == "rost")
+    assert(string.find(value_of(argv, "--prompt"), "Stavanger", 1, true), "no prompt")
+    assert(value_of(argv, "--encoder-weights") == "f32")
     assert(r.record.engine == "rost", r.record.engine)
+end)
+
+test("whisper.cpp is refused what only this crate's engine has", function()
+    for _, words in ipairs({ { "--prompt", "words" }, { "--encoder-weights", "f32" },
+        { "--context", "fit-then-full" } }) do
+        local params = { "--engine", "whisper.cpp" }
+        for _, word in ipairs(words) do params[#params + 1] = word end
+        local r = run { bench = "transcribe", params = params }
+        assert(r.stage == "validate" and r.outcome == "refused", r.stage)
+    end
 end)
 
 test("the verdict is the digest, and only known fields are stored", function()
     local r = transcribe({ stdout = json.encode(report({ words = "noe noen sa" })) })
     assert(r.verdict == "00112233445566ff", r.verdict)
-    assert(r.record.load_us == 100 and r.record.pass_us[3] == 950, "wrong record")
+    assert(r.record.load_us == 100 and r.record.pass_us[3] == 1003, "wrong record")
     assert(not string.find(json.encode(r.record), "noe noen sa", 1, true), "speech was stored")
 end)
 
@@ -82,7 +103,7 @@ test("a harness that fails or leaves something out fails the run", function()
     cut.text = nil
     expect_failure(transcribe({ stdout = json.encode(cut) }), "no digest of the text")
     expect_failure(transcribe({ stdout = json.encode(report({ pass_us = { 1 } })) }),
-        "reported 1 passes, not 3")
+        "reported 1 passes, not 50")
     assert(transcribe({ stdout = "not json" }).outcome == "failed")
 end)
 

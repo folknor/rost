@@ -7,6 +7,7 @@ use clap::ValueEnum;
 use rost_whisper::kernels::Format;
 use rost_whisper::{
     AudioContext, Cancel, EngineOptions, Language, SAMPLES_PER_FRAME, Search, TranscribeOptions,
+    WeightFormat,
 };
 use serde_json::json;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
@@ -16,10 +17,6 @@ use crate::{micros, wav};
 
 // The settings below are røst's. Every engine gets the same ones.
 const LANGUAGE: &str = "no";
-const CONTEXT: AudioContext = AudioContext::Fit {
-    margin: 100,
-    minimum: 0,
-};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -41,9 +38,56 @@ pub struct Args {
     /// How many times to transcribe the recording
     #[arg(long)]
     passes: NonZeroU32,
+    /// The audio context of every window
+    #[arg(long, default_value = "fit")]
+    context: Window,
+    /// Positions of silence after the audio with `--context fit`. røst gives 100
+    #[arg(long, default_value_t = 100)]
+    margin: u16,
+    /// Text the model reads before the speech. Only for this crate's engine
+    #[arg(long, default_value = "")]
+    prompt: String,
+    /// The form of the encoder's weights. Only for this crate's engine
+    #[arg(long, default_value = "as-stored")]
+    encoder_weights: Weights,
     /// Print the text and nothing else, for comparing two engines by eye
     #[arg(long)]
     show_text: bool,
+}
+
+/// How many positions a window encodes.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Window {
+    /// What the audio covers, plus the margin, as røst does.
+    Fit,
+    /// The model's full 30 s.
+    Full,
+    /// Fit, then the same audio again at the full context, as røst does with a text too long for
+    /// its audio. One pass is both.
+    FitThenFull,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Weights {
+    AsStored,
+    F32,
+}
+
+impl Weights {
+    pub fn format(self) -> WeightFormat {
+        match self {
+            Self::AsStored => WeightFormat::AsStored,
+            Self::F32 => WeightFormat::F32,
+        }
+    }
+}
+
+/// røst's context for audio of `frames` mel frames, with `margin` positions of silence after it.
+pub fn fit(margin: u16) -> AudioContext {
+    AudioContext::Fit {
+        margin: margin.into(),
+        minimum: 0,
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -74,6 +118,16 @@ struct Outcome {
 
 pub fn run(args: &Args) -> Result<()> {
     let samples = wav::read(&args.recording)?;
+    if matches!(args.engine, Engine::WhisperCpp) {
+        ensure!(
+            args.prompt.is_empty() && args.encoder_weights == Weights::AsStored,
+            "whisper.cpp takes no prompt or weight form here"
+        );
+        ensure!(
+            args.context != Window::FitThenFull,
+            "whisper.cpp has no retry at the full context here"
+        );
+    }
     let outcome = match args.engine {
         Engine::WhisperCpp => whisper_cpp(args, &samples)?,
         Engine::Rost => rost(args, &samples, Format::F32)?,
@@ -109,21 +163,28 @@ pub fn run(args: &Args) -> Result<()> {
 
 /// The positions every window of the recording gets. whisper.cpp has one number for all of them, so
 /// the engine does not fit its own to what is left after the first window.
-fn audio_context(samples: &[f32], full: usize) -> Result<usize> {
-    Ok(CONTEXT.positions(samples.len().div_ceil(SAMPLES_PER_FRAME), full)?)
+fn audio_context(args: &Args, samples: &[f32], full: usize) -> Result<usize> {
+    Ok(match args.context {
+        Window::Full => full,
+        Window::Fit | Window::FitThenFull => {
+            fit(args.margin).positions(samples.len().div_ceil(SAMPLES_PER_FRAME), full)?
+        }
+    })
 }
 
 fn rost(args: &Args, samples: &[f32], audio_cache: Format) -> Result<Outcome> {
     let start = Instant::now();
     let options = EngineOptions {
         audio_cache,
+        encoder_weights: args.encoder_weights.format(),
         threads: Some(NonZeroUsize::from(args.threads)),
         ..EngineOptions::default()
     };
     let engine = rost_whisper::Engine::load(&args.model, &options)?;
     let load = start.elapsed();
 
-    let audio_context = audio_context(samples, engine.model().dims.audio_context)?;
+    let full = engine.model().dims.audio_context;
+    let audio_context = audio_context(args, samples, full)?;
     let mut options = TranscribeOptions {
         search: match args.beam.get() {
             1 => Search::Greedy,
@@ -133,11 +194,16 @@ fn rost(args: &Args, samples: &[f32], audio_cache: Format) -> Result<Outcome> {
         },
         audio_context: AudioContext::Positions(audio_context),
         suppress_non_speech: true,
+        prompt: args.prompt.clone(),
         ..TranscribeOptions::new(LANGUAGE.parse::<Language>()?)
     };
     if args.fallback == Switch::Off {
         options.fallback_temperatures.clear();
     }
+    let retry = TranscribeOptions {
+        audio_context: AudioContext::Positions(full),
+        ..options.clone()
+    };
     let mut outcome = Outcome {
         load,
         passes: Vec::new(),
@@ -147,9 +213,13 @@ fn rost(args: &Args, samples: &[f32], audio_cache: Format) -> Result<Outcome> {
     };
     for _ in 0..args.passes.get() {
         let start = Instant::now();
-        let text = engine
+        let mut text = engine
             .transcribe(samples, &options, Cancel::never())?
             .text();
+        if args.context == Window::FitThenFull {
+            text.push('\n');
+            text.push_str(&engine.transcribe(samples, &retry, Cancel::never())?.text());
+        }
         outcome.passes.push(start.elapsed());
         outcome.texts.push(text);
     }
@@ -163,7 +233,7 @@ fn whisper_cpp(args: &Args, samples: &[f32]) -> Result<Outcome> {
     let context = load(&args.model)?;
     let load = start.elapsed();
 
-    let audio_context = audio_context(samples, usize::try_from(context.n_audio_ctx())?)?;
+    let audio_context = audio_context(args, samples, usize::try_from(context.n_audio_ctx())?)?;
     let mut outcome = Outcome {
         load,
         passes: Vec::new(),

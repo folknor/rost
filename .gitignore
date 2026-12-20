@@ -19,6 +19,8 @@ models
 # Audio recordings
 *.mp3
 *.wav
+# Made-up speech that the benches transcribe: their input must be in git.
+!/brokkr.d/speech/*.wav
 *.m4a
 *.webm
 recordings
