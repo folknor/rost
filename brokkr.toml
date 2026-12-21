@@ -33,3 +33,18 @@ allow = ["rost-onnx"]
 name = "live-needs-only-the-engine-and-detector"
 from = "rost-live"
 allow = ["rost-whisper", "rost-vad", "rost-onnx"]
+
+[[textlint]]
+name = "no-crate-source-modules"
+paths = ["src/**/*.rs"]
+multiline = true
+pattern = '^\s*#\s*\[\s*path\s*=\s*(?:r#*)?"(?:\.\./)+crates/'
+message = "Depend on the crate instead of compiling its source as an app module"
+
+[[textlint]]
+name = "no-global-pipeline-atomics"
+paths = ["src/main.rs", "src/pipeline.rs"]
+region = "code"
+multiline = true
+pattern = '\bstatic\s+(?:mut\s+)?\w+\s*:[^;=]*\bAtomic\w+\b'
+message = "Pass cancellation state to the worker and signal handler explicitly"

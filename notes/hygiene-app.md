@@ -195,37 +195,6 @@ derived from it and the rate; a `SampleFormat` with `bytes()`. Enforcement: a
 test that runs the listener at both chunk sizes and compares the events; beyond
 that, review. (app-host 1.4, 1.5, 10.2)
 
-## APP-008 - The interrupt counter is a process global that means both "cancel" and "the current dictation"
-
-`INTERRUPT` in `src/main.rs` is reached through `crate::interrupt` and
-`crate::is_interrupted` by the Ctrl+C handler, `Session` and the worker loop.
-`Session::handle(Started)` bumps it to start a dictation, `Abandoned` bumps it
-to cancel, a failed `send` bumps it, and Ctrl+C bumps it from the signal handler
-thread while the main loop may be inside `Session::handle`. Whether this is safe
-depends on the order of the calls: `Session.dictation` must come from the same
-bump that starts the dictation, and every other bump must fall between
-dictations or cancel the current one. After `Abandoned` or a failed `send`,
-`Session.dictation` keeps the old id, so later pieces go out with a stale id
-and the worker drops them silently. That is probably intended, but it is
-implicit, and nothing is logged after the first error. The worker initialises
-`dictation = 0`, the counter's starting value, where an `Option<u64>` would say
-"none yet". Because of the global, `Session` tests cannot run in parallel, and
-`worker_loop`, which also calls `ydotool::type_text` directly and needs a loaded
-`Transcriber`, cannot be tested. Its rules have no test: skip stale jobs, check
-again after transcribing, check a last time before typing, clear texts on a new
-id. `probe-dictation` keeps its own `texts` and calls `pipeline::join`, but does
-not model the staleness rule, the queue limit or where `GAP_MARK` goes across an
-interruption. That is a second implementation of "pieces to typed text", and its
-"typed:" line can differ from what is really typed.
-
-Suggested: an `Arc<Interrupts>` or a cancel token per dictation, handed to
-`Session`, the pipeline and the handler. A `Job` cannot be built without its
-token. The worker is generic over a transcribe function and a typing sink, and
-"pieces to typed text" is a pure function over events that the worker and the
-probe share. This also fixes BUG-001. Enforcement: the type, and a text rule
-against `static` atomics. (app-host 6.1, other; app-pipeline 2.4, 6.3, 7.1,
-7.3, 13.3)
-
 ## APP-009 - Config values are accepted unchecked, and unknown keys are ignored
 
 - `sound_volume` accepts negative values, NaN and values above 1.0, which are
@@ -362,10 +331,9 @@ another path than production: the wake word only, no submit or cancel, no
 extractor shared among three detectors, no reset on error, and 160-sample
 chunks instead of 512 (see APP-007). The `consume_hops` test supports
 AGENTS.md's claim that chunk size does not matter, but the probe should still go
-through `WakeWords` and report all three words. The `probe-dictation` closure
-`report` always returns `true` to the listener, so the path where a dictation
-has to be given up is never exercised. Suggested: a `Stream::feed(&[f32]) -> impl Iterator<Item = Result<f32>>`
-in rost-vad that holds the partial frame; make `score` private. Enforcement:
+through `WakeWords` and report all three words. Make `score` private and
+let `Stream::feed(&[f32]) -> impl Iterator<Item = Result<f32>>`
+in rost-vad hold the partial frame. Enforcement:
 structural. (vad-onnx 5.2; wake 7, 8; app-pipeline 12; app-host other)
 
 ## APP-014 - Errors are flattened to strings and lose their subject
@@ -432,29 +400,20 @@ sound; keep the `JoinHandle`, check `is_finished()` when a send fails, and
 report or respawn. Enforcement: a test once the worker can be tested (APP-008).
 (app-pipeline 3.4, 4.1)
 
-## APP-016 - Losing the audio is handled three ways
+## APP-016 - Capture recovery policy and ownership span the callers
 
-The main loop retries forever at a fixed 2 s (`REOPEN_INTERVAL`), with logging
-deduped by string (see APP-014). `detect::run` ends the command on the first
-interruption (`audio_stream.recv()?`). `AudioStream::drain`, used by enroll,
-tries once and defers the error. `AudioStream::start` does not retry at all, so
-røst refuses to start if the microphone is unplugged at boot, but survives it
-being unplugged a second later. `AudioStream` itself relies on `RefCell` borrow
-order: `recv` holds `self.capture.borrow()` across a blocking channel `recv()`
-while `reopen` does `capture.replace(..)`, and `dump.borrow_mut()` is taken while
-`capture` is borrowed. It is safe only because `AudioStream` is `!Sync` and
-nothing reopens from inside `recv`. A callback that re-entered would panic on
-the borrow, and a future watchdog on another thread could not reopen. Every
-caller has exclusive access, so the interior mutability has no reason to exist.
-`Capture` shutdown works by shutting down a cloned socket, and `ended` is set
-before the channel closes only because the thread sets it before dropping
-`sender`, which is a comment, not a type. `AudioPlayer` threads are detached and
-it has no `Drop`, so at shutdown a sound thread may still hold a connection.
-`AudioStream::stop` is `drop(self)` plus a log. Suggested: one reopening
-`recv` with backoff in `AudioStream` that all three callers use (or the
-asymmetry at `start` stated), and `recv(&mut self)`/`reopen(&mut self)`.
-Enforcement: the signatures, and making the plain `recv` private. (app-host 5.1,
-7.1, 7.2, 7.3, 10.1; app-pipeline 4.3, 5.1)
+After startup, the main loop retries at a fixed interval, detect exits on
+the first interruption, and enroll's drain attempts one reopen and defers
+failure to the next read. Decide which callers should share a recovery
+policy before moving retry behavior into `AudioStream`; preserve the gap
+signal used by the pipeline. Changing `recv`, `reopen` and `drain` to take
+`&mut self` needs coordinated changes in main, detect and enroll. This would
+remove the `RefCell` borrow across blocking receive.
+
+Capture shutdown closes a cloned socket and relies on the reader storing
+the end reason before dropping the sender. Playback drops its join handle
+at shutdown, so the sound thread can still hold a server connection.
+(app-host 5.1, 7.1, 7.2, 7.3, 10.1; app-pipeline 4.3, 5.1)
 
 ## APP-017 - Wake detection resets on error three ways, and debounces two ways
 
@@ -496,26 +455,6 @@ from config (`[output] program = ...`) handed to `Pipeline`, which also gives
 the worker a test seam; detect the version once at startup or pass
 `--key-delay` explicitly so the assumption becomes a fact; one reaper; check
 memfd at startup. Enforcement: tests. (app-pipeline 2.3, 5.2, 8.4, 11.2, 11.3)
-
-## APP-019 - What whisper never sees is decided in three places, and the hallucination list holds dead entries
-
-`Dictation::cut` drops quiet pieces, `Dictation::finish` drops a quiet rest,
-`pipeline::join` drops empty texts, and `Transcriber` drops hallucinations. These
-layers are not duplicates, and the comments explain each. But "what whisper
-never sees, and what is never typed" is one rule with no home, which a
-`reference/` entry would give it. `HALLUCINATION_PHRASES` lists `[MUSIC]`,
-`[music]` and `[Music]`, `Subscribe` and `subscribe`, `you` and `You`, and more,
-but `is_hallucination` compares with `eq_ignore_ascii_case`, so half the list
-does nothing. Every bracketed or parenthesised entry under 30 bytes is also
-caught by the generic bracket rule, so those entries are dead twice. The list
-misleads anyone tuning it. Where the list came from is F311 in
-`notes/findings.md`. `pipeline::transcribe` only logs and maps errors to `None`.
-It exists so that `probe-dictation` can share it, which is load-bearing, but its
-log line duplicates `Transcriber::transcribe`'s (APP-021). Suggested: one
-lower-case entry per phrase and no bracketed entries, plus a unit test that
-asserts no case duplicates and nothing the bracket rule already covers.
-Enforcement: the test. The layering can only be documented. (app-pipeline 1.7,
-5.3, 10.1, 10.2)
 
 ## APP-020 - Custom word enrollment does not reach the product
 
@@ -607,54 +546,6 @@ info asserting no line contains the transcribed text, and a Lua test asserting
 `--show-text` never appears in any bench's argv. (app-host 8.3, 9.1, 9.2, 9.3;
 app-pipeline 3.2, 9.1; whisper-engine 9.1; wake 9; bench-tooling 3.1, 9)
 
-## APP-022 - The host layer takes Linux and PulseAudio layouts for granted in places it could detect
-
-- The UID comes from the owner of `/proc/self`. Without procfs, or with
-  `hidepid`, it is `None`, and the `/run/user/<uid>/pulse/native` candidate
-  silently vanishes, rescued only when `XDG_RUNTIME_DIR` is set. `libc` is
-  already a dependency, and `getuid()` is the direct answer.
-- `CLOCK_BOOTTIME` is Linux-only. That is correct for this program, but
-  `capture_time` should say so, since on another kernel it fails at the first
-  packet with "Read the capture clock".
-- `PULSE_SERVER` with a `{machine-id}` prefix is stripped without checking the
-  machine id, so a list meant for several machines tries sockets meant for
-  others. That is harmless for local paths. TCP is refused with a clear message.
-- Cookie paths assume `$HOME/.config` when `XDG_CONFIG_HOME` is unset, which
-  matches PulseAudio.
-- `std::process::id()` is read inside the handshake, which is harmless.
-
-(app-host 6.4, 11.3, 11.4, 11.5, 11.6)
-
-## APP-023 - A test writes into cargo's build output, and tests assume a POSIX userland
-
-`ydotool::tests::a_hanging_command_is_stopped` creates a tempdir with
-`tempdir_in("target")`. That relies on the working directory being the crate
-root, which is true under cargo, and writes into the build output directory,
-which cargo owns. The project rule against `/tmp` makes this a deliberate
-choice, but the proper owner is `env!("CARGO_TARGET_TMPDIR")`, which cargo
-provides for exactly this purpose for integration tests (for unit tests,
-`CARGO_MANIFEST_DIR` joined with `target`). The test also sleeps 2 s by design,
-since the child's lifetime cannot be injected. The ydotool tests assume `sh`,
-`wc`, `sleep` and `touch`, which is fine on Linux. Enforcement: a text rule
-against `tempdir_in("target")`. (app-pipeline 11.4, 11.5)
-
-## APP-024 - The PulseAudio client buffers without bound, and the wake sound has no size limit
-
-`Connection::pending` collects every message that is not a reply while `request`
-waits, with no limit. During `record` (corked) and device listing it stays small,
-but `request` is bounded only by its deadline, so a server that floods
-notifications (subscription events, or audio on a stream before the cork took
-effect) fills it until the deadline, about 5 s of traffic. `Connection::buffer`
-is bounded by `MAX_FRAME` (16 MiB) per frame, which is fine. `Message::Audio { channel }`
-is never checked against the stream's channel in `recorded`, and only tests read
-it. That is impossible today, with one stream per connection. The wire
-validation is otherwise consistent: unknown commands are logged at debug and
-ignored, damaged frames are errors, and tags are checked. `play` builds the
-whole clip as bytes on every call (`audio: Vec<u8>`). The wake sound is any user
-file, so a 10-minute MP3 is decoded fully into memory at startup and copied on
-every wake. Suggested: drop audio in `request` and cap `pending`; a length cap
-or refusal in `SoundClip::load`. (app-host 5.3, 8.1, 8.2, 8.4, 10.4)
-
 ## APP-025 - Stale examples, stray artefacts and a startup listing in the host layer
 
 - `config.toml` has the commented example `wake_sound = "./sounds/wake.wav"`,
@@ -677,3 +568,13 @@ or refusal in `SoundClip::load`. (app-host 5.3, 8.1, 8.2, 8.4, 10.4)
   quantised twice. That is harmless, and worth a comment.
 
 (app-host 1.12, 10.3, 10.5, 10.6, 10.7; wake other)
+
+## APP-051 - Pending dictations can outlast the intended window focus
+
+`src/pipeline.rs` bounds the queue by piece count. There is no bound on
+the age of text passed to `ydotool`. A user who finishes a long dictation,
+switches windows and wakes røst again can get the earlier text in the new
+window. The cancel word applies only while recording, so there is no way to
+withdraw a particular finished dictation. Decide how to signal outstanding
+text and whether the user should be able to withdraw it before dispatch.
+Test any policy with a delayed worker and two successive dictations.

@@ -15,72 +15,6 @@
 
 Filed from the hygiene hunt. This file covers `crates/rost-whisper`: the engine, decoding, the pool and the kernels. The other areas are in `notes/hygiene-app.md`, `notes/hygiene-whisper.md`, `notes/hygiene-vad-live.md` and `notes/hygiene-bench.md`, and the defects in `notes/bugs.md`. Each entry names the scope reports it came from, in parentheses. Unverified: hunters read the code and did not run it.
 
-## WSP-001 - rost-whisper's quality and pool tunables have no index, and recovery's are inline
-
-- `Thresholds` in `options.rs` holds avg_logprob -1.0, no_speech 0.6 and entropy
-  2.4, along with the default ladder.
-- `decoding/search.rs`: `TAIL = 32`, `LONGEST_PHRASE = 8`. `decoding/rules.rs`:
-  `LATEST_FIRST_STEP = 50`. `decoding.rs`: `TOO_SHORT = 10`. `Engine::transcribe`'s
-  doc restates "ten or fewer", where it should link the const.
-- Draft verification: `.take(room.min(32))` in `decode_one`, and the doc of
-  `decode_window_with_draft` says "up to 32". That is an unrelated 32, next to
-  `TAIL`.
-- The fallback batch cap: `fallback_temperatures.len().min(8)` in
-  `Pass::stream`. Its comment says the default ladder fits in one batch, but the
-  ladder (5 entries) lives in `options.rs` and the 8 in `engine.rs`. The 8
-  silently decides how many sampling attempts share a pass.
-- Recovery (`engine/recovery.rs`) is quality-defining, but neither options nor
-  named consts. It has `GAP = 300` frames, `avg_logprob >= -0.5` in `credible`
-  (a log-probability threshold of the same kind as `Thresholds::avg_logprob`, in
-  another file), `high > low * 16.0`, `high * 100.0 >= loud`, 1 s of slack
-  (`end + 100`), a 200 ms pause (`i - 10..i + 10`), "10 dB"
-  (`energy(cut) / 20.0 <= loud / 10.0`), `after.len() < before.len() + 3`, "miss
-  at most two" in `retains`, and the function-local `const SPAN = 8`.
-  Recovery can only be switched off indirectly (set `max_tokens`, or turn off
-  timestamps), which changes other behaviour too.
-- `mel.rs`: `TASK_FRAMES`, `BATCH_FRAMES`. `pool.rs`: `SPIN = 2 ms`,
-  `SPIN_HARD = 50 us`, the region's yield after 4096 spins. These were tuned for
-  what the decoder does between two steps on this host. On the slower non-AVX2
-  CPU 2 ms may be too short, and on a laptop on battery it is pure burn.
-- The `fallback_temperatures` doc in `options.rs` has one line far longer than
-  the others, and it describes how recovery is coupled, which belongs on a
-  recovery option.
-
-Suggested: a `RecoveryOptions` (or `recovery: Option<Recovery>`) in
-`TranscribeOptions` with the literals as named fields; `DRAFT_TOKENS` and the
-batch cap named next to the ladder; the pool spins in `EngineOptions` or a
-`PoolOptions`; and one `reference/` table of tunables that points at each const.
-Enforcement: a test that `Recovery::default()` matches the table, and a test
-that the default ladder fits the batch cap. That every magic number is named
-cannot be enforced, since clippy has no lint for float literals.
-(whisper-engine 1.5, 1.6, 1.7, 2.1, 2.3, other)
-
-## WSP-002 - "Letters per second nobody says" and repetition are implemented independently
-
-- 20 letters a second: `engine/recovery.rs` `credible` has
-  `letters * 100 <= frames * 20` inline and unnamed. `src/stt.rs` has
-  `MAX_LETTERS_PER_SECOND = 20` in `is_impossibly_long`. Both count
-  `char::is_alphanumeric`. The `TAIL` doc in `decoding/search.rs` describes the
-  app's copy ("røst decodes a whole clip again at the full context when it has
-  more letters than can be said"). So the library cites its consumer's behaviour
-  as part of its own safety argument, which contradicts `lib.rs`'s statement
-  that the crate "knows nothing about any program's configuration", and it goes
-  stale when stt changes.
-- Three repetition detectors with unrelated parameters: token tail `TAIL = 32`
-  with `LONGEST_PHRASE = 8` in search, the word span `SPAN = 8` in recovery, and
-  word n-grams of 3 to 10 with `MAX_REPETITIONS = 2` in stt. The two 8s look
-  related, and nothing says whether they are.
-- `src/stt.rs` drops bracketed or parenthesised segments under 30 bytes, while
-  `suppress_non_speech = true` (set by stt) already suppresses the bracket and
-  parenthesis tokens at the start of a word. The two layers overlap, and nothing
-  says which is meant to catch what.
-
-Suggested: one `pub const MAX_LETTERS_PER_SECOND` or a
-`Transcript::is_implausibly_fast()` helper in `rost-whisper` that both use, with
-the `TAIL` doc naming the helper; the repetition parameters in one module with a
-doc that says how they relate. Enforcement: the shared symbol. The relation of
-the repetition parameters cannot be enforced. (whisper-engine 1.3, 1.4, other)
-
 ## WSP-003 - Engine decisions that explain lost words are not reported to the operator
 
 `rost-whisper` and `rost-live` have no logging, by design, and `brokkr.toml`
@@ -209,28 +143,6 @@ on the avx monomorphisations of a Sandy Bridge build and grep for `vpbroadcast`,
 `vfmadd` and 256-bit integer ops. Add a
 `cargo check --target aarch64-unknown-linux-gnu` step. (whisper-kernels 6.2,
 10.4, 11.1, 11.4, 11.5)
-
-## WSP-006 - Frames, positions and samples are converted by hand with bare 10s
-
-`lib.rs` defines `SAMPLES_PER_FRAME = 160` and `SAMPLE_RATE` but no frame
-duration. Frames become times by hand in `engine.rs` `transcribe_windows`
-(`Duration::from_millis(10 * first as u64)`), in `engine/recovery.rs` (`retry`
-writes `cut as u64 * 10`, and `frame()` writes `time.as_millis() / 10`), in
-`decoding/segments.rs` `cut`, in the engine tests, and in prose (`transcript.rs`
-"Real 10 ms frames", the `decoding.rs` `Window` doc). `frame()` rounds down
-while the forward conversions are exact, so a round trip through `Segment` times
-works only because every time is a whole number of frames. A sub-frame time from
-a future source, such as a prompt timestamp or a VAD cut handed in, would drift
-by one frame on each recovery round trip. `FRAMES_PER_POSITION` is multiplied in
-by hand in `rules.rs`, `engine.rs` and `options.rs`. `Pass::pair` builds
-`Window { encoded: FRAMES_PER_POSITION * positions, remaining }` with its own
-closure, `transcribe_windows` builds the same thing, and the engine tests build
-it a third and fourth time (`2 * FIT.positions(...)`, `window.encoded / 2`).
-Suggested: `Frames(usize)` and `Positions` newtypes with `to_duration()` and
-`from_duration()`, a `FRAME: Duration` derived from the constants, and a
-`Window::for_remaining(context, remaining, full) -> Result<Window>` with private
-fields. Enforcement: the types, plus a text rule banning `from_millis(` in
-`crates/rost-whisper/src` outside the newtype. (whisper-engine 1.1, 5.2)
 
 ## WSP-007 - What depends only on the engine and the options is recomputed for every window and call
 
@@ -561,36 +473,3 @@ test that bounds the free-list capacity after a full-context window, and an
 allocation-counting test in the bench. The scheduling split is structural and
 cannot be linted. (whisper-kernels 1.9, 5.1, 5.2, 6.1, 7.1, 7.2, 7.3, 8.1, 8.2,
 other)
-
-## WSP-014 - Public surface and options that carry no load outside the bench
-
-- `TokenModel::vocab_size` is never called through the trait. The only callers
-  are `self.vocab_size()` inside `decoder.rs`, and the scripted test model
-  implements it for nothing.
-- `decode_window_with_draft` is `pub` with no caller outside the crate, and
-  `decode_window` is used only by the engine tests. Both exist "so that
-  benchmarks can run one stage at a time", and the bench calls neither.
-- `Mel::new` is `pub` only for benchmarks and comparisons, while
-  `mel::Spectrogram` is used by rost-live and stays.
-- `#[cfg(test)] fn repeats` exists only to test `repeats_tail`, and checks the
-  length differently (`tokens.len() <= TAIL`) from production (`count > TAIL` in
-  `ends`).
-- `EngineOptions`' `encoder_weights`, `decoder_weights`, `audio_cache` and
-  `threads` are `Default` in every caller outside the bench, so
-  `WeightFormat::F32` and `Format::Bf16` audio caches are bench-only paths in
-  production code. That is legitimate, but the `EngineOptions` doc does not say
-  so, and the `encoder_weights` doc ("Choosing f32 on AVX needs timings and a
-  text comparison on that CPU") is a standing note-style instruction inside API
-  docs. F120 in `notes/findings.md` is the open bf16 measurement.
-- `KeyValues::new` and `with_format(..., Format::F32)` both exist, which is fine.
-  `Matrix::read_row` is live (token embedding), but gathers one row from a
-  16-row panel per token, because the embedding is stored only in the product
-  layout. `Matrix::from_f32` fills a zeroed `Buffer` with a strided scatter at
-  load.
-
-Suggested: remove `vocab_size` from the trait (keep an inherent method), make
-the public wrappers and `Mel::new` `pub(crate)` if nothing outside uses them,
-test `repeats_tail` directly, and say in the `EngineOptions` doc which fields are
-for benchmarking. Enforcement: none in clippy for unused trait methods, so
-removal is the fix. (whisper-engine 2.4, 10.1 to 10.5; whisper-kernels 10.1,
-10.2, other)

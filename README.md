@@ -115,9 +115,12 @@ wake_sound = "./sounds/wake.wav"   # played when wake word is detected
 sound_volume = 1.0
 ```
 
-Supported formats: WAV, MP3, OGG (Vorbis), FLAC, MP4/AAC. Files are decoded at startup and held in memory, so keep them short.
+Supported formats: WAV, MP3, OGG (Vorbis), FLAC, MP4/AAC. Files are decoded at startup and held in memory. A clip can contain up to 10 seconds of audio and 1,920,000 sample frames.
 
 The wake sound plays **non-blocking** so it doesn't delay speech capture.
+A named `output_device` is selected at startup. If it disappears, playback
+can resume when that sink returns. With `output_device = "default"`, each
+sound uses the server's current default.
 
 ### Wake word
 
@@ -220,9 +223,11 @@ Two threads connected by a bounded crossbeam channel:
 - **Main thread**: audio capture → wake word detection → VAD → speech capture, cut into pieces
 - **Worker thread**: STT of each piece as it arrives → `ydotool type` of the whole text into the focused window
 
-`cargo run -- probe-dictation recording.wav` runs a 16 kHz mono WAV through all of it except the microphone and `ydotool`, and prints what would be typed.
+`brokkr run -- probe-dictation recording.wav` runs a 16 kHz mono WAV through the listener and worker and prints what would be typed. It processes each event before reading more audio, so it does not simulate a live backlog.
 
-An `AtomicU64` interrupt counter enables cancellation. Its value identifies the current dictation, and the worker skips everything that belongs to an older one. The cancel word bumps it, and so does the wake word, unless a dictation is being recorded: saying the wake word while røst transcribes takes the text back.
+The cancel word discards only the dictation being recorded. If a piece cannot fit in the queue, røst drops that recording too. Once the last piece is queued, saying the wake word again no longer takes the text back. The worker types finished dictations in order.
+
+Keep the intended window focused until typing finishes. If you switch windows while a dictation is pending, its text can land in the new window. Ctrl+C cancels pending work at the worker's next check. After the final check, `ydotool` may keep typing even after røst exits.
 
 ## v1
 

@@ -61,15 +61,12 @@ that implement `From` into engine types, one `search(beam)`, one
 VL-002. The prose claim needs a human. (bench-tooling 1.2, 1.3, 1.11, 1.12,
 5.1, 10.6)
 
-## BEN-002 - Bench contract tests duplicate pass counts and the work schema can drift
+## BEN-002 - Bench contract tests duplicate pass counts
 
 The transcribe and encode fixtures still duplicate the pass counts from
-bench.toml. Expose resolved project data to contract test scripts so they
-can construct fixture reports from the configured counts for each recording.
-
-The Rust report and Lua allowlist still declare the work-counter keys
-separately. Add a check that detects drift across the language boundary
-without building an engine or loading a model.
+bench.toml. Once brokkr#281 exposes resolved project data to contract test
+scripts, construct fixture reports and pass-count expectations from the
+configured counts for each recording.
 
 ## BEN-005 - Bench calibration is tied to named hosts, and nothing checks the 30 s floor or the threads behind a run
 

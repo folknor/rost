@@ -112,37 +112,6 @@ policy. A grep rule can ban `1500` and `3000` outside `rost-whisper`'s
 `lib.rs`. (app-pipeline 1.2; vad-onnx 1.3; live 1.2, 1.3; whisper-engine 1.2;
 bench-tooling 1.1)
 
-## VL-003 - `boundary.rs` is compiled into two crates, and its frame buffer is kept in step by every writer
-
-`src/dictation.rs` does
-`#[path = "../crates/rost-live/src/boundary.rs"] mod boundary;`. So the file is
-a private module of two crates at once, built against two dependency graphs
-with two sets of `dead_code` and visibility rules. It can only use paths that
-resolve in both (`rost_vad::...`), and an edit that compiles in one crate can
-break the other in a way that is hard to read. Nothing in `rost-live` says that
-the second crate exists. Its module doc and the `PIECE_FRAMES` doc ("the silence
-that `stt` gives it") cite `src/stt.rs`, which belongs to a crate `rost-live`
-does not depend on and that the second program does not have. The comment in
-`dictation.rs` says the listener already owns the detector and only wants the
-piece rules. That is a reason not to use `Live`, not a reason not to depend on
-the crate.
-
-`Boundary`'s `pub` fields `probabilities` and `threshold` are written directly
-by `Dictation` and `Live`. Each keeps its own audio buffer in step with
-`probabilities`: `Dictation::push`, `cut` and `remove_last_word`, and in `Live`,
-`push`, `cut`, `end_before_submit` and the test helper `push_frames`. `Live`
-also derives "a frame is done" from `probabilities.len()` against
-`audio.len() - open`. Nothing structural ties the two lengths together.
-
-Suggested: export `Boundary` from `rost-live` as public API and have `rost`
-depend on it, or move the piece rules (`PIECE_FRAMES`, `MIN_PIECE_FRAMES`, word
-gap, cut policy) into `rost-vad` next to `cut_point`, which both consumers
-already depend on. Let `Boundary` own both the frames and the samples (methods
-`push_frame`, `cut`, `truncate_to`, or a `Boundary<T>` generic over the
-per-frame payload). Meanwhile a `debug_assert_eq!` on the lengths would catch
-drift. Enforcement: a brokkr text rule that bans `#[path = "../crates` in
-`src/`, and the structural ownership. (app-pipeline 1.3, 7.2; live 1.1, 7.3)
-
 ## VL-004 - Tests reach the downloaded models through fixed paths relative to the crate
 
 - `src/embedding.rs` tests join `CARGO_MANIFEST_DIR` with `models/wake_word`.
@@ -166,28 +135,14 @@ should check the fingerprint first and say which file it needs. Enforcement:
 the tests themselves, and a text rule on the path literals. (wake 1, 11;
 vad-onnx 1.4, 2.3, 11.2; app-host 11.7)
 
-## VL-005 - rost-vad's frame-level knobs are private, and options are validated at different times by different rules
+## VL-005 - VAD tuning and option validation need a consumer API decision
 
-These are the tunables: `Threshold::default` 0.5 and the `is_quiet` rule (0.15
-below, or half) in `threshold.rs`; `MAX_GAP = 10` frames in `attempt.rs`;
-`MIN_PAUSE = 3` frames in `cut.rs`; `MAX_SAMPLE = 100.0` in `silero.rs`; the
-`ClipOptions` defaults; and the app's defaults (silence 3000, minimum speech
-250, no speech 5000) and enrollment overrides (600, 200). `MAX_GAP`, `MIN_PAUSE`
-and the quiet offset cannot be injected. `Attempt` is shared by `Endpointer`
-and `speech_ranges`, so tuning click rejection means editing the library, and a
-test that wants another gap has to accept 10. The options are in milliseconds,
-these are in frames.
-
-`Threshold` validates when built. `ClipOptions` is validated on every
-`speech_ranges` call, and only for `max_ms / 32 / 3 > 0`. `EndpointOptions` is
-never validated: `Endpointer::new` is infallible, accepts `max_ms` below
-`no_speech_timeout_ms`, and turns a `silence_ms` of 0 into one frame through
-`frames()`'s `max(1)`, while the app's `max_seconds * 1000` can overflow `u32`.
-`frames()` rounds down with a floor of 1, but `speech_ranges` computes `padding`
-as `padding_ms / FRAME_MS` with no floor. 0 is allowed there by design, but by a
-second rule. Suggested: `ClipOptions::new` and `EndpointOptions::new` returning
-`Result` and holding frame counts; the frame-level knobs as fields with one
-default; a `frames_from_ms` const fn. Enforcement: the types. (vad-onnx 2.1, 2.2)
+Decide whether to expose the attempt gap, minimum cutting pause and quiet
+threshold hysteresis as tunables. The sample magnitude limit is a detector
+input guard. Consider validated frame-based options for clipping and live
+endpointing with a migration path for callers using public struct literals.
+A hard recording cap shorter than the no-speech timeout is meaningful and
+should stay supported.
 
 ## VL-006 - rost-live's piece and preview policy are private consts, partly unnamed, and the bench cannot sweep them
 
@@ -258,47 +213,15 @@ file holds the network they know". Enforcement: one function, and a text rule
 banning `cbf2_9ce4` outside rost-onnx. (wake 1, 4; vad-onnx 1.5, 5.1, 7.1,
 lateral)
 
-## VL-009 - rost-vad restates its version knowledge, rules and doc claims, and offers no load from bytes
+## VL-009 - Share cut scoring with rost-live and verify clip API usage
 
-- Silero versions are named in the `KNOWN` comments (5.0, 5.1 to 6.2.1, 6.3,
-  6.3 op15), the refusal message ("Version 6.2.1 is one, and version 4 cannot
-  be"), the `Silero::load` doc ("version 5 or 6"), the `network.rs` module doc
-  ("versions 5 and 6") and the golden test doc. The test
-  `other_weights_load_but_another_network_does_not` pins "6.2.1" in the message,
-  which keeps one pair in step. A `KNOWN: [(u64, &str)]` table with version
-  labels would let the message list what is accepted from data.
-- `TOLERANCE = 1e-4` and the `Silero` doc's "within 0.0001". Reword the doc to
-  point at the test.
-- `threshold.is_quiet` is wrapped as `Option<f32> -> bool` (`None` is not quiet)
-  identically in `rost-live/src/boundary.rs` and in `cut.rs` `longest_pause`. It
-  belongs on `Threshold`.
-- The 0.15 hysteresis in `is_quiet` ("Silero's own code also ends speech 0.15
-  below") is used for cutting, while `Endpointer` treats everything below the
-  threshold as silence. Two definitions of silence in one crate are documented
-  as deliberate, and are listed as a known pair.
-- `Endpointer::push` says that after an end, "what it returns for later frames
-  means nothing". A type consumed by the end would make the misuse
-  unrepresentable.
-- `Stream::push` resets on error by design, and the app's `SileroVad::process`
-  repeats the doc ("On error it forgets").
-- `Silero::load(&Path)` reads the file itself. A consumer that has the bytes
-  (embedded, or packaged by the second program) must write a file first, while
-  `file::read` takes bytes but is private. Add a public `from_bytes`.
-- `file::read`'s `known` parameter is a legitimate injection point for tests,
-  but `KNOWN` is `pub const` inside a private module, so the `pub` is noise.
-- `speech_ranges`, `ClipOptions` and `Silero::speech` have no caller in the
-  workspace (src, rost-live, rost-wake, rost-bench). They are presumably for the
-  second program. If so, its crate doc should say so. If not, they are dead
-  here, and their default encodes a Whisper limit (VL-002). `speech_ranges`
-  copies all probabilities into `Vec<Option<f32>>` just to call `cut_point`.
-  Which is the case cannot be told from this tree, and is worth asking.
-- In `rost-onnx`, `Model::opsets` and `Node::domain` are read by nobody outside
-  the crate's tests. The fingerprint covers them in bytes, but checking opset
-  domains is nobody's job, and the doc's warning about functions that change
-  what a node means is the only guard. `wire::varint` at shift 63 is correct,
-  but its test covers only `0x02`.
+Both cutting paths interpret an absent probability as unknown, never quiet.
+Share that rule between rost-vad and rost-live. Endpointer intentionally uses
+the speech threshold for silence so background noise cannot hold it open.
 
-(vad-onnx 1.6, 1.8, 4.5, 5.3, 6, 10.1 to 10.4, lateral)
+Confirm whether the second program uses the whole-clip API before changing
+it. speech_ranges currently copies the scores into a Vec<Option<f32>> to
+call cut_point. Consider sharing the cut algorithm without the copy.
 
 ## VL-010 - rost-live leaves the job-completion protocol to every caller, and its second final-text path is untested against the first
 
@@ -336,3 +259,19 @@ applied and abandoned; a test that a candidate-sourced final equals
 `transcribe`; a rate checked at `Live::new`, or a 16 kHz mono buffer type.
 Enforcement: the single entry point. (live 4.4, 5.1, 5.2, 7.2, 10.1 to 10.4, 11,
 lateral)
+
+## VL-041 - A caller can change the range of an outstanding preview
+
+`Job::range` is public and mutable. `Preview::apply` verifies the request
+identity but takes the range back from the caller. Increasing its end beyond
+the received audio can make the next `Preview::job` index past the scores
+when checking for a pause. Expose the range read-only or keep the original
+range with the pending request.
+
+## VL-042 - A recording shorter than one frame disappears even without a detector
+
+`Live::new` promises that without a detector nothing is left out. If the
+entire recording is less than one frame, there are no scores and the quiet
+test succeeds vacuously. Ending gives no job even for nonzero input.
+Decide whether this case should be explicitly documented as too short to
+transcribe or passed through, and cover it with a model-free test.
