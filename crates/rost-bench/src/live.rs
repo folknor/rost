@@ -239,7 +239,7 @@ fn replay(
             live.end();
         }
         let after = live.snapshot();
-        observe(&mut updates, &before, &after, &live, clock, args.show_text);
+        observe(&mut updates, &before, &after, clock, args.show_text);
         before = after;
         let Some(job) = live.job() else {
             if before.done {
@@ -258,7 +258,7 @@ fn replay(
         clock += took * args.slowdown;
         live.apply(&job, &transcript);
         let after = live.snapshot();
-        observe(&mut updates, &before, &after, &live, clock, args.show_text);
+        observe(&mut updates, &before, &after, clock, args.show_text);
         before = after;
     }
     Ok(Replay {
@@ -349,7 +349,6 @@ fn clocked(
                 &mut replay.updates,
                 &before,
                 &after,
-                &live,
                 clock(),
                 args.show_text,
             );
@@ -407,14 +406,7 @@ impl Replay {
     }
 }
 
-fn observe(
-    updates: &mut Vec<Update>,
-    before: &Snapshot,
-    after: &Snapshot,
-    live: &Live,
-    at: f64,
-    show: bool,
-) {
+fn observe(updates: &mut Vec<Update>, before: &Snapshot, after: &Snapshot, at: f64, show: bool) {
     if after.committed == before.committed && after.tentative == before.tentative {
         return;
     }
@@ -425,13 +417,7 @@ fn observe(
         .as_ref()
         .filter(|_| !after.tentative.is_empty())
         .map(|range| range.end)
-        .or_else(|| {
-            if after.committed.is_empty() {
-                None
-            } else {
-                live.pieces().map(|piece| piece.end).max()
-            }
-        })
+        .or(after.committed_range.as_ref().map(|range| range.end))
         .map(|end| end as f64 / RATE);
     updates.push(Update {
         at,
@@ -536,7 +522,6 @@ mod tests {
 
     #[test]
     fn observes_preview_and_withdrawal_without_aging_a_blank_screen() {
-        let live = Live::new(None, Threshold::default());
         let blank = Snapshot::default();
         let preview = Snapshot {
             tentative: "hei".into(),
@@ -544,12 +529,48 @@ mod tests {
             ..Snapshot::default()
         };
         let mut updates = Vec::new();
-        observe(&mut updates, &blank, &preview, &live, 1.25, false);
-        observe(&mut updates, &preview, &preview, &live, 1.5, false);
-        observe(&mut updates, &preview, &blank, &live, 1.75, false);
+        observe(&mut updates, &blank, &preview, 1.25, false);
+        observe(&mut updates, &preview, &preview, 1.5, false);
+        observe(&mut updates, &preview, &blank, 1.75, false);
         assert_eq!(updates.len(), 2);
         assert_eq!(updates[0].shown_to, Some(1.0));
         assert_eq!(updates[1].shown_to, None);
         assert!(updates[1].withdrawn);
+    }
+
+    #[test]
+    fn ages_committed_words_from_their_piece_with_a_newer_pending_or_empty_cut() {
+        let mut live = Live::new(None, Threshold::default());
+        let piece_samples = rost_live::PIECE_FRAMES * rost_vad::FRAME_SAMPLES;
+        live.push(&vec![0.25; piece_samples + rost_vad::FRAME_SAMPLES]);
+        live.end();
+        let first = live.job().expect("first final");
+        let last = live.job().expect("last final");
+        let committed_range = first.range();
+        assert!(last.range().end > committed_range.end);
+        let transcript = rost_whisper::Transcript {
+            segments: vec![rost_whisper::Segment {
+                start: Duration::ZERO,
+                end: Duration::ZERO,
+                text: "hei".into(),
+                no_speech_prob: 0.0,
+                avg_logprob: 0.0,
+            }],
+            ..Default::default()
+        };
+        live.apply(&first, &transcript);
+        let pending = live.snapshot();
+        assert!(!pending.done);
+        live.apply(&last, &rost_whisper::Transcript::default());
+        let finished = live.snapshot();
+        assert!(finished.done);
+
+        for screen in [pending, finished] {
+            assert_eq!(screen.committed, "hei");
+            assert_eq!(screen.committed_range, Some(committed_range.clone()));
+            let mut updates = Vec::new();
+            observe(&mut updates, &Snapshot::default(), &screen, 30.0, false);
+            assert_eq!(updates[0].shown_to, Some(committed_range.end as f64 / RATE));
+        }
     }
 }

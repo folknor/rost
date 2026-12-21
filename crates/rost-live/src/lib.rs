@@ -91,6 +91,8 @@ impl Piece {
 pub struct Snapshot {
     /// Text that will not change any more.
     pub committed: String,
+    /// The sample range of the newest piece contributing committed text.
+    pub committed_range: Option<Range<usize>>,
     /// Text that may still change. It follows `committed`.
     pub tentative: String,
     /// The samples, from the start of the recording, that `tentative` was transcribed from.
@@ -312,6 +314,7 @@ impl Live {
 
     pub fn snapshot(&self) -> Snapshot {
         let mut committed = String::new();
+        let mut committed_range = None;
         let mut pending = None;
         for piece in &self.pieces {
             // Publish a cut that would take words off the screen together
@@ -329,7 +332,10 @@ impl Live {
                 pending = Some(piece.range.start);
                 break;
             };
-            join(&mut committed, text);
+            if !text.is_empty() {
+                join(&mut committed, text);
+                committed_range = Some(piece.range.clone());
+            }
         }
         let shown = match pending {
             Some(start) => self.held.clone().filter(|(range, _)| range.start == start),
@@ -341,6 +347,7 @@ impl Live {
         };
         Snapshot {
             committed,
+            committed_range,
             tentative,
             tentative_range,
             received: self.boundary.audio().len() + self.partial.len(),

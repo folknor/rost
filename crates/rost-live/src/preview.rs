@@ -54,7 +54,8 @@ impl Preview {
             self.pending = None;
             let text = transcript.text();
             self.draft.clone_from(&transcript.preview_tokens);
-            let roll = job.range.start >= self.range.end;
+            let range = job.range();
+            let roll = range.start >= self.range.end;
             if roll {
                 join(&mut self.prefix, &self.tail);
             }
@@ -62,10 +63,9 @@ impl Preview {
             // complete guess that survived one more decode. Never hold a
             // correction beyond the first result 256 ms of audio later,
             // or wait for agreement on a slow worker or across a roll.
-            if roll || job.range.end - self.visible_end >= 8 * FRAME_SAMPLES || text == self.visible
-            {
+            if roll || range.end - self.visible_end >= 8 * FRAME_SAMPLES || text == self.visible {
                 self.visible.clone_from(&text);
-                self.visible_end = job.range.end;
+                self.visible_end = range.end;
             } else if !self.tail.is_empty()
                 && text
                     .strip_prefix(&self.tail)
@@ -75,7 +75,7 @@ impl Preview {
                 self.visible_end = self.range.end;
             }
             self.tail = text;
-            self.range = job.range.clone();
+            self.range = range;
         }
     }
 

@@ -60,8 +60,7 @@ impl Input {
 /// A transcription the caller should run. Return the job itself with the
 /// result so a late answer cannot satisfy another request for the same audio.
 pub struct Job {
-    /// Samples from the start of the recording.
-    pub range: Range<usize>,
+    range: Range<usize>,
     clip: Arc<Spectrogram>,
     len: usize,
     preview: bool,
@@ -87,6 +86,11 @@ impl Job {
             draft: Vec::new(),
             cancelled,
         }
+    }
+
+    /// The sample range from the start of the recording.
+    pub fn range(&self) -> Range<usize> {
+        self.range.clone()
     }
 
     /// The samples to transcribe.
