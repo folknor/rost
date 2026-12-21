@@ -27,6 +27,7 @@ test("the replays reach the harness with the detector, and the verdict is the di
     local argv = " " .. table.concat(r.calls[1].argv, " ") .. " "
     assert(string.find(argv, " %-%-json ") and string.find(argv, " %-%-passes 2 "), argv)
     assert(string.find(argv, vad, 1, true), argv)
+    assert(not string.find(argv, " --show-text ", 1, true), argv)
     assert(r.calls[1].measured, "the process is not measured")
     assert(r.verdict == "00112233445566ff", r.verdict)
     assert(r.record.passes[2].final_after_end_us == 1338000, "wrong record")
@@ -60,6 +61,7 @@ test("the independent clock measures cancellation", function()
     assert(r.outcome == "completed", r.reason)
     local argv = " " .. table.concat(r.calls[1].argv, " ") .. " "
     assert(string.find(argv, " %-%-clocked "), argv)
+    assert(not string.find(argv, " --show-text ", 1, true), argv)
     assert(r.record.passes[2].cancelled == 1, "cancellation was lost")
     all.passes[2].cancelled = nil
     r = clocked()

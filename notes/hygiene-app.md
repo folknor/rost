@@ -208,12 +208,6 @@ this code. Enforcement: once it is wired in, a test that loads a config naming
 an enrollment and drives `Listener`. Until then, nothing. (wake "the big one",
 1, 4, 5, 6, 10; app-pipeline 8.3, 10.3)
 
-## APP-021 - Verify live benchmark scripts keep voice text out of logs
-
-Add explicit coverage that both live benchmark scripts omit `--show-text`.
-The scripts construct fixed argument sets without the flag. The transcribe
-benchmark already checks its entire argument list.
-
 ## APP-025 - Wake sound and embedding conversion comments need updating
 
 The Rust doc comment on `AudioConfig::wake_sound` still describes only a WAV
