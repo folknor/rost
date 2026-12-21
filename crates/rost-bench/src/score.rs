@@ -26,6 +26,10 @@ pub struct Args {
     /// in the pieces of `roest::live`, without the parts it leaves out
     #[arg(long)]
     live: Option<PathBuf>,
+    /// Score the text røst types: without known hallucinations and repetition loops, and
+    /// decoded again with full context where there is more text than fits in the audio
+    #[arg(long)]
+    clean: bool,
     /// Beams to search with. 1 is greedy decoding
     #[arg(long, default_value_t = policy::BEAM, value_parser = settings::beam)]
     beam: NonZeroU8,
@@ -300,22 +304,16 @@ pub fn run(args: &Args) -> Result<()> {
                 total.print("Total (0 clips)");
                 continue;
             };
-            let options = engine.prepare_options(run_options(args, prompt.clone(), language))?;
+            let raw = run_options(args, prompt.clone(), language);
+            let cleaner = args
+                .clean
+                .then(|| roest::live::filter::Cleaner::new(engine, &raw))
+                .transpose()?;
+            let options = engine.prepare_options(raw)?;
             for (clip, samples, reference) in &clips {
-                let transcript = match &silero {
-                    Some(silero) => roest::live::transcribe(
-                        engine,
-                        &options,
-                        Some(silero.stream()),
-                        roest::vad::Threshold::default(),
-                        samples,
-                        Cancel::never(),
-                    ),
-                    None => engine
-                        .transcribe(samples, &options, Cancel::never())
-                        .map(|report| report.transcript.text()),
-                }
-                .with_context(|| format!("cannot transcribe {}", clip.file.display()))?;
+                let transcript =
+                    transcribe(engine, &options, silero.as_ref(), cleaner.as_ref(), samples)
+                        .with_context(|| format!("cannot transcribe {}", clip.file.display()))?;
                 let counts = compare(reference, &transcript, &clip.ignore);
                 counts.print(&clip.file.display().to_string());
                 println!(
@@ -328,6 +326,41 @@ pub fn run(args: &Args) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// One clip, whole or in the pieces of `roest::live`, raw or as røst types it.
+fn transcribe(
+    engine: &Engine,
+    options: &roest_whisper::PreparedOptions,
+    silero: Option<&roest::vad::Silero>,
+    cleaner: Option<&roest::live::filter::Cleaner>,
+    samples: &[f32],
+) -> roest_whisper::Result<String> {
+    let threshold = roest::vad::Threshold::default();
+    let never = Cancel::never();
+    match (silero, cleaner) {
+        (Some(silero), Some(cleaner)) => roest::live::transcribe_clean(
+            engine,
+            options,
+            cleaner,
+            Some(silero.stream()),
+            threshold,
+            samples,
+            never,
+        ),
+        (Some(silero), None) => roest::live::transcribe(
+            engine,
+            options,
+            Some(silero.stream()),
+            threshold,
+            samples,
+            never,
+        ),
+        (None, Some(cleaner)) => cleaner.transcribe(engine, samples, options, never, &mut |_| {}),
+        (None, None) => engine
+            .transcribe(samples, options, never)
+            .map(|report| report.transcript.text()),
+    }
 }
 
 #[cfg(test)]

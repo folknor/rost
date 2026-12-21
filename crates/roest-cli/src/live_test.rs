@@ -15,6 +15,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
+use roest::live::filter::{self, Cleaner};
 use roest::live::{Job, ListenerEvent, LiveListener, Snapshot};
 use roest_whisper::{Cancel, Engine, EngineOptions, PreparedOptions, PreparedPreview, Transcript};
 
@@ -44,19 +45,42 @@ struct Decoders {
     engine: Engine,
     final_decode: PreparedOptions,
     preview: PreparedPreview,
+    cleaner: Cleaner,
 }
 
-type Done = (Job, roest_whisper::Result<Transcript>);
+/// A job's text, cleaned as røst types it.
+enum Outcome {
+    /// The transcript still supplies the tokens of the next preview.
+    Preview(Transcript, String),
+    Final(String),
+}
+
+type Done = (Job, roest_whisper::Result<Outcome>);
 
 fn worker(decoders: &Decoders, jobs: &Receiver<Job>, done: &Sender<Done>) {
     for job in jobs {
-        let result = job
-            .run(
+        let result = if job.is_preview() {
+            job.run(
                 (&decoders.engine, &decoders.final_decode),
                 (&decoders.engine, &decoders.preview),
                 Cancel::never(),
             )
-            .map(|report| report.transcript);
+            .map(|report| {
+                let text = filter::preview_text(&report.transcript, &mut |_| {});
+                Outcome::Preview(report.transcript, text)
+            })
+        } else {
+            decoders
+                .cleaner
+                .final_text(
+                    &job,
+                    &decoders.engine,
+                    &decoders.final_decode,
+                    Cancel::never(),
+                    &mut crate::stt::log,
+                )
+                .map(Outcome::Final)
+        };
         if done.send((job, result)).is_err() {
             return;
         }
@@ -90,7 +114,10 @@ impl Text {
             };
             self.busy = false;
             match result {
-                Ok(transcript) => self.live.apply(&job, &transcript),
+                Ok(Outcome::Preview(transcript, text)) => {
+                    self.live.apply_preview(&job, &transcript, text);
+                }
+                Ok(Outcome::Final(text)) => self.live.apply_final(&job, text),
                 Err(_) if job.is_preview() => self.live.retry(&job),
                 Err(_) => self.live.fail_final(&job),
             }
@@ -259,6 +286,7 @@ pub fn run(config: &Config) -> Result<()> {
         .context("Failed to load whisper model")?;
     let decoders = Arc::new(Decoders {
         preview: Job::prepare_preview(&engine, &options)?,
+        cleaner: Cleaner::new(&engine, &options)?,
         final_decode: engine.prepare_options(options)?,
         engine,
     });

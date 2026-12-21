@@ -58,10 +58,11 @@ impl Preview {
         Some((open..end, text))
     }
 
-    pub fn apply(&mut self, job: &Job, transcript: &roest_whisper::Transcript) {
+    /// `text` is what to show for the transcript, which still supplies the
+    /// tokens the next preview of the same window checks.
+    pub fn apply(&mut self, job: &Job, transcript: &roest_whisper::Transcript, text: String) {
         if self.pending.as_ref().is_some_and(|p| p.matches(job)) {
             self.pending = None;
-            let text = transcript.text();
             self.draft.clone_from(&transcript.preview_tokens);
             let range = job.range();
             let roll = range.start >= self.range.end;

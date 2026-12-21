@@ -103,6 +103,12 @@ impl LiveListener {
         self.sessions.with(job, |text| text.apply(job, transcript));
     }
 
+    /// See [`Live::apply_preview`].
+    pub fn apply_preview(&mut self, job: &Job, transcript: &Transcript, text: String) {
+        self.sessions
+            .with(job, |state| state.apply_preview(job, transcript, text));
+    }
+
     /// See [`Live::apply_final`].
     pub fn apply_final(&mut self, job: &Job, text: String) {
         self.sessions

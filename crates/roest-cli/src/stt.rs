@@ -69,7 +69,7 @@ impl Transcriber {
 
 /// The log lines of the filters.
 #[allow(clippy::needless_pass_by_value)] // The observer's signature takes the note by value.
-fn log(note: Note<'_>) {
+pub(crate) fn log(note: Note<'_>) {
     match note {
         Note::Window(window) => debug!(?window, "Whisper window"),
         Note::Hallucination { bytes } => debug!(bytes, "Filtered hallucination"),

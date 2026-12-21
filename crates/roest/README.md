@@ -37,11 +37,12 @@ repository, does.
 `LiveListener` follows the listener's own recording. It hands out jobs: previews of the text
 so far, and the final text of each piece. Run them where you like and give back the results.
 `Cleaner` gives the final text without known hallucinations and repetition loops, as `rost`
-types it. Its observer gets what it did.
+types it. `filter::preview_text` does the same for a preview, so a hallucination does not
+flash up while someone speaks. Their observer gets what they did.
 
 ```rust,no_run
 use roest::listen::{EmbeddingExtractor, Event, Listener, WakeWords, Word};
-use roest::live::filter::Cleaner;
+use roest::live::filter::{self, Cleaner};
 use roest::live::{Job, ListenerEvent, LiveListener};
 use roest::vad::{EndpointOptions, Silero, Threshold};
 use roest_whisper::{Cancel, Engine, EngineOptions, Language, TranscribeOptions};
@@ -123,9 +124,12 @@ fn live_text(microphone: impl Iterator<Item = Vec<f32>>) -> Result<()> {
         // One job at a time, here on this thread. A real program uses a worker.
         if let Some(job) = live.job() {
             if job.is_preview() {
-                // Previews show Whisper's own text.
+                // Previews get the same filters, without the second decode.
                 match job.run((&engine, &final_decode), (&engine, &preview), Cancel::never()) {
-                    Ok(report) => live.apply(&job, &report.transcript),
+                    Ok(report) => {
+                        let text = filter::preview_text(&report.transcript, &mut |_| {});
+                        live.apply_preview(&job, &report.transcript, text);
+                    }
                     Err(_) => live.retry(&job),
                 }
             } else {

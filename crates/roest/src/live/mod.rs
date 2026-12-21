@@ -257,6 +257,13 @@ impl Live {
         self.text.apply(job, transcript);
     }
 
+    /// A preview's result, shown as `text`, which the caller decided from
+    /// it, such as with [`filter::preview_text`]. Given a final, the same as
+    /// [`Self::apply_final`].
+    pub fn apply_preview(&mut self, job: &Job, transcript: &Transcript, text: String) {
+        self.text.apply_preview(job, transcript, text);
+    }
+
     /// The final text of a piece, as the caller decided it from the job's
     /// result. Ignored for a request no longer outstanding. Given a preview,
     /// it releases the request as [`Self::abandon`] does, since a preview has
@@ -325,6 +332,33 @@ pub fn transcribe(
     samples: &[f32],
     cancel: Cancel<'_>,
 ) -> Result<String> {
+    transcribe_with(detector, threshold, samples, cancel, |job| {
+        Ok(job.run_final(engine, options, cancel)?.transcript.text())
+    })
+}
+
+/// As [`transcribe`], with each piece cleaned by `cleaner` as røst types it.
+pub fn transcribe_clean(
+    engine: &Engine,
+    options: &PreparedOptions,
+    cleaner: &filter::Cleaner,
+    detector: Option<Stream>,
+    threshold: Threshold,
+    samples: &[f32],
+    cancel: Cancel<'_>,
+) -> Result<String> {
+    transcribe_with(detector, threshold, samples, cancel, |job| {
+        cleaner.final_text(job, engine, options, cancel, &mut |_| {})
+    })
+}
+
+fn transcribe_with(
+    detector: Option<Stream>,
+    threshold: Threshold,
+    samples: &[f32],
+    cancel: Cancel<'_>,
+    mut final_text: impl FnMut(&Job) -> Result<String>,
+) -> Result<String> {
     let mut live = Live::new(detector, threshold);
     live.push(samples);
     // End before requesting any jobs. Whole-recording callers such as score
@@ -332,8 +366,8 @@ pub fn transcribe(
     live.end();
     while let Some(job) = live.job() {
         cancel.check()?;
-        let report = job.run_final(engine, options, cancel)?;
-        live.apply(&job, &report.transcript);
+        let text = final_text(&job)?;
+        live.apply_final(&job, text);
     }
     Ok(live.text().unwrap_or_default())
 }

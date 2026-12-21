@@ -1,10 +1,11 @@
 //! The text røst types: Whisper's text without known hallucinations and
 //! repetition loops, decoded again with the full context when there is more
-//! text than fits in the audio.
+//! text than fits in the audio. [`preview_text`] applies the same filters to
+//! a preview, so a hallucination does not show while someone speaks either.
 
 use roest_whisper::{
     Cancel, Engine, Error, MAX_LETTERS_PER_SECOND, PreparedOptions, Result, SAMPLE_RATE, Segment,
-    TranscribeOptions, TranscriptionReport, WindowReport,
+    TranscribeOptions, Transcript, TranscriptionReport, WindowReport,
 };
 
 use crate::live::{Job, policy};
@@ -132,6 +133,13 @@ impl Cleaner {
         }
         Ok(remove_repetition_loops(&text, observe))
     }
+}
+
+/// The text to show for a preview, to give back with `apply_preview`: the
+/// same filters as a final, without the second decode, which a preview is
+/// too fast and too short-lived to be worth.
+pub fn preview_text(transcript: &Transcript, observe: &mut dyn FnMut(Note<'_>)) -> String {
+    remove_repetition_loops(&join_and_filter(&transcript.segments, observe), observe)
 }
 
 fn filtered(report: &TranscriptionReport, observe: &mut dyn FnMut(Note<'_>)) -> String {
@@ -285,6 +293,26 @@ mod tests {
         assert_eq!(text, "Hei. Ha det.");
         assert_eq!(filtered, ["Takk for at du så på.".len()]);
         assert_eq!(join_and_filter(&[], &mut |_| {}), "");
+    }
+
+    #[test]
+    fn previews_lose_hallucinations_and_loops_too() {
+        let segment = |text: &str| Segment {
+            start: Duration::ZERO,
+            end: Duration::ZERO,
+            text: text.into(),
+            no_speech_prob: 0.0,
+            avg_logprob: 0.0,
+        };
+        let transcript = Transcript {
+            segments: vec![
+                segment(" Takk for at du så på."),
+                segment(" en to tre en to tre en to tre en to tre"),
+            ],
+            work: Default::default(),
+            preview_tokens: vec![1, 2],
+        };
+        assert_eq!(preview_text(&transcript, &mut |_| {}), "en to tre");
     }
 
     #[test]

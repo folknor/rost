@@ -262,9 +262,19 @@ impl TextState {
 
     pub fn apply(&mut self, job: &Job, transcript: &Transcript) {
         if job.is_preview() {
-            self.preview.apply(job, transcript);
+            self.preview.apply(job, transcript, transcript.text());
         } else {
             self.apply_final(job, transcript.text());
+        }
+    }
+
+    /// A preview's result, shown as `text`. Given a final, the same as
+    /// [`Self::apply_final`] with `text`.
+    pub fn apply_preview(&mut self, job: &Job, transcript: &Transcript, text: String) {
+        if job.is_preview() {
+            self.preview.apply(job, transcript, text);
+        } else {
+            self.apply_final(job, text);
         }
     }
 

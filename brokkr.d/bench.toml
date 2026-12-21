@@ -95,7 +95,10 @@ vad = { from = "data.vad", default_only = true, help = "the speech detector" }
 # scores the `npsc-` clips against their human transcripts in speech/fasit.json. It takes `--beam`
 # and `--fallback` as this bench does, and `--audio-cache f32` or `bf16` for the engines `rost` and
 # `rost-bf16`. It fits each window's context to the audio left, where this bench gives every window
-# the same, so on a clip it decodes in more than one window its text may differ from the verdict's. Two engines heard the same if all their runs in the table of
+# the same, so on a clip it decodes in more than one window its text may differ from the verdict's.
+# With `--clean` it scores the text rost types instead of Whisper's own: without known
+# hallucinations and repetition loops, and decoded again where there is more text than fits.
+# Two engines heard the same if all their runs in the table of
 # `brokkr results` have the same verdict. whisper.cpp's beam search and its retries at higher
 # temperatures draw at random, so ask that question with `--beam 1 --fallback off`. To read the
 # texts, run `brokkr run rost-bench -- transcribe --show-text` with the arguments of a stored run.

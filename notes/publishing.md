@@ -26,12 +26,12 @@ dependencies"). All three were absent from the registry index when checked.
 - No license. `README.md` says "All rights reserved" and there is no LICENSE file, so no
   `license` field is set and crates.io will refuse the upload until one is chosen.
 
-## Open
+## Settled
 
-- `roest::live::filter::Cleaner` gives library users the text the program types. Previews
-  are never filtered, so a hallucination can show in the live line until its final comes.
-  `live::transcribe`, which the bench's score uses, still returns raw text.
-- The typing pipeline still uses the final-only `Listener`. It could type `LiveListener`
-  finals and use `Snapshot::committed_with` for its gap mark.
-- `roest-cli`'s unit tests read the repository's `config.toml`, outside the package, so
-  they run only from the repository. Publishing does not build tests.
+- `roest::live::filter`: `Cleaner` cleans finals as the program types them, `preview_text`
+  cleans previews for `apply_preview`. `live-test` uses both, so it shows what rost types.
+  `rost-bench score --clean` scores that text; without it, Whisper's own, as before.
+- The typing pipeline stays on the final-only `Listener`: `LiveListener` would spend the
+  CPU on previews and speculative finals nobody reads.
+- `roest-cli`'s unit tests read the repository's `config.toml`, so they run only from the
+  repository. That is the point of them, and publishing does not build tests.
