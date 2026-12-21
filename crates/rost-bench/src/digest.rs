@@ -1,6 +1,6 @@
 /// A 64-bit FNV-1a hash in hex: enough to see that two results differ, and the same in every build.
 pub fn digest(bytes: impl IntoIterator<Item = u8>) -> String {
-    let hash = rost_onnx::fnv1a(bytes);
+    let hash = roest::fnv1a(bytes);
     format!("{hash:016x}")
 }
 

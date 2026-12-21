@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
-use rost_live::policy;
-use rost_whisper::{AudioContext, Cancel, EngineOptions, Search, TranscribeOptions};
+use roest::live::policy;
+use roest_whisper::{AudioContext, Cancel, EngineOptions, Search, TranscribeOptions};
 use serde_json::json;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
@@ -86,7 +86,7 @@ struct Outcome {
     /// What each pass heard, before any of røst's filters.
     text: Option<String>,
     threads: usize,
-    work: Option<rost_whisper::transcript::Work>,
+    work: Option<roest_whisper::transcript::Work>,
     audio_context: usize,
     /// Which build of the engine this is, and the instructions it uses.
     build: String,
@@ -154,7 +154,7 @@ fn rost(
         threads: Some(NonZeroUsize::from(args.threads)),
         ..EngineOptions::default()
     };
-    let engine = rost_whisper::Engine::load(&args.model, &load_options)?;
+    let engine = roest_whisper::Engine::load(&args.model, &load_options)?;
     let load = start.elapsed();
 
     let full = engine.model().dims.audio_context;

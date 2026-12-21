@@ -19,25 +19,14 @@ args = ["live-test"]
 # The engine is pure Rust down to the last crate, so it has no dependencies at all.
 [[dependency_rule]]
 name = "engine-has-no-dependencies"
-from = "rost-whisper"
+from = "roest-whisper"
 allow = []
 
-# Speech detection goes into other programs too, and needs nothing but the reader of its model file.
+# The library goes into other programs too, and needs nothing but the engine.
 [[dependency_rule]]
-name = "onnx-reader-has-no-dependencies"
-from = "rost-onnx"
-allow = []
-
-[[dependency_rule]]
-name = "vad-needs-only-the-onnx-reader"
-from = "rost-vad"
-allow = ["rost-onnx"]
-
-# Live text goes into the customer's program too: the engine and the speech detector, nothing else.
-[[dependency_rule]]
-name = "live-needs-only-the-engine-and-detector"
-from = "rost-live"
-allow = ["rost-whisper", "rost-vad", "rost-onnx"]
+name = "library-needs-only-the-engine"
+from = "roest"
+allow = ["roest-whisper"]
 
 [[textlint]]
 name = "no-crate-source-modules"
@@ -57,14 +46,14 @@ message = "Pass cancellation state to the worker and signal handler explicitly"
 [[textlint]]
 name = "one-fnv1a-offset-basis"
 paths = ["src/**/*.rs", "crates/**/*.rs"]
-exclude = ["crates/rost-onnx/src/lib.rs"]
+exclude = ["crates/roest/src/onnx/mod.rs"]
 region = "code"
 pattern = '(?i)cbf2_?9ce4'
-message = "Use rost_onnx::fnv1a for reproducible FNV-1a fingerprints"
+message = "Use roest::fnv1a for reproducible FNV-1a fingerprints"
 
 [[textlint]]
 name = "model-tests-use-directory-overrides"
-paths = ["src/embedding.rs", "crates/rost-wake/src/tests.rs", "crates/rost-vad/src/silero.rs"]
+paths = ["src/embedding.rs", "crates/roest/src/wake/tests.rs", "crates/roest/src/vad/silero.rs"]
 multiline = true
 pattern = 'env!\("CARGO_MANIFEST_DIR"\)\s*,\s*"/(?:\.\./)*models/(?:wake_word|vad)\b|models/(?:wake_word|vad)/[^"\s]+\.onnx'
 message = "Resolve ONNX fixtures from the overridable test model directory"

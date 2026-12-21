@@ -3,7 +3,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use rost_vad::{End, Endpointer, FRAME_SAMPLES, FrameBuffer};
+use roest::vad::{End, Endpointer, FRAME_SAMPLES, FrameBuffer};
 use serde::{Deserialize, Serialize};
 
 use crate::audio::AudioStream;
@@ -60,7 +60,7 @@ impl<'a> WordName<'a> {
 ///
 /// 1: 5 mel frames per 80ms, and repeated embeddings at the start of a sample.
 /// 2: 8 mel frames per 80ms, one embedding per 80ms.
-/// 3: the same frames, computed by rost-wake instead of ONNX Runtime, whose rounding differs.
+/// 3: the same frames, computed by `roest::wake` instead of ONNX Runtime, whose rounding differs.
 /// 4: adds a measured DTW distance threshold, with the same embeddings as version 3.
 /// 5: identifies the mel and embedding exports used to record the takes.
 const ENROLLMENT_FORMAT_VERSION: u32 = 5;

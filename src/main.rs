@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use rost_whisper::Cancel;
+use roest_whisper::Cancel;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,9 +37,9 @@ mod report {
 
 const WAKE_PROBE_PRINT_THRESHOLD: f32 = 0.01;
 
-const SAMPLE_RATE: usize = rost_vad::SAMPLE_RATE;
-const _: () = assert!(SAMPLE_RATE == rost_whisper::SAMPLE_RATE);
-const _: () = assert!(SAMPLE_RATE == rost_wav::SAMPLE_RATE as usize);
+const SAMPLE_RATE: usize = roest::vad::SAMPLE_RATE;
+const _: () = assert!(SAMPLE_RATE == roest_whisper::SAMPLE_RATE);
+const _: () = assert!(SAMPLE_RATE == roest::wav::SAMPLE_RATE as usize);
 
 fn seconds(samples: usize) -> f32 {
     samples as f32 / SAMPLE_RATE as f32
@@ -293,7 +293,7 @@ fn wake_sound(audio: &config::AudioConfig) -> Result<Option<playback::AudioPlaye
 fn run_probe_vad(path: &std::path::Path, config: &config::VadConfig) -> Result<()> {
     let silero = vad::load(config)?;
     vad::synthetic_probe(&silero)?;
-    let samples = rost_wav::read(path)?;
+    let samples = roest::wav::read(path)?;
     let global_peak = samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
     let global_rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
     info!(
@@ -317,14 +317,14 @@ fn run_probe_vad(path: &std::path::Path, config: &config::VadConfig) -> Result<(
         .enumerate()
         .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
         .map_or(0, |(i, _)| i);
-    let max_t = seconds(max_idx * rost_vad::FRAME_SAMPLES);
+    let max_t = seconds(max_idx * roest::vad::FRAME_SAMPLES);
     report::line(format_args!(
         "VAD frames={n} max={max:.4}@t={max_t:.2}s min={min:.4} avg={avg:.4}"
     ));
     // Show ALL high-ish frames
     for (i, &p) in probs.iter().enumerate() {
         if p > 0.05 {
-            let t = seconds(i * rost_vad::FRAME_SAMPLES);
+            let t = seconds(i * roest::vad::FRAME_SAMPLES);
             report::line(format_args!("  [{i:4}] t={t:.2}s prob={p:.4}"));
         }
     }
@@ -332,7 +332,7 @@ fn run_probe_vad(path: &std::path::Path, config: &config::VadConfig) -> Result<(
 }
 
 fn run_probe_wakeword(path: &std::path::Path, config: &config::WakeConfig) -> Result<()> {
-    let samples = rost_wav::read(path)?;
+    let samples = roest::wav::read(path)?;
     info!(
         path = ?path,
         samples = samples.len(),
@@ -383,7 +383,7 @@ fn run_probe_wakeword(path: &std::path::Path, config: &config::WakeConfig) -> Re
 }
 
 fn run_transcribe(path: &std::path::Path, config: &config::SttConfig) -> Result<()> {
-    let samples = rost_wav::read(path)?;
+    let samples = roest::wav::read(path)?;
     info!(
         path = ?path,
         samples = samples.len(),
@@ -397,7 +397,7 @@ fn run_transcribe(path: &std::path::Path, config: &config::SttConfig) -> Result<
 }
 
 fn run_probe_dictation(path: &std::path::Path, config: &DictationProbeConfig) -> Result<()> {
-    let samples = rost_wav::read(path)?;
+    let samples = roest::wav::read(path)?;
     let mut listener = Listener::new(
         &config.vad,
         &config.words.wake_word,

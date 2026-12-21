@@ -1,0 +1,20 @@
+[package]
+name = "roest"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+description = "Speech detection, wake words and text while someone speaks, in pure Rust"
+
+[lints]
+workspace = true
+
+[features]
+default = ["vad", "wake", "live", "wav"]
+vad = []
+wake = []
+live = ["vad", "dep:roest-whisper"]
+wav = []
+
+# Nothing in this crate's tree may compile C or C++ or link a native library.
+[dependencies]
+roest-whisper = { path = "../roest-whisper", optional = true }

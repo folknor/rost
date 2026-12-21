@@ -4,10 +4,10 @@
 use std::num::NonZeroU8;
 
 use clap::ValueEnum;
-use rost_live::policy;
-use rost_whisper::kernels::Format;
-use rost_whisper::options::MAX_BEAM_WIDTH;
-use rost_whisper::{AudioContext, Language, SAMPLES_PER_FRAME, TranscribeOptions, WeightFormat};
+use roest::live::policy;
+use roest_whisper::kernels::Format;
+use roest_whisper::options::MAX_BEAM_WIDTH;
+use roest_whisper::{AudioContext, Language, SAMPLES_PER_FRAME, TranscribeOptions, WeightFormat};
 
 pub fn beam(text: &str) -> Result<NonZeroU8, String> {
     text.parse::<NonZeroU8>()
@@ -73,7 +73,7 @@ pub fn positions(
     context: AudioContext,
     samples: usize,
     full: usize,
-) -> rost_whisper::Result<usize> {
+) -> roest_whisper::Result<usize> {
     context.positions(samples / SAMPLES_PER_FRAME, full)
 }
 
@@ -99,7 +99,7 @@ pub fn live_options() -> TranscribeOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rost_whisper::{SAMPLE_RATE, WINDOW_POSITIONS};
+    use roest_whisper::{SAMPLE_RATE, WINDOW_POSITIONS};
 
     #[test]
     fn fixed_context_counts_only_complete_frames() {

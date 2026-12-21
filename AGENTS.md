@@ -38,13 +38,13 @@ A healthy `brokkr check` finishes well under 4 minutes. If it does not, somethin
 ## Architecture
 
 ```
-mic (PulseAudio protocol, 16kHz) → [crossbeam bounded(256)] → Wake Word (rost-wake)
+mic (PulseAudio protocol, 16kHz) → [crossbeam bounded(256)] → Wake Word (roest::wake)
                                           │ wake word detected
                                           ▼
                                      VAD + Capture
                                           │ silence / submit word / cancel word
                                           ▼
-                                     nb-whisper STT (crates/rost-whisper)
+                                     nb-whisper STT (crates/roest-whisper)
                                           │
                                           ▼
                                      ydotool type → focused window
@@ -53,11 +53,13 @@ mic (PulseAudio protocol, 16kHz) → [crossbeam bounded(256)] → Wake Word (ros
 ## Project Layout
 
 - **src/** - Rust source (the v2 project)
-- **crates/rost-whisper/** - Whisper speech-to-text library in pure Rust, shared with a second program on a CPU without AVX2. No dependencies, no C
-- **crates/rost-vad/** - Silero VAD in pure Rust, and what decides where speech starts and stops, for live audio and for whole clips. Also for the second program. Depends only on `rost-onnx`
-- **crates/rost-onnx/** - Reads what is in an ONNX file, without running it. No dependencies
-- **crates/rost-live/** - Text while someone speaks, for the second program: audio as it arrives, through `rost-vad` into pieces, each transcribed by `rost-whisper`, with the text that will not change told apart from the text that may. `brokkr bench live` replays recordings through it and times it
-- **crates/rost-wake/** - Mel, streaming embeddings and openWakeWord classifiers in Rust. Reads ONNX files at startup. `brokkr test -p rost-wake word` checks the installed classifiers and compares with saved ONNX Runtime results
+- **crates/roest-whisper/** - Whisper speech-to-text library in pure Rust, shared with a second program on a CPU without AVX2. No dependencies, no C
+- **crates/roest/** - The rest of the library, one module per Cargo feature of the same name. Depends only on `roest-whisper` (for `live`)
+  - `src/onnx/` - Reads what is in an ONNX file, without running it. Private to the crate, apart from `roest::fnv1a`
+  - `src/vad/` (`vad`) - Silero VAD in pure Rust, and what decides where speech starts and stops, for live audio and for whole clips. Also for the second program
+  - `src/live/` (`live`) - Text while someone speaks, for the second program: audio as it arrives, through `vad` into pieces, each transcribed by `roest-whisper`, with the text that will not change told apart from the text that may. `brokkr bench live` replays recordings through it and times it
+  - `src/wake/` (`wake`) - Mel, streaming embeddings and openWakeWord classifiers in Rust. Reads ONNX files at startup. `brokkr test -p roest word` checks the installed classifiers and compares with saved ONNX Runtime results
+  - `src/wav/` (`wav`) - PCM-16 WAV for recordings and benchmarks
 - **crates/rost-bench/** - What `brokkr bench` runs. The only crate that uses whisper.cpp, to compare with
 - **research/** - Analysis of 15 Rust voice/STT projects, `SUMMARY.md` has consolidated findings
 - **v1/** - Old Python prototype (WebSocket server, phone UI, faster-whisper). Archived, not actively developed.
@@ -76,7 +78,7 @@ When the wake word doesn't fire or STT looks off, work from the bottom of the pi
 
 The main loop also logs a `Wake word diag` line per configured word roughly every 3 seconds of audio at debug level with `max_confidence`, `max_audio_peak`, and `classifications` for the window - quick way to see whether audio is reaching the detector and how close it's getting to threshold.
 
-`brokkr run live` (the `live-test` subcommand) listens on the microphone like røst, but shows instead of types: a green light at the wake word, the live text from `rost-live` while you speak, a ring (terminal bell) when the listener decides you stopped and why, then the final text after an enter mark, and back to waiting. The live text redraws in place. `brokkr run live --quiet` hides the log below warnings. Nothing goes to `ydotool`.
+`brokkr run live` (the `live-test` subcommand) listens on the microphone like røst, but shows instead of types: a green light at the wake word, the live text from `roest::live` while you speak, a ring (terminal bell) when the listener decides you stopped and why, then the final text after an enter mark, and back to waiting. The live text redraws in place. `brokkr run live --quiet` hides the log below warnings. Nothing goes to `ydotool`.
 
 `brokkr run -- probe-dictation recording.wav` feeds a 16 kHz mono PCM-16 WAV through the dictation pipeline. It reports wake-word detections, recording cuts and how dictations end, then prints the text that would be typed. It bypasses the microphone and `ydotool`.
 
@@ -89,7 +91,7 @@ Runtime requires a PulseAudio server or PipeWire with `pipewire-pulse` (`src/pul
 - **Pipeline stages** connected by bounded crossbeam channels - never block the audio thread
 - **Cancellation** - each recording shares its own abandonment flag with its jobs. A new wake leaves finished dictations queued in order. Ctrl+C sets a separate shutdown flag shared by the main loop and worker.
 - **nb-whisper** normalizes Norwegian dialects to written standard (Bokmål)
-- **Models**: nb-whisper GGML on HuggingFace, openWakeWord ONNX, Silero VAD ONNX. `rost-vad` runs Silero itself and accepts only files whose network it knows (`KNOWN` in `crates/rost-vad/src/file.rs`)
+- **Models**: nb-whisper GGML on HuggingFace, openWakeWord ONNX, Silero VAD ONNX. `roest::vad` runs Silero itself and accepts only files whose network it knows (`KNOWN` in `crates/roest/src/vad/file.rs`)
 - **Submit/cancel words** (optional): openWakeWord detectors that end listening early or discard speech
 - **Custom word enrollment**: record samples → extract embeddings → DTW matching (no ML training)
 - **`EmbeddingExtractor`** in `embedding.rs`: reusable mel+embedding pipeline (stages 1-2 of openWakeWord), used by `WakeWords` and the enrollment/detection CLI. Each mel call gets 1760 samples, 480 of them history. If its output changes, bump `ENROLLMENT_FORMAT_VERSION` in `enroll.rs`

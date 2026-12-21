@@ -159,9 +159,9 @@ fn the_dump_is_a_wav_file_of_what_was_heard() -> Result<()> {
     assert_eq!(file.len(), 44 + 2 * samples);
     assert_eq!(
         file[..44],
-        wav_header(u32::try_from(samples)?, rost_wav::SAMPLE_RATE)
+        wav_header(u32::try_from(samples)?, roest::wav::SAMPLE_RATE)
     );
-    assert_eq!(rost_wav::parse(&file)?.len(), samples);
+    assert_eq!(roest::wav::parse(&file)?.len(), samples);
     assert_eq!(file[44..46], i16::MAX.to_le_bytes());
     assert_eq!(file[file.len() - 2..], (-16384i16).to_le_bytes());
     Ok(())
@@ -197,7 +197,7 @@ fn dump_recovers_complete_samples_after_a_partial_write() -> Result<()> {
 
     let bytes = std::fs::read(&path)?;
     assert_eq!(bytes.len(), 46);
-    assert_eq!(bytes[..44], wav_header(1, rost_wav::SAMPLE_RATE));
+    assert_eq!(bytes[..44], wav_header(1, roest::wav::SAMPLE_RATE));
     assert_eq!(bytes[44..], i16::MAX.to_le_bytes());
     Ok(())
 }
@@ -245,7 +245,7 @@ fn a_real_server_is_heard() -> Result<()> {
     }
     println!(
         "heard {:.2}s in {:?}, peak {peak:.3}",
-        heard as f32 / rost_wav::SAMPLE_RATE as f32,
+        heard as f32 / roest::wav::SAMPLE_RATE as f32,
         started.elapsed()
     );
     assert!(heard > 0);

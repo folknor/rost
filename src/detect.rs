@@ -10,7 +10,7 @@ use crate::enroll::WordName;
 
 const VERBOSE_EVERY_EMBEDDINGS: usize = 6;
 
-const REFRACTORY_EMBEDDINGS: usize = (1500 * crate::SAMPLE_RATE / 1000).div_ceil(rost_wake::HOP);
+const REFRACTORY_EMBEDDINGS: usize = (1500 * crate::SAMPLE_RATE / 1000).div_ceil(roest::wake::HOP);
 
 pub(crate) fn parse_threshold(text: &str) -> Result<f32, String> {
     text.parse::<f32>()

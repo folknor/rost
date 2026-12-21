@@ -1,6 +1,6 @@
-pub use rost_live::AudioPiece as Piece;
-use rost_live::Boundary;
-use rost_vad::{End, Endpointer, FRAME_SAMPLES};
+pub use roest::live::AudioPiece as Piece;
+use roest::live::Boundary;
+use roest::vad::{End, Endpointer, FRAME_SAMPLES};
 
 use crate::config::VadConfig;
 
@@ -65,8 +65,8 @@ impl Dictation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rost_live::PIECE_FRAMES;
-    use rost_vad::Threshold;
+    use roest::live::PIECE_FRAMES;
+    use roest::vad::Threshold;
 
     const SPEECH: Option<f32> = Some(0.9);
     const QUIET: Option<f32> = Some(0.1);
@@ -228,7 +228,7 @@ mod tests {
     fn continuous_speech_ends_at_the_injected_limit() {
         let mut dictation = limited_dictation(1);
         let frame = [0.0; FRAME_SAMPLES];
-        let frames = rost_vad::SAMPLE_RATE / FRAME_SAMPLES;
+        let frames = roest::vad::SAMPLE_RATE / FRAME_SAMPLES;
         for _ in 1..frames {
             assert_eq!(dictation.push(&frame, SPEECH), None);
         }

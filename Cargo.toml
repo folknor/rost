@@ -49,18 +49,14 @@ disallowed_methods = "deny"
 
 [dependencies]
 # Audio
-rost-wav = { path = "crates/rost-wav" }
 socket2 = "0.6"
 symphonia = { version = "0.6", default-features = false, features = [
   "aac", "flac", "isomp4", "mp3", "ogg", "pcm", "vorbis", "wav", "id3v1", "id3v2",
 ] }
 
 # ML inference
-rost-live = { path = "crates/rost-live" }
-rost-onnx = { path = "crates/rost-onnx" }
-rost-vad = { path = "crates/rost-vad" }
-rost-wake = { path = "crates/rost-wake" }
-rost-whisper = { path = "crates/rost-whisper" }
+roest = { path = "crates/roest" }
+roest-whisper = { path = "crates/roest-whisper" }
 
 # Stopping a process group, and telling the sound server who we are
 libc = "0.2.186"
@@ -86,9 +82,9 @@ tempfile = "3"
 
 # Speech-to-text does billions of operations per second of audio, which an unoptimized build turns
 # into minutes. Debug assertions and overflow checks stay on.
-[profile.dev.package.rost-whisper]
+[profile.dev.package.roest-whisper]
 opt-level = 3
 
-# Keep the streaming convolutions fast enough for live audio in debug builds too.
-[profile.dev.package.rost-wake]
+# Keep the streaming wake-word convolutions fast enough for live audio in debug builds too.
+[profile.dev.package.roest]
 opt-level = 3

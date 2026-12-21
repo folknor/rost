@@ -1,0 +1,12 @@
+[package]
+name = "roest-whisper"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+description = "Pure Rust Whisper inference with zero dependencies"
+
+[lints]
+workspace = true
+
+# Deliberately empty. Nothing in this crate's tree may compile C or C++ or link a native library.
+[dependencies]

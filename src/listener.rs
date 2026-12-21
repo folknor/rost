@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use rost_vad::{End, FRAME_SAMPLES, FrameBuffer};
+use roest::vad::{End, FRAME_SAMPLES, FrameBuffer};
 use tracing::{info, warn};
 
 use crate::config::{VadConfig, WakeWordConfig};

@@ -241,7 +241,7 @@ mod tests {
     /// A WAV file with 16 bits per sample.
     fn wav(channels: u16, rate: u32, samples: &[i16]) -> Vec<u8> {
         let count = u32::try_from(samples.len()).expect("fixture fits RIFF");
-        let mut file = rost_wav::pcm16_header(count, rate, channels).to_vec();
+        let mut file = roest::wav::pcm16_header(count, rate, channels).to_vec();
         file.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
         file
     }

@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Context;
 use crossbeam_channel::{Receiver, Sender};
-use rost_whisper::{Cancel, Error};
+use roest_whisper::{Cancel, Error};
 use tracing::{debug, error, info};
 
 use crate::listener::Event;
@@ -16,8 +16,8 @@ const QUEUE_LEN: usize = 64;
 const _: () = assert!(
     QUEUE_LEN
         > crate::dictation::MAX_SECONDS as usize * crate::SAMPLE_RATE
-            / rost_vad::FRAME_SAMPLES
-            / rost_live::MIN_PIECE_FRAMES
+            / roest::vad::FRAME_SAMPLES
+            / roest::live::MIN_PIECE_FRAMES
 );
 
 /// Typed where a piece of a dictation could not be transcribed, so that the

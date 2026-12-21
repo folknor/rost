@@ -1,0 +1,518 @@
+use std::time::Duration;
+
+use roest_whisper::Segment;
+
+use super::*;
+
+const SPEECH: Option<f32> = Some(0.9);
+const QUIET: Option<f32> = Some(0.1);
+
+impl Live {
+    /// Adds a frame with the probability given, and samples that hold its number.
+    fn push_frames(&mut self, probabilities: &[Option<f32>]) {
+        for &p in probabilities {
+            let number = (self.boundary.audio().len() / FRAME_SAMPLES) as f32;
+            self.judged(&[number; FRAME_SAMPLES], p);
+        }
+    }
+}
+
+fn live() -> Live {
+    Live::new(None, Threshold::default())
+}
+
+/// What a scripted model writes: where the job starts and ends, in frames.
+fn said(range: &Range<usize>) -> Transcript {
+    Transcript {
+        work: Default::default(),
+        preview_tokens: Vec::new(),
+        segments: vec![Segment {
+            start: Duration::ZERO,
+            end: Duration::ZERO,
+            text: format!(
+                " {}-{}",
+                range.start / FRAME_SAMPLES,
+                range.end / FRAME_SAMPLES
+            ),
+            no_speech_prob: 0.0,
+            avg_logprob: 0.0,
+        }],
+    }
+}
+
+/// Runs every job there is.
+fn run_all(live: &mut Live) -> Vec<Range<usize>> {
+    let mut ran = Vec::new();
+    while let Some(job) = live.job() {
+        assert_eq!(job.samples().len(), job.range().len());
+        live.apply(&job, &said(&job.range()));
+        ran.push(job.range());
+    }
+    ran
+}
+
+fn frames(range: &Range<usize>) -> (usize, usize) {
+    (range.start / FRAME_SAMPLES, range.end / FRAME_SAMPLES)
+}
+
+#[test]
+fn even_an_exact_preview_is_replaced_by_a_full_decode() {
+    let mut live = live();
+    live.push_frames(&[QUIET; 5]);
+    // Nothing is shown before speech.
+    assert!(live.job().is_none());
+    live.push_frames(&[SPEECH; 20]);
+    let ran = run_all(&mut live);
+    assert_eq!(ran.iter().map(frames).collect::<Vec<_>>(), [(0, 25)]);
+    let snapshot = live.snapshot();
+    assert_eq!(
+        (snapshot.committed.as_str(), snapshot.tentative.as_str()),
+        ("", "0-25")
+    );
+    assert!(!snapshot.done);
+    // Nothing new, nothing to do.
+    assert!(live.job().is_none());
+    live.end();
+    let final_job = live.job().expect("full transcription");
+    assert!(!final_job.is_preview());
+    let mut final_text = said(&final_job.range());
+    final_text.segments[0].text = "Hei hei hei".to_owned();
+    live.apply(&final_job, &final_text);
+    assert_eq!(live.text().as_deref(), Some("Hei hei hei"));
+}
+
+#[test]
+fn audio_after_the_last_transcription_is_transcribed_at_the_end() {
+    let mut live = live();
+    live.push_frames(&[SPEECH; 20]);
+    run_all(&mut live);
+    live.push_frames(&[QUIET; 3]);
+    live.push(&[0.5; 100]);
+    live.end();
+    // Shown until the final text comes.
+    assert_eq!(live.snapshot().tentative, "0-20");
+    let ran = run_all(&mut live);
+    assert_eq!(ran, std::slice::from_ref(&(0..23 * FRAME_SAMPLES + 100)));
+    let snapshot = live.snapshot();
+    assert!(snapshot.done);
+    assert_eq!(
+        (snapshot.committed.as_str(), snapshot.tentative.as_str()),
+        ("0-23", "")
+    );
+}
+
+#[test]
+fn a_late_preview_cannot_complete_or_requeue_the_same_range() {
+    let mut live = live();
+    live.push_frames(&[SPEECH; 20]);
+    let preview = live.job().expect("a preview");
+    live.end();
+    assert!(preview.cancelled());
+    let final_job = live.job().expect("the final");
+    assert_eq!(preview.range(), final_job.range());
+    live.apply(&preview, &said(&preview.range()));
+    live.abandon(&preview);
+    assert!(!live.snapshot().done);
+    assert!(live.job().is_none());
+    live.abandon(&final_job);
+    assert_eq!(run_all(&mut live), [final_job.range()]);
+}
+
+#[test]
+fn piece_uses_every_whole_frame_that_leaves_the_margin() {
+    let limit = policy::LONGEST_CLIP;
+    assert!(PIECE_FRAMES * FRAME_SAMPLES <= limit);
+    assert!((PIECE_FRAMES + 1) * FRAME_SAMPLES > limit);
+}
+
+#[test]
+fn ending_at_the_piece_limit_gives_one_piece() {
+    let mut live = live();
+    live.push_frames(&vec![SPEECH; PIECE_FRAMES]);
+    live.end();
+    let all = 0..PIECE_FRAMES * FRAME_SAMPLES;
+    assert_eq!(run_all(&mut live), std::slice::from_ref(&all));
+}
+
+#[test]
+fn a_full_piece_is_cut_at_its_longest_late_pause_and_committed() {
+    let mut probabilities = vec![SPEECH; PIECE_FRAMES + 1];
+    probabilities[100..150].fill(QUIET); // too early
+    probabilities[400..420].fill(QUIET);
+    let mut live = live();
+    live.push_frames(&probabilities[..PIECE_FRAMES]);
+    let candidate = live.job().expect("likely cut");
+    assert!(!candidate.is_preview());
+    assert_eq!(frames(&candidate.range()), (0, 410));
+    live.apply(&candidate, &said(&candidate.range()));
+    run_all(&mut live);
+    let shown = live.snapshot();
+    assert!(shown.committed.is_empty());
+    assert!(!shown.tentative.is_empty());
+    live.push_frames(&probabilities[PIECE_FRAMES..]);
+    // Keep the previous preview until there is a replacement to show.
+    assert_eq!(live.snapshot().tentative, shown.tentative);
+    let rest = live.job().expect("the rest");
+    assert!(rest.is_preview());
+    assert_eq!(frames(&rest.range()).0, 410);
+    live.apply(&rest, &said(&rest.range()));
+    assert_eq!(live.snapshot().tentative, shown.tentative);
+    run_all(&mut live);
+    assert_eq!(live.snapshot().committed, "0-410");
+    live.end();
+    assert_eq!(
+        run_all(&mut live).iter().map(frames).collect::<Vec<_>>(),
+        [(410, PIECE_FRAMES + 1)]
+    );
+    assert_eq!(live.text(), Some(format!("0-410 410-{}", PIECE_FRAMES + 1)));
+}
+
+#[test]
+fn a_new_longer_pause_cancels_a_predicted_cut() {
+    let mut live = live();
+    let mut probabilities = vec![SPEECH; PIECE_FRAMES - 50];
+    probabilities[400..410].fill(QUIET);
+    live.push_frames(&probabilities);
+    let old = live.job().expect("likely cut");
+    assert_eq!(frames(&old.range()), (0, 405));
+    live.push_frames(&[QUIET; 20]);
+    assert!(old.cancelled());
+    live.push_frames(&[SPEECH; 31]);
+    live.apply(&old, &said(&old.range()));
+    live.end();
+    let ran = run_all(&mut live);
+    assert_eq!(frames(&ran[0]), (0, PIECE_FRAMES - 40));
+}
+
+#[test]
+fn a_cut_interrupts_previews_but_keeps_a_matching_final_in_flight() {
+    let mut live = live();
+    live.push_frames(&vec![SPEECH; PIECE_FRAMES]);
+    let exact = live.job().expect("candidate");
+    let preview = live.job().expect("preview");
+    assert!(preview.is_preview());
+    live.push_frames(&[SPEECH]);
+    assert!(preview.cancelled());
+    assert!(!exact.cancelled());
+    live.apply(&preview, &said(&preview.range()));
+    assert_eq!(live.snapshot().tentative, "");
+    live.apply(&exact, &said(&exact.range()));
+    assert_eq!(live.snapshot().committed, said(&exact.range()).text());
+}
+
+#[test]
+fn previews_cover_speech_in_order_with_bounded_work() {
+    let mut live = live();
+    live.push_frames(&[SPEECH; 780]);
+    let ran = run_all(&mut live);
+    assert!(ran.len() >= 3);
+    assert!(ran.iter().all(|r| r.len() <= 10 * SAMPLE_RATE));
+    assert!(ran.windows(2).all(|pair| pair[0].end == pair[1].start));
+    let snapshot = live.snapshot();
+    assert_eq!(snapshot.tentative_range, Some(0..780 * FRAME_SAMPLES));
+    assert_eq!(snapshot.tentative.split_whitespace().count(), ran.len());
+    live.push_frames(&[SPEECH; 5]);
+    let job = live.job().expect("next preview");
+    assert!(job.range().start > 0 && job.range().end == 785 * FRAME_SAMPLES);
+    live.abandon(&job);
+    let retry = live.job().expect("retry");
+    live.apply(&job, &said(&job.range()));
+    assert_eq!(live.snapshot().tentative, snapshot.tentative);
+    live.apply(&retry, &said(&retry.range()));
+    assert_eq!(retry.range().start, 780 * FRAME_SAMPLES);
+    assert_ne!(live.snapshot().tentative, snapshot.tentative);
+    live.end();
+    let whole = 0..785 * FRAME_SAMPLES;
+    assert_eq!(run_all(&mut live), [whole]);
+}
+
+#[test]
+fn a_blank_roll_keeps_the_prefix_timestamp() {
+    let mut live = live();
+    live.push_frames(&[SPEECH; 260]);
+    run_all(&mut live);
+    let before = live.snapshot();
+    assert!(!before.tentative.is_empty());
+
+    live.push_frames(&[SPEECH; 16]);
+    let job = live.job().expect("rolled preview");
+    assert_eq!(job.range().start, 260 * FRAME_SAMPLES);
+    let mut blank = said(&job.range());
+    blank.segments.clear();
+    live.apply(&job, &blank);
+
+    let after = live.snapshot();
+    assert_eq!(after.tentative, before.tentative);
+    assert_eq!(after.tentative_range, before.tentative_range);
+}
+
+#[test]
+fn audio_callbacks_after_end_are_ignored() {
+    let mut live = live();
+    live.push(&[0.0; 4]);
+    live.end();
+    let before = live.snapshot();
+    live.push(&[0.0; FRAME_SAMPLES]);
+    assert_eq!(live.snapshot(), before);
+}
+
+#[test]
+fn silence_longer_than_a_preview_does_not_hide_new_speech() {
+    let mut live = live();
+    live.push_frames(&[QUIET; 500]);
+    assert!(live.job().is_none());
+    live.push_frames(&[SPEECH; 10]);
+    let job = live.job().expect("speech");
+    assert_eq!(frames(&job.range()).1, 510);
+    assert!(job.range().len() <= 10 * SAMPLE_RATE);
+}
+
+#[test]
+fn submit_candidates_are_used_only_at_the_exact_submit_boundary() {
+    for submit in [false, true] {
+        let mut live = live().with_submit_word();
+        live.push_frames(&[SPEECH; 50]);
+        live.push_frames(&[QUIET; 10]);
+        let preview = live.job().expect("preview");
+        assert!(preview.is_preview());
+        live.push_frames(&[SPEECH; 12]);
+        assert!(preview.cancelled());
+        let candidate = live.job().expect("possible submit");
+        assert_eq!(frames(&candidate.range()), (0, 60));
+        assert!(!candidate.is_preview());
+        if submit {
+            assert!(live.end_before_submit());
+            assert!(!candidate.cancelled());
+            live.apply(&candidate, &said(&candidate.range()));
+            assert_eq!(live.text().as_deref(), Some("0-60"));
+        } else {
+            live.end();
+            assert!(candidate.cancelled());
+            live.apply(&candidate, &said(&candidate.range()));
+            run_all(&mut live);
+            assert_eq!(live.text().as_deref(), Some("0-72"));
+        }
+    }
+}
+
+#[test]
+fn finalizing_an_earlier_piece_does_not_erase_the_last_preview() {
+    let mut live = live();
+    live.push_frames(&vec![SPEECH; PIECE_FRAMES + 1]);
+    let first = live.job().expect("cut");
+    let rest = live.job().expect("preview");
+    live.apply(&rest, &said(&rest.range()));
+    live.end();
+    let last = live.job().expect("final tail");
+    live.apply(&first, &said(&first.range()));
+    assert_eq!(live.snapshot().tentative, said(&rest.range()).text());
+    live.apply(&last, &said(&last.range()));
+    assert!(live.snapshot().tentative.is_empty());
+    assert!(live.snapshot().done);
+}
+
+#[test]
+fn quiet_pieces_are_left_out_and_failed_frames_are_not_quiet() {
+    let mut live = live();
+    live.push_frames(&vec![QUIET; PIECE_FRAMES + 1]);
+    live.push_frames(&[QUIET; 10]);
+    live.end();
+    assert!(run_all(&mut live).is_empty());
+    assert_eq!(live.text().as_deref(), Some(""));
+
+    // Failed frames are kept, but show nothing while speaking.
+    let mut live = Live::new(None, Threshold::default());
+    live.push_frames(&[QUIET, None, QUIET]);
+    assert!(live.job().is_none());
+    live.end();
+    let all = 0..3 * FRAME_SAMPLES;
+    assert_eq!(run_all(&mut live), std::slice::from_ref(&all));
+}
+
+#[test]
+fn a_cut_piece_waits_for_its_text_before_later_text_is_shown() {
+    let mut live = live();
+    live.push_frames(&vec![SPEECH; PIECE_FRAMES + 1]);
+    let piece = live.job().expect("the cut piece");
+    let rest = live.job().expect("the rest");
+    live.apply(&rest, &said(&rest.range()));
+    let snapshot = live.snapshot();
+    assert_eq!(
+        (snapshot.committed.as_str(), snapshot.tentative.as_str()),
+        ("", "")
+    );
+    live.apply(&piece, &said(&piece.range()));
+    let snapshot = live.snapshot();
+    assert!(!snapshot.committed.is_empty() && !snapshot.tentative.is_empty());
+}
+
+#[test]
+fn audio_pushed_in_any_parts_is_divided_the_same() {
+    let samples: Vec<f32> = (0..FRAME_SAMPLES * 10 + 7).map(|i| i as f32).collect();
+    let mut whole = live();
+    whole.push(&samples);
+    let mut parts = live();
+    for part in samples.chunks(333) {
+        parts.push(part);
+    }
+    for mut live in [whole, parts] {
+        assert_eq!(live.boundary.frames(), 10);
+        assert_eq!(live.snapshot().received, samples.len());
+        live.end();
+        assert_eq!(live.job().expect("whole recording").samples(), samples);
+    }
+}
+
+#[test]
+fn a_partial_frame_does_not_trigger_a_cut_or_disappear_on_a_submit_miss() {
+    let mut live = live();
+    live.push_frames(&vec![SPEECH; PIECE_FRAMES]);
+    live.push(&[0.25; FRAME_SAMPLES - 1]);
+    assert_eq!(live.pieces().count(), 0);
+    assert!(!live.end_before_submit());
+    let len = (PIECE_FRAMES + 1) * FRAME_SAMPLES - 1;
+    assert_eq!(live.snapshot().received, len);
+    assert_eq!(live.job().expect("including tail").range(), 0..len);
+}
+
+#[test]
+fn retained_and_drained_pieces_match_through_cuts_and_submit() {
+    let mut scores = vec![SPEECH; PIECE_FRAMES * 2];
+    scores[400..420].fill(QUIET);
+    scores[1050..1070].fill(QUIET);
+    scores[1100] = None;
+    scores[1720..1730].fill(QUIET);
+
+    let mut drained = Boundary::new(Threshold::default());
+    let mut expected = Vec::new();
+    for (i, &score) in scores.iter().enumerate() {
+        drained.push_frame(&[i as f32; FRAME_SAMPLES], score);
+        if let Some(piece) = drained.take_piece() {
+            expected.push(piece.audio);
+        }
+    }
+    assert_eq!(expected.len(), 2);
+    assert!(drained.remove_last_word());
+    expected.push(drained.into_audio(&[]));
+
+    let mut live = live();
+    live.push_frames(&scores);
+    live.push(&[0.25; 7]);
+    assert!(live.end_before_submit());
+    assert_eq!(live.snapshot().received, 1730 * FRAME_SAMPLES);
+    for audio in expected {
+        let job = live.job().expect("retained piece");
+        assert_eq!(job.samples(), audio);
+        live.apply(&job, &said(&job.range()));
+    }
+    assert!(live.snapshot().done);
+}
+
+#[test]
+fn a_second_possible_submit_word_supersedes_the_first() {
+    let mut live = live().with_submit_word();
+    live.push_frames(&[SPEECH; 50]);
+    live.push_frames(&[QUIET; 10]);
+    live.push_frames(&[SPEECH; 20]);
+    let old = live.job().expect("possible submit");
+    live.push_frames(&[QUIET; 10]);
+    assert!(old.cancelled());
+    live.push_frames(&[SPEECH; 15]);
+    let new = live.job().expect("later possible submit");
+    live.apply(&new, &said(&new.range()));
+    live.apply(&old, &said(&old.range()));
+    assert!(live.end_before_submit());
+    assert_eq!(live.text().as_deref(), Some("0-90"));
+}
+
+#[test]
+fn an_uncertain_submit_keeps_all_the_audio() {
+    let mut live = live().with_submit_word();
+    live.push_frames(&[SPEECH; 50]);
+    live.push_frames(&[QUIET; 9]);
+    live.push_frames(&[SPEECH; 20]);
+    assert!(!live.end_before_submit());
+    run_all(&mut live);
+    assert_eq!(live.text().as_deref(), Some("0-79"));
+}
+
+#[test]
+fn a_preview_from_another_recording_cannot_supply_even_an_identical_range() {
+    let (mut first, mut second) = (live(), live());
+    first.push_frames(&[SPEECH; 20]);
+    second.push_frames(&[SPEECH; 20]);
+    let job = first.job().expect("first");
+    let other = second.job().expect("second");
+    assert_eq!(job.range(), other.range());
+    second.apply(&job, &said(&job.range()));
+    assert!(second.snapshot().tentative.is_empty());
+    assert!(!other.cancelled());
+    drop(first);
+    assert!(job.cancelled());
+}
+
+#[test]
+fn a_fast_revision_waits_for_a_whole_word_and_never_becomes_final() {
+    let mut live = live();
+    let update = |live: &mut Live, count, text: &str| {
+        live.push_frames(&vec![SPEECH; count]);
+        let job = live.job().expect("preview");
+        let mut result = said(&job.range());
+        result.segments[0].text = text.to_owned();
+        live.apply(&job, &result);
+        let snapshot = live.snapshot();
+        assert!(snapshot.committed.is_empty());
+        (
+            snapshot.tentative,
+            frames(&snapshot.tentative_range.expect("visible")).1,
+        )
+    };
+    assert_eq!(update(&mut live, 10, "vi"), ("vi".into(), 10));
+    assert_eq!(update(&mut live, 1, "vi så"), ("vi".into(), 10));
+    assert_eq!(update(&mut live, 1, "vi såg"), ("vi".into(), 10));
+    assert_eq!(update(&mut live, 1, "vi såg to"), ("vi såg".into(), 12));
+    assert_eq!(update(&mut live, 1, "vi såg to"), ("vi såg to".into(), 13));
+    assert_eq!(update(&mut live, 8, "ny ny"), ("ny ny".into(), 22));
+    assert_eq!(update(&mut live, 1, "x"), ("ny ny".into(), 22));
+    live.end();
+    assert_eq!(live.snapshot().tentative, "ny ny");
+    assert!(live.text().is_none());
+    run_all(&mut live);
+    assert_eq!(live.text().as_deref(), Some("0-23"));
+}
+
+#[test]
+fn only_an_accepted_preview_at_the_same_start_supplies_drafts() {
+    let mut live = live();
+    live.push_frames(&[SPEECH; 8]);
+    let first = live.job().expect("preview");
+    let mut result = said(&first.range());
+    result.preview_tokens = vec![1, 2, 3];
+    live.apply(&first, &result);
+    live.push_frames(&[SPEECH; 250]);
+    let next = live.job().expect("same window");
+    assert_eq!(next.draft, [1, 2, 3]);
+    live.apply(&next, &result);
+    live.push_frames(&[SPEECH; 8]);
+    let rolled = live.job().expect("another window");
+    assert_ne!(rolled.range().start, first.range().start);
+    assert!(rolled.draft.is_empty());
+    live.apply(&rolled, &result);
+    live.end();
+    let final_job = live.job().expect("final");
+    assert!(!final_job.is_preview());
+    assert!(final_job.draft.is_empty());
+}
+
+#[test]
+fn a_recording_shorter_than_one_frame_has_no_job_without_a_detector() {
+    let mut live = live();
+    let samples = [0.25; FRAME_SAMPLES - 1];
+    live.push(&samples);
+    live.end();
+    assert!(live.job().is_none());
+    let snapshot = live.snapshot();
+    assert_eq!(snapshot.received, samples.len());
+    assert!(snapshot.done);
+    assert!(snapshot.committed.is_empty());
+}

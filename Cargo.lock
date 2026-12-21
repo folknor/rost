@@ -562,6 +562,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
+name = "roest"
+version = "0.1.0"
+dependencies = [
+ "roest-whisper",
+]
+
+[[package]]
+name = "roest-whisper"
+version = "0.1.0"
+
+[[package]]
 name = "rost"
 version = "0.1.0"
 dependencies = [
@@ -570,12 +581,8 @@ dependencies = [
  "crossbeam-channel",
  "ctrlc",
  "libc",
- "rost-live",
- "rost-onnx",
- "rost-vad",
- "rost-wake",
- "rost-wav",
- "rost-whisper",
+ "roest",
+ "roest-whisper",
  "serde",
  "serde_json",
  "socket2",
@@ -592,54 +599,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "rost-live",
- "rost-onnx",
- "rost-vad",
- "rost-wav",
- "rost-whisper",
+ "roest",
+ "roest-whisper",
  "serde",
  "serde_json",
  "toml",
  "whisper-rs",
 ]
-
-[[package]]
-name = "rost-live"
-version = "0.1.0"
-dependencies = [
- "rost-vad",
- "rost-whisper",
-]
-
-[[package]]
-name = "rost-onnx"
-version = "0.1.0"
-
-[[package]]
-name = "rost-vad"
-version = "0.1.0"
-dependencies = [
- "rost-onnx",
-]
-
-[[package]]
-name = "rost-wake"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "rost-onnx",
-]
-
-[[package]]
-name = "rost-wav"
-version = "0.1.0"
-dependencies = [
- "anyhow",
-]
-
-[[package]]
-name = "rost-whisper"
-version = "0.1.0"
 
 [[package]]
 name = "rustc-hash"

@@ -3,8 +3,8 @@ use std::path::{Component, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
-use rost_live::policy;
-use rost_whisper::{Cancel, Engine, EngineOptions, Language, TranscribeOptions};
+use roest::live::policy;
+use roest_whisper::{Cancel, Engine, EngineOptions, Language, TranscribeOptions};
 use serde::Deserialize;
 
 use crate::settings::{self, Cache, Switch};
@@ -15,7 +15,7 @@ pub struct Args {
     /// Folder containing fasit.json and the 16 kHz mono PCM-16 WAV clips
     #[arg(long)]
     folder: PathBuf,
-    /// Model file supported by rost-whisper. Repeat to compare models
+    /// Model file supported by roest-whisper. Repeat to compare models
     #[arg(long, required = true)]
     model: Vec<PathBuf>,
     /// Text the model reads before the speech. Repeat to compare prompts on one loaded model; an
@@ -23,7 +23,7 @@ pub struct Args {
     #[arg(long)]
     prompt: Vec<String>,
     /// A Silero VAD model. With it each clip is transcribed as text shown while speaking ends up:
-    /// in the pieces of `rost_live`, without the parts it leaves out
+    /// in the pieces of `roest::live`, without the parts it leaves out
     #[arg(long)]
     live: Option<PathBuf>,
     /// Beams to search with. 1 is greedy decoding
@@ -268,8 +268,8 @@ pub fn run(args: &Args) -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
 
     let silero = match &args.live {
-        Some(path) => Some(match rost_vad::Silero::load(path) {
-            Err(error @ rost_vad::Error::Io { .. }) => return Err(error.into()),
+        Some(path) => Some(match roest::vad::Silero::load(path) {
+            Err(error @ roest::vad::Error::Io { .. }) => return Err(error.into()),
             result => result.with_context(|| format!("cannot load {}", path.display()))?,
         }),
         None => None,
@@ -303,11 +303,11 @@ pub fn run(args: &Args) -> Result<()> {
             let options = engine.prepare_options(run_options(args, prompt.clone(), language))?;
             for (clip, samples, reference) in &clips {
                 let transcript = match &silero {
-                    Some(silero) => rost_live::transcribe(
+                    Some(silero) => roest::live::transcribe(
                         engine,
                         &options,
                         Some(silero.stream()),
-                        rost_vad::Threshold::default(),
+                        roest::vad::Threshold::default(),
                         samples,
                         Cancel::never(),
                     ),
@@ -349,7 +349,7 @@ mod tests {
         assert_eq!(defaults, settings::live_options());
         let shorter = parse(&["--margin", "50", "--beam", "1", "--fallback", "off"]);
         assert!(shorter.fallback_temperatures.is_empty());
-        assert_eq!(shorter.search, rost_whisper::Search::Greedy);
+        assert_eq!(shorter.search, roest_whisper::Search::Greedy);
         assert_eq!(shorter.audio_context, policy::fit(50));
     }
 

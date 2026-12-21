@@ -1,8 +1,8 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use rost_live::policy;
-use rost_whisper::{
+use roest::live::policy;
+use roest_whisper::{
     Cancel, Engine, EngineOptions, Error, MAX_LETTERS_PER_SECOND, PreparedOptions, SAMPLE_RATE,
     Segment, TranscribeOptions,
 };
@@ -40,7 +40,7 @@ const MAX_NGRAM_SIZE: usize = 10;
 /// Maximum consecutive repetitions before truncating.
 const MAX_REPETITIONS: usize = 2;
 
-/// Speech-to-text with the engine in `rost-whisper`, and røst's own filters.
+/// Speech-to-text with the engine in `roest-whisper`, and røst's own filters.
 pub struct Transcriber {
     engine: Engine,
     options: PreparedOptions,
@@ -91,7 +91,7 @@ impl Transcriber {
     ///
     /// Fails with `Error::Cancelled` if `cancel` stops it. It can also succeed
     /// just after the caller has changed its mind.
-    pub fn transcribe(&self, audio: &[f32], cancel: Cancel<'_>) -> rost_whisper::Result<String> {
+    pub fn transcribe(&self, audio: &[f32], cancel: Cancel<'_>) -> roest_whisper::Result<String> {
         let mut text = self.decode(audio, &self.options, cancel)?;
         if is_impossibly_long(&text, audio.len()) {
             // Reserve the extra full decode for this symptom. Changing
@@ -113,7 +113,7 @@ impl Transcriber {
         audio: &[f32],
         options: &PreparedOptions,
         cancel: Cancel<'_>,
-    ) -> rost_whisper::Result<String> {
+    ) -> roest_whisper::Result<String> {
         let report = self.engine.transcribe(audio, options, cancel)?;
         for window in report.windows {
             debug!(?window, "Whisper window");

@@ -55,9 +55,9 @@ fn micros(time: Duration) -> u64 {
     u64::try_from(time.as_micros()).unwrap_or(u64::MAX)
 }
 
-fn work(counts: rost_whisper::transcript::Work) -> serde_json::Value {
+fn work(counts: roest_whisper::transcript::Work) -> serde_json::Value {
     // The stored record deliberately names each public counter it exposes.
-    let rost_whisper::transcript::Work {
+    let roest_whisper::transcript::Work {
         windows,
         overlap_frames,
         fallbacks,
@@ -77,8 +77,8 @@ fn work(counts: rost_whisper::transcript::Work) -> serde_json::Value {
     })
 }
 
-fn build(isa: rost_whisper::kernels::Isa) -> String {
-    use rost_whisper::kernels::Level;
+fn build(isa: roest_whisper::kernels::Isa) -> String {
+    use roest_whisper::kernels::Level;
     // Keep the spellings used by historical records independent of Debug.
     let name = match isa.level() {
         Level::Scalar => "Scalar",
@@ -113,7 +113,7 @@ mod tests {
             .collect();
         allowed.sort_unstable();
 
-        let report = super::work(rost_whisper::transcript::Work::default());
+        let report = super::work(roest_whisper::transcript::Work::default());
         let mut emitted: Vec<_> = report
             .as_object()
             .expect("work report is a JSON object")

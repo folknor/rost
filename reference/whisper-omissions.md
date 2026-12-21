@@ -13,7 +13,7 @@ probabilities at the same prefix. Higher wins.
 
 | Scorer | 4.52 s | 5.72 s | Repetitions |
 |---|---:|---:|---:|
-| rost-whisper, AVX2 | -1.449 | -1.332 | 6 |
+| roest-whisper, AVX2 | -1.449 | -1.332 | 6 |
 | whisper.cpp via whisper-rs 0.16 | -1.374 | -1.436 | 7 |
 | whisper.cpp, one thread | -1.436 | -1.272 | 6 |
 
@@ -40,7 +40,7 @@ The scores are cumulative log probabilities, before length normalization.
 
 | Decoder | Best continuation of the 4.52 s path | Rank among candidates | Fifth place |
 |---|---:|---:|---:|
-| rost-whisper | -7.457 | 9 | -7.014 |
+| roest-whisper | -7.457 | 9 | -7.014 |
 | whisper.cpp | -7.339 | 11 | -6.818 |
 
 Neither keeps that path. The two runs return identical tokens. The
@@ -75,7 +75,7 @@ cause. It does not single out one rounding operation in the stock engines.
 ## Sensitivity to context
 
 These are counts on the same recording and model at four threads. Each cell
-gives rost-whisper followed by whisper.cpp. Turning temperature fallback on
+gives roest-whisper followed by whisper.cpp. Turning temperature fallback on
 or off made no difference to any of these texts.
 
 | Audio positions | Greedy | Beam 5 |
@@ -97,8 +97,8 @@ Keep 100 positions (2 s). For each window, count the complete 10 ms frames
 left, round up to pairs, add the margin and cap at 1500 positions. A 3 s
 clip uses 250 positions. A 28 s clip still gets the whole margin.
 
-The loader enforces the full window size exported by `rost-whisper`.
-`rost_live::policy` reserves the margin and `Boundary` takes as many whole
+The loader enforces the full window size exported by `roest-whisper`.
+`roest::live::policy` reserves the margin and `Boundary` takes as many whole
 detector frames as fit in the remaining positions. Live can append a final
 partial frame, using a little of the margin. Whole-recording scoring with
 `--live` runs only final jobs and applies the requested margin to each

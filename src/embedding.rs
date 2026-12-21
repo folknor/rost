@@ -3,11 +3,11 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use rost_wake::{Encoder, HOP, Mel, SAMPLES};
+use roest::wake::{Encoder, HOP, Mel, SAMPLES};
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
-pub use rost_wake::{DIM as EMBEDDING_DIM, Embedding};
+pub use roest::wake::{DIM as EMBEDDING_DIM, Embedding};
 
 /// Earlier samples sent along with each hop. The mel model has a 512-sample
 /// window, a 160-sample stride and no padding, so a bare hop yields only 5 of
@@ -48,8 +48,8 @@ impl EmbeddingExtractor {
             encoder: Encoder::read(&encoder)
                 .with_context(|| format!("Cannot parse {}", encoder_path.display()))?,
             identity: ModelIdentity {
-                mel: rost_onnx::fnv1a(mel),
-                encoder: rost_onnx::fnv1a(encoder),
+                mel: roest::fnv1a(mel),
+                encoder: roest::fnv1a(encoder),
             },
             audio: Vec::with_capacity(SAMPLES),
         })

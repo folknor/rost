@@ -1,6 +1,6 @@
 # Whisper quality and execution limits
 
-Paths in the table are relative to `crates/rost-whisper/src`.
+Paths in the table are relative to `crates/roest-whisper/src`.
 
 | Setting | Default or limit | Source |
 |---|---|---|

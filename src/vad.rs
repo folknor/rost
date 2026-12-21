@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use rost_vad::{FRAME_SAMPLES, Silero, Stream};
+use roest::vad::{FRAME_SAMPLES, Silero, Stream};
 use tracing::info;
 
 use crate::config::VadConfig;
@@ -24,7 +24,7 @@ pub fn load(config: &VadConfig) -> Result<Silero> {
         .with_context(|| format!("Cannot read Silero VAD model {model_path}"))?;
     let silero =
         Silero::from_bytes(&bytes).with_context(|| format!("Cannot use {model_path} for VAD"))?;
-    let file_fingerprint = rost_onnx::fnv1a(bytes);
+    let file_fingerprint = roest::fnv1a(bytes);
     info!(file_fingerprint = %format_args!("{file_fingerprint:016x}"), "Silero VAD loaded");
     Ok(silero)
 }
@@ -43,7 +43,7 @@ impl SileroVad {
     /// Returns the probability (0.0-1.0) that the next frame is speech.
     ///
     /// Error recovery follows the contract of [`Stream::push`].
-    pub fn process(&mut self, frame: &[f32; FRAME_SAMPLES]) -> rost_vad::Result<f32> {
+    pub fn process(&mut self, frame: &[f32; FRAME_SAMPLES]) -> roest::vad::Result<f32> {
         let result = self.stream.push(frame);
         if let Ok(prob) = result {
             self.diag_frames += 1;

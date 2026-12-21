@@ -1,7 +1,7 @@
 use std::num::NonZeroU8;
 
-use rost_live::policy;
-use rost_vad::{EndpointOptions, Threshold};
+use roest::live::policy;
+use roest::vad::{EndpointOptions, Threshold};
 use serde::de::Error;
 use serde::{Deserialize, Deserializer};
 

@@ -45,7 +45,7 @@ encoder-weights = { choices = ["as-stored", "f32"], default = "as-stored", help 
 slowdown = { number = true, min = 1, default = "1", help = "how many times longer each job takes on the clock" }
 vad = { from = "data.vad", default_only = true, help = "the speech detector" }
 
-# One engine on one recording. `rost` is crates/rost-whisper. Engine against engine:
+# One engine on one recording. `rost` is crates/roest-whisper. Engine against engine:
 #
 #   brokkr bench --rounds 6 --versus engine transcribe --engine whisper.cpp,rost
 #
@@ -88,7 +88,7 @@ vad = { from = "data.vad", default_only = true, help = "the speech detector" }
 #
 # The verdict is a digest of the text, before røst's filters. The flite recordings are English, which
 # nb-whisper writes down in Norwegian, so a digest says whether two engines wrote the same, not which
-# is right. For which is right, outside brokkr and only for rost-whisper:
+# is right. For which is right, outside brokkr and only for roest-whisper:
 #
 #   brokkr run rost-bench -- score --folder brokkr.d/speech --model models/stt/nb-whisper-small-q5_0.bin
 #
@@ -144,7 +144,7 @@ profile = "release"
 params.context = { choices = ["fit", "full"], default = "fit", help = "fit: what the audio covers plus the margin; full: 30 s" }
 params.audio-cache = { choices = ["f32", "bf16"], default = "f32", help = "the storage of the audio's keys and values" }
 
-# Text while someone speaks: crates/rost-live on a recording replayed as if spoken now, on a clock of
+# Text while someone speaks: the live module of crates/roest on a recording replayed as if spoken now, on a clock of
 # audio time. One job runs at a time and takes as long on the clock as it took here; the clock does
 # not wait, so a replay takes as long as its jobs. A process replays the recording
 # `passes.live` times.

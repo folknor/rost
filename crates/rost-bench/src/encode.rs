@@ -12,10 +12,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
-use rost_whisper::decoder::{Decoder, Storage};
-use rost_whisper::encoder::{EncoderState, encode};
-use rost_whisper::mel::log_mel;
-use rost_whisper::{Cancel, EngineOptions, FRAMES_PER_POSITION};
+use roest_whisper::decoder::{Decoder, Storage};
+use roest_whisper::encoder::{EncoderState, encode};
+use roest_whisper::mel::log_mel;
+use roest_whisper::{Cancel, EngineOptions, FRAMES_PER_POSITION};
 use serde_json::json;
 
 use crate::settings::{self, Cache, Weights, Window};
@@ -56,7 +56,7 @@ pub fn run(args: &Args) -> Result<()> {
         encoder_weights: args.encoder_weights.into(),
         ..EngineOptions::default()
     };
-    let engine = rost_whisper::Engine::load(&args.model, &options)?;
+    let engine = roest_whisper::Engine::load(&args.model, &options)?;
     let load = start.elapsed();
     let (model, compute) = (engine.model(), engine.compute());
     let full = model.dims.audio_context;

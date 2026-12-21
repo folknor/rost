@@ -3,7 +3,7 @@
 //! in while you speak, and the end of the dictation rings and "submits".
 //!
 //! The listener decides when a dictation starts and ends, exactly as in the
-//! main loop. The text shown while speaking comes from `rost-live`, fed the same
+//! main loop. The text shown while speaking comes from `roest::live`, fed the same
 //! frames, with its jobs run on a worker thread.
 
 use std::io::Write;
@@ -14,9 +14,9 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender};
-use rost_live::{Job, Live, Snapshot};
-use rost_vad::{FRAME_SAMPLES, FrameBuffer};
-use rost_whisper::{Cancel, Engine, EngineOptions, PreparedOptions, PreparedPreview, Transcript};
+use roest::live::{Job, Live, Snapshot};
+use roest::vad::{FRAME_SAMPLES, FrameBuffer};
+use roest_whisper::{Cancel, Engine, EngineOptions, PreparedOptions, PreparedPreview, Transcript};
 
 use crate::config::Config;
 use crate::listener::{Event, Listener};
@@ -45,7 +45,7 @@ struct Decoders {
     preview: PreparedPreview,
 }
 
-type Done = (Job, rost_whisper::Result<Transcript>);
+type Done = (Job, roest_whisper::Result<Transcript>);
 
 fn worker(decoders: &Decoders, jobs: &Receiver<Job>, done: &Sender<Done>) {
     for job in jobs {
@@ -90,7 +90,7 @@ fn terminal_width() -> usize {
 }
 
 impl Dictation {
-    fn new(silero: &rost_vad::Silero, config: &Config) -> Self {
+    fn new(silero: &roest::vad::Silero, config: &Config) -> Self {
         let mut live = Live::new(Some(silero.stream()), config.vad.speech_threshold);
         if config.submit_word.is_some() {
             live = live.with_submit_word();

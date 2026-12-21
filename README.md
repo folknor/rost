@@ -281,8 +281,6 @@ Copyright (c) 2026 folknor. All rights reserved.
 
 Parts of røst are adapted from other projects or use their constants. Their notices are in
 `THIRD-PARTY-NOTICES.md` at [the root](THIRD-PARTY-NOTICES.md), for `src/`, and in
-[`crates/rost-whisper`](crates/rost-whisper/THIRD-PARTY-NOTICES.md),
-[`crates/rost-vad`](crates/rost-vad/THIRD-PARTY-NOTICES.md),
-[`crates/rost-onnx`](crates/rost-onnx/THIRD-PARTY-NOTICES.md) and
-[`crates/rost-wake`](crates/rost-wake/THIRD-PARTY-NOTICES.md). Each must go along with every copy of
+[`crates/roest-whisper`](crates/roest-whisper/THIRD-PARTY-NOTICES.md) and
+[`crates/roest`](crates/roest/THIRD-PARTY-NOTICES.md). Each must go along with every copy of
 what it covers, also one compiled into a program.

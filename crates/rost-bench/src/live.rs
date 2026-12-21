@@ -1,4 +1,4 @@
-//! Replays recordings through `rost_live` as if they were spoken now, on a clock of audio time.
+//! Replays recordings through `roest::live` as if they were spoken now, on a clock of audio time.
 //!
 //! Each job is timed for real on this machine and takes `--slowdown` times as long on the clock,
 //! so that a faster machine can estimate a slower one. One job runs at a time, and before each all
@@ -15,9 +15,9 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use rost_live::{Job, Live, Snapshot};
-use rost_vad::{Silero, Threshold};
-use rost_whisper::{
+use roest::live::{Job, Live, Snapshot};
+use roest::vad::{Silero, Threshold};
+use roest_whisper::{
     Cancel, Engine, EngineOptions, PreparedOptions, PreparedPreview, TranscriptionReport,
 };
 use serde_json::json;
@@ -56,8 +56,8 @@ pub struct Args {
     passes: NonZeroU32,
 }
 
-const RATE: f64 = rost_vad::SAMPLE_RATE as f64;
-const _: () = assert!(rost_vad::SAMPLE_RATE == rost_whisper::SAMPLE_RATE);
+const RATE: f64 = roest::vad::SAMPLE_RATE as f64;
+const _: () = assert!(roest::vad::SAMPLE_RATE == roest_whisper::SAMPLE_RATE);
 
 /// What one job left on screen, at a time on the clock.
 struct Update {
@@ -79,7 +79,7 @@ struct Replay {
     /// Seconds spent in jobs, on this machine.
     busy: f64,
     slowdown: f64,
-    work: rost_whisper::transcript::Work,
+    work: roest_whisper::transcript::Work,
     jobs: usize,
     cancelled: usize,
     pieces: usize,
@@ -126,7 +126,7 @@ struct DecodeOptions {
 }
 
 impl DecodeOptions {
-    fn run(&self, job: &Job, engine: &Engine) -> rost_whisper::Result<TranscriptionReport> {
+    fn run(&self, job: &Job, engine: &Engine) -> roest_whisper::Result<TranscriptionReport> {
         job.run(
             (engine, &self.final_decode),
             (engine, &self.preview),
@@ -162,7 +162,7 @@ pub fn run(args: &Args) -> Result<()> {
     )
     .with_context(|| format!("cannot load {}", args.model.display()))?;
     let silero = match Silero::load(&args.silero) {
-        Err(error @ rost_vad::Error::Io { .. }) => return Err(error.into()),
+        Err(error @ roest::vad::Error::Io { .. }) => return Err(error.into()),
         result => result.with_context(|| format!("cannot load {}", args.silero.display()))?,
     };
     let raw = settings::live_options();
@@ -284,7 +284,7 @@ fn replay(
     let mut before = live.snapshot();
     let mut busy = 0.0f64;
     let mut jobs = 0;
-    let mut work = rost_whisper::transcript::Work::default();
+    let mut work = roest_whisper::transcript::Work::default();
     loop {
         #[expect(
             clippy::cast_possible_truncation,
@@ -305,7 +305,7 @@ fn replay(
                 break;
             }
             // Wait for the next frame of audio.
-            clock = clock.max(pushed as f64 / RATE) + rost_vad::FRAME_SAMPLES as f64 / RATE;
+            clock = clock.max(pushed as f64 / RATE) + roest::vad::FRAME_SAMPLES as f64 / RATE;
             continue;
         };
         let started = Instant::now();
@@ -338,7 +338,7 @@ fn replay(
 
 struct Completion {
     job: Job,
-    result: rost_whisper::Result<TranscriptionReport>,
+    result: roest_whisper::Result<TranscriptionReport>,
     took: Duration,
 }
 
@@ -392,7 +392,7 @@ fn clocked(
             let mut completed: Option<Completion> = None;
             loop {
                 while pushed < samples.len() {
-                    let next = (pushed + rost_vad::FRAME_SAMPLES).min(samples.len());
+                    let next = (pushed + roest::vad::FRAME_SAMPLES).min(samples.len());
                     if next as f64 / RATE > clock() {
                         break;
                     }
@@ -433,7 +433,7 @@ fn clocked(
                     ensure!(running, "missing final job");
                     completed = Some(receive.recv()?);
                 } else {
-                    let next = (pushed + rost_vad::FRAME_SAMPLES).min(samples.len());
+                    let next = (pushed + roest::vad::FRAME_SAMPLES).min(samples.len());
                     let wait = (next as f64 / RATE - clock()).max(0.0) / args.slowdown;
                     match receive.recv_timeout(Duration::from_secs_f64(wait)) {
                         Ok(reply) => completed = Some(reply),
@@ -465,7 +465,7 @@ impl Replay {
                 self.work += report.transcript.work;
                 live.apply(&job, &report.transcript);
             }
-            Err(rost_whisper::Error::Cancelled) if job.cancelled() => {
+            Err(roest_whisper::Error::Cancelled) if job.cancelled() => {
                 self.cancelled += 1;
                 live.abandon(&job);
             }
@@ -594,7 +594,7 @@ mod tests {
         let blank = Snapshot::default();
         let preview = Snapshot {
             tentative: "hei".into(),
-            tentative_range: Some(0..rost_vad::SAMPLE_RATE),
+            tentative_range: Some(0..roest::vad::SAMPLE_RATE),
             ..Snapshot::default()
         };
         let mut updates = Vec::new();
@@ -610,15 +610,15 @@ mod tests {
     #[test]
     fn ages_committed_words_from_their_piece_with_a_newer_pending_or_empty_cut() {
         let mut live = Live::new(None, Threshold::default());
-        let piece_samples = rost_live::PIECE_FRAMES * rost_vad::FRAME_SAMPLES;
-        live.push(&vec![0.25; piece_samples + rost_vad::FRAME_SAMPLES]);
+        let piece_samples = roest::live::PIECE_FRAMES * roest::vad::FRAME_SAMPLES;
+        live.push(&vec![0.25; piece_samples + roest::vad::FRAME_SAMPLES]);
         live.end();
         let first = live.job().expect("first final");
         let last = live.job().expect("last final");
         let committed_range = first.range();
         assert!(last.range().end > committed_range.end);
-        let transcript = rost_whisper::Transcript {
-            segments: vec![rost_whisper::Segment {
+        let transcript = roest_whisper::Transcript {
+            segments: vec![roest_whisper::Segment {
                 start: Duration::ZERO,
                 end: Duration::ZERO,
                 text: "hei".into(),
@@ -630,7 +630,7 @@ mod tests {
         live.apply(&first, &transcript);
         let pending = live.snapshot();
         assert!(!pending.done);
-        live.apply(&last, &rost_whisper::Transcript::default());
+        live.apply(&last, &roest_whisper::Transcript::default());
         let finished = live.snapshot();
         assert!(finished.done);
 

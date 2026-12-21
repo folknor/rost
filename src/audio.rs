@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender, TrySendError};
-use rost_wav::{MAX_MONO_SAMPLES, PCM_FULL_SCALE, wav_header};
+use roest::wav::{MAX_MONO_SAMPLES, PCM_FULL_SCALE, wav_header};
 use std::fs::File;
 use std::io::{BufWriter, Seek, Write};
 use std::net::Shutdown;
@@ -283,7 +283,7 @@ impl Capture {
             previous,
         )?;
         let device = connection
-            .record(source.as_deref(), rost_wav::SAMPLE_RATE)
+            .record(source.as_deref(), roest::wav::SAMPLE_RATE)
             .context("Failed to open the microphone")?;
         Ok((
             Self::read(connection, CaptureTiming::DEFAULT, capture_time)?,
@@ -422,7 +422,7 @@ impl WavDump {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty());
         let mut private = tempfile::NamedTempFile::new_in(parent.unwrap_or(Path::new(".")))?;
-        private.write_all(&wav_header(0, rost_wav::SAMPLE_RATE))?;
+        private.write_all(&wav_header(0, roest::wav::SAMPLE_RATE))?;
         let file = private.persist(path)?;
         Ok(Self {
             writer: Some(BufWriter::new(file)),
@@ -480,7 +480,7 @@ impl WavDump {
     }
 
     fn recover(&mut self, file: &mut File) -> std::io::Result<()> {
-        let header_len = wav_header(0, rost_wav::SAMPLE_RATE).len() as u64;
+        let header_len = wav_header(0, roest::wav::SAMPLE_RATE).len() as u64;
         let samples = file.metadata()?.len().saturating_sub(header_len) / 2;
         self.samples_written = u32::try_from(samples.min(u64::from(MAX_MONO_SAMPLES)))
             .map_err(std::io::Error::other)?;
@@ -490,7 +490,7 @@ impl WavDump {
 
     fn write_header(&self, file: &mut File) -> std::io::Result<()> {
         file.rewind()?;
-        file.write_all(&wav_header(self.samples_written, rost_wav::SAMPLE_RATE))
+        file.write_all(&wav_header(self.samples_written, roest::wav::SAMPLE_RATE))
     }
 }
 

@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use rost_wake::Classifier;
+use roest::wake::Classifier;
 use serde::Deserialize;
 use tracing::{debug, info, warn};
 

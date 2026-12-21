@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
-use rost_whisper::kernels::{
+use roest_whisper::kernels::{
     Compute, Epilogue, Format, Isa, KeyValues, LayerNorm, Level, Linear, Matrix, Q5_0_BLOCK,
     Q5_0_BLOCK_BYTES, Rows, Run, Seen,
 };
