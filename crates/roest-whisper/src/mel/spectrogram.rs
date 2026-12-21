@@ -63,7 +63,6 @@ impl Spectrogram {
             .as_ref()
             .is_some_and(|p| p.start == range.start && &p.filters == filters)
         {
-            filters.validate()?;
             *cache = Some(Prefix {
                 start: range.start,
                 filters: filters.clone(),
@@ -80,7 +79,7 @@ impl Spectrogram {
         } else {
             0
         };
-        let bins = filters.bins;
+        let bins = filters.bins();
         let reused = prefix.peaks.len().min(stable);
         let len = stored_frames(samples.len()) * bins;
         let mut data = Vec::with_capacity(len);

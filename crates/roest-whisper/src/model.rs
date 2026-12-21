@@ -2,7 +2,7 @@
 //!
 //! Vectors and activations are dense and row-major, one row per mel frame, audio position or token.
 
-use crate::error::{Error, Result};
+use crate::error::ModelError;
 use crate::kernels::{LayerNorm, Linear};
 use crate::mel::MelFilters;
 use crate::vocab::Vocab;
@@ -35,7 +35,7 @@ impl Dims {
     }
 
     /// Refuses sizes no Whisper model has, so that the rest of the engine can rely on them.
-    pub fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<(), ModelError> {
         let limits = [
             ("vocabulary size", self.vocab, 1 << 20),
             ("audio context", self.audio_context, 1 << 16),
@@ -49,15 +49,19 @@ impl Dims {
         ];
         for (what, value, limit) in limits {
             if !(1..=limit).contains(&value) {
-                return Err(Error::Model(format!("{what} {value}")));
+                return Err(ModelError::Dimension {
+                    field: what,
+                    value,
+                    maximum: limit,
+                });
             }
         }
         for heads in [self.audio_heads, self.text_heads] {
             if !self.state.is_multiple_of(heads) {
-                return Err(Error::Model(format!(
-                    "state width {} does not divide into {heads} heads",
-                    self.state
-                )));
+                return Err(ModelError::HeadWidth {
+                    state: self.state,
+                    heads,
+                });
             }
         }
         Ok(())
@@ -187,7 +191,10 @@ mod tests {
             ..SMALL
         };
         for dims in [no_layers, odd_heads, huge] {
-            assert!(matches!(dims.validate(), Err(Error::Model(_))));
+            assert!(matches!(
+                dims.validate(),
+                Err(ModelError::Dimension { .. } | ModelError::HeadWidth { .. })
+            ));
         }
     }
 }

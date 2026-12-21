@@ -74,36 +74,27 @@ fn read(
     encoder_weights: WeightFormat,
     decoder_weights: WeightFormat,
 ) -> Result<Model> {
-    let build = || {
-        let mut file = ModelFile::open(input, path)?;
-        let dims = file.dims;
-        let encoder = Weights {
-            file: &mut file,
-            compute,
-            format: encoder_weights,
-        }
-        .encoder(&dims)?;
-        let decoder = Weights {
-            file: &mut file,
-            compute,
-            format: decoder_weights,
-        }
-        .decoder(&dims)?;
-        let (mel_filters, vocab) = file.finish()?;
-        Ok(Model {
-            dims,
-            mel_filters,
-            vocab,
-            encoder,
-            decoder,
-        })
-    };
-    build().map_err(|error| match error {
-        Error::Model(what) => Error::ModelFile {
-            path: path.to_owned(),
-            kind: ModelError::Invalid(what),
-        },
-        other => other,
+    let mut file = ModelFile::open(input, path)?;
+    let dims = file.dims;
+    let encoder = Weights {
+        file: &mut file,
+        compute,
+        format: encoder_weights,
+    }
+    .encoder(&dims)?;
+    let decoder = Weights {
+        file: &mut file,
+        compute,
+        format: decoder_weights,
+    }
+    .decoder(&dims)?;
+    let (mel_filters, vocab) = file.finish()?;
+    Ok(Model {
+        dims,
+        mel_filters,
+        vocab,
+        encoder,
+        decoder,
     })
 }
 
@@ -258,6 +249,7 @@ impl<R: Read + Seek> Weights<'_, '_, R> {
     }
 
     /// The tensors `names`, each `[rows][cols]`, stacked in that order.
+    #[allow(clippy::unwrap_in_result)] // A bad file is an error, a broken contract panics.
     fn matrix(&mut self, names: &[&str], rows: usize, cols: usize) -> Result<Matrix> {
         let mut parts = Vec::with_capacity(names.len());
         for name in names {
@@ -268,49 +260,56 @@ impl<R: Read + Seek> Weights<'_, '_, R> {
             .iter()
             .any(|(kind, _)| quantized(*kind) != quantized(parts[0].0))
         {
-            return Err(Error::Model(format!(
-                "only some of the tensors {} are q5_0",
-                names.join(", ")
-            )));
+            return Err(self.file.invalid(ModelError::MixedMatrixFormats {
+                tensors: names.iter().map(|name| (*name).to_owned()).collect(),
+            }));
         }
         let rows = rows * names.len();
+        // Each record has the requested shape and byte count, and take checks q5_0 scales.
+        // Stacking records with equal column counts preserves the matrix constructor contracts.
         if quantized(parts[0].0) {
             let blocks = parts
                 .into_iter()
                 .map(|(_, bytes)| bytes)
                 .collect::<Vec<_>>()
                 .concat();
-            return match self.format {
+            return Ok(match self.format {
                 WeightFormat::AsStored => self.compute.matrix_q5_0(rows, cols, &blocks),
                 WeightFormat::F32 => {
                     let mut weights = vec![0.0; blocks.len() / Q5_0_BLOCK_BYTES * Q5_0_BLOCK];
                     dequantize(&blocks, &mut weights);
                     self.compute.matrix_f32(rows, cols, &weights)
                 }
-            };
+            }
+            .expect("validated quantized matrix records"));
         }
         let mut weights = Vec::with_capacity(rows * cols);
         for (name, (kind, bytes)) in names.iter().zip(&parts) {
-            weights.extend(floats(name, *kind, bytes)?);
+            weights.extend(floats(name, *kind, bytes).map_err(|kind| self.file.invalid(kind))?);
         }
-        self.compute.matrix_f32(rows, cols, &weights)
+        Ok(self
+            .compute
+            .matrix_f32(rows, cols, &weights)
+            .expect("validated float matrix records"))
     }
 
     /// A convolution from `inputs` to `outputs` channels, as [`EncoderWeights::conv2`] describes.
+    #[allow(clippy::unwrap_in_result)] // A bad file is an error, a broken contract panics.
     fn convolution(&mut self, name: &str, outputs: usize, inputs: usize) -> Result<Linear> {
         let weights = self.floats(&format!("{name}.weight"), &[CONV_KERNEL, inputs, outputs])?;
         let weights = frames_first(&weights, inputs);
         Ok(Linear {
             weight: self
                 .compute
-                .matrix_f32(outputs, CONV_KERNEL * inputs, &weights)?,
+                .matrix_f32(outputs, CONV_KERNEL * inputs, &weights)
+                .expect("validated convolution tensor"),
             bias: Some(self.floats(&format!("{name}.bias"), &[1, outputs])?),
         })
     }
 
     fn floats(&mut self, name: &str, extents: &[usize]) -> Result<Vec<f32>> {
         let (kind, bytes) = self.file.take(name, extents)?;
-        floats(name, kind, &bytes)
+        floats(name, kind, &bytes).map_err(|kind| self.file.invalid(kind))
     }
 }
 

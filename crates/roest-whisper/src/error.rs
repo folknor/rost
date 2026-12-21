@@ -198,10 +198,78 @@ pub enum ModelError {
         found: Vec<usize>,
         expected: Vec<usize>,
     },
-    Invalid(String),
+    QuantizationVersion {
+        found: u32,
+        expected: u32,
+    },
+    StateWidths {
+        audio: usize,
+        text: usize,
+    },
+    AudioContext {
+        found: usize,
+        expected: usize,
+    },
+    TextContext {
+        available: usize,
+        prompt: usize,
+    },
+    VocabularySize {
+        size: usize,
+    },
+    VocabularyCount {
+        count: usize,
+        minimum: u32,
+        maximum: usize,
+    },
+    MelShape {
+        found: (usize, usize),
+        expected: (usize, usize),
+    },
+    TensorAxes {
+        axes: usize,
+    },
+    TensorName {
+        source: std::string::FromUtf8Error,
+    },
+    TensorLayout {
+        tensor: String,
+        extents: Vec<usize>,
+        number: u32,
+        format: &'static str,
+    },
+    NegativeSize {
+        section: &'static str,
+        value: i32,
+    },
+    StringLength {
+        section: &'static str,
+        length: usize,
+        maximum: usize,
+    },
+    QuantizedNonMatrix {
+        tensor: String,
+    },
+    NonFiniteTensor {
+        tensor: String,
+    },
+    MixedMatrixFormats {
+        tensors: Vec<String>,
+    },
+    Dimension {
+        field: &'static str,
+        value: usize,
+        maximum: usize,
+    },
+    HeadWidth {
+        state: usize,
+        heads: usize,
+    },
+    MelFilters(MelFilterError),
 }
 
 impl fmt::Display for ModelError {
+    #[allow(clippy::too_many_lines)] // One message per variant.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Gguf => f.write_str("a GGUF file; only legacy GGML Whisper files are supported"),
@@ -230,9 +298,126 @@ impl fmt::Display for ModelError {
                 f,
                 "tensor {tensor} has shape {found:?} instead of {expected:?}"
             ),
-            Self::Invalid(what) => f.write_str(what),
+            Self::QuantizationVersion { found, expected } => write!(
+                f,
+                "quantization format version {found}; only {expected} is supported"
+            ),
+            Self::StateWidths { audio, text } => {
+                write!(f, "the encoder is {audio} wide but the decoder {text}")
+            }
+            Self::AudioContext { found, expected } => write!(
+                f,
+                "an audio context of {found} positions instead of {expected}"
+            ),
+            Self::TextContext { available, prompt } => write!(
+                f,
+                "a text context of {available} tokens, with no room for text after the {prompt}-token prompt"
+            ),
+            Self::VocabularySize { size } => write!(
+                f,
+                "a vocabulary of {size} tokens, which no Whisper model has"
+            ),
+            Self::VocabularyCount {
+                count,
+                minimum,
+                maximum,
+            } => write!(
+                f,
+                "the vocabulary has {count} entries instead of {minimum} to {maximum}"
+            ),
+            Self::MelShape { found, expected } => write!(
+                f,
+                "the mel filter bank is {} by {} instead of {} by {}",
+                found.0, found.1, expected.0, expected.1
+            ),
+            Self::TensorAxes { axes } => write!(f, "a tensor with {axes} axes"),
+            Self::TensorName { source } => write!(f, "a tensor with a damaged name: {source}"),
+            Self::TensorLayout {
+                tensor,
+                extents,
+                number,
+                format,
+            } => write!(
+                f,
+                "tensor {tensor} cannot have shape {extents:?} as {format} (type {number})"
+            ),
+            Self::NegativeSize { section, value } => {
+                write!(f, "{section} contains a size of {value}")
+            }
+            Self::StringLength {
+                section,
+                length,
+                maximum,
+            } => write!(
+                f,
+                "{section} contains a string of {length} bytes, maximum {maximum}"
+            ),
+            Self::QuantizedNonMatrix { tensor } => write!(
+                f,
+                "tensor {tensor} is q5_0, which is only supported for matrices"
+            ),
+            Self::NonFiniteTensor { tensor } => {
+                write!(f, "{tensor} contains values that are not finite numbers")
+            }
+            Self::MixedMatrixFormats { tensors } => write!(
+                f,
+                "only some of the tensors {} are q5_0",
+                tensors.join(", ")
+            ),
+            Self::Dimension {
+                field,
+                value,
+                maximum,
+            } => write!(f, "{field} {value}, expected 1 to {maximum}"),
+            Self::HeadWidth { state, heads } => {
+                write!(f, "state width {state} does not divide into {heads} heads")
+            }
+            Self::MelFilters(error) => error.fmt(f),
         }
     }
 }
 
-impl std::error::Error for ModelError {}
+impl std::error::Error for ModelError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::MelFilters(error) => Some(error),
+            Self::TensorName { source } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+/// Why a filter bank cannot be used for mel processing.
+#[derive(Debug)]
+pub enum MelFilterError {
+    Shape {
+        bins: usize,
+        frequencies: usize,
+        weights: usize,
+    },
+    Weight {
+        index: usize,
+        weight: f32,
+    },
+}
+
+impl fmt::Display for MelFilterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Shape {
+                bins,
+                frequencies,
+                weights,
+            } => write!(
+                f,
+                "{weights} mel filter weights for {bins} bins of {frequencies} frequencies"
+            ),
+            Self::Weight { index, weight } => write!(
+                f,
+                "mel filter weight {index} is {weight}, which is negative or not finite"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for MelFilterError {}

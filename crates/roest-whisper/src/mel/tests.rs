@@ -32,11 +32,7 @@ fn filters() -> MelFilters {
             (0..=200u16).map(move |k| (1.0 - f32::from(k.abs_diff(40 * bin)) / 40.0).max(0.0))
         })
         .collect();
-    MelFilters {
-        bins: bins.into(),
-        frequencies: FREQUENCIES,
-        weights,
-    }
+    MelFilters::new(bins.into(), FREQUENCIES, weights).expect("valid filters")
 }
 
 fn compute(threads: usize) -> Compute {
@@ -76,7 +72,7 @@ fn by_definition(filters: &MelFilters, samples: &[f32]) -> Vec<f64> {
     for frame in 0..(samples.len() + WINDOW) / SAMPLES_PER_FRAME {
         let frame = &padded[frame * SAMPLES_PER_FRAME..][..FFT_SIZE];
         if frame.iter().all(|&x| x.abs() <= 0.0) {
-            mel.resize(mel.len() + filters.bins, -10.0);
+            mel.resize(mel.len() + filters.bins(), -10.0);
             continue;
         }
         let power: Vec<f64> = (0..FREQUENCIES)
@@ -90,7 +86,7 @@ fn by_definition(filters: &MelFilters, samples: &[f32]) -> Vec<f64> {
                 re * re + im * im
             })
             .collect();
-        for weights in filters.weights.as_chunks::<FREQUENCIES>().0 {
+        for weights in filters.weights().as_chunks::<FREQUENCIES>().0 {
             let products = weights.iter().zip(&power).map(|(&w, p)| f64::from(w) * p);
             mel.push(products.sum::<f64>().max(1e-10).log10());
         }
@@ -181,7 +177,7 @@ fn sound_at_the_end_of_30_s_reaches_the_frames_after() {
 #[test]
 fn every_section_has_its_own_edges_and_peak() {
     let compute = compute(3);
-    let mut filters = filters();
+    let filters = filters();
     let mut audio = noise(12137);
     for x in &mut audio[..8000] {
         *x *= 1e-6;
@@ -232,7 +228,12 @@ fn every_section_has_its_own_edges_and_peak() {
     // A detector frame is 512 samples, off the 160-sample mel grid.
     assert_eq!(check(&stream, 512..5000, &filters), 0);
     assert!(check(&stream, 512..10000, &filters) > 0);
-    filters.weights.fill(0.0);
+    let filters = MelFilters::new(
+        filters.bins(),
+        FREQUENCIES,
+        vec![0.0; filters.weights().len()],
+    )
+    .expect("valid filters");
     assert_eq!(check(&stream, 512..10000, &filters), 0);
 }
 
@@ -283,25 +284,22 @@ fn no_sample_gives_a_value_that_is_not_finite() {
 
 #[test]
 fn impossible_filters_are_refused() {
-    let change = |change: &dyn Fn(&mut MelFilters)| {
-        let mut filters = filters();
-        change(&mut filters);
-        log_mel(&filters, &compute(1), &[0.0; 100], Cancel::never())
-    };
-    assert!(change(&|_| {}).is_ok());
-    let damages: [&dyn Fn(&mut MelFilters); 6] = [
-        &|f| f.weights[3] = f32::NAN,
-        &|f| f.weights[3] = f32::INFINITY,
-        &|f| f.weights[3] = -1.0,
-        &|f| f.bins += 1,
-        &|f| std::mem::swap(&mut f.bins, &mut f.frequencies),
-        &|f| {
-            f.bins = 0;
-            f.weights.clear();
-        },
-    ];
-    for damage in damages {
-        assert!(matches!(change(damage), Err(Error::Model(_))));
+    use crate::error::MelFilterError;
+
+    let filters = filters();
+    for weight in [f32::NAN, f32::INFINITY, -1.0] {
+        let mut weights = filters.weights().to_vec();
+        weights[3] = weight;
+        assert!(matches!(
+            MelFilters::new(filters.bins(), FREQUENCIES, weights),
+            Err(MelFilterError::Weight { index: 3, .. })
+        ));
+    }
+    for (bins, frequencies) in [(8, FREQUENCIES), (FREQUENCIES, 7), (0, FREQUENCIES)] {
+        assert!(matches!(
+            MelFilters::new(bins, frequencies, filters.weights().to_vec()),
+            Err(MelFilterError::Shape { .. })
+        ));
     }
 }
 

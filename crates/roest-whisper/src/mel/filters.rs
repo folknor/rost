@@ -1,36 +1,45 @@
-use crate::error::{Error, Result};
+use crate::error::MelFilterError;
 
 use super::FREQUENCIES;
 
 /// The filter bank that comes with a model.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MelFilters {
-    pub bins: usize,
-    /// Frequencies per bin: `FFT_SIZE / 2 + 1`.
-    pub frequencies: usize,
-    /// `[bins][frequencies]`
-    pub weights: Vec<f32>,
+    bins: usize,
+    weights: Vec<f32>,
 }
 
 impl MelFilters {
     /// Refuses a filter bank of the wrong shape, or with a weight that is negative or not finite.
     /// Whether it has as many bins as the encoder wants is for the loader to check.
-    pub fn validate(&self) -> Result<()> {
-        if self.bins == 0
-            || self.frequencies != FREQUENCIES
-            || self.bins.checked_mul(self.frequencies) != Some(self.weights.len())
+    pub fn new(bins: usize, frequencies: usize, weights: Vec<f32>) -> Result<Self, MelFilterError> {
+        if bins == 0
+            || frequencies != FREQUENCIES
+            || bins.checked_mul(frequencies) != Some(weights.len())
         {
-            return Err(Error::Model(format!(
-                "{} mel filter weights for {} bins of {} frequencies",
-                self.weights.len(),
-                self.bins,
-                self.frequencies
-            )));
+            return Err(MelFilterError::Shape {
+                bins,
+                frequencies,
+                weights: weights.len(),
+            });
         }
-        if let Some(weight) = self.weights.iter().find(|w| !w.is_finite() || **w < 0.0) {
-            return Err(Error::Model(format!("mel filter weight {weight}")));
+        if let Some((index, &weight)) = weights
+            .iter()
+            .enumerate()
+            .find(|(_, w)| !w.is_finite() || **w < 0.0)
+        {
+            return Err(MelFilterError::Weight { index, weight });
         }
-        Ok(())
+        Ok(Self { bins, weights })
+    }
+
+    pub fn bins(&self) -> usize {
+        self.bins
+    }
+
+    /// Flat weights in bin order, with `FFT_SIZE / 2 + 1` weights per bin.
+    pub fn weights(&self) -> &[f32] {
+        &self.weights
     }
 }
 
@@ -54,7 +63,9 @@ impl Filter<'_> {
 pub(super) fn sparse(filters: &MelFilters) -> Vec<Filter<'_>> {
     filters
         .weights
-        .chunks_exact(filters.frequencies)
+        .as_chunks::<FREQUENCIES>()
+        .0
+        .iter()
         .map(|weights| {
             let first = weights.iter().position(|&w| w > 0.0).unwrap_or(0);
             let end = weights.iter().rposition(|&w| w > 0.0).map_or(0, |i| i + 1);

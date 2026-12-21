@@ -135,8 +135,7 @@ pub fn log_mel(
     cancel: Cancel<'_>,
 ) -> Result<Mel> {
     cancel.check()?;
-    filters.validate()?;
-    let bins = filters.bins;
+    let bins = filters.bins();
     let mut data = vec![0.0; stored_frames(samples.len()) * bins];
     transform(filters, compute, samples, 0, &mut data, cancel)?;
     let max = data.iter().copied().fold(log_energy(0.0), f32::max);
@@ -151,7 +150,7 @@ fn transform(
     data: &mut [f32],
     cancel: Cancel<'_>,
 ) -> Result<()> {
-    let bins = filters.bins;
+    let bins = filters.bins();
     let filters = sparse(filters);
     let spectrum = Spectrum::new();
     for (batch, rows) in data.chunks_mut(BATCH_FRAMES * bins).enumerate() {

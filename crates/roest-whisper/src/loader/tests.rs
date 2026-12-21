@@ -408,7 +408,7 @@ fn every_tensor_goes_to_its_place() {
                 assert_eq!(is_quantized(&part.weight), quantized);
             }
             assert_eq!((model.encoder.heads, model.decoder.heads), (2, 4));
-            assert_same(&model.mel_filters.weights, &sample.filters());
+            assert_same(model.mel_filters.weights(), &sample.filters());
             assert_eq!(model.vocab.text(&[12, 50_256, 50_257]), "\x0c<50256>");
         }
         sample.tensors.reverse();
@@ -611,6 +611,32 @@ fn a_vocabulary_without_every_byte_is_refused_at_load() {
 }
 
 #[test]
+fn validation_retains_the_path_and_reason() {
+    use crate::ModelError;
+    use crate::error::MelFilterError;
+
+    let mut sample = Sample::new(TYPE_F32);
+    sample.filter_value = -0.5;
+    assert!(matches!(
+        parse(&sample.bytes(), AsStored),
+        Err(Error::ModelFile {
+            path,
+            kind: ModelError::MelFilters(MelFilterError::Weight { weight: -0.5, .. }),
+        }) if path == Path::new("sample.bin")
+    ));
+
+    sample.filter_value = 0.5;
+    sample.header[4] = 999;
+    assert!(matches!(
+        parse(&sample.bytes(), AsStored),
+        Err(Error::ModelFile {
+            path,
+            kind: ModelError::Dimension { field: "audio layer count", value: 999, maximum: 256 },
+        }) if path == Path::new("sample.bin")
+    ));
+}
+
+#[test]
 fn damaged_lengths_allocate_nothing() {
     let sample = Sample::new(TYPE_F32);
     let mut bytes = sample.bytes();
@@ -686,8 +712,8 @@ fn check_norwegian_model(
     assert_eq!(cross.weight.rows(), layers * 2 * width);
     let offset = 4 * 2 * width;
     let found = [
-        mel_filters.weights[203].to_bits(),
-        mel_filters.weights[mel_filters.weights.len() - 2].to_bits(),
+        mel_filters.weights()[203].to_bits(),
+        mel_filters.weights()[mel_filters.weights().len() - 2].to_bits(),
         at(&encoder.conv1.weight, 5, 2 * bins + 7),
         at(&encoder.conv2.weight, 700, width + 301),
         at(&last.weight, width + 3, 50),
