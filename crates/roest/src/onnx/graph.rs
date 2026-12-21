@@ -1,8 +1,9 @@
 use std::collections::HashSet;
 
+use crate::fnv1a;
 use crate::onnx::tensor::Tensor;
 use crate::onnx::wire::Fields;
-use crate::onnx::{Data, Result, error, fnv1a};
+use crate::onnx::{Data, Result, error};
 
 /// How deep graphs may be nested. Real files have a handful of levels.
 const MAX_DEPTH: usize = 32;

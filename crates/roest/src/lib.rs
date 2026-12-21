@@ -28,9 +28,13 @@ mod error;
 )]
 mod onnx;
 
-/// FNV-1a over bytes, for reproducible fingerprints of model files.
 #[cfg(any(feature = "vad", feature = "wake"))]
-pub use onnx::fnv1a;
+mod probability;
+#[cfg(any(feature = "vad", feature = "wake"))]
+pub use probability::Probability;
+
+mod digest;
+pub use digest::fnv1a;
 
 #[cfg(feature = "listen")]
 pub mod listen;

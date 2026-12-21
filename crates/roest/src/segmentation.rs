@@ -6,7 +6,7 @@
 use std::ops::Range;
 
 use crate::transcribe::policy::LONGEST_CLIP;
-use crate::vad::{Cut, FRAME_SAMPLES, SAMPLE_RATE, Threshold, cut_point};
+use crate::vad::{Cut, FRAME_SAMPLES, SAMPLE_RATE, Score, Threshold, Verdict, cut_point};
 
 /// Whole detector frames that leave the default margin of silence in
 /// Whisper's window. A final partial frame can use a little of the margin.
@@ -58,7 +58,7 @@ impl Sealed {
 /// and the sample ranges eligible for a preview or a speculative final.
 pub(crate) struct Boundary {
     threshold: Threshold,
-    probabilities: Vec<Option<f32>>,
+    scores: Vec<Score>,
     audio: Vec<f32>,
     // Start of the scored frames in audio. Live keeps the prefix for pending jobs.
     open: usize,
@@ -72,7 +72,7 @@ impl Boundary {
     pub(crate) fn new(threshold: Threshold) -> Self {
         Self {
             threshold,
-            probabilities: Vec::new(),
+            scores: Vec::new(),
             audio: Vec::new(),
             open: 0,
             ended: false,
@@ -80,17 +80,17 @@ impl Boundary {
         }
     }
 
-    /// Add one 16 kHz mono frame. Pass `None` if the detector failed.
-    pub(crate) fn push_frame(&mut self, frame: &[f32; FRAME_SAMPLES], probability: Option<f32>) {
+    /// Add one 16 kHz mono frame.
+    pub(crate) fn push_frame(&mut self, frame: &[f32; FRAME_SAMPLES], score: Score) {
         assert!(!self.ended, "audio after the end");
         self.audio.extend_from_slice(frame);
-        self.probabilities.push(probability);
+        self.scores.push(score);
         self.check_alignment();
     }
 
     /// Whole frames in the growing piece.
     fn frames(&self) -> usize {
-        self.probabilities.len()
+        self.scores.len()
     }
 
     fn check_alignment(&self) {
@@ -120,17 +120,17 @@ impl Boundary {
     /// A final keeps even uncertain speech and detector failures. Only
     /// known quiet frames can be skipped or counted toward a pause.
     fn audible(&self, frames: Range<usize>) -> bool {
-        self.probabilities[frames]
+        self.scores[frames]
             .iter()
-            .any(|&p| !self.threshold.is_known_quiet(p))
+            .any(|&p| self.threshold.verdict(p) != Verdict::Quiet)
     }
 
     /// A preview needs positive evidence of speech. So does a submit word.
     fn first_speech(&self, frames: Range<usize>) -> Option<usize> {
         let start = frames.start;
-        self.probabilities[frames]
+        self.scores[frames]
             .iter()
-            .position(|p| p.is_some_and(|p| self.threshold.is_speech(p)))
+            .position(|&p| self.threshold.verdict(p) == Verdict::Speech)
             .map(|at| start + at)
     }
 
@@ -144,7 +144,7 @@ impl Boundary {
     }
 
     fn proposed_cut(&self) -> Cut {
-        cut_point(&self.probabilities, self.threshold, MIN_PIECE_FRAMES)
+        cut_point(&self.scores, self.threshold, MIN_PIECE_FRAMES)
     }
 
     /// Only speculate on an end already in the audio. Ordinary trailing
@@ -191,7 +191,7 @@ impl Boundary {
         }
         let mut end = self.frames();
         if end - start > LIMIT {
-            let window = &self.probabilities[start..start + LIMIT];
+            let window = &self.scores[start..start + LIMIT];
             end = start + cut_point(window, self.threshold, ROLL).at;
         }
         // Below the minimum the engine has too little audio to give text.
@@ -207,12 +207,12 @@ impl Boundary {
         }
         let cut = self.proposed_cut();
         let quiet = !self.audible(0..cut.at);
-        self.quiet_before = self.probabilities[..cut.at]
+        self.quiet_before = self.scores[..cut.at]
             .iter()
             .rev()
-            .take_while(|&&p| self.threshold.is_known_quiet(p))
+            .take_while(|&&p| self.threshold.verdict(p) == Verdict::Quiet)
             .count();
-        self.probabilities.drain(..cut.at);
+        self.scores.drain(..cut.at);
         let start = self.open;
         self.open = self.sample_of(cut.at);
         self.check_alignment();
@@ -238,7 +238,7 @@ impl Boundary {
         self.audio.extend_from_slice(tail);
         let range = self.open..self.audio.len();
         self.open = range.end;
-        self.probabilities.clear();
+        self.scores.clear();
         self.ended = true;
         self.check_alignment();
         Sealed {
@@ -253,7 +253,7 @@ impl Boundary {
         let Some(start) = self.last_word_start() else {
             return false;
         };
-        self.probabilities.truncate(start);
+        self.scores.truncate(start);
         self.audio.truncate(self.sample_of(start));
         self.check_alignment();
         true
@@ -264,8 +264,8 @@ impl Boundary {
     fn last_word_start(&self) -> Option<usize> {
         let mut start = self.frames();
         let mut gap = 0;
-        for (i, &p) in self.probabilities.iter().enumerate().rev() {
-            if self.threshold.is_known_quiet(p) {
+        for (i, &p) in self.scores.iter().enumerate().rev() {
+            if self.threshold.verdict(p) == Verdict::Quiet {
                 gap += 1;
             } else {
                 gap = 0;

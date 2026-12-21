@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use crate::error::{Context, Result};
-use crate::onnx::recognize::{ModelError, Recognize, finite_weight};
+use crate::onnx::recognize::{KnownNetwork, ModelError, Recognize, finite_weight};
 use crate::onnx::{Graph, data_type};
 
 pub(super) fn read(path: &Path) -> Result<Vec<u8>> {
@@ -14,7 +14,7 @@ pub fn fixed<'a>(file: &'a [u8], expected: u64, name: &'static str) -> Result<Gr
     let (model, _) = Recognize {
         network: name,
         nested: false,
-        known: &[(expected, "openWakeWord v0.5.1")],
+        known: &[KnownNetwork::new(expected, "openWakeWord v0.5.1")],
         blank: |_, tensor| {
             tensor.data_type == data_type::FLOAT && tensor.shape.iter().any(|&d| d > 1)
         },
@@ -41,7 +41,7 @@ mod tests {
         assert!(matches!(
             unknown.source().and_then(|source| source.downcast_ref::<ModelError>()),
             Some(ModelError::UnknownNetwork { supported, .. })
-                if supported == &[(0, "openWakeWord v0.5.1")]
+                if supported == &[KnownNetwork::new(0, "openWakeWord v0.5.1")]
         ));
 
         let damaged = fixed(&[0x3a, 1], 0, "test").expect_err("truncated file");

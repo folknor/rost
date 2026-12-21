@@ -6,14 +6,35 @@ use std::fmt;
 use super::Graph;
 use super::{Model, Tensor};
 
+/// Identifies a network export with selected weight payloads blanked.
+/// This differs from a digest of the complete model file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fingerprint(pub u64);
+
+/// A network export accepted by a native implementation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KnownNetwork {
+    pub fingerprint: Fingerprint,
+    pub label: &'static str,
+}
+
+impl KnownNetwork {
+    pub(crate) const fn new(hash: u64, label: &'static str) -> Self {
+        Self {
+            fingerprint: Fingerprint(hash),
+            label,
+        }
+    }
+}
+
 /// A failure to load a native network from ONNX.
 #[derive(Debug)]
 pub enum ModelError {
     Damaged(super::Error),
     UnknownNetwork {
         network: &'static str,
-        fingerprint: u64,
-        supported: Vec<(u64, &'static str)>,
+        fingerprint: Fingerprint,
+        supported: Vec<KnownNetwork>,
     },
     MissingWeight(String),
     DuplicateWeight(String),
@@ -35,18 +56,18 @@ impl fmt::Display for ModelError {
             Self::Damaged(source) => write!(f, "damaged ONNX model: {source}"),
             Self::UnknownNetwork {
                 network,
-                fingerprint,
+                fingerprint: Fingerprint(fingerprint),
                 supported,
             } => {
                 write!(
                     f,
                     "unsupported {network} network (found {fingerprint:#018x}). Supported versions: "
                 )?;
-                for (index, (hash, version)) in supported.iter().enumerate() {
+                for (index, known) in supported.iter().enumerate() {
                     if index > 0 {
                         f.write_str(", ")?;
                     }
-                    write!(f, "{version} ({hash:#018x})")?;
+                    write!(f, "{} ({:#018x})", known.label, known.fingerprint.0)?;
                 }
                 Ok(())
             }
@@ -78,17 +99,22 @@ impl std::error::Error for ModelError {
 pub(crate) struct Recognize<'a> {
     pub network: &'static str,
     pub nested: bool,
-    pub known: &'a [(u64, &'static str)],
+    pub known: &'a [KnownNetwork],
     pub blank: fn(&str, &Tensor<'_>) -> bool,
 }
 
 impl Recognize<'_> {
-    pub fn read<'a>(&self, bytes: &'a [u8]) -> Result<(Model<'a>, u64), ModelError> {
+    pub fn read<'a>(&self, bytes: &'a [u8]) -> Result<(Model<'a>, Fingerprint), ModelError> {
         let model = Model::read(bytes).map_err(ModelError::Damaged)?;
         let fingerprint = model
             .fingerprint(self.nested, self.blank)
             .map_err(ModelError::Damaged)?;
-        if self.known.iter().any(|&(hash, _)| hash == fingerprint) {
+        let fingerprint = Fingerprint(fingerprint);
+        if self
+            .known
+            .iter()
+            .any(|known| known.fingerprint == fingerprint)
+        {
             Ok((model, fingerprint))
         } else {
             Err(ModelError::UnknownNetwork {

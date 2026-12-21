@@ -4,22 +4,22 @@ use crate::onnx::recognize::{Recognize, finite_weight, suffix_weight};
 use crate::onnx::{Tensor, data_type};
 
 use crate::vad::network::{BASIS, Network, WEIGHTS};
-use crate::vad::{ModelError, Result};
+use crate::vad::{Fingerprint, KnownNetwork, ModelError};
 
 /// The fingerprints of the files whose network is the one in [`crate::vad::network`].
 ///
 /// Before one is added, its probabilities and states have to be compared with ONNX Runtime's, frame
 /// by frame, over recordings and signals at many levels. These have been. The test
 /// `silero_gives_what_onnx_runtime_gave` says how far apart they were.
-pub(super) const KNOWN: [(u64, &str); 4] = [
-    (0x3034_e8f2_c62d_cdfb, "5.0"),
-    (0xf1f5_d315_aa77_10fb, "5.1 to 6.2.1"),
-    (0x629d_23fe_cdda_7b72, "6.3"),
-    (0x9e10_29bf_5210_1007, "6.3 (silero_vad_16k_op15.onnx)"),
+pub(super) const KNOWN: [KnownNetwork; 4] = [
+    KnownNetwork::new(0x3034_e8f2_c62d_cdfb, "5.0"),
+    KnownNetwork::new(0xf1f5_d315_aa77_10fb, "5.1 to 6.2.1"),
+    KnownNetwork::new(0x629d_23fe_cdda_7b72, "6.3"),
+    KnownNetwork::new(0x9e10_29bf_5210_1007, "6.3 (silero_vad_16k_op15.onnx)"),
 ];
 
 /// Reads a network whose file has one of the fingerprints in `known`.
-pub fn read(file: &[u8], known: &[(u64, &'static str)]) -> Result<(Network, u64)> {
+pub fn read(file: &[u8], known: &[KnownNetwork]) -> Result<(Network, Fingerprint), ModelError> {
     let (model, found) = Recognize {
         network: "Silero VAD",
         nested: true,
@@ -33,7 +33,7 @@ pub fn read(file: &[u8], known: &[(u64, &'static str)]) -> Result<(Network, u64)
         .into_iter()
         .find(|graph| suffix_weight(graph, BASIS.0).is_ok_and(|basis| basis.shape == BASIS.1))
         .ok_or(ModelError::Missing16KhzGraph)?;
-    Network::load(|name, shape| Ok(finite_weight(suffix_weight(graph, name)?, name, shape)?))
+    Network::load(|name, shape| finite_weight(suffix_weight(graph, name)?, name, shape))
         .map(|network| (network, found))
 }
 
@@ -47,7 +47,6 @@ fn blank(name: &str, tensor: &Tensor<'_>) -> bool {
 mod tests {
     use super::*;
     use crate::onnx::Model;
-    use crate::vad::Error;
     use crate::vad::FRAME_SAMPLES;
     use crate::vad::network::State;
 
@@ -119,17 +118,20 @@ mod tests {
     #[test]
     fn other_weights_load_but_another_network_does_not() {
         let original = file("reflect", BRANCHES, 0.0);
-        let known = [(1, "unused"), (fingerprint_of(&original), "test model")];
+        let known = [
+            KnownNetwork::new(1, "unused"),
+            KnownNetwork::new(fingerprint_of(&original), "test model"),
+        ];
         let trained = file("reflect", BRANCHES, 0.001);
         let [before, after] = [&original, &trained].map(|file| {
             let mut state = State::START;
             let (network, fingerprint) = read(file, &known).expect("the same network");
-            assert_eq!(fingerprint, known[1].0);
+            assert_eq!(fingerprint, known[1].fingerprint);
             network
                 .run(&mut state, &[0.0; FRAME_SAMPLES])
                 .expect("a probability")
         });
-        assert!((before - after).abs() > 1e-5);
+        assert!((before.get() - after.get()).abs() > 1e-5);
 
         let [a, b] = BRANCHES;
         for other in [
@@ -147,11 +149,14 @@ mod tests {
     #[test]
     fn weights_that_cannot_work_are_refused() {
         let file = file("reflect", BRANCHES, f32::NAN);
-        let error = read(&file, &[(fingerprint_of(&file), "test model")])
-            .err()
-            .expect("not finite");
+        let error = read(
+            &file,
+            &[KnownNetwork::new(fingerprint_of(&file), "test model")],
+        )
+        .err()
+        .expect("not finite");
         assert!(
-            matches!(error, Error::Model(ModelError::NonFiniteWeight { .. })),
+            matches!(error, ModelError::NonFiniteWeight { .. }),
             "{error}"
         );
     }
@@ -159,20 +164,20 @@ mod tests {
     #[test]
     fn damaged_and_unrelated_files_are_refused() {
         let good = file("reflect", BRANCHES, 0.0);
-        let known = [(fingerprint_of(&good), "test model")];
+        let known = [KnownNetwork::new(fingerprint_of(&good), "test model")];
         let error = read(&good[..good.len() - 1], &known)
             .err()
             .expect("damaged file");
-        assert!(
-            matches!(error, Error::Model(ModelError::Damaged(_))),
-            "{error}"
-        );
+        assert!(matches!(error, ModelError::Damaged(_)), "{error}");
         assert!(std::error::Error::source(&error).is_some());
         assert!(read(&[], &known).is_err());
         assert!(
             read(
                 &field(7, &[]),
-                &[(fingerprint_of(&field(7, &[])), "test model")]
+                &[KnownNetwork::new(
+                    fingerprint_of(&field(7, &[])),
+                    "test model"
+                )]
             )
             .is_err()
         );

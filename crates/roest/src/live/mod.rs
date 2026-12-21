@@ -74,7 +74,8 @@ pub struct Snapshot {
     pub gaps: Vec<usize>,
     /// Text that may still change. It follows `committed`.
     pub tentative: String,
-    /// The samples, from the start of the recording, that `tentative` was transcribed from.
+    /// Sample span from the first to the last preview window contributing text,
+    /// relative to the recording. Windows may skip silence between them.
     pub tentative_range: Option<Range<usize>>,
     /// Samples received, excluding any submit word removed at the end.
     pub received: usize,

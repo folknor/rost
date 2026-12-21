@@ -3,9 +3,11 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::Probability;
 use crate::vad::network::{Network, State};
 use crate::vad::{
-    ClipOptions, Error, FRAME_SAMPLES, FrameBuffer, ModelError, Result, file, speech_ranges,
+    ClipOptions, Error, FRAME_SAMPLES, Fingerprint, FrameBuffer, FrameError, ModelError, Score,
+    file, policy,
 };
 
 /// No audio with a full scale of 1 has samples beyond this. Far beyond it the network's numbers
@@ -19,27 +21,29 @@ const MAX_SAMPLE: f32 = 100.0;
 #[derive(Clone)]
 pub struct Silero {
     network: Arc<Network>,
-    network_fingerprint: u64,
+    network_fingerprint: Fingerprint,
+    file_fingerprint: u64,
 }
 
 impl Silero {
     /// Loads a supported Silero VAD ONNX file and tries it on silence.
     ///
     /// Only files with a network that is known to be the one implemented here are accepted.
-    pub fn load(path: &Path) -> Result<Self> {
+    pub fn load(path: &Path) -> crate::vad::Result<Self> {
         let bytes = std::fs::read(path).map_err(|source| Error::Io {
             path: path.to_owned(),
             source,
         })?;
-        Self::from_bytes(&bytes)
+        Self::from_bytes(&bytes).map_err(Error::Model)
     }
 
     /// Loads a supported Silero VAD ONNX model from memory and tries it on silence.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ModelError> {
         let (network, network_fingerprint) = file::read(bytes, &file::KNOWN)?;
         let silero = Self {
             network: Arc::new(network),
             network_fingerprint,
+            file_fingerprint: crate::fnv1a(bytes.iter().copied()),
         };
         // Twice, so that the second frame follows another.
         let mut stream = silero.stream();
@@ -51,9 +55,14 @@ impl Silero {
         Ok(silero)
     }
 
+    /// Digest of the complete file, including the trained weights.
+    pub fn file_fingerprint(&self) -> u64 {
+        self.file_fingerprint
+    }
+
     /// Fingerprint used to recognize the supported ONNX network. Selected
     /// weight payloads are excluded, so different weights can share it.
-    pub fn network_fingerprint(&self) -> u64 {
+    pub fn network_fingerprint(&self) -> Fingerprint {
         self.network_fingerprint
     }
 
@@ -66,27 +75,36 @@ impl Silero {
     }
 
     /// The probability of speech in every frame of a clip. Silence is added to fill the last one.
-    pub fn probabilities(&self, clip: &[f32]) -> Result<Vec<f32>> {
+    pub fn probabilities(&self, clip: &[f32]) -> crate::vad::Result<Vec<f32>> {
+        self.map_frames(clip, Probability::get).map_err(Error::from)
+    }
+
+    fn map_frames<T>(&self, clip: &[f32], map: fn(Probability) -> T) -> Result<Vec<T>, FrameError> {
         let mut stream = self.stream();
         let mut samples = clip;
         let mut frames = FrameBuffer::default();
         let mut probabilities = Vec::with_capacity(clip.len().div_ceil(FRAME_SAMPLES));
         while let Some(frame) = frames.next(&mut samples) {
-            probabilities.push(stream.push(frame)?);
+            probabilities.push(map(stream.push(frame)?));
         }
         let rest = frames.tail();
         if !rest.is_empty() {
             let mut last = [0.0; FRAME_SAMPLES];
             last[..rest.len()].copy_from_slice(rest);
-            probabilities.push(stream.push(&last)?);
+            probabilities.push(map(stream.push(&last)?));
         }
         Ok(probabilities)
     }
 
     /// The ranges of samples in a clip where someone speaks, in order. Returns an empty
     /// vector if nobody speaks.
-    pub fn speech(&self, clip: &[f32], options: &ClipOptions) -> Result<Vec<Range<usize>>> {
-        speech_ranges(&self.probabilities(clip)?, clip.len(), options)
+    pub fn speech(
+        &self,
+        clip: &[f32],
+        options: &ClipOptions,
+    ) -> crate::vad::Result<Vec<Range<usize>>> {
+        let scores = self.map_frames(clip, Score::Heard)?;
+        policy::scored_ranges(&scores, clip.len(), options).map_err(Error::Options)
     }
 }
 
@@ -107,13 +125,13 @@ impl Stream {
     /// The probability, from 0 to 1, that someone speaks in the next frame.
     ///
     /// On an error it forgets the earlier audio, so that one bad frame cannot spoil the later ones.
-    pub fn push(&mut self, frame: &[f32; FRAME_SAMPLES]) -> Result<f32> {
+    pub fn push(&mut self, frame: &[f32; FRAME_SAMPLES]) -> Result<Probability, FrameError> {
         // Not a number is not in any range.
         let is_audio = frame.iter().all(|s| (-MAX_SAMPLE..=MAX_SAMPLE).contains(s));
         let result = if is_audio {
             self.network.run(&mut self.state, frame)
         } else {
-            Err(Error::Audio)
+            Err(FrameError::Audio)
         };
         if result.is_err() {
             self.reset();
@@ -213,19 +231,12 @@ mod tests {
     #[ignore = "requires an external Silero VAD ONNX file"]
     fn silero_gives_what_onnx_runtime_gave() {
         let Some(bytes) = model() else { return };
-        let (network, network_fingerprint) = file::read(
-            &bytes,
-            &[(0xf1f5_d315_aa77_10fb, "6.2.1 (golden fixture)")],
-        )
-        .unwrap_or_else(|err| {
-            panic!(
-                "golden.txt requires the Silero VAD 6.2.1 export in ROST_TEST_VAD_MODEL_DIR: {err}"
-            )
-        });
-        let silero = Silero {
-            network: Arc::new(network),
-            network_fingerprint,
-        };
+        let silero = Silero::from_bytes(&bytes).expect("a supported Silero model");
+        assert_eq!(
+            silero.network_fingerprint(),
+            Fingerprint(0xf1f5_d315_aa77_10fb),
+            "golden.txt requires the Silero VAD 6.2.1 export in ROST_TEST_VAD_MODEL_DIR"
+        );
         let mut golden = include_str!("golden.txt").lines();
         let probabilities = numbers(golden.next().expect("a line"));
         let states: Vec<_> = golden
@@ -239,7 +250,7 @@ mod tests {
         let mut stream = silero.stream();
         let mut compared = 0;
         for (i, frame) in signal.as_chunks().0.iter().enumerate() {
-            let found = stream.push(frame).expect("a probability");
+            let found = stream.push(frame).expect("a probability").get();
             assert!(near(&found, &probabilities[i]), "frame {i}: {found}");
             for (_, state) in states.iter().filter(|(at, _)| *at == i) {
                 let State { hidden, cell, .. } = &stream.state;
@@ -271,21 +282,30 @@ mod tests {
         let silero = Silero::from_bytes(&bytes).expect("the model");
         let signal = signal();
         let alone = silero.probabilities(&signal).expect("probabilities");
+        let options = ClipOptions::new(1000);
+        assert_eq!(
+            silero.speech(&signal, &options).expect("speech"),
+            crate::vad::speech_ranges(&alone, signal.len(), &options).expect("ranges")
+        );
+        assert_eq!(
+            silero.file_fingerprint(),
+            crate::fnv1a(bytes.iter().copied())
+        );
         let (mut one, mut two) = (silero.stream(), silero.stream());
         for (i, frame) in signal.as_chunks().0.iter().enumerate() {
-            assert_eq!(one.push(frame).ok(), Some(alone[i]));
+            assert_eq!(one.push(frame).ok().map(Probability::get), Some(alone[i]));
             if i == 7 {
                 for bad in [f32::NAN, f32::INFINITY, -32768.0] {
                     let mut frame = *frame;
                     frame[300] = bad;
-                    assert!(matches!(two.push(&frame), Err(Error::Audio)));
+                    assert!(matches!(two.push(&frame), Err(FrameError::Audio)));
                 }
             }
             // From frame 8 the second has heard nothing before, so it is at the start of the signal.
             let frame = &signal.as_chunks().0[if i < 8 { i } else { i - 8 }];
             let expected = if i < 8 { alone[i] } else { alone[i - 8] };
             if i != 7 {
-                assert_eq!(two.push(frame).ok(), Some(expected));
+                assert_eq!(two.push(frame).ok().map(Probability::get), Some(expected));
             }
         }
         // A last frame that is not full counts as followed by silence.

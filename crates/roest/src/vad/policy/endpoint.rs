@@ -1,5 +1,5 @@
-use crate::vad::attempt::Attempt;
-use crate::vad::{Threshold, frames};
+use super::attempt::Attempt;
+use crate::vad::{Score, Threshold, Verdict, frames};
 
 /// The recording ends after this many failed frames without intervening speech.
 const FAULT_LIMIT: usize = frames(2000);
@@ -46,16 +46,16 @@ pub struct EndpointOptions {
 pub struct Endpointer {
     threshold: Threshold,
     silence_limit: usize,
-    min_speech: usize,
     onset_limit: usize,
     max_frames: usize,
     frames: usize,
     /// Only matters until the speech in it qualifies.
     attempt: Attempt,
     /// Frames since the last speech frame, by what is known about them.
-    quiet: usize,
+    silence: usize,
     unknown: usize,
     qualified: bool,
+    end: Option<End>,
 }
 
 impl Endpointer {
@@ -63,14 +63,14 @@ impl Endpointer {
         Self {
             threshold: options.threshold,
             silence_limit: frames(options.silence_ms),
-            min_speech: frames(options.min_speech_ms),
             onset_limit: frames(options.no_speech_timeout_ms),
             max_frames: frames(options.max_ms),
             frames: 0,
-            attempt: Attempt::default(),
-            quiet: 0,
+            attempt: Attempt::new(frames(options.min_speech_ms)),
+            silence: 0,
             unknown: 0,
             qualified: false,
+            end: None,
         }
     }
 
@@ -79,14 +79,19 @@ impl Endpointer {
         self.qualified
     }
 
-    /// Add the speech probability of the next frame, `None` if the detector
-    /// failed. Once this has returned an end, the recording is over, and what
-    /// it returns for later frames means nothing.
+    /// Add the next frame. After the first end, return that same end
+    /// without counting further frames or changing qualification.
     ///
     /// A failed frame is neither speech nor silence. Both kinds of count are
     /// reset by speech only, so a mix of silence and failures ends too.
-    pub fn push(&mut self, probability: Option<f32>) -> Option<End> {
-        // Callers own the recording lifecycle and may drop it before an end.
+    pub fn push(&mut self, score: Score) -> Option<End> {
+        if self.end.is_none() {
+            self.end = self.advance(score);
+        }
+        self.end
+    }
+
+    fn advance(&mut self, score: Score) -> Option<End> {
         // Before the frame is counted, so that an attempt already under way at
         // the timeout may finish, but no new one can start.
         if !self.qualified && self.attempt.speech() == 0 && self.frames >= self.onset_limit {
@@ -94,21 +99,21 @@ impl Endpointer {
         }
         self.frames += 1;
 
-        let is_speech = probability.is_some_and(|p| self.threshold.is_speech(p));
-        self.attempt.push(is_speech);
-        if is_speech {
-            self.quiet = 0;
-            self.unknown = 0;
-            self.qualified |= self.attempt.speech() >= self.min_speech;
-        } else if probability.is_some() {
-            self.quiet += 1;
-        } else {
-            self.unknown += 1;
+        let verdict = self.threshold.verdict(score);
+        self.attempt.push(verdict == Verdict::Speech);
+        match verdict {
+            Verdict::Speech => {
+                self.silence = 0;
+                self.unknown = 0;
+                self.qualified |= self.attempt.qualifies();
+            }
+            Verdict::Unsure | Verdict::Quiet => self.silence += 1,
+            Verdict::Unknown => self.unknown += 1,
         }
 
         if self.unknown >= FAULT_LIMIT {
             Some(End::Fault)
-        } else if self.qualified && self.quiet >= self.silence_limit {
+        } else if self.qualified && self.silence >= self.silence_limit {
             Some(End::Silence)
         } else if self.frames >= self.max_frames {
             Some(End::Limit)
@@ -122,9 +127,9 @@ impl Endpointer {
 mod tests {
     use super::*;
 
-    const SPEECH: Option<f32> = Some(0.9);
-    const QUIET: Option<f32> = Some(0.1);
-    const FAILED: Option<f32> = None;
+    const SPEECH: Score = Score::heard(0.9);
+    const QUIET: Score = Score::heard(0.1);
+    const FAILED: Score = Score::Failed;
 
     /// 62 frames of silence end it, 7 of speech qualify, 156 without are too many.
     fn endpointer() -> Endpointer {
@@ -138,7 +143,7 @@ mod tests {
     }
 
     /// How it ended, and on which frame, counted from 1.
-    fn run(frames: impl IntoIterator<Item = Option<f32>>) -> Option<(End, usize)> {
+    fn run(frames: impl IntoIterator<Item = Score>) -> Option<(End, usize)> {
         let mut endpointer = endpointer();
         frames
             .into_iter()
@@ -146,7 +151,7 @@ mod tests {
             .find_map(|(i, p)| endpointer.push(p).map(|end| (end, i + 1)))
     }
 
-    fn frames(parts: &[(Option<f32>, usize)]) -> Vec<Option<f32>> {
+    fn frames(parts: &[(Score, usize)]) -> Vec<Score> {
         parts
             .iter()
             .flat_map(|&(p, n)| std::iter::repeat_n(p, n))
@@ -204,6 +209,25 @@ mod tests {
             .into_iter()
             .chain([QUIET, FAILED].repeat(99));
         assert_eq!(run(every_other), Some((End::Silence, 7 + 123)));
+    }
+
+    #[test]
+    fn unsure_frames_count_toward_silence() {
+        let audio = frames(&[(SPEECH, 7), (Score::heard(0.4), 62)]);
+        assert_eq!(run(audio), Some((End::Silence, 69)));
+    }
+
+    #[test]
+    fn the_first_end_freezes_evidence_and_reason() {
+        let mut detector = endpointer();
+        for _ in 0..FAULT_LIMIT {
+            detector.push(FAILED);
+        }
+        for _ in 0..10 {
+            assert_eq!(detector.push(SPEECH), Some(End::Fault));
+        }
+        assert_eq!(detector.frames, FAULT_LIMIT);
+        assert!(!detector.qualified());
     }
 
     #[test]

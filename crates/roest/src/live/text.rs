@@ -1,10 +1,11 @@
+#[cfg(test)]
 use std::ops::Range;
 
 use super::Snapshot;
 use super::inputs::Inputs;
 use super::job::{Job, Reply};
 use super::piece::Piece;
-use super::preview::Preview;
+use super::preview::{Preview, Shown};
 use crate::segmentation::{Boundary, Seal, Sealed};
 use crate::transcribe::{FinalText, PieceText, join};
 
@@ -15,7 +16,7 @@ pub(super) struct TextState {
     pieces: Vec<Piece>,
     preview: Preview,
     /// Leave the last visible text on screen while replacing it at a cut.
-    held: Option<(Range<usize>, String)>,
+    held: Option<Shown>,
     /// A possible upcoming cut or submit boundary, never published on a guess.
     candidate: Option<Piece>,
     submit: bool,
@@ -66,7 +67,7 @@ impl TextState {
         self.held = self
             .preview
             .shown(piece.range.start)
-            .filter(|(r, _)| r.end > piece.range.end);
+            .filter(|shown| shown.range.end > piece.range.end);
         self.preview = Preview::default();
         self.seal(piece);
     }
@@ -162,10 +163,10 @@ impl TextState {
         let held = self
             .held
             .as_ref()
-            .filter(|(range, _)| !boundary.ended() && self.preview.missing(range.end, boundary));
+            .filter(|held| !boundary.ended() && self.preview.missing(held.range.end, boundary));
         for piece in &self.pieces {
             // Publish a cut together with its replacement preview.
-            if held.is_some_and(|(range, _)| range.start == piece.range.start) {
+            if held.is_some_and(|held| held.piece_start == piece.range.start) {
                 pending = Some(piece.range.start);
                 break;
             }
@@ -187,14 +188,14 @@ impl TextState {
             Some(start) => self
                 .held
                 .as_ref()
-                .filter(|(range, _)| range.start == start)
+                .filter(|held| held.piece_start == start)
                 .cloned(),
             None => held
                 .cloned()
                 .or_else(|| self.preview.shown(boundary.open())),
         };
         let (tentative_range, tentative) = match shown {
-            Some((range, text)) => (Some(range), text),
+            Some(shown) => (Some(shown.range), shown.text),
             None => (None, String::new()),
         };
         Snapshot {

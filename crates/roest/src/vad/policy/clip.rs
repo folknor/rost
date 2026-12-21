@@ -1,8 +1,9 @@
 use std::ops::Range;
 
-use crate::vad::attempt::Attempt;
-use crate::vad::cut::cut_scored;
-use crate::vad::{Error, FRAME_SAMPLES, Result, Threshold, frames, whole_frames};
+use super::attempt::Attempt;
+use super::{Threshold, Verdict, cut_point};
+use crate::Probability;
+use crate::vad::{Error, FRAME_SAMPLES, OptionError, Score, frames, whole_frames};
 
 /// What counts as speech in a clip, and how to divide it.
 ///
@@ -42,15 +43,14 @@ impl ClipOptions {
 /// Speech with only short gaps in it, as frames.
 struct Spoken {
     frames: Range<usize>,
-    /// How many of them are speech.
-    speech: usize,
+    qualified: bool,
 }
 
 /// The ranges of a clip that have speech in them, in samples.
 ///
 /// `probabilities` has one for each frame of 512 samples, the last of which may
-/// be incomplete, and `samples` is the length of the clip. The ranges are in
-/// order and never overlap. Without any, nobody spoke.
+/// be incomplete. Each probability must be finite and in 0..=1. `samples` is the
+/// clip length. Ranges are ordered and never overlap. Without any, nobody spoke.
 ///
 /// Only frames at or above the threshold are evidence of speech. Everything else
 /// is left out, except for short gaps and the padding, however long it goes on.
@@ -58,24 +58,46 @@ pub fn speech_ranges(
     probabilities: &[f32],
     samples: usize,
     options: &ClipOptions,
-) -> Result<Vec<Range<usize>>> {
+) -> crate::vad::Result<Vec<Range<usize>>> {
+    // Keep accepting raw probabilities from whole-clip callers. Check
+    // them once before grouping or ranking frames.
     let expected = samples.div_ceil(FRAME_SAMPLES);
     if probabilities.len() != expected {
-        return Err(Error::Options(crate::vad::OptionError::FrameCount {
+        return Err(OptionError::FrameCount {
             expected,
             actual: probabilities.len(),
             samples,
-        }));
+        }
+        .into());
     }
+    let scores = probabilities
+        .iter()
+        .enumerate()
+        .map(|(frame, &value)| {
+            Probability::new(value)
+                .map(Score::Heard)
+                .ok_or(OptionError::Probability { frame, value })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    scored_ranges(&scores, samples, options).map_err(Error::Options)
+}
+
+/// The detector already has one checked score per frame, including the tail.
+pub(in crate::vad) fn scored_ranges(
+    scores: &[Score],
+    samples: usize,
+    options: &ClipOptions,
+) -> Result<Vec<Range<usize>>, OptionError> {
+    debug_assert_eq!(scores.len(), samples.div_ceil(FRAME_SAMPLES));
     let longest = frames(options.max_ms);
     let shortest = longest / 3;
     if shortest == 0 {
-        return Err(Error::Options(crate::vad::OptionError::RangeTooShort {
+        return Err(OptionError::RangeTooShort {
             max_ms: options.max_ms,
-        }));
+        });
     }
 
-    let stretches = stretches(probabilities, options);
+    let stretches = stretches(scores, options);
     let padding = whole_frames(options.padding_ms);
     // Stretches are built from ordered, disjoint attempts and only merged
     // with their immediate predecessor, so adjacent gaps cannot underflow.
@@ -88,14 +110,14 @@ pub fn speech_ranges(
         };
         let after = match stretches.get(i + 1) {
             Some(next) => padding.min((next.start - stretch.end) / 2),
-            None => padding.min(probabilities.len() - stretch.end),
+            None => padding.min(scores.len() - stretch.end),
         };
         let mut start = stretch.start - before;
         let end = stretch.end + after;
         while end - start > longest {
             // Leaves enough for another part.
             let latest = start + longest.min(end - start - shortest);
-            let cut = cut_scored(&probabilities[start..latest], options.threshold, shortest).at;
+            let cut = cut_point(&scores[start..latest], options.threshold, shortest).at;
             ranges.push(start..start + cut);
             start += cut;
         }
@@ -107,21 +129,20 @@ pub fn speech_ranges(
 }
 
 /// The stretches of frames that belong together, from speech to speech.
-fn stretches(probabilities: &[f32], options: &ClipOptions) -> Vec<Range<usize>> {
-    let min_speech = frames(options.min_speech_ms);
+fn stretches(scores: &[Score], options: &ClipOptions) -> Vec<Range<usize>> {
     let min_silence = frames(options.min_silence_ms);
-    let attempts = attempts(probabilities, options.threshold);
+    let attempts = attempts(scores, options);
     // Only the closest qualifying attempt on each side can be needed.
     // Advance the iterator once per qualifying attempt, so short bursts
     // cannot extend the reach and the grouping takes linear time.
     let mut qualifying = attempts
         .iter()
-        .filter(|attempt| attempt.speech >= min_speech)
+        .filter(|attempt| attempt.qualified)
         .peekable();
     let mut previous_end = None;
     let mut stretches: Vec<Range<usize>> = Vec::new();
     for attempt in &attempts {
-        if attempt.speech >= min_speech {
+        if attempt.qualified {
             previous_end = Some(attempt.frames.end);
             qualifying.next();
         } else {
@@ -144,11 +165,11 @@ fn stretches(probabilities: &[f32], options: &ClipOptions) -> Vec<Range<usize>> 
     stretches
 }
 
-fn attempts(probabilities: &[f32], threshold: Threshold) -> Vec<Spoken> {
+fn attempts(scores: &[Score], options: &ClipOptions) -> Vec<Spoken> {
     let mut attempts: Vec<Spoken> = Vec::new();
-    let mut attempt = Attempt::default();
-    for (i, &p) in probabilities.iter().enumerate() {
-        let is_speech = threshold.is_speech(p);
+    let mut attempt = Attempt::new(frames(options.min_speech_ms));
+    for (i, &score) in scores.iter().enumerate() {
+        let is_speech = options.threshold.verdict(score) == Verdict::Speech;
         attempt.push(is_speech);
         if !is_speech {
             continue;
@@ -156,11 +177,11 @@ fn attempts(probabilities: &[f32], threshold: Threshold) -> Vec<Spoken> {
         match attempts.last_mut() {
             Some(last) if attempt.speech() > 1 => {
                 last.frames.end = i + 1;
-                last.speech = attempt.speech();
+                last.qualified = attempt.qualifies();
             }
             _ => attempts.push(Spoken {
                 frames: i..i + 1,
-                speech: 1,
+                qualified: attempt.qualifies(),
             }),
         }
     }
@@ -193,6 +214,18 @@ mod tests {
             .into_iter()
             .map(|r| (r.start / FRAME_SAMPLES, r.end / FRAME_SAMPLES))
             .collect()
+    }
+
+    #[test]
+    fn rejects_invalid_probabilities_before_ranking_frames() {
+        for invalid in [-0.01, 1.01, f32::NAN, f32::INFINITY] {
+            let result = speech_ranges(&[SPEECH, invalid], 2 * FRAME_SAMPLES, &options());
+            assert!(matches!(
+                result,
+                Err(Error::Options(OptionError::Probability { frame: 1, .. }))
+            ));
+        }
+        assert!(speech_ranges(&[0.0, 1.0], 2 * FRAME_SAMPLES, &options()).is_ok());
     }
 
     #[test]

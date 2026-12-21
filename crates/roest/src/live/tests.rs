@@ -3,12 +3,12 @@ use std::time::Duration;
 use roest_whisper::{Segment, Transcript};
 
 use super::*;
-use crate::listen::{Heard, Progress, Recording};
+use crate::listen::{Heard, Kept, Progress, Recording};
 use crate::segmentation::PIECE_FRAMES;
-use crate::vad::{FRAME_SAMPLES, FrameBuffer, SAMPLE_RATE, Threshold};
+use crate::vad::{FRAME_SAMPLES, FrameBuffer, SAMPLE_RATE, Score, Threshold};
 
-const SPEECH: Option<f32> = Some(0.9);
-const QUIET: Option<f32> = Some(0.1);
+const SPEECH: Score = Score::heard(0.9);
+const QUIET: Score = Score::heard(0.1);
 
 /// Feed the listener's open-ended recording with scripted scores.
 struct Script {
@@ -31,17 +31,14 @@ impl Script {
         self
     }
 
-    fn frame(&mut self, frame: &[f32; FRAME_SAMPLES], score: Option<f32>) {
-        let Progress::Continued(cut) =
-            self.recording
-                .push(frame, score, Heard::default(), &mut |_| {})
-        else {
+    fn frame(&mut self, frame: &[f32; FRAME_SAMPLES], score: Score) {
+        let Progress::Continued(cut) = self.recording.push(frame, score, Heard::default()) else {
             panic!("unexpected end");
         };
         self.text.continued(self.recording.boundary(), cut);
     }
 
-    fn push_frames(&mut self, probabilities: &[Option<f32>]) {
+    fn push_frames(&mut self, probabilities: &[Score]) {
         for &p in probabilities {
             let number = (self.recording.boundary().audio().len() / FRAME_SAMPLES) as f32;
             self.frame(&[number; FRAME_SAMPLES], p);
@@ -54,7 +51,7 @@ impl Script {
         }
         let mut partial = std::mem::take(&mut self.partial);
         while let Some(frame) = partial.next(&mut samples) {
-            self.frame(frame, None);
+            self.frame(frame, Score::Failed);
         }
         self.partial = partial;
     }
@@ -64,9 +61,9 @@ impl Script {
             submit: true,
             ..Heard::default()
         };
-        let Progress::Finished { word_removed, .. } =
-            self.recording
-                .push(&[0.0; FRAME_SAMPLES], SPEECH, heard, &mut |_| {})
+        let Progress::Ended(Ok(Kept::SubmitWord {
+            removed: word_removed,
+        })) = self.recording.push(&[0.0; FRAME_SAMPLES], SPEECH, heard)
         else {
             panic!("submit must end the recording");
         };
@@ -340,6 +337,22 @@ fn a_blank_roll_keeps_the_prefix_timestamp() {
 }
 
 #[test]
+fn an_empty_first_window_does_not_extend_the_next_preview() {
+    let mut live = live();
+    live.push_frames(&[SPEECH; 260]);
+    let first = live.job().expect("first preview");
+    let mut blank = said(&first.range());
+    blank.segments.clear();
+    live.apply(&first, &blank);
+    assert!(live.snapshot().tentative_range.is_none());
+
+    live.push_frames(&[SPEECH; 16]);
+    let next = live.job().expect("rolled preview");
+    live.apply(&next, &said(&next.range()));
+    assert_eq!(live.snapshot().tentative_range, Some(next.range()));
+}
+
+#[test]
 fn audio_callbacks_after_end_are_ignored() {
     let mut live = live();
     live.push(&[0.0; 4]);
@@ -356,8 +369,36 @@ fn silence_longer_than_a_preview_does_not_hide_new_speech() {
     assert!(live.job().is_none());
     live.push_frames(&[SPEECH; 10]);
     let job = live.job().expect("speech");
-    assert_eq!(frames(&job.range()).1, 510);
-    assert!(job.range().len() <= 10 * SAMPLE_RATE);
+    assert_eq!(frames(&job.range()), (490, 510));
+    live.apply(&job, &said(&job.range()));
+    assert_eq!(live.snapshot().tentative_range, Some(job.range()));
+    live.end();
+    assert_eq!(live.snapshot().tentative_range, Some(job.range()));
+}
+
+#[test]
+fn a_held_preview_belongs_to_its_piece_even_when_it_skipped_the_start() {
+    let mut live = live();
+    live.push_frames(&[QUIET; 300]);
+    live.push_frames(&[SPEECH; 300]);
+    live.push_frames(&[QUIET; 20]);
+    live.push_frames(&[SPEECH; 100]);
+    run_all(&mut live);
+    let expected = Some(290 * FRAME_SAMPLES..720 * FRAME_SAMPLES);
+    assert_eq!(live.snapshot().tentative_range, expected);
+
+    live.push_frames(&[SPEECH; PIECE_FRAMES - 720]);
+    let cut = live.job().expect("audible cut");
+    assert_eq!(frames(&cut.range()), (0, 610));
+    assert_eq!(live.snapshot().tentative_range, expected);
+    live.apply(&cut, &said(&cut.range()));
+    assert_eq!(live.snapshot().tentative_range, expected);
+    run_all(&mut live);
+    assert_eq!(live.snapshot().committed, said(&cut.range()).text());
+    assert_eq!(
+        live.snapshot().tentative_range,
+        Some(610 * FRAME_SAMPLES..PIECE_FRAMES * FRAME_SAMPLES)
+    );
 }
 
 #[test]
@@ -416,7 +457,7 @@ fn quiet_pieces_are_left_out() {
 
 #[test]
 fn uncertain_or_failed_frames_warrant_a_final_but_no_preview() {
-    for score in [Some(0.4), None] {
+    for score in [Score::heard(0.4), Score::Failed] {
         let mut live = live();
         live.push_frames(&[score; 20]);
         assert!(live.job().is_none());
@@ -431,8 +472,8 @@ fn a_preview_rolls_at_six_seconds_only_after_a_clear_pause() {
     for (len, last, expected_start) in [
         (187, QUIET, 0),
         (188, QUIET, 188),
-        (188, None, 0),
-        (188, Some(0.4), 0),
+        (188, Score::Failed, 0),
+        (188, Score::heard(0.4), 0),
     ] {
         let mut live = live();
         live.push_frames(&vec![SPEECH; len - 3]);

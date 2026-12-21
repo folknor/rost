@@ -4,7 +4,8 @@
 //! 0.7 million multiply-adds per frame. These are plain loops without instructions for particular
 //! CPUs. The transform is the product with the basis in the file that the original does too.
 
-use crate::vad::{Error, FRAME_SAMPLES, Result};
+use crate::Probability;
+use crate::vad::{FRAME_SAMPLES, FrameError, ModelError};
 
 /// Samples before a frame that the network also looks at.
 pub const CONTEXT: usize = 64;
@@ -106,7 +107,9 @@ struct Convolution {
 
 impl Network {
     /// Takes the weights from `get`, which gives the one with a name and shape.
-    pub fn load(mut get: impl FnMut(&str, &[usize]) -> Result<Vec<f32>>) -> Result<Self> {
+    pub fn load(
+        mut get: impl FnMut(&str, &[usize]) -> Result<Vec<f32>, ModelError>,
+    ) -> Result<Self, ModelError> {
         let [
             basis,
             conv0,
@@ -142,7 +145,7 @@ impl Network {
                 stride,
             ))
         })
-        .collect::<Result<_>>()?;
+        .collect::<Result<_, ModelError>>()?;
         Ok(Self {
             basis,
             convolutions,
@@ -157,7 +160,11 @@ impl Network {
     /// The probability of speech in `frame`, which follows the frames `state` has seen.
     ///
     /// On an error `state` is of no more use.
-    pub fn run(&self, state: &mut State, frame: &[f32; FRAME_SAMPLES]) -> Result<f32> {
+    pub fn run(
+        &self,
+        state: &mut State,
+        frame: &[f32; FRAME_SAMPLES],
+    ) -> Result<Probability, FrameError> {
         let mut steps = self.magnitudes(&reflected(&state.context, frame));
         for convolution in &self.convolutions {
             steps = convolution.run(&steps);
@@ -171,10 +178,10 @@ impl Network {
         let probability = sigmoid(self.output_bias + dot(&self.output, &heard));
         // Otherwise one bad frame would spoil every later one.
         let remembered = state.hidden.iter().chain(&state.cell);
-        if probability.is_finite() && remembered.copied().all(f32::is_finite) {
-            Ok(probability)
+        if remembered.copied().all(f32::is_finite) {
+            Probability::new(probability).ok_or(FrameError::Diverged)
         } else {
-            Err(Error::Diverged)
+            Err(FrameError::Diverged)
         }
     }
 
@@ -377,7 +384,7 @@ mod tests {
             cell = sigmoid(forget) * cell + sigmoid(input) * new.tanh();
             hidden = sigmoid(output) * cell.tanh();
             assert!(close(state.cell[0], cell) && close(state.hidden[0], hidden));
-            assert!(close(found, sigmoid(hidden)));
+            assert!(close(found.get(), sigmoid(hidden)));
         }
         // The others start the same but do not hear themselves.
         assert!((state.cell[1] - state.cell[0]).abs() > 1e-3);
@@ -392,6 +399,6 @@ mod tests {
             .run(&mut state, &[0.0; FRAME_SAMPLES])
             .expect("a probability");
         assert!(state.hidden[0] < 0.0);
-        assert!(close(found, 0.5));
+        assert!(close(found.get(), 0.5));
     }
 }

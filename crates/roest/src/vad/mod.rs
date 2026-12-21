@@ -8,31 +8,45 @@
 //! - For audio that is still arriving, feed a [`Stream`] and let an [`Endpointer`] decide when the
 //!   speaker is done. [`cut_point`] finds a place to divide a recording that gets too long.
 //!
+//! The [`policy`] module makes these decisions from scores alone. When
+//! [`Stream::push`] fails, pass [`Score::Failed`] so the failure counts
+//! toward the fault limit without creating a pause.
+//!
 //! Samples are floats with a full scale of 1. The module knows nothing about audio devices, speech to
 //! text or any program's configuration.
 //!
 //! Some parts are adapted from other projects. `THIRD-PARTY-NOTICES.md` in this crate lists them with
 //! their copyright notices, and has to go along with every copy.
 
-mod attempt;
-mod clip;
-mod cut;
-mod endpoint;
 mod error;
 mod file;
 mod frame;
 mod network;
+pub mod policy;
 mod silero;
-mod threshold;
 
-pub use crate::onnx::recognize::ModelError;
-pub use clip::{ClipOptions, speech_ranges};
-pub use cut::{Cut, cut_point};
-pub use endpoint::{End, EndpointOptions, Endpointer};
-pub use error::{Error, OptionError, Result};
+pub use crate::onnx::recognize::{Fingerprint, KnownNetwork, ModelError};
+pub use error::{Error, FrameError, OptionError, Result};
 pub use frame::FrameBuffer;
+pub use policy::{
+    ClipOptions, Cut, End, EndpointOptions, Endpointer, Threshold, Verdict, cut_point,
+    speech_ranges,
+};
 pub use silero::{Silero, Stream};
-pub use threshold::Threshold;
+
+/// A frame the detector heard, or a failure that provides no evidence either way.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Score {
+    Heard(crate::Probability),
+    Failed,
+}
+
+#[cfg(test)]
+impl Score {
+    pub(crate) const fn heard(value: f32) -> Self {
+        Self::Heard(crate::Probability::new(value).expect("a probability"))
+    }
+}
 
 /// Samples per second of the audio.
 pub const SAMPLE_RATE: usize = 16_000;

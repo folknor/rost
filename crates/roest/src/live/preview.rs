@@ -6,13 +6,21 @@ use crate::segmentation::Boundary;
 use crate::transcribe::join;
 use crate::vad::FRAME_SAMPLES;
 
+/// What is on screen, and the piece that will replace it at a cut.
+#[derive(Clone)]
+pub(super) struct Shown {
+    pub piece_start: usize,
+    pub range: Range<usize>,
+    pub text: String,
+}
+
 /// Consecutive, disjoint previews of a single growing piece. Keep the text
 /// before the window for display only. Scheduling follows the latest
 /// decode, even while the reader still sees an earlier version.
 #[derive(Default)]
 pub(super) struct Preview {
     prefix: String,
-    prefix_end: usize,
+    prefix_range: Range<usize>,
     tail: String,
     draft: Vec<u32>,
     visible: String,
@@ -29,18 +37,25 @@ impl Preview {
         boundary.has_speech(&(self.visible_end..through))
     }
 
-    pub fn shown(&self, open: usize) -> Option<(Range<usize>, String)> {
+    pub fn shown(&self, piece_start: usize) -> Option<Shown> {
         if self.prefix.is_empty() && self.visible.is_empty() {
             return None;
         }
         let mut text = self.prefix.clone();
         join(&mut text, &self.visible);
-        let end = if self.visible.is_empty() {
-            self.prefix_end
-        } else {
-            self.visible_end
-        };
-        Some((open..end, text))
+        // A window can skip silence. Its start stays fixed across corrections.
+        let mut range = self.prefix_range.clone();
+        if !self.visible.is_empty() {
+            if self.prefix.is_empty() {
+                range.start = self.range.start;
+            }
+            range.end = self.visible_end;
+        }
+        Some(Shown {
+            piece_start,
+            range,
+            text,
+        })
     }
 
     pub fn revoke(&mut self) {
@@ -62,8 +77,11 @@ impl Preview {
         self.draft = tokens;
         let roll = range.start >= self.range.end;
         if roll && !self.tail.is_empty() {
+            if self.prefix.is_empty() {
+                self.prefix_range.start = self.range.start;
+            }
             join(&mut self.prefix, &self.tail);
-            self.prefix_end = self.range.end;
+            self.prefix_range.end = self.range.end;
         }
         // Fast jobs can replace a sentence every frame. Prefer a
         // complete guess that survived one more decode. Never hold a

@@ -117,7 +117,7 @@ message = "Pass cancellation state to the worker and signal handler explicitly"
 [[textlint]]
 name = "one-fnv1a-offset-basis"
 paths = ["crates/**/*.rs"]
-exclude = ["crates/roest/src/onnx/mod.rs"]
+exclude = ["crates/roest/src/digest.rs"]
 region = "code"
 pattern = '(?i)cbf2_?9ce4'
 message = "Use roest::fnv1a for reproducible FNV-1a fingerprints"

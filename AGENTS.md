@@ -64,7 +64,7 @@ The root `Cargo.toml` is a virtual workspace manifest. Version and shared metada
 - **crates/roest-cli/** - The program, package `roest-cli`, binary `rost`. Everything is in its library target `roest_cli` (`src/lib.rs`, not an API); `src/main.rs` only calls `roest_cli::run()`. Targets are declared, not discovered
 - **crates/roest-whisper/** - Whisper speech-to-text library in pure Rust, shared with a second program on a CPU without AVX2. No dependencies, no C
 - **crates/roest/** - The rest of the library, one module per Cargo feature of the same name. Depends only on `roest-whisper` (for `transcribe` and thus `live`)
-  - `src/onnx/` - Reads what is in an ONNX file, without running it. Private to the crate, apart from `roest::fnv1a`
+  - `src/onnx/` - Reads what is in an ONNX file, without running it. Private to the crate. `roest::fnv1a` lives in `src/digest.rs` and also serves benchmarks
   - `src/vad/` (`vad`) - Silero VAD in pure Rust, and what decides where speech starts and stops, for live audio and for whole clips. Also for the second program
   - `src/transcribe/` (`transcribe`) - Whisper options for finals and previews, the window limit used to cut pieces, `Cleaner` for a piece or whole clip and `FinalText` for rendering pieces
   - `src/live/` (`live`) - Dictation, for røst and for the second program alike: `Dictation`, the driver from audio to `Update`s, through the listener into pieces, each transcribed and cleaned by `transcribe`, with the text that will not change told apart from the text that may while someone speaks, and the final text at the end. `brokkr bench live` replays recordings through it and times it, and `rost-bench score --live` scores its text

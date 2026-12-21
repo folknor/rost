@@ -42,7 +42,7 @@ https://github.com/snakers4/silero-vad
     Copyright (c) 2020-present Silero Team
 
 - The network itself, and how far below the threshold a probability has to be to count as silence, in
-  `src/vad/threshold.rs`. The numbers in `src/vad/golden.txt` were computed with its model file.
+  `src/vad/policy/threshold.rs`. The numbers in `src/vad/golden.txt` were computed with its model file.
 
 The model file is not part of the crate. A program that comes with the file needs this notice for it
 as well.

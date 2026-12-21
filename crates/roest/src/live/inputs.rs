@@ -64,13 +64,13 @@ mod tests {
 
     #[test]
     fn skipping_silence_cannot_displace_the_piece_start() {
-        use crate::vad::{FRAME_SAMPLES, Threshold};
+        use crate::vad::{FRAME_SAMPLES, Score, Threshold};
 
         let mut boundary = Boundary::new(Threshold::default());
         for _ in 0..500 {
-            boundary.push_frame(&[0.0; FRAME_SAMPLES], Some(0.1));
+            boundary.push_frame(&[0.0; FRAME_SAMPLES], Score::heard(0.1));
         }
-        boundary.push_frame(&[1.0; FRAME_SAMPLES], Some(0.9));
+        boundary.push_frame(&[1.0; FRAME_SAMPLES], Score::heard(0.9));
         let mut inputs = Inputs::default();
         let whole = 0..boundary.audio().len();
         let piece = inputs.piece(boundary.audio(), &whole);

@@ -39,8 +39,7 @@ in `Settings` and adding bench flags or a TOML for it. `PIECE_FRAMES` and
 
 The design hunt (live T4, D10; vad 2.1) also found that
 `preview_options` forces `policy::fit(policy::CONTEXT_MARGIN)` whatever the
-final options are. The rounding is CON-002 and the margin's readers CON-008 in
-`notes/consolidations.md`.
+final options are. The rounding is CON-002 in `notes/consolidations.md`.
 
 ## VL-009 - Verify whole-clip API usage
 
@@ -55,7 +54,7 @@ get another attempt before the piece is lost.
 
 Cut placement is chosen at three sites that share `cut_point` but pick
 "earliest" and the window ad hoc: `Boundary::proposed_cut` (earliest
-`MIN_PIECE_FRAMES`), `Boundary::preview` (`ROLL`) and `vad/clip.rs`.
+`MIN_PIECE_FRAMES`), `Boundary::preview` (`ROLL`) and `vad/policy/clip.rs`.
 `Dictation::push` accepts any `&[f32]` with no rate, so audio at the wrong rate
 gives a wrong answer silently: a rate checked at `Dictation::start`, or a 16 kHz
 mono buffer type (CON-001). (live 4.4, 5.1, 7.2, 11; live T2, D2, S4)

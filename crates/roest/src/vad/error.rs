@@ -4,7 +4,9 @@ use std::path::PathBuf;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// What can go wrong for a caller.
+/// The path loader shares this error with whole-clip callers so they can
+/// keep using one result from loading through transcription. Only loading
+/// can return `Io` or `Model`. Individual frames return [`FrameError`].
 #[derive(Debug)]
 pub enum Error {
     /// Only the path-based Silero loader opens a file.
@@ -20,6 +22,36 @@ pub enum Error {
     Audio,
     /// The detector produced a non-finite result or state.
     Diverged,
+}
+
+/// Why a single frame could not be scored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameError {
+    Audio,
+    Diverged,
+}
+
+impl From<FrameError> for Error {
+    fn from(error: FrameError) -> Self {
+        match error {
+            FrameError::Audio => Self::Audio,
+            FrameError::Diverged => Self::Diverged,
+        }
+    }
+}
+
+impl fmt::Display for FrameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Error::from(*self).fmt(f)
+    }
+}
+
+impl std::error::Error for FrameError {}
+
+impl From<OptionError> for Error {
+    fn from(source: OptionError) -> Self {
+        Self::Options(source)
+    }
 }
 
 impl From<ModelError> for Error {
@@ -49,7 +81,8 @@ impl std::error::Error for Error {
         match self {
             Self::Io { source, .. } => Some(source),
             Self::Model(source) => Some(source),
-            _ => None,
+            Self::Options(source) => Some(source),
+            Self::Audio | Self::Diverged => None,
         }
     }
 }
@@ -58,6 +91,10 @@ impl std::error::Error for Error {
 #[derive(Debug)]
 pub enum OptionError {
     Threshold(f32),
+    Probability {
+        frame: usize,
+        value: f32,
+    },
     FrameCount {
         expected: usize,
         actual: usize,
@@ -68,6 +105,8 @@ pub enum OptionError {
     },
 }
 
+impl std::error::Error for OptionError {}
+
 impl fmt::Display for OptionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -75,6 +114,9 @@ impl fmt::Display for OptionError {
                 f,
                 "the speech threshold is {speech}, but must be above 0 and at most 1"
             ),
+            Self::Probability { frame, value } => {
+                write!(f, "frame {frame} has invalid speech probability {value}")
+            }
             Self::FrameCount {
                 expected,
                 actual,
