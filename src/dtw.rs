@@ -1,4 +1,4 @@
-use crate::embedding::EMBEDDING_DIM;
+use crate::embedding::{EMBEDDING_DIM, Embedding};
 
 /// Cosine distance between two embedding vectors: 1.0 - cosine_similarity.
 /// Returns 0.0 for identical vectors, 2.0 for opposite vectors.
@@ -26,7 +26,7 @@ fn cosine_distance(a: &[f32; EMBEDDING_DIM], b: &[f32; EMBEDDING_DIM]) -> f32 {
 }
 
 /// Compute the DTW distance between two sequences of embeddings.
-/// Returns the normalized distance (total path cost / path length).
+/// Returns the total path cost divided by the longer sequence length.
 pub fn dtw_distance(seq_a: &[[f32; EMBEDDING_DIM]], seq_b: &[[f32; EMBEDDING_DIM]]) -> f32 {
     let n = seq_a.len();
     let m = seq_b.len();
@@ -62,15 +62,47 @@ pub fn dtw_distance(seq_a: &[[f32; EMBEDDING_DIM]], seq_b: &[[f32; EMBEDDING_DIM
     cost[n - 1][m - 1] / path_len
 }
 
-/// Find the best (lowest) DTW distance between a query sequence and a set of templates.
-pub fn best_match_distance(
-    query: &[[f32; EMBEDDING_DIM]],
-    templates: &[Vec<[f32; EMBEDDING_DIM]>],
-) -> f32 {
-    templates
-        .iter()
-        .map(|t| dtw_distance(query, t))
-        .fold(f32::INFINITY, f32::min)
+/// Allow three embeddings (240 ms) of variation in either direction.
+const LENGTH_SLACK: usize = 3;
+
+pub struct Matcher<'a> {
+    templates: Vec<&'a [Embedding]>,
+    min_len: usize,
+    max_len: usize,
+}
+
+impl<'a> Matcher<'a> {
+    pub fn new(templates: impl Iterator<Item = &'a [Embedding]>) -> Option<Self> {
+        let templates: Vec<_> = templates.collect();
+        let min_len = templates.iter().map(|template| template.len()).min()?;
+        let max_len = templates.iter().map(|template| template.len()).max()?;
+        Some(Self {
+            templates,
+            min_len: min_len.saturating_sub(LENGTH_SLACK).max(1),
+            max_len: max_len + LENGTH_SLACK,
+        })
+    }
+
+    pub fn window_capacity(&self) -> usize {
+        self.max_len
+    }
+
+    /// Score the candidate suffixes ending at the latest embedding.
+    pub fn distance(&self, window: &[Embedding]) -> Option<f32> {
+        let end = window.len();
+        let max_len = end.min(self.max_len);
+        if max_len < self.min_len {
+            return None;
+        }
+
+        let mut best = f32::INFINITY;
+        for len in self.min_len..=max_len {
+            for template in &self.templates {
+                best = best.min(dtw_distance(&window[end - len..], template));
+            }
+        }
+        Some(best)
+    }
 }
 
 #[cfg(test)]
@@ -101,13 +133,18 @@ mod tests {
     }
 
     #[test]
-    fn best_match_picks_closest_template() {
+    fn best_match_picks_closest_template() -> anyhow::Result<()> {
         let query = vec![make_embedding(1.0), make_embedding(1.0)];
         let close = vec![make_embedding(1.0), make_embedding(1.1)];
         let far = vec![make_embedding(-1.0), make_embedding(-1.0)];
-        let templates = vec![far, close];
-        let dist = best_match_distance(&query, &templates);
+        let templates = [far, close];
+        let matcher = Matcher::new(templates.iter().map(Vec::as_slice))
+            .ok_or_else(|| anyhow::anyhow!("Missing templates"))?;
+        let dist = matcher
+            .distance(&query)
+            .ok_or_else(|| anyhow::anyhow!("Query too short"))?;
         assert!(dist < 0.1, "Expected small distance, got {dist}");
+        Ok(())
     }
 
     #[test]

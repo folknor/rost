@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use rost_vad::{End, Endpointer, FRAME_SAMPLES};
@@ -13,6 +13,27 @@ use crate::vad::SileroVad;
 
 /// The longest recording of one word, in seconds.
 const MAX_SAMPLE_SECONDS: u32 = 5;
+
+const MAX_ATTEMPTS: usize = 3;
+
+pub(crate) struct WordName<'a>(&'a str);
+
+impl<'a> WordName<'a> {
+    pub(crate) fn parse(name: &'a str) -> Result<Self> {
+        ensure!(
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-')),
+            "Word name must match [a-z0-9_-]+"
+        );
+        Ok(Self(name))
+    }
+
+    pub(crate) fn path(&self) -> PathBuf {
+        Path::new("enrollments").join(format!("{}.json", self.0))
+    }
+}
 
 /// Current on-disk format version. Bump when the schema changes in an
 /// incompatible way, and when `EmbeddingExtractor` starts producing different
@@ -54,16 +75,24 @@ impl EnrollmentData {
             samples.len() >= 2,
             "At least two recorded samples are needed to measure the threshold"
         );
-        // Hold each take out in turn. Use the worst nearest-template distance
-        // with 0.05 headroom for new takes and the strict comparison in detect.
+        // Hold each take out in turn and score it at every frame as live
+        // detection would. Use the worst held-out score plus 0.05 headroom.
         let mut worst = 0.0_f32;
         for (index, sample) in samples.iter().enumerate() {
-            let nearest = samples
+            let templates = samples
                 .iter()
                 .enumerate()
                 .filter(|(other, _)| *other != index)
-                .map(|(_, template)| dtw::dtw_distance(sample, template))
+                .map(|(_, template)| template.as_slice());
+            let matcher = dtw::Matcher::new(templates).context("No calibration templates")?;
+            let nearest = (1..=sample.len())
+                .filter_map(|end| matcher.distance(&sample[..end]))
                 .fold(f32::INFINITY, f32::min);
+            ensure!(
+                nearest.is_finite(),
+                "Sample {} is too short to calibrate",
+                index + 1
+            );
             worst = worst.max(nearest);
         }
         let threshold = (worst + 0.05).min(2.0);
@@ -160,6 +189,7 @@ pub fn run(
     vad_model_path: &str,
     audio_config: &AudioConfig,
 ) -> Result<()> {
+    let path = WordName::parse(name)?.path();
     ensure!(num_samples >= 2, "Enrollment requires at least two samples");
     let mut extractor =
         EmbeddingExtractor::new(models_dir).context("Failed to initialize embedding extractor")?;
@@ -175,24 +205,24 @@ pub fn run(
         print!("Sample {i}/{num_samples}: Press Enter, then say the word...");
         std::io::stdout().flush()?;
         let mut line = String::new();
-        std::io::stdin().read_line(&mut line)?;
+        ensure!(
+            std::io::stdin().read_line(&mut line)? != 0,
+            "Enrollment input closed"
+        );
 
-        let (embeddings, duration) = loop {
-            // Drain any buffered audio
+        let (embeddings, duration) = retry_take(|| {
             audio_stream.drain();
             extractor.reset();
             vad.reset();
             println!("  Recording... speak now!");
-            if let Some(sample) = record(&audio_stream, &mut extractor, &mut vad, &vad_config)? {
-                break sample;
-            }
-            println!("  No speech detected, try again.");
-        };
-
-        if embeddings.is_empty() {
-            println!("  Warning: no embeddings captured, skipping sample.");
-            continue;
-        }
+            record(
+                || audio_stream.recv(),
+                |chunk| extractor.process(chunk),
+                |frame| Ok(vad.process(frame)?),
+                &vad_config,
+            )
+        })
+        .with_context(|| format!("Could not record sample {i}/{num_samples}"))?;
 
         println!(
             "  Got {:.1}s of audio, {} embeddings.",
@@ -204,7 +234,6 @@ pub fn run(
 
     let enrollment = EnrollmentData::from_arrays(name.to_string(), samples)?;
 
-    let path = Path::new("enrollments").join(format!("{name}.json"));
     enrollment.save(&path)?;
 
     println!(
@@ -215,16 +244,30 @@ pub fn run(
         path.display()
     );
 
-    audio_stream.stop();
+    // Dropping the stream shuts down capture here and on early returns.
+    drop(audio_stream);
     Ok(())
+}
+
+fn retry_take(
+    mut attempt: impl FnMut() -> Result<Option<(Vec<Embedding>, f32)>>,
+) -> Result<(Vec<Embedding>, f32)> {
+    for _ in 0..MAX_ATTEMPTS {
+        match attempt()? {
+            Some(sample) if !sample.0.is_empty() => return Ok(sample),
+            Some(_) => println!("  Recording was too short to produce embeddings."),
+            None => println!("  No speech detected."),
+        }
+    }
+    anyhow::bail!("No usable recording after {MAX_ATTEMPTS} attempts")
 }
 
 /// Record one word. Returns its embeddings and the seconds of audio, or `None`
 /// if nobody spoke.
 fn record(
-    audio_stream: &AudioStream,
-    extractor: &mut EmbeddingExtractor,
-    vad: &mut SileroVad,
+    mut recv: impl FnMut() -> Result<Vec<f32>>,
+    mut embed: impl FnMut(&[f32]) -> Result<Vec<Embedding>>,
+    mut speech_probability: impl FnMut(&[f32; FRAME_SAMPLES]) -> Result<f32>,
     vad_config: &VadConfig,
 ) -> Result<Option<(Vec<Embedding>, f32)>> {
     let mut endpointer = Endpointer::new(&vad_config.endpoint(MAX_SAMPLE_SECONDS));
@@ -232,14 +275,14 @@ fn record(
     let mut total_samples = 0usize;
     let mut partial: Vec<f32> = Vec::new();
     loop {
-        let chunk = audio_stream.recv()?;
+        let chunk = recv()?;
         total_samples += chunk.len();
-        embeddings.extend(extractor.process(&chunk)?);
+        embeddings.extend(embed(&chunk)?);
 
         partial.extend_from_slice(&chunk);
         while let Some((&frame, rest)) = partial.split_first_chunk::<FRAME_SAMPLES>() {
             partial = rest.to_vec();
-            match endpointer.push(Some(vad.process(&frame)?)) {
+            match endpointer.push(Some(speech_probability(&frame)?)) {
                 None => {}
                 Some(End::Silence | End::Limit) if endpointer.qualified() => {
                     return Ok(Some((embeddings, total_samples as f32 / 16000.0)));
@@ -256,6 +299,79 @@ mod tests {
 
     fn parse_error(json: &str) -> String {
         EnrollmentData::parse(json).map_or_else(|e| format!("{e:#}"), |_| "parsed".into())
+    }
+
+    #[test]
+    fn calibration_uses_the_live_score_for_held_out_audio() -> Result<()> {
+        let positive = [1.0; EMBEDDING_DIM];
+        let negative = [-1.0; EMBEDDING_DIM];
+        let samples = vec![vec![positive, negative], vec![negative, positive]];
+        let enrollment = EnrollmentData::from_arrays("word".into(), samples.clone())?;
+        assert!((enrollment.threshold - 1.05).abs() < 1e-6);
+
+        let matcher =
+            dtw::Matcher::new(samples.iter().map(Vec::as_slice)).context("Missing templates")?;
+        let held_out = [positive, positive];
+        assert!((1..=held_out.len()).any(|end| {
+            matcher
+                .distance(&held_out[..end])
+                .is_some_and(|score| score < enrollment.threshold)
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn word_names_are_safe_path_components() -> Result<()> {
+        for name in ["", "../../x", "a/b", "Word", "with space", "word.json"] {
+            assert!(WordName::parse(name).is_err(), "{name:?}");
+        }
+        assert_eq!(
+            WordName::parse("word_1-ok")?.path(),
+            Path::new("enrollments/word_1-ok.json")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn recording_retries_short_takes_and_bounds_silence() -> Result<()> {
+        let mut config = VadConfig::for_enrollment("");
+        config.min_speech_duration_ms = 32;
+        config.silence_duration_ms = 32;
+        config.no_speech_timeout_ms = 32;
+
+        let mut attempts = 0;
+        let (embeddings, _) = retry_take(|| {
+            attempts += 1;
+            let mut probabilities = [1.0, 0.0].into_iter();
+            record(
+                || Ok(vec![0.0; FRAME_SAMPLES]),
+                |_| {
+                    Ok(if attempts == 1 {
+                        vec![]
+                    } else {
+                        vec![[1.0; EMBEDDING_DIM]]
+                    })
+                },
+                |_| probabilities.next().context("Unexpected extra frame"),
+                &config,
+            )
+        })?;
+        assert_eq!(attempts, 2);
+        assert!(!embeddings.is_empty());
+
+        let mut attempts = 0;
+        let result = retry_take(|| {
+            attempts += 1;
+            record(
+                || Ok(vec![0.0; FRAME_SAMPLES]),
+                |_| Ok(vec![]),
+                |_| Ok(0.0),
+                &config,
+            )
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts, MAX_ATTEMPTS);
+        Ok(())
     }
 
     #[test]
