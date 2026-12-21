@@ -255,8 +255,7 @@ pub fn run(
     let mut samples = Vec::new();
 
     for i in 1..=num_samples {
-        eprint!("Sample {i}/{num_samples}: Press Enter, then say the word...");
-        std::io::stderr().flush()?;
+        eprintln!("Sample {i}/{num_samples}: Press Enter, then say the word...");
         let mut line = String::new();
         ensure!(
             std::io::stdin().read_line(&mut line)? != 0,
