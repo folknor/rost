@@ -8,8 +8,6 @@ brokkr lock, so the user decides when they run. Times are for bygg, without buil
 - Encoder kernels, about 4 minutes each:
   `brokkr bench --rounds 2 --commit fdfbecc --commit 2d6a8b9 kernel --kernel attention-encoder --isa avx2`,
   and the same with `--kernel expand-q5_0`.
-- Audio attention, about 5 minutes, to test contiguous value strips: the same command with
-  `--kernel attention-audio-small-beam5-f32`, the commit changing value layout in place of 2d6a8b9. See below.
 - Score the local recordings with both versions. `.plans/score/score.py convert` has made copies
   that the scorer accepts, and `score.py compare OLD NEW` compares two saved outputs without
   printing text. Time not known.
@@ -17,7 +15,7 @@ brokkr lock, so the user decides when they run. Times are for bygg, without buil
 
 `transcribe`, `encode` and `live` cannot run at fdfbecc, whose reports have an older schema.
 
-## Audio attention became slower in the cleanup
+## Audio attention regression resolved at 3814a50
 
 `attention-audio-small-beam5-f32`, avx2, one thread, on bygg, in seconds for each of two rounds:
 
@@ -97,4 +95,16 @@ round after five warmups, three rounds. Median us per step for the five-beam F32
 | 3594 | 3506 | 3140 |
 
 All three checksums matched. These probes were linked separately from rost-bench and did
-not reproduce the historical ranking. Run the full comparison on bygg before closing this.
+not reproduce the historical ranking.
+
+### Full comparison on bygg
+
+Invocation `3bf6a66d511c480ab431f6d647d8f57f`, same one-thread AVX2 workload, in seconds:
+
+| Commit | Round 1 | Round 2 | Median |
+|---|---:|---:|---:|
+| fdfbecc | 68.668 | 64.497 | 66.582 |
+| 3814a50 | 62.200 | 62.616 | 62.408 |
+
+3814a50 won both rounds and reduced median time by 4.174 s (6.3%). All four checksums
+were `01e0c323f16d816c`. This closes the five-beam F32 kernel regression.
