@@ -280,7 +280,7 @@ The old Python prototype (WebSocket server, phone UI, faster-whisper) is archive
 Copyright (c) 2026 folknor. All rights reserved.
 
 Parts of røst are adapted from other projects or use their constants. Their notices are in
-`THIRD-PARTY-NOTICES.md` at [the root](THIRD-PARTY-NOTICES.md), for `src/`, and in
-[`crates/roest-whisper`](crates/roest-whisper/THIRD-PARTY-NOTICES.md) and
+`THIRD-PARTY-NOTICES.md` in [`crates/roest-cli`](crates/roest-cli/THIRD-PARTY-NOTICES.md), for the
+program, and in [`crates/roest-whisper`](crates/roest-whisper/THIRD-PARTY-NOTICES.md) and
 [`crates/roest`](crates/roest/THIRD-PARTY-NOTICES.md). Each must go along with every copy of
 what it covers, also one compiled into a program.

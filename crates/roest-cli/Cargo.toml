@@ -1,0 +1,76 @@
+[package]
+name = "roest-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Voice-to-keystrokes dictation for Norwegian: a wake word, speech to text, typed into the focused window"
+# A symlink to the repository-root README.md, which cargo packages as the target's content.
+readme = "README.md"
+keywords = ["dictation", "speech-to-text", "whisper", "norwegian", "wake-word"]
+categories = ["command-line-utilities", "multimedia::audio", "accessibility"]
+# An allowlist, so a new file stays out of the published crate unless it is named here. The test
+# fixtures stay out: the unit tests also read the repository's config.toml, so they run only from
+# the repository.
+include = [
+    "/src/**/*.rs",
+    "/Cargo.toml",
+    "/README.md",
+    "/THIRD-PARTY-NOTICES.md",
+]
+# Targets are declared below rather than discovered: a stray src/bin/x.rs or tests/x.rs would be
+# a silent extra binary.
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+
+# The program is a library target so `main` is only a call to `roest_cli::run`. Not an API, so
+# no doctests.
+[lib]
+name = "roest_cli"
+path = "src/lib.rs"
+doctest = false
+
+# Only `main` calling `roest_cli::run`; nothing to unit-test.
+[[bin]]
+name = "rost"
+path = "src/main.rs"
+test = false
+
+[lints]
+workspace = true
+
+[dependencies]
+# Audio
+socket2 = "0.6"
+symphonia = { version = "0.6", default-features = false, features = [
+  "aac", "flac", "isomp4", "mp3", "ogg", "pcm", "vorbis", "wav", "id3v1", "id3v2",
+] }
+
+# ML inference
+roest = { version = "0.1", path = "../roest" }
+roest-whisper = { version = "0.1", path = "../roest-whisper" }
+
+# Stopping a process group, and telling the sound server who we are
+libc = "0.2.186"
+
+# Concurrency
+crossbeam-channel = "0.5"
+
+# Config & serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1.1.2"
+
+# Error handling & logging
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Signal handling
+ctrlc = "3"
+clap = { version = "4.6.1", features = ["derive"] }
+
+tempfile = "3"

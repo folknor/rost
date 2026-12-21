@@ -1,9 +1,24 @@
 [package]
 name = "roest"
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.97"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
 description = "Speech detection, wake words and text while someone speaks, in pure Rust"
+readme = "README.md"
+keywords = ["vad", "wake-word", "speech", "dictation", "whisper"]
+categories = ["multimedia::audio", "science", "accessibility"]
+# An allowlist, so a new file stays out of the published crate unless it is named here. It ships
+# the sources, the ONNX Runtime results the model tests compare with, the readme and the notices.
+include = [
+    "/src/**/*.rs",
+    "/src/vad/golden.txt",
+    "/src/wake/golden.txt",
+    "/Cargo.toml",
+    "/README.md",
+    "/THIRD-PARTY-NOTICES.md",
+]
 
 [lints]
 workspace = true
@@ -18,4 +33,4 @@ wav = []
 
 # Nothing in this crate's tree may compile C or C++ or link a native library.
 [dependencies]
-roest-whisper = { path = "../roest-whisper", optional = true }
+roest-whisper = { version = "0.1", path = "../roest-whisper", optional = true }

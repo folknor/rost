@@ -52,14 +52,16 @@ mic (PulseAudio protocol, 16kHz) → [crossbeam bounded(256)] → Wake Word (roe
 
 ## Project Layout
 
-- **src/** - Rust source (the v2 project)
+The root `Cargo.toml` is a virtual workspace manifest. Version and shared metadata are in its `[workspace.package]`, and every crate inherits them.
+
+- **crates/roest-cli/** - The program, package `roest-cli`, binary `rost`. Everything is in its library target `roest_cli` (`src/lib.rs`, not an API); `src/main.rs` only calls `roest_cli::run()`. Targets are declared, not discovered
 - **crates/roest-whisper/** - Whisper speech-to-text library in pure Rust, shared with a second program on a CPU without AVX2. No dependencies, no C
 - **crates/roest/** - The rest of the library, one module per Cargo feature of the same name. Depends only on `roest-whisper` (for `live`)
   - `src/onnx/` - Reads what is in an ONNX file, without running it. Private to the crate, apart from `roest::fnv1a`
   - `src/vad/` (`vad`) - Silero VAD in pure Rust, and what decides where speech starts and stops, for live audio and for whole clips. Also for the second program
   - `src/live/` (`live`) - Text while someone speaks, for the second program: audio as it arrives, through `vad` into pieces, each transcribed by `roest-whisper`, with the text that will not change told apart from the text that may. `brokkr bench live` replays recordings through it and times it
   - `src/wake/` (`wake`) - Mel, streaming embeddings and openWakeWord classifiers in Rust. Reads ONNX files at startup. `brokkr test -p roest word` checks the installed classifiers and compares with saved ONNX Runtime results
-  - `src/listen/` (`listen`) - The listener: wake word, recording and end of a dictation, from `vad` and `wake`. Logs nothing; an observer gets what is worth reporting, and the program's `src/listener.rs` and `src/wakeword.rs` turn that into log lines
+  - `src/listen/` (`listen`) - The listener: wake word, recording and end of a dictation, from `vad` and `wake`. Logs nothing; an observer gets what is worth reporting, and the program's `crates/roest-cli/src/listener.rs` and `wakeword.rs` turn that into log lines
   - `src/wav/` (`wav`) - PCM-16 WAV for recordings and benchmarks
 - **crates/rost-bench/** - What `brokkr bench` runs. The only crate that uses whisper.cpp, to compare with
 - **research/** - Analysis of 15 Rust voice/STT projects, `SUMMARY.md` has consolidated findings
@@ -77,7 +79,7 @@ When the wake word doesn't fire or STT looks off, work from the bottom of the pi
 
 `brokkr run -- probe-vad recordings/dump.wav` feeds the WAV through Silero VAD and prints per-frame speech probabilities for any frame >0.05. It also runs three synthetic frames (silence, sine, noise) first so you can sanity-check that the model is loaded correctly even without a recording. Clean speech should peak at 1.0; if all frames are near zero, the model invocation is wrong (input shape, context buffer, sr tensor type or shape).
 
-The main loop also logs a `Wake word diag` line per configured word roughly every 3 seconds of audio at debug level (from the listener's observations, in `src/wakeword.rs`) with `max_confidence`, `max_audio_peak`, and `classifications` for the window - quick way to see whether audio is reaching the detector and how close it's getting to threshold.
+The main loop also logs a `Wake word diag` line per configured word roughly every 3 seconds of audio at debug level (from the listener's observations, in `crates/roest-cli/src/wakeword.rs`) with `max_confidence`, `max_audio_peak`, and `classifications` for the window - quick way to see whether audio is reaching the detector and how close it's getting to threshold.
 
 `brokkr run live` (the `live-test` subcommand) listens on the microphone like røst, but shows instead of types: a green light at the wake word, the live text from `roest::live`, read from the listener's own recording, while you speak, a ring (terminal bell) when the listener decides you stopped and why, then the final text after an enter mark, and back to waiting. The live text redraws in place. `brokkr run live --quiet` hides the log below warnings. Nothing goes to `ydotool`.
 
@@ -85,7 +87,7 @@ The main loop also logs a `Wake word diag` line per configured word roughly ever
 
 Requires the system package `ydotool`. `crates/rost-bench`, and so `brokkr check`, also needs
 `libopenblas-dev`, cmake and libclang for whisper.cpp. Its BLAS include path is set in `.cargo/config.toml`.
-Runtime requires a PulseAudio server or PipeWire with `pipewire-pulse` (`src/pulse.rs` speaks its protocol over the socket, nothing native is linked), `ydotoold` running and the user in the `input` group (or some other path to `/dev/uinput`).
+Runtime requires a PulseAudio server or PipeWire with `pipewire-pulse` (`crates/roest-cli/src/pulse.rs` speaks its protocol over the socket, nothing native is linked), `ydotoold` running and the user in the `input` group (or some other path to `/dev/uinput`).
 
 ## Key Concepts
 

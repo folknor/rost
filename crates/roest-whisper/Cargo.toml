@@ -1,9 +1,22 @@
 [package]
 name = "roest-whisper"
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.97"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
 description = "Pure Rust Whisper inference with zero dependencies"
+readme = "README.md"
+keywords = ["whisper", "speech-to-text", "transcription", "speech", "asr"]
+categories = ["multimedia::audio", "science", "accessibility"]
+# An allowlist, so a new file stays out of the published crate unless it is named here. It ships
+# the sources, the readme and the notices. The tests read model files outside the package.
+include = [
+    "/src/**/*.rs",
+    "/Cargo.toml",
+    "/README.md",
+    "/THIRD-PARTY-NOTICES.md",
+]
 
 [lints]
 workspace = true

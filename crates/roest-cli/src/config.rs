@@ -231,7 +231,7 @@ mod tests {
 
     #[test]
     fn shipped_config_parses() {
-        toml::from_str::<Config>(include_str!("../config.toml")).expect("shipped config");
+        toml::from_str::<Config>(include_str!("../../../config.toml")).expect("shipped config");
     }
 
     #[test]

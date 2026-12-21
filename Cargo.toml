@@ -1,16 +1,15 @@
 [workspace]
 members = ["crates/*"]
-# Without this, cargo commands at the root would only cover the røst package.
-default-members = [".", "crates/*"]
+# Explicit: edition 2024 implies resolver 3 only for a root package, and a
+# virtual manifest has no edition, so without this it would drop to 1.
+resolver = "3"
 
-[package]
-name = "rost"
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.97"
-
-[lints]
-workspace = true
+authors = ["folknor <folk@folk.wtf>"]
+repository = "https://github.com/folknor/rost"
 
 [workspace.lints.clippy]
 uninlined_format_args = "deny"
@@ -46,39 +45,6 @@ cast_possible_wrap = "deny"
 unwrap_used = "deny"
 too_many_lines = "deny"
 disallowed_methods = "deny"
-
-[dependencies]
-# Audio
-socket2 = "0.6"
-symphonia = { version = "0.6", default-features = false, features = [
-  "aac", "flac", "isomp4", "mp3", "ogg", "pcm", "vorbis", "wav", "id3v1", "id3v2",
-] }
-
-# ML inference
-roest = { path = "crates/roest" }
-roest-whisper = { path = "crates/roest-whisper" }
-
-# Stopping a process group, and telling the sound server who we are
-libc = "0.2.186"
-
-# Concurrency
-crossbeam-channel = "0.5"
-
-# Config & serialization
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-toml = "1.1.2"
-
-# Error handling & logging
-anyhow = "1"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-
-# Signal handling
-ctrlc = "3"
-clap = { version = "4.6.1", features = ["derive"] }
-
-tempfile = "3"
 
 # Speech-to-text does billions of operations per second of audio, which an unoptimized build turns
 # into minutes. Debug assertions and overflow checks stay on.

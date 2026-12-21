@@ -23,6 +23,11 @@
 
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+/// The example in the crate's readme, compiled as a doctest.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
 pub mod beams;
 pub mod cancel;
 pub mod decoder;

@@ -1,7 +1,7 @@
 # Third-party notices for røst
 
-Parts of the `rost` package itself, in `src/`, are adapted from other projects. Their notices are
-below. Each crate under `crates/` that took something from others has its own
+Parts of the program, the package `roest-cli` with its sources in `src/`, are adapted from other
+projects. Their notices are below. Each other crate that took something from others has its own
 `THIRD-PARTY-NOTICES.md`, and a program built from it needs that file too.
 
 It covers only what came from others. It does not say under which license røst itself is released.

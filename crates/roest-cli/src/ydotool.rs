@@ -186,8 +186,9 @@ mod tests {
     #[test]
     fn a_hanging_command_is_stopped() {
         // Unit tests do not get CARGO_TARGET_TMPDIR. Use an absolute path
-        // under the crate so the fixture does not depend on the working directory.
-        let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        // under the workspace's target directory so the fixture does not depend
+        // on the working directory.
+        let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
         std::fs::create_dir_all(&scratch).expect("should create the scratch directory");
         let dir = tempfile::tempdir_in(scratch).expect("should create a directory");
         let survived = dir.path().join("survived");

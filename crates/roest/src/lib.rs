@@ -11,6 +11,11 @@
 //! Some parts are adapted from other projects. `THIRD-PARTY-NOTICES.md` in this crate lists them with
 //! their copyright notices, and has to go along with every copy.
 
+/// The examples in the crate's readme, compiled as doctests.
+#[cfg(all(doctest, feature = "listen", feature = "live"))]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
 #[cfg(any(feature = "wake", feature = "wav"))]
 mod error;
 // With only one of its two users, the other's parts of the reader go unused.

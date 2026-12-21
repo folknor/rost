@@ -2,10 +2,11 @@ project = "røst"
 include = ["brokkr.d/bench.toml"]
 bench_lib = "brokkr.d/bench_lib"
 
-# The program itself, which `brokkr run` starts. rost-bench is for `brokkr bench`.
+# The program itself, which `brokkr run` starts: the binary `rost` of the package roest-cli.
+# rost-bench is for `brokkr bench`.
 [bin]
 default = "rost"
-install = ["rost"]
+install = ["roest-cli"]
 debug = true
 
 [test]
@@ -28,16 +29,79 @@ name = "library-needs-only-the-engine"
 from = "roest"
 allow = ["roest-whisper"]
 
+# The program takes the speech parts from the library and the engine, and adds the sound
+# server, the config and the typing. A new dependency is a decision, made here.
+[[dependency_rule]]
+name = "program-dependencies"
+from = "roest-cli"
+allow = [
+  "roest", "roest-whisper", "anyhow", "clap", "crossbeam-channel", "ctrlc", "libc", "serde",
+  "serde_json", "socket2", "symphonia", "tempfile", "toml", "tracing", "tracing-subscriber",
+]
+
+# Inside the library, a module may use only those below it, so each feature brings only what it
+# names: onnx and the error type at the bottom, then vad and wake, segmentation on vad, listen on
+# vad, wake and segmentation, live on vad, segmentation, the engine and, for its adapter, listen.
+# wav stands alone. The patterns catch both crate::name and crate::{.., name}.
+[[textlint]]
+name = "onnx-uses-no-other-module"
+paths = ["crates/roest/src/onnx/**/*.rs"]
+region = "code"
+pattern = '\bcrate::(?:\{[^}]*?)?\b(?:vad|wake|segmentation|listen|live|wav)\b|\broest_whisper\b'
+message = "The ONNX reader is the bottom of the library and uses no other module"
+
+[[textlint]]
+name = "vad-uses-only-onnx"
+paths = ["crates/roest/src/vad/**/*.rs"]
+region = "code"
+pattern = '\bcrate::(?:\{[^}]*?)?\b(?:wake|segmentation|listen|live|wav)\b|\broest_whisper\b'
+message = "vad builds with only the ONNX reader, for callers that want nothing else"
+
+[[textlint]]
+name = "wake-uses-only-onnx"
+paths = ["crates/roest/src/wake/**/*.rs"]
+region = "code"
+pattern = '\bcrate::(?:\{[^}]*?)?\b(?:vad|segmentation|listen|live|wav)\b|\broest_whisper\b'
+message = "wake builds with only the ONNX reader and the error type"
+
+[[textlint]]
+name = "wav-stands-alone"
+paths = ["crates/roest/src/wav/**/*.rs"]
+region = "code"
+pattern = '\bcrate::(?:\{[^}]*?)?\b(?:onnx|vad|wake|segmentation|listen|live)\b|\broest_whisper\b'
+message = "wav uses no other module"
+
+[[textlint]]
+name = "segmentation-uses-only-vad"
+paths = ["crates/roest/src/segmentation.rs"]
+region = "code"
+pattern = '\bcrate::(?:\{[^}]*?)?\b(?:wake|listen|live|wav)\b|\broest_whisper\b'
+message = "segmentation is shared by listen and live, so it needs neither, nor the engine"
+
+[[textlint]]
+name = "listen-never-uses-live"
+paths = ["crates/roest/src/listen/**/*.rs"]
+region = "code"
+pattern = '\bcrate::(?:\{[^}]*?)?\b(?:live|wav)\b|\broest_whisper\b'
+message = "listen must build without the engine; live adapts to it, never the reverse"
+
+[[textlint]]
+name = "live-uses-no-wake-words-directly"
+paths = ["crates/roest/src/live/**/*.rs"]
+region = "code"
+pattern = '\bcrate::(?:\{[^}]*?)?\b(?:wake|wav)\b'
+message = "live reaches the wake words only through listen"
+
 [[textlint]]
 name = "no-crate-source-modules"
-paths = ["src/**/*.rs"]
+paths = ["crates/roest-cli/src/**/*.rs"]
 multiline = true
-pattern = '^\s*#\s*\[\s*path\s*=\s*(?:r#*)?"(?:\.\./)+crates/'
+pattern = '^\s*#\s*\[\s*path\s*=\s*(?:r#*)?"(?:\.\./)+(?:crates/|roest|rost-bench)'
 message = "Depend on the crate instead of compiling its source as an app module"
 
 [[textlint]]
 name = "no-global-pipeline-atomics"
-paths = ["src/main.rs", "src/pipeline.rs"]
+paths = ["crates/roest-cli/src/lib.rs", "crates/roest-cli/src/pipeline.rs"]
 region = "code"
 multiline = true
 pattern = '\bstatic\s+(?:mut\s+)?\w+\s*:[^;=]*\bAtomic\w+\b'
@@ -45,7 +109,7 @@ message = "Pass cancellation state to the worker and signal handler explicitly"
 
 [[textlint]]
 name = "one-fnv1a-offset-basis"
-paths = ["src/**/*.rs", "crates/**/*.rs"]
+paths = ["crates/**/*.rs"]
 exclude = ["crates/roest/src/onnx/mod.rs"]
 region = "code"
 pattern = '(?i)cbf2_?9ce4'

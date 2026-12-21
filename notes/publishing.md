@@ -7,42 +7,31 @@ dependencies"). All three were absent from the registry index when checked.
 ## Done
 
 - The five helper crates are modules of `crates/roest` behind features `vad`, `wake`,
-  `live`, `wav`. `onnx` is private. The library has its own small error type, no `anyhow`.
+  `listen`, `live`, `wav`. `onnx` and the error type are private, `segmentation` is shared
+  by `listen` and `live`. No `anyhow`, `tracing` or `serde` in the library.
 - The engine is `crates/roest-whisper`.
-- The listener stack is `roest::listen` behind feature `listen`: `Listener`, `WakeWords`,
-  `EmbeddingExtractor`, models from bytes, observations instead of logs. The program keeps
-  the sidecar, the enrollment serde and the log lines in thin adapters.
+- `roest::listen`: the listener from bytes and plain options, with an observer instead of
+  logs. The program keeps the sidecar, the enrollment serde and the log lines in adapters.
+- `roest::live::LiveListener`: the live text follows the listener's own recording, with
+  sessions that drain after the end, and `apply_final`, `fail_final`, `retry`.
+- The program is `crates/roest-cli` (binary `rost`), `main.rs` only calls `run()`. The root
+  `Cargo.toml` is a virtual manifest with `[workspace.package]`.
+- Publish metadata and `include` allowlists on all three. The library readmes compile as
+  doctests: `brokkr check -p roest -- --doc` and the same for `roest-whisper`. Plain
+  `brokkr check` does not run doctests.
+- Textlint rules keep the modules layered: each may use only those below it.
 
-## Next: the listen layer (design agreed after a spar)
+## Blocking publication
 
-- `segmentation::Recording` (private module): Boundary, an optional Endpointer, takes
-  whole scored frames and an explicit tail. Crate-internal `push` and `seal_full`; the
-  entry point owns the order. Listener seals a full piece on frame N after resolving
-  cancel, submit, endpoint (today's listener order, a rejected piece drops the recording
-  before N+1). Standalone Live seals at the arrival of the next frame (today's Live order).
-  Regression cases: EOF right after a full piece, submit on the filling frame and the
-  next, rejection of a piece before the next frame.
-- One FrameBuffer per input stream: Listener owns it across idle, wake and recording.
-- Listener outcomes move verbatim from `src/listener.rs`, branch order included.
-  Submit and the length limit can still finish an unqualified recording.
-- `listen` never depends on `live`. `live` adds an adapter owning a Listener and the Live
-  of the active recording, seeing the same transitions (including submit truncation)
-  during frame processing. One active session, any number draining; Started and
-  Abandoned touch only the active one. Live sessions keep the prefix so ranges stay
-  absolute; final-only sessions take owned pieces.
-- Live results: `apply_final(job, text)`, `fail_final(job, error)`, `retry(job)`.
-  Speculative finals are inert until promoted.
-- Boundary loses its imports of `live::policy` and `roest_whisper::SAMPLE_RATE`: shared
-  audio constant, internal default piece budget in whole frames, Whisper compatibility
-  checked where the engine attaches.
-- No `tracing` or `anyhow` in the library. Diagnostics: observations with an input
-  sample position, separating a new score from a frame where a classifier did not run.
-  The JSON sidecar, enrollment serde and config types stay in the program.
-- The `stt.rs` filters move with their current behavior as an optional text policy.
+- No license. `README.md` says "All rights reserved" and there is no LICENSE file, so no
+  `license` field is set and crates.io will refuse the upload until one is chosen.
 
-## Then
+## Open
 
-- Move the program to `crates/roest-cli`, `main.rs` only calls `run()`. Version and
-  metadata to `[workspace.package]`, target autodiscovery off.
-- Textlint rules on imports between modules, replacing crate-level dependency rules.
-- Publish metadata, `include` allowlists, a library readme.
+- The text filters in `crates/roest-cli/src/stt.rs` (hallucinations, repetition loops, the
+  full-context retry) are the program's. `LiveListener` users get the raw text. Moving them
+  into `live` as an optional text policy was agreed as in scope, not done.
+- The typing pipeline still uses the final-only `Listener`. It could type `LiveListener`
+  finals and use `Snapshot::committed_with` for its gap mark.
+- `roest-cli`'s unit tests read the repository's `config.toml`, outside the package, so
+  they run only from the repository. Publishing does not build tests.

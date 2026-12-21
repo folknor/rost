@@ -1,3 +1,6 @@
+//! The `rost` program. It is a library target only so `src/main.rs` can stay a
+//! call to [`run`]; this is not an API, and nothing here is meant for other crates.
+
 #![cfg_attr(not(test), deny(clippy::print_stdout))]
 
 use anyhow::{Context, Result};
@@ -173,7 +176,12 @@ struct DictationProbeConfig {
     stt: config::SttConfig,
 }
 
-fn main() -> Result<()> {
+/// Parses the command line and runs the program.
+///
+/// # Errors
+///
+/// Whatever stopped the chosen command.
+pub fn run() -> Result<()> {
     let cli = Cli::parse();
     let quiet = matches!(cli.command, Some(Command::LiveTest { quiet: true }));
     init_tracing(if quiet { "warn" } else { "info" });
@@ -655,7 +663,7 @@ mod cli_tests {
 
     #[test]
     fn enrollment_commands_default_to_configured_models() -> Result<()> {
-        let config: EnrollmentConfig = toml::from_str(include_str!("../config.toml"))?;
+        let config: EnrollmentConfig = toml::from_str(include_str!("../../../config.toml"))?;
         for command in ["enroll", "detect"] {
             let cli = Cli::try_parse_from(["rost", command, "--name", "wake"])?;
             let models_dir = match cli.command {
