@@ -100,7 +100,8 @@ pub struct AudioStream<'a> {
 }
 
 impl<'a> AudioStream<'a> {
-    /// Start capturing audio from the configured input device.
+    /// Open the configured microphone once and report startup failures to the caller.
+    /// After capture starts, callers decide how to recover from interruptions.
     pub fn start(config: &'a AudioConfig) -> Result<Self> {
         let stream = Self {
             config,
@@ -239,7 +240,7 @@ impl Capture {
     }
 }
 
-/// Monotonic time including time spent suspended.
+/// Linux CLOCK_BOOTTIME includes suspend time, so a suspend breaks continuity.
 fn capture_time() -> Result<Duration> {
     let mut time = libc::timespec {
         tv_sec: 0,
@@ -247,7 +248,8 @@ fn capture_time() -> Result<Duration> {
     };
     // SAFETY: time is valid writable storage for the clock reading.
     if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut time) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("Read the capture clock");
+        return Err(std::io::Error::last_os_error())
+            .context("Read the Linux CLOCK_BOOTTIME capture clock");
     }
     Ok(Duration::new(
         u64::try_from(time.tv_sec)?,
@@ -304,7 +306,7 @@ fn read_audio(connection: &mut Connection, sender: &Sender<Vec<f32>>) -> Result<
 /// A WAV file (16kHz, mono, PCM-16) of what røst hears. The sizes in its header
 /// are filled in on drop.
 struct WavDump {
-    writer: BufWriter<File>,
+    writer: Option<BufWriter<File>>,
     samples_written: u32,
     path: PathBuf,
 }
@@ -329,18 +331,29 @@ impl WavDump {
         let mut writer = BufWriter::new(File::create(path)?);
         writer.write_all(&wav_header(0, SAMPLE_RATE))?;
         Ok(Self {
-            writer,
+            writer: Some(writer),
             samples_written: 0,
             path: path.into(),
         })
     }
 
     fn write_samples(&mut self, samples: &[f32]) {
+        let Some(writer) = &mut self.writer else {
+            return;
+        };
         for &s in samples {
             let scaled = (s.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round();
             #[allow(clippy::cast_possible_truncation)]
             let pcm = scaled.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
-            if self.writer.write_all(&pcm.to_le_bytes()).is_err() {
+            if let Err(e) = writer.write_all(&pcm.to_le_bytes()) {
+                warn!(
+                    "Disabled WAV dump {:?} after a write failure: {e}",
+                    self.path
+                );
+                // Discard the buffer without retrying the partial write on drop.
+                if let Some(writer) = self.writer.take() {
+                    drop(writer.into_parts());
+                }
                 return;
             }
         }
@@ -351,13 +364,15 @@ impl WavDump {
 
 impl Drop for WavDump {
     fn drop(&mut self) {
+        let Some(mut writer) = self.writer.take() else {
+            return;
+        };
         let header = wav_header(self.samples_written, SAMPLE_RATE);
         // Rewinding writes out what is buffered first.
-        let written = self
-            .writer
+        let written = writer
             .rewind()
-            .and_then(|()| self.writer.write_all(&header))
-            .and_then(|()| self.writer.flush());
+            .and_then(|()| writer.write_all(&header))
+            .and_then(|()| writer.flush());
         match written {
             Ok(()) => info!(
                 "Closed WAV dump {:?} ({} samples)",

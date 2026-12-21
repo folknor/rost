@@ -346,8 +346,9 @@ fn playing_sends_only_what_is_asked_for_and_waits_for_the_end() -> Result<()> {
             }
         }
     })?;
-    let samples = [0.1, 0.2, 0.3, 0.4, 0.5];
-    connection.play(None, &samples, 44_100)?;
+    let samples = [0.1f32, 0.2, 0.3, 0.4, 0.5];
+    let audio: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+    connection.play(None, &audio, 44_100)?;
     let (mut heard, sizes) = finish(server)?;
     assert_eq!(sizes, [8, 8, 4]);
     assert_eq!(take_samples(&mut heard, 5), samples);
@@ -361,7 +362,7 @@ fn the_socket_is_looked_for_in_order() -> Result<()> {
             let found = vars.iter().find(|(n, _)| *n == name);
             found.map(|(_, v)| (*v).to_string())
         };
-        socket_paths(env, Some(1000)).map(|paths| {
+        socket_paths(env, 1000, Some("f00")).map(|paths| {
             let text = paths.iter().map(|p| p.display().to_string());
             text.collect::<Vec<_>>()
         })
@@ -378,7 +379,7 @@ fn the_socket_is_looked_for_in_order() -> Result<()> {
     assert_eq!(
         paths(&[
             ("XDG_RUNTIME_DIR", "/a"),
-            ("PULSE_SERVER", "{f00}unix:/x tcp:host /y")
+            ("PULSE_SERVER", "{f00}unix:/x {bad}unix:/z tcp:host /y")
         ])?,
         ["/x", "/y"]
     );

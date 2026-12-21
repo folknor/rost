@@ -20,6 +20,9 @@ use crate::pulse::{Connection, Direction};
 /// than this says nothing about what røst is doing.
 const SERVER_LIMIT: Duration = Duration::from_secs(5);
 
+const MAX_CLIP_SECONDS: usize = 10;
+const MAX_CLIP_SAMPLES: usize = 1_920_000;
+
 /// A sound file decoded to mono samples.
 pub struct SoundClip {
     samples: Arc<[f32]>,
@@ -41,10 +44,6 @@ impl SoundClip {
             samples: samples.into(),
             sample_rate,
         })
-    }
-
-    fn duration(&self) -> Duration {
-        Duration::from_secs_f64(self.samples.len() as f64 / f64::from(self.sample_rate))
     }
 }
 
@@ -99,6 +98,11 @@ fn decode(path: &Path) -> Result<(Vec<f32>, u32)> {
             *rate.get_or_insert(this) == this,
             "Its sample rate changes on the way"
         );
+        let max_samples = MAX_CLIP_SAMPLES.min((this as usize).saturating_mul(MAX_CLIP_SECONDS));
+        ensure!(
+            audio.frames() <= max_samples.saturating_sub(samples.len()),
+            "Wake sound exceeds {MAX_CLIP_SECONDS} seconds or {MAX_CLIP_SAMPLES} samples"
+        );
         audio.copy_to_vec_interleaved(&mut interleaved);
         samples.extend(
             interleaved
@@ -115,8 +119,10 @@ fn decode(path: &Path) -> Result<(Vec<f32>, u32)> {
 /// Each time gets a connection of its own, so a sound server that was
 /// restarted or that hangs costs one sound and nothing else.
 pub struct AudioPlayer {
-    clip: SoundClip,
-    output_device: String,
+    audio: Arc<[u8]>,
+    rate: u32,
+    limit: Duration,
+    sink: Option<String>,
     /// The last sound, which may be playing still.
     thread: Option<JoinHandle<()>>,
 }
@@ -131,11 +137,15 @@ impl AudioPlayer {
             volume, "Audio playback ready"
         );
         Ok(Self {
-            clip: SoundClip {
-                samples: clip.samples.iter().map(|s| s * volume).collect(),
-                sample_rate: clip.sample_rate,
-            },
-            output_device: output_device.into(),
+            audio: clip
+                .samples
+                .iter()
+                .flat_map(|s| (s * volume).to_le_bytes())
+                .collect(),
+            rate: clip.sample_rate,
+            limit: Duration::from_secs_f64(clip.samples.len() as f64 / f64::from(clip.sample_rate))
+                + SERVER_LIMIT,
+            sink,
             thread: None,
         })
     }
@@ -147,14 +157,14 @@ impl AudioPlayer {
             debug!("The last sound is still playing");
             return;
         }
-        let samples = Arc::clone(&self.clip.samples);
-        let rate = self.clip.sample_rate;
-        let limit = self.clip.duration() + SERVER_LIMIT;
-        let output_device = self.output_device.clone();
+        let audio = Arc::clone(&self.audio);
+        let rate = self.rate;
+        let limit = self.limit;
+        let sink = self.sink.clone();
         let spawned = std::thread::Builder::new()
             .name("wake-sound".into())
             .spawn(move || {
-                if let Err(e) = play(&samples, rate, &output_device, limit) {
+                if let Err(e) = play(&audio, rate, sink.as_deref(), limit) {
                     warn!("Could not play the sound: {e:#}");
                 }
             });
@@ -165,11 +175,10 @@ impl AudioPlayer {
     }
 }
 
-fn play(samples: &[f32], rate: u32, output_device: &str, limit: Duration) -> Result<()> {
+fn play(audio: &[u8], rate: u32, sink: Option<&str>, limit: Duration) -> Result<()> {
     let mut connection = Connection::open(SERVER_LIMIT)?;
-    let sink = choose_device(&mut connection, Direction::Playback, output_device, None)?;
     connection.set_deadline(limit);
-    connection.play(sink.as_deref(), samples, rate)
+    connection.play(sink, audio, rate)
 }
 
 #[cfg(test)]
@@ -233,6 +242,8 @@ mod tests {
     #[ignore = "needs a sound server"]
     fn a_real_server_plays() -> Result<()> {
         let output = std::env::var("ROST_TEST_OUTPUT").unwrap_or_else(|_| "default".into());
+        let mut connection = Connection::open(SERVER_LIMIT)?;
+        let sink = choose_device(&mut connection, Direction::Playback, &output, None)?;
         let tone: Vec<f32> = (0..66_150)
             .map(|i| 0.5 * (i as f32 * std::f32::consts::TAU / 50.0).sin())
             .collect();
@@ -240,11 +251,23 @@ mod tests {
         // takes at once.
         for samples in [&tone[..500], &tone] {
             let started = std::time::Instant::now();
-            play(samples, 22_050, &output, Duration::from_secs(10))?;
+            let audio: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+            play(&audio, 22_050, sink.as_deref(), Duration::from_secs(10))?;
             let sound = samples.len() as f32 / 22_050.0;
             println!("{sound:.2}s of sound took {:?}", started.elapsed());
             assert!(started.elapsed().as_secs_f32() >= sound * 0.9);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_wake_sound_is_refused() -> Result<()> {
+        let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let path = folder.path().join("wake.wav");
+        let samples = vec![0; 8_000 * MAX_CLIP_SECONDS + 1];
+        std::fs::write(&path, wav(1, 8_000, &samples))?;
+        let error = decode(&path).expect_err("oversized wake sound");
+        assert!(error.to_string().contains("Wake sound exceeds"));
         Ok(())
     }
 

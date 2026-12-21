@@ -6,7 +6,6 @@
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -19,6 +18,8 @@ mod wire;
 use wire::{Message, Reader, UNSET, Writer, command};
 
 const COOKIE_LENGTH: usize = 256;
+const MAX_PENDING_MESSAGES: usize = 256;
+const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
 
 const BYTES_PER_SAMPLE: usize = size_of::<f32>();
 
@@ -75,6 +76,7 @@ pub struct Connection {
     buffer: Vec<u8>,
     /// Messages that came while a request waited for its answer.
     pending: VecDeque<Message>,
+    record_channel: Option<u32>,
 }
 
 impl Connection {
@@ -83,9 +85,17 @@ impl Connection {
     pub fn open(limit: Duration) -> Result<Self> {
         let deadline = Instant::now() + limit;
         let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-        let uid = std::fs::metadata("/proc/self").ok().map(|m| m.uid());
+        // SAFETY: getuid takes no arguments and has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        let machine_id = ["/etc/machine-id", "/var/lib/dbus/machine-id"]
+            .into_iter()
+            .find_map(|path| {
+                let id = std::fs::read_to_string(path).ok()?;
+                let id = id.trim();
+                (!id.is_empty()).then(|| id.to_owned())
+            });
         let mut failures = Vec::new();
-        for path in socket_paths(env, uid)? {
+        for path in socket_paths(env, uid, machine_id.as_deref())? {
             match connect(&path) {
                 Ok(socket) => {
                     return Self::handshake(socket, &cookie(env), deadline).with_context(|| {
@@ -108,6 +118,7 @@ impl Connection {
             deadline,
             buffer: Vec::new(),
             pending: VecDeque::new(),
+            record_channel: None,
         };
         // The flags for shared memory stay off, so audio comes over the socket.
         let reply = connection.request(command::AUTH, |w| w.u32(wire::VERSION).blob(cookie))?;
@@ -200,6 +211,7 @@ impl Connection {
              computer plays. Connect a microphone, or name one as input_device",
             device.description
         );
+        self.record_channel = Some(channel);
         self.request(command::CORK_RECORD_STREAM, |w| {
             Ok(w.u32(channel).bool(false))
         })?;
@@ -216,7 +228,13 @@ impl Connection {
     pub fn recorded(&mut self, deadline: Instant) -> Result<Option<Vec<u8>>> {
         while let Some(message) = self.next(deadline)? {
             match message {
-                Message::Audio { bytes, .. } => return Ok(Some(bytes)),
+                Message::Audio { channel, bytes } => {
+                    ensure!(
+                        self.record_channel == Some(channel),
+                        "The sound server sent audio for the wrong recording channel"
+                    );
+                    return Ok(Some(bytes));
+                }
                 Message::Command { command, body, .. } => match command {
                     command::RECORD_STREAM_KILLED => {
                         bail!("The sound server ended the recording")
@@ -242,10 +260,9 @@ impl Connection {
         Ok(None)
     }
 
-    /// Play mono samples, and return when they have been heard. `None` is the
+    /// Play little endian mono f32 audio, and return when they have been heard. `None` is the
     /// server's default speaker.
-    pub fn play(&mut self, sink: Option<&str>, samples: &[f32], rate: u32) -> Result<()> {
-        let audio: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+    pub fn play(&mut self, sink: Option<&str>, audio: &[u8], rate: u32) -> Result<()> {
         let length = u32::try_from(audio.len()).context("The sound is too long")?;
         let reply = self.request(command::CREATE_PLAYBACK_STREAM, |w| {
             w.mono_float(rate)
@@ -270,7 +287,7 @@ impl Connection {
         let channel = values.u32()?;
         values.u32()?;
         let mut allowed = values.u32()? as usize;
-        let mut rest = audio.as_slice();
+        let mut rest = audio;
         let mut drain = None;
         loop {
             let (now, later) = rest.split_at(allowed.min(rest.len()));
@@ -383,9 +400,26 @@ impl Connection {
                     sequence,
                     body,
                 } if sequence == expected => return Err(refusal(&body)),
-                other => self.pending.push_back(other),
+                // Before uncorking, no capture audio belongs to the caller.
+                Message::Audio { .. } if self.record_channel.is_none() => {}
+                other => {
+                    ensure!(
+                        self.pending.len() < MAX_PENDING_MESSAGES
+                            && message_bytes(&other)
+                                + self.pending.iter().map(message_bytes).sum::<usize>()
+                                <= MAX_PENDING_BYTES,
+                        "Too many messages queued while waiting for the sound server"
+                    );
+                    self.pending.push_back(other);
+                }
             }
         }
+    }
+}
+
+fn message_bytes(message: &Message) -> usize {
+    match message {
+        Message::Audio { bytes, .. } | Message::Command { body: bytes, .. } => bytes.len(),
     }
 }
 
@@ -496,18 +530,28 @@ fn connect(path: &PathBuf) -> std::io::Result<UnixStream> {
 }
 
 /// Where the sound server's socket can be, best first.
-fn socket_paths(env: impl Fn(&str) -> Option<String>, uid: Option<u32>) -> Result<Vec<PathBuf>> {
+fn socket_paths(
+    env: impl Fn(&str) -> Option<String>,
+    uid: u32,
+    machine_id: Option<&str>,
+) -> Result<Vec<PathBuf>> {
     if let Some(servers) = env("PULSE_SERVER") {
         // Several can be given, each with the machine it counts for in braces.
         let paths: Vec<PathBuf> = servers
             .split_whitespace()
-            .map(|s| s.rsplit_once('}').map_or(s, |(_, address)| address))
+            .filter_map(|server| match server.strip_prefix('{') {
+                Some(tagged) => {
+                    let (id, address) = tagged.split_once('}')?;
+                    (Some(id) == machine_id).then_some(address)
+                }
+                None => Some(server),
+            })
             .filter_map(|s| s.strip_prefix("unix:").or(s.starts_with('/').then_some(s)))
             .map(PathBuf::from)
             .collect();
         ensure!(
             !paths.is_empty(),
-            "PULSE_SERVER is {servers:?}, but røst can only use a Unix socket (unix:/path)"
+            "PULSE_SERVER is {servers:?}, but contains no Unix socket for this machine (unix:/path)"
         );
         return Ok(paths);
     }
@@ -515,7 +559,7 @@ fn socket_paths(env: impl Fn(&str) -> Option<String>, uid: Option<u32>) -> Resul
     Ok([
         in_folder("PULSE_RUNTIME_PATH", "native"),
         in_folder("XDG_RUNTIME_DIR", "pulse/native"),
-        uid.map(|uid| format!("/run/user/{uid}/pulse/native").into()),
+        Some(format!("/run/user/{uid}/pulse/native").into()),
         Some("/run/pulse/native".into()),
     ]
     .into_iter()
