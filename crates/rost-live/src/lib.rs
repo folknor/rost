@@ -277,7 +277,7 @@ impl Live {
     /// finish just before a cancellation and deliver its answer afterwards.
     pub fn apply(&mut self, job: &Job, transcript: &Transcript) {
         if job.is_preview() {
-            self.preview.apply(job, transcript.text());
+            self.preview.apply(job, transcript);
         } else if let Some(piece) = self
             .pieces
             .iter_mut()

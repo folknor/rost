@@ -7,7 +7,7 @@ use std::time::Duration;
 use crate::FRAMES_PER_POSITION;
 use crate::cancel::Cancel;
 use crate::decoder::{self, Decoder};
-use crate::decoding::{self, DecodedWindow, TOO_SHORT, Window, decode_window};
+use crate::decoding::{self, DecodedWindow, TOO_SHORT, Window};
 use crate::encoder::{EncoderState, encode};
 use crate::error::Result;
 use crate::kernels::{Compute, Format, Isa};
@@ -18,7 +18,6 @@ use crate::options::{AudioContext, TranscribeOptions};
 use crate::pool::physical_cores;
 use crate::transcript::Transcript;
 
-mod attempts;
 mod recovery;
 
 /// How to load and run a model.
@@ -67,6 +66,7 @@ pub struct Engine {
 struct Workspace {
     audio: EncoderState,
     decoder: decoder::Storage,
+    right: decoder::Storage,
 }
 
 impl Engine {
@@ -112,7 +112,7 @@ impl Engine {
     ) -> Result<Transcript> {
         self.validate(options, cancel)?;
         let mel = log_mel(&self.model.mel_filters, &self.compute, samples, cancel)?;
-        self.prepared(&mel, samples, options, cancel)
+        self.prepared(&mel, samples, options, None, cancel)
     }
 
     /// Transcribe a sample range of a growing spectrogram as an independent clip.
@@ -125,6 +125,39 @@ impl Engine {
         options: &TranscribeOptions,
         cancel: Cancel<'_>,
     ) -> Result<Transcript> {
+        self.section(spectrogram, range, options, None, cancel)
+    }
+
+    /// Tentative text from a growing clip. Only the first window can
+    /// use a draft and only its chosen tokens are returned for reuse.
+    /// No token is forced, including words already shown to a reader.
+    pub fn preview_mel(
+        &self,
+        spectrogram: &Spectrogram,
+        range: std::ops::Range<usize>,
+        options: &TranscribeOptions,
+        draft: &[u32],
+        cancel: Cancel<'_>,
+    ) -> Result<Transcript> {
+        if options.search.width() != 1
+            || options.timestamps
+            || !options.fallback_temperatures.is_empty()
+        {
+            return Err(crate::Error::Options(
+                "a preview requires untimed greedy decoding without fallback".into(),
+            ));
+        }
+        self.section(spectrogram, range, options, Some(draft), cancel)
+    }
+
+    fn section(
+        &self,
+        spectrogram: &Spectrogram,
+        range: std::ops::Range<usize>,
+        options: &TranscribeOptions,
+        draft: Option<&[u32]>,
+        cancel: Cancel<'_>,
+    ) -> Result<Transcript> {
         self.validate(options, cancel)?;
         let samples = spectrogram
             .samples()
@@ -132,7 +165,7 @@ impl Engine {
             .ok_or_else(|| crate::Error::Options("invalid spectrogram range".into()))?;
         let (mel, reused) =
             spectrogram.section(range, &self.model.mel_filters, &self.compute, cancel)?;
-        let mut transcript = self.prepared(&mel, samples, options, cancel)?;
+        let mut transcript = self.prepared(&mel, samples, options, draft, cancel)?;
         transcript.work.reused_frames = reused;
         transcript.work.computed_frames -= reused;
         Ok(transcript)
@@ -153,12 +186,13 @@ impl Engine {
         mel: &Mel,
         samples: &[f32],
         options: &TranscribeOptions,
+        draft: Option<&[u32]>,
         cancel: Cancel<'_>,
     ) -> Result<Transcript> {
         // A panic drops the workspace with it, so a half-written one is never used again.
         let spare = || self.spare.lock().unwrap_or_else(PoisonError::into_inner);
         let mut workspace = spare().pop().unwrap_or_default();
-        let result = self.transcribe_in(&mut workspace, mel, samples, options, cancel);
+        let result = self.transcribe_in(&mut workspace, mel, samples, options, draft, cancel);
         spare().push(workspace);
         let mut transcript = result?;
         transcript.work.computed_frames = mel.stored_frames();
@@ -171,66 +205,42 @@ impl Engine {
         mel: &Mel,
         samples: &[f32],
         options: &TranscribeOptions,
+        draft: Option<&[u32]>,
         cancel: Cancel<'_>,
     ) -> Result<Transcript> {
-        let Self {
-            model,
-            compute,
-            audio_cache,
-            ..
-        } = self;
+        let model = &self.model;
+        let full = model.dims.audio_context;
         let Workspace {
             audio,
-            decoder: storage,
+            decoder,
+            right,
         } = workspace;
-        let full = model.dims.audio_context;
-        let mut decoder: Option<Decoder<'_>> = None;
-        let mut storage = Some(storage);
-        let frames = mel.audio_frames();
-        let mut decode = |mel: &Mel, first, window: Window, work: &mut crate::transcript::Work| {
-            let positions = window.encoded / FRAMES_PER_POSITION;
-            encode(
-                &model.encoder,
-                compute,
-                mel,
-                first,
-                positions,
-                audio,
-                cancel,
-            )?;
-            let ready = match decoder.take() {
-                None => Decoder::new(
-                    &model.decoder,
-                    compute,
-                    storage.take().expect("used once"),
-                    audio,
-                    options.search.width(),
-                    *audio_cache,
-                    cancel,
-                )?,
-                Some(used) => Decoder::next_window(used, audio, cancel)?,
-            };
-            let mut attempts = attempts::Attempts {
-                model: decoder.insert(ready),
-                starts: 0,
-            };
-            let decoded = decode_window(
-                &mut attempts,
-                &model.vocab,
-                compute.isa(),
-                options,
-                window,
-                cancel,
-            )?;
-            work.fallbacks += attempts.starts - 1;
-            Ok::<_, crate::Error>(decoded)
+        let pass = Pass {
+            engine: self,
+            options,
+            cancel,
         };
-        transcribe_windows(
-            frames,
+        let mut preview_tokens = Vec::new();
+        let mut transcript = transcribe_windows(
+            mel.audio_frames(),
             options.audio_context,
             full,
             |first, window, work| {
-                let mut decoded = decode(mel, first, window, work)?;
+                let mut stream = pass.stream(decoder, audio, mel, first, window)?;
+                let hints = draft.filter(|_| first == 0);
+                let (mut decoded, retries) = decoding::decode_one(
+                    &mut stream,
+                    &model.vocab,
+                    self.compute.isa(),
+                    options,
+                    window,
+                    hints.unwrap_or_default(),
+                    cancel,
+                )?;
+                work.fallbacks += retries;
+                if hints.is_some() {
+                    preview_tokens = std::mem::take(&mut decoded.tokens);
+                }
                 if options.timestamps
                     && options.max_tokens.is_none()
                     && decoded.advance == window.longest_advance()
@@ -241,25 +251,104 @@ impl Engine {
                     recovery::retry(
                         &mut decoded.segments,
                         &samples[start..end],
-                        |offset, remaining| {
-                            let positions = options.audio_context.positions(remaining, full)?;
-                            work.recovery_halves += 1;
-                            let part = mel.section(first + offset, remaining);
-                            decode(
-                                &part,
-                                0,
-                                Window {
-                                    encoded: FRAMES_PER_POSITION * positions,
-                                    remaining,
-                                },
-                                work,
-                            )
+                        |cut, remaining| {
+                            let parts =
+                                [mel.section(first, cut), mel.section(first + cut, remaining)];
+                            let pair =
+                                pass.pair([decoder, right], audio, &parts, [cut, remaining])?;
+                            let [(left, a), (right, b)] = pair;
+                            work.fallbacks += a + b;
+                            work.recovery_halves += 2;
+                            Ok((left, right))
                         },
                     )?;
                 }
                 Ok(decoded)
             },
+        )?;
+        transcript.preview_tokens = preview_tokens;
+        Ok(transcript)
+    }
+}
+
+struct Pass<'a> {
+    engine: &'a Engine,
+    options: &'a TranscribeOptions,
+    cancel: Cancel<'a>,
+}
+
+impl Pass<'_> {
+    /// The encoder scratch can be reused immediately. The stream has
+    /// its own projected audio, even when it runs beside another.
+    fn stream<'a>(
+        &'a self,
+        storage: &'a mut decoder::Storage,
+        audio: &mut EncoderState,
+        mel: &Mel,
+        first: usize,
+        window: Window,
+    ) -> Result<Decoder<'a>> {
+        let engine = self.engine;
+        encode(
+            &engine.model.encoder,
+            &engine.compute,
+            mel,
+            first,
+            window.encoded / FRAMES_PER_POSITION,
+            audio,
+            self.cancel,
+        )?;
+        // The default ladder fits in one batch. Bound extra storage
+        // even for arbitrarily long caller-supplied ladders.
+        let capacity = self
+            .options
+            .search
+            .width()
+            .max(self.options.fallback_temperatures.len().min(8));
+        Decoder::new(
+            &engine.model.decoder,
+            &engine.compute,
+            storage,
+            audio,
+            capacity,
+            engine.audio_cache,
+            self.cancel,
         )
+    }
+
+    fn pair(
+        &self,
+        storage: [&mut decoder::Storage; 2],
+        audio: &mut EncoderState,
+        parts: &[Mel; 2],
+        lengths: [usize; 2],
+    ) -> Result<[(DecodedWindow, usize); 2]> {
+        let window = |remaining| {
+            let full = self.engine.model.dims.audio_context;
+            let positions = self.options.audio_context.positions(remaining, full)?;
+            Ok::<_, crate::Error>(Window {
+                encoded: FRAMES_PER_POSITION * positions,
+                remaining,
+            })
+        };
+        let windows = [window(lengths[0])?, window(lengths[1])?];
+        let [left, right] = storage;
+        let mut streams = [
+            self.stream(left, audio, &parts[0], 0, windows[0])?,
+            self.stream(right, audio, &parts[1], 0, windows[1])?,
+        ];
+        let results = decoding::decode_batch(
+            &mut streams,
+            &self.engine.model.vocab,
+            self.engine.compute.isa(),
+            self.options,
+            &windows,
+            self.cancel,
+        )?;
+        let Ok(pair) = results.try_into() else {
+            unreachable!("one result per half")
+        };
+        Ok(pair)
     }
 }
 
@@ -479,7 +568,7 @@ mod tests {
                 cancel,
             )?;
             let isa = compute.isa();
-            decode_window(&mut decoder, &model.vocab, isa, options, window, cancel)
+            decoding::decode_window(&mut decoder, &model.vocab, isa, options, window, cancel)
         })
         .expect("it decodes")
     }
@@ -564,6 +653,101 @@ mod tests {
             engine.transcribe_mel(&stream, 0..audio.len() + 1, &options, cancel),
             Err(Error::Options(_))
         ));
+    }
+
+    #[test]
+    fn paired_windows_match_standalone_with_and_without_retries() {
+        let engine = engine(3);
+        let cancel = Cancel::never();
+        let lengths = [37, 68];
+        let parts = lengths.map(|len| {
+            log_mel(
+                &engine.model.mel_filters,
+                &engine.compute,
+                &sound(len),
+                cancel,
+            )
+            .expect("mel")
+        });
+        let mut workspace = Workspace::default();
+        for width in [1, 3] {
+            for fallback in [false, true] {
+                let mut options = options(FIT);
+                options.search = Search::Beam { width };
+                options.max_tokens = Some(6);
+                if fallback {
+                    options.thresholds.avg_logprob = f32::INFINITY;
+                    options.thresholds.no_speech_prob = 1.0;
+                } else {
+                    options.fallback_temperatures.clear();
+                }
+                let pass = Pass {
+                    engine: &engine,
+                    options: &options,
+                    cancel,
+                };
+                let Workspace {
+                    decoder,
+                    right,
+                    audio,
+                } = &mut workspace;
+                let pair = pass
+                    .pair([decoder, right], audio, &parts, lengths)
+                    .expect("batch");
+                for ((text, count), part) in pair.into_iter().zip(&parts) {
+                    let remaining = part.audio_frames();
+                    let window = Window {
+                        remaining,
+                        encoded: 2 * FIT.positions(remaining, 1500).expect("context"),
+                    };
+                    let mut stream = pass
+                        .stream(decoder, audio, part, 0, window)
+                        .expect("stream");
+                    let one = decoding::decode_window(
+                        &mut stream,
+                        &engine.model.vocab,
+                        engine.compute.isa(),
+                        &options,
+                        window,
+                        cancel,
+                    )
+                    .expect("single");
+                    assert_eq!(text, one);
+                    assert_eq!(count, options.fallback_temperatures.len());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn greedy_previews_recheck_every_token_on_the_new_audio() {
+        let engine = engine(3);
+        let cancel = Cancel::never();
+        let mut options = options(FIT);
+        options.search = Search::Greedy;
+        options.timestamps = false;
+        options.fallback_temperatures.clear();
+        let mut mel = Spectrogram::default();
+        let mut draft = Vec::new();
+        for len in [30, 40, 56, 65] {
+            mel.append(&sound(len));
+            let range = 0..mel.samples().len();
+            let verified = engine
+                .preview_mel(&mel, range.clone(), &options, &draft, cancel)
+                .expect("preview");
+            let plain = engine
+                .preview_mel(&mel, range.clone(), &options, &[], cancel)
+                .expect("plain");
+            assert_eq!(verified.segments, plain.segments);
+            assert_eq!(verified.preview_tokens, plain.preview_tokens);
+            assert!(!plain.preview_tokens.is_empty());
+            let fresh = engine
+                .transcribe_mel(&mel, range, &options, cancel)
+                .expect("ordinary");
+            assert_eq!(verified.segments, fresh.segments);
+            assert!(fresh.preview_tokens.is_empty());
+            draft = verified.preview_tokens;
+        }
     }
 
     #[test]

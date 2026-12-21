@@ -33,20 +33,14 @@ fn audio() -> Vec<f32> {
 #[test]
 fn keeps_both_pieces_on_one_clock_even_when_the_original_was_the_suffix() {
     let mut original = piece(300, " six seven").segments;
-    let mut calls = Vec::new();
-    retry(&mut original, &audio(), |first, frames| {
-        calls.push((first, frames));
-        Ok(piece(
-            frames,
-            if first == 0 {
-                " one two three"
-            } else {
-                " four five six seven"
-            },
+    retry(&mut original, &audio(), |left, right| {
+        assert_eq!((left, right), (600, 600));
+        Ok((
+            piece(left, " one two three"),
+            piece(right, " four five six seven"),
         ))
     })
     .expect("two pieces");
-    assert_eq!(calls, [(0, 600), (600, 600)]);
     assert_eq!(original.len(), 2);
     assert_eq!(original[0].text, " one two three");
     assert_eq!(original[0].end, Duration::from_secs(6));
@@ -83,10 +77,7 @@ fn rejects_a_partial_uncertain_or_runaway_piece() {
     let original = piece(300, " one two").segments;
     for bad in 0..5 {
         let mut result = original.clone();
-        retry(&mut result, &audio(), |first, frames| {
-            if first == 0 {
-                return Ok(piece(frames, " one two three"));
-            }
+        retry(&mut result, &audio(), |left, frames| {
             let mut part = piece(frames, " four five six");
             match bad {
                 0 => part.segments.clear(),
@@ -95,7 +86,7 @@ fn rejects_a_partial_uncertain_or_runaway_piece() {
                 3 => part.segments[0].end = Duration::from_secs(1),
                 _ => part.segments[0].text = " other".repeat(32),
             }
-            Ok(part)
+            Ok((piece(left, " one two three"), part))
         })
         .expect("original");
         assert_eq!(result, original);
@@ -127,13 +118,7 @@ fn extra_words_cannot_pay_for_a_lost_phrase() {
 #[test]
 fn cancellation_during_recovery_reaches_the_caller() {
     let mut original = piece(300, " one two").segments;
-    let result = retry(&mut original, &audio(), |first, frames| {
-        if first == 0 {
-            Ok(piece(frames, " one two three"))
-        } else {
-            Err(Error::Cancelled)
-        }
-    });
+    let result = retry(&mut original, &audio(), |_, _| Err(Error::Cancelled));
     assert!(matches!(result, Err(Error::Cancelled)));
     assert_eq!(original, piece(300, " one two").segments);
 }

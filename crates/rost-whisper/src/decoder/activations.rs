@@ -1,8 +1,10 @@
 //! The rows of a prompt or a decoding step.
 
+use super::Decoder;
 use crate::beams::Tail;
-use crate::kernels::{Compute, Epilogue, KeyValues, LayerNorm, Rows, Run, Seen};
-use crate::model::{CrossAttention, FeedForward, SelfAttention};
+use crate::kernels::{Compute, Epilogue, LayerNorm, Rows, Run, Seen};
+use crate::model::{CrossAttention, DecoderWeights, FeedForward, SelfAttention};
+use crate::{Cancel, Result};
 
 /// The rows that travel through the layers, with buffers to reuse. Every part of a layer reads them
 /// normalized and adds its result to them.
@@ -32,27 +34,92 @@ impl Activations {
         &mut self.rows
     }
 
-    /// Self-attention. The rows are divided equally among `tails`, in order. Each group is added to
-    /// its own tail, and then looks at the cache behind it as `seen` says.
-    pub fn self_attention(
+    pub(super) fn forward(
+        &mut self,
+        weights: &DecoderWeights,
+        compute: &Compute,
+        models: &mut [Decoder<'_>],
+        inputs: &[&[u32]],
+        cancel: Cancel<'_>,
+    ) -> Result<()> {
+        let state = weights.norm.gain.len();
+        let count: usize = inputs.iter().map(|t| t.len()).sum();
+        let mut rows = self.start(count * state).chunks_exact_mut(state);
+        for (model, tokens) in models.iter().zip(inputs) {
+            assert!(std::ptr::eq(model.weights, weights));
+            let text = model.text_ref();
+            let each = tokens.len() / text.beams();
+            for (i, &token) in tokens.iter().enumerate() {
+                let row = rows.next().expect("one row per token");
+                weights.embedding.weight.read_row(token as usize, row);
+                let position = &weights.positions[(text.len() + i % each) * state..][..state];
+                for (x, position) in row.iter_mut().zip(position) {
+                    *x += position;
+                }
+            }
+        }
+        for (i, layer) in weights.layers.iter().enumerate() {
+            cancel.check()?;
+            let tails = models
+                .iter_mut()
+                .zip(inputs)
+                .filter(|(_, tokens)| !tokens.is_empty())
+                .map(|(model, tokens)| {
+                    let (tail, seen) = model.text().layer(i);
+                    (tail, seen, tokens.len())
+                })
+                .collect();
+            self.self_attention(
+                compute,
+                &layer.self_attention_norm,
+                &layer.self_attention,
+                tails,
+            );
+            let audio: Vec<_> = models
+                .iter()
+                .zip(inputs)
+                .filter(|(_, tokens)| !tokens.is_empty())
+                .map(|(model, tokens)| {
+                    let source = &model.storage.cross.layers[i];
+                    Run {
+                        source,
+                        queries: tokens.len(),
+                        seen: Seen::First(source.len()),
+                    }
+                })
+                .collect();
+            self.cross_attention(
+                compute,
+                &layer.cross_attention_norm,
+                &layer.cross_attention,
+                &audio,
+            );
+            self.feed_forward(compute, &layer.feed_forward_norm, &layer.feed_forward);
+        }
+        Ok(())
+    }
+
+    /// Each stream writes and reads only its own history.
+    fn self_attention(
         &mut self,
         compute: &Compute,
         norm: &LayerNorm,
         weights: &SelfAttention,
-        tails: Vec<Tail<'_>>,
-        seen: Seen,
+        tails: Vec<(Tail<'_>, Seen<'_>, usize)>,
     ) {
         let state = norm.gain.len();
-        let each = self.rows.len() / state / tails.len();
         let queries = part(&mut self.queries, self.rows.len());
         let mut tails = tails;
-        let parts = tails.iter_mut().flat_map(|tail| tail.parts(each)).collect();
+        let parts = tails
+            .iter_mut()
+            .flat_map(|(tail, _, count)| tail.parts(*count))
+            .collect();
         let input = Rows::dense(&self.rows, state);
         // Each row of the product is a query, then its key and value.
         compute.project(norm, &weights.query_key_value, input, queries, parts);
         let runs: Vec<Run<'_>> = tails
             .into_iter()
-            .map(|tail| Run {
+            .map(|(tail, seen, each)| Run {
                 source: tail.finish(each),
                 queries: each,
                 seen,
@@ -62,14 +129,13 @@ impl Activations {
         compute.add_attention(queries, &runs, &weights.out, &mut self.rows);
     }
 
-    /// Attention from every row to all of `audio`. It is a single run whatever texts the rows
-    /// belong to, so that a kernel can go through the audio once for all of them.
-    pub fn cross_attention(
+    /// A single run per audio, however many texts share it.
+    fn cross_attention(
         &mut self,
         compute: &Compute,
         norm: &LayerNorm,
         weights: &CrossAttention,
-        audio: &KeyValues,
+        audio: &[Run<'_>],
     ) {
         let state = norm.gain.len();
         let normed = part(&mut self.normed, self.rows.len());
@@ -78,12 +144,7 @@ impl Activations {
         let input = Rows::dense(normed, state);
         compute.linear(&weights.query, input, queries, Epilogue::Store);
         let queries = Rows::dense(queries, state);
-        let run = Run {
-            source: audio,
-            queries: queries.count(),
-            seen: Seen::First(audio.len()),
-        };
-        compute.add_attention(queries, &[run], &weights.out, &mut self.rows);
+        compute.add_attention(queries, audio, &weights.out, &mut self.rows);
     }
 
     pub fn feed_forward(&mut self, compute: &Compute, norm: &LayerNorm, weights: &FeedForward) {

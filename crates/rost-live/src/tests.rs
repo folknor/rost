@@ -26,6 +26,7 @@ fn live() -> Live {
 fn said(range: &Range<usize>) -> Transcript {
     Transcript {
         work: Default::default(),
+        preview_tokens: Vec::new(),
         segments: vec![Segment {
             start: Duration::ZERO,
             end: Duration::ZERO,
@@ -394,4 +395,27 @@ fn a_fast_revision_waits_for_a_whole_word_and_never_becomes_final() {
     assert!(live.text().is_none());
     run_all(&mut live);
     assert_eq!(live.text().as_deref(), Some("0-23"));
+}
+
+#[test]
+fn only_an_accepted_preview_at_the_same_start_supplies_drafts() {
+    let mut live = live();
+    live.push_frames(&[SPEECH; 8]);
+    let first = live.job().expect("preview");
+    let mut result = said(&first.range);
+    result.preview_tokens = vec![1, 2, 3];
+    live.apply(&first, &result);
+    live.push_frames(&[SPEECH; 250]);
+    let next = live.job().expect("same window");
+    assert_eq!(next.draft, [1, 2, 3]);
+    live.apply(&next, &result);
+    live.push_frames(&[SPEECH; 8]);
+    let rolled = live.job().expect("another window");
+    assert_ne!(rolled.range.start, first.range.start);
+    assert!(rolled.draft.is_empty());
+    live.apply(&rolled, &result);
+    live.end();
+    let final_job = live.job().expect("final");
+    assert!(!final_job.is_preview());
+    assert!(final_job.draft.is_empty());
 }

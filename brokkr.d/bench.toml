@@ -44,8 +44,8 @@ capture_env = ["OPENBLAS*", "GGML*", "WHISPER*"]
 # For rost builds reporting work, `work` counts one pass (both calls for fit-then-full).
 # The harness verifies the counts repeat. `windows` excludes recovery, `overlap_frames`
 # counts real 10 ms frames encoded again in later windows, and `recovery_halves`
-# counts halves actually tried, even if discarded. `fallbacks` counts additional
-# searches at fallback temperatures across all of those decodes. `computed_frames`
+# counts halves actually tried, even if discarded. `fallbacks` counts searches
+# started at fallback temperatures, including speculative ones. `computed_frames`
 # and `reused_frames` count mel transforms and unscaled frames reused respectively.
 # These fields are absent on older builds and whisper.cpp.
 #
@@ -53,7 +53,8 @@ capture_env = ["OPENBLAS*", "GGML*", "WHISPER*"]
 # all one window can hold, with a long text. `long` takes two windows. `repeat` looks like a loop to the
 # engine, so it is decoded again at higher temperatures: it shows what a bad window costs, and
 # `--fallback on` against `off` shows how much of it is the retries. `--prompt words` gives the model
-# a long list of words to read first, which each retry reads again. `--context full` encodes 30 s for any clip, and `fit-then-full` transcribes the clip
+# a long list of words to read first, shared across retries in a window.
+# `--context full` encodes 30 s for any clip, and `fit-then-full` transcribes the clip
 # once as røst does and then again at the full context, as røst does with a text too long for its
 # audio. `--margin` is røst's silence after the audio, in positions; compare margins with
 # `--versus margin`.

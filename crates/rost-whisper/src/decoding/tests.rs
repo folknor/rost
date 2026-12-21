@@ -63,6 +63,7 @@ struct Scripted<F> {
     prompts: Vec<Vec<u32>>,
     widest: usize,
     steps: usize,
+    capacity: usize,
 }
 
 impl<F: Fn(&[u32]) -> Vec<(u32, f32)>> Scripted<F> {
@@ -76,6 +77,7 @@ impl<F: Fn(&[u32]) -> Vec<(u32, f32)>> Scripted<F> {
             prompts: Vec::new(),
             widest: 0,
             steps: 0,
+            capacity: 5,
         }
     }
 
@@ -98,19 +100,20 @@ impl<F: Fn(&[u32]) -> Vec<(u32, f32)>> TokenModel for Scripted<F> {
     }
 
     fn max_beams(&self) -> usize {
-        5
+        self.capacity
     }
 
     fn prefill(&mut self, prompt: &[u32], want: &[usize], cancel: Cancel<'_>) -> Result<()> {
         cancel.check()?;
         assert!(!prompt.is_empty() && prompt.len() <= self.context);
-        self.prompts.push(prompt.to_vec());
-        self.live = vec![Vec::new()];
+        let len = want[0] + 1;
+        self.prompts.push(prompt[..len].to_vec());
+        self.live = vec![prompt[len..].to_vec()];
         self.logits = want
             .iter()
             .map(|&at| {
-                if at == prompt.len() - 1 {
-                    Self::scores(&(self.script)(&[]))
+                if at >= len - 1 {
+                    Self::scores(&(self.script)(&prompt[len..=at]))
                 } else {
                     assert_eq!(prompt[at], SPECIAL.start_of_transcript);
                     Self::scores(&[
@@ -121,6 +124,12 @@ impl<F: Fn(&[u32]) -> Vec<(u32, f32)>> TokenModel for Scripted<F> {
             })
             .collect();
         Ok(())
+    }
+
+    fn rewind(&mut self, len: usize) {
+        self.live.truncate(1);
+        self.live[0].truncate(len - self.prompts.last().expect("prompt").len());
+        self.logits.clear();
     }
 
     fn step(&mut self, parents: &[usize], tokens: &[u32], cancel: Cancel<'_>) -> Result<()> {
@@ -578,11 +587,8 @@ fn a_bad_text_is_tried_again_at_each_temperature() {
     let decoded = decode(&mut model, &retries, WINDOW);
     assert_eq!(decoded.tokens, [B, C, END]);
     assert!(decoded.segments[0].avg_logprob > -1.0);
-    assert!(
-        (2..41).contains(&model.prompts.len()),
-        "{} attempts",
-        model.prompts.len()
-    );
+    assert_eq!(model.prompts.len(), 1);
+    assert_eq!(model.widest, 5);
     let again = decode(&mut Scripted::new(better_when_sampled), &retries, WINDOW);
     assert_eq!(again, decoded);
 
@@ -627,7 +633,9 @@ fn repetition_stops_early_and_is_tried_again() {
     let mut model = Scripted::new(endless);
     model.no_speech = 0.9;
     decode(&mut model, &retries, WINDOW);
-    assert_eq!(model.prompts.len(), 3, "confident, but a loop every time");
+    assert_eq!(model.prompts.len(), 1);
+    assert_eq!(model.widest, 2);
+    assert_eq!(model.steps, 64);
 
     let unchecked = TranscribeOptions {
         stop_on_repetition: false,
@@ -708,5 +716,85 @@ fn it_can_be_cancelled_at_every_token() {
     assert!(total > 4);
     for limit in 0..total {
         assert!(matches!(run(limit), Err(Error::Cancelled)), "{limit}");
+    }
+}
+
+#[test]
+fn sampling_is_independent_of_batch_capacity_and_keeps_ladder_order() {
+    let mut opts = options();
+    opts.fallback_temperatures = vec![1.0; 13];
+    opts.max_tokens = Some(7);
+    let run = |capacity, options: &TranscribeOptions| {
+        let mut model = Scripted::new(|text| match text.first() {
+            None => vec![(A, 0.45), (B, 0.3), (C, 0.25)],
+            Some(&C) if text.len() < 5 => vec![(C, 1.0)],
+            Some(&A) => vec![(A, 0.35), (B, 0.3), (C, 0.35)],
+            _ => vec![(END, 1.0)],
+        });
+        model.capacity = capacity;
+        let decoded = decode(&mut model, options, WINDOW);
+        assert_eq!(model.prompts.len(), 1);
+        decoded
+    };
+    // The first draw takes longer to finish than the second.
+    opts.thresholds.avg_logprob = -0.9;
+    let first = run(1, &opts);
+    assert_eq!(first.tokens, [C, C, C, C, C, END]);
+    for capacity in [2, 3, 5] {
+        assert_eq!(run(capacity, &opts), first);
+    }
+    // No draw passes. Even in the last partial batch the same seed wins.
+    opts.thresholds.avg_logprob = f32::INFINITY;
+    for capacity in [2, 3, 5] {
+        assert_eq!(run(capacity, &opts), run(1, &opts));
+    }
+}
+
+#[test]
+fn draft_verification_uses_the_greedy_rules_and_stops_at_the_first_mismatch() {
+    let opts = TranscribeOptions {
+        timestamps: false,
+        ..options()
+    };
+    let tokens = [A, B, C, D];
+    let expected = decode(&mut Scripted::new(says(&tokens)), &opts, WINDOW);
+    for (draft, steps) in [
+        (&[B, C, D][..], 4),
+        (&[A, C, D], 3),
+        (&[A, B], 2),
+        (&[A, B, C, D], 0),
+        (&[A, B, C, D, A, B], 0),
+        (&[A, B, END], 2),
+        (&[A, B, u32::MAX], 2),
+    ] {
+        let mut model = Scripted::new(says(&tokens));
+        let result = decode_window_with_draft(
+            &mut model,
+            &vocab(),
+            Isa::detect(),
+            &opts,
+            WINDOW,
+            draft,
+            Cancel::never(),
+        )
+        .expect("verified");
+        assert_eq!(result, expected);
+        assert_eq!(model.prompts.len(), 1);
+        assert_eq!(model.steps, steps);
+    }
+    for limit in 1..=5 {
+        let asked = Cell::new(0);
+        let stop = || asked.replace(asked.get() + 1) == limit;
+        let mut model = Scripted::new(says(&tokens));
+        let result = decode_window_with_draft(
+            &mut model,
+            &vocab(),
+            Isa::detect(),
+            &opts,
+            WINDOW,
+            &tokens,
+            Cancel::when(&stop),
+        );
+        assert!(matches!(result, Err(Error::Cancelled)));
     }
 }

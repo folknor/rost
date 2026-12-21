@@ -7,9 +7,9 @@ pub struct Work {
     pub windows: usize,
     /// Real 10 ms frames encoded again by a later ordinary window.
     pub overlap_frames: usize,
-    /// Additional searches at fallback temperatures, including those in recovery.
+    /// Fallback searches started, including speculative draws and recovery.
     pub fallbacks: usize,
-    /// Independent halves decoded, even if only the first was tried.
+    /// Independent halves decoded, including discarded pairs.
     pub recovery_halves: usize,
     /// Log-mel frames taken from an earlier job, before scaling.
     pub reused_frames: usize,
@@ -33,6 +33,9 @@ impl std::ops::AddAssign for Work {
 pub struct Transcript {
     pub segments: Vec<Segment>,
     pub work: Work,
+    /// Chosen tokens of the first window for [crate::Engine::preview_mel].
+    /// Empty for ordinary transcriptions.
+    pub preview_tokens: Vec<u32>,
 }
 
 impl Transcript {

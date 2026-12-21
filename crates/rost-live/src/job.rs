@@ -65,6 +65,7 @@ pub struct Job {
     clip: Arc<Spectrogram>,
     len: usize,
     preview: bool,
+    pub(super) draft: Vec<u32>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -83,6 +84,7 @@ impl Job {
             len: range.len(),
             range,
             preview,
+            draft: Vec::new(),
             cancelled,
         }
     }
@@ -113,14 +115,17 @@ impl Job {
     ) -> Result<Transcript> {
         let stop = || self.cancelled() || cancel.check().is_err();
         let cancel = Cancel::when(&stop);
-        let preview;
-        let options = if self.preview {
-            preview = preview_options(options);
-            &preview
+        if self.preview {
+            engine.preview_mel(
+                &self.clip,
+                0..self.len,
+                &preview_options(options),
+                &self.draft,
+                cancel,
+            )
         } else {
-            options
-        };
-        engine.transcribe_mel(&self.clip, 0..self.len, options, cancel)
+            engine.transcribe_mel(&self.clip, 0..self.len, options, cancel)
+        }
     }
 }
 

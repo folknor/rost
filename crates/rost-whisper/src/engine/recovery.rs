@@ -18,7 +18,7 @@ const GAP: usize = 300; // Three seconds in mel frames.
 pub(super) fn retry(
     original: &mut Vec<Segment>,
     samples: &[f32],
-    mut decode: impl FnMut(usize, usize) -> Result<DecodedWindow>,
+    mut decode: impl FnMut(usize, usize) -> Result<(DecodedWindow, DecodedWindow)>,
 ) -> Result<()> {
     let frames = samples.len() / SAMPLES_PER_FRAME;
     let Some(last) = original.last() else {
@@ -35,12 +35,8 @@ pub(super) fn retry(
     let Some(cut) = pause(samples, end) else {
         return Ok(());
     };
-    let left = decode(0, cut)?;
-    if !credible(&left, cut) {
-        return Ok(());
-    }
-    let right = decode(cut, frames - cut)?;
-    if !credible(&right, frames - cut) {
+    let (left, right) = decode(cut, frames - cut)?;
+    if !credible(&left, cut) || !credible(&right, frames - cut) {
         return Ok(());
     }
     let mut replacement = left.segments;

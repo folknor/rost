@@ -136,6 +136,21 @@ impl BeamCache {
         self.stepping = true;
     }
 
+    /// Drop all forks, keeping only the given part of the shared prefix.
+    /// The whole prompt remains there even when the live paths have diverged.
+    pub(crate) fn rewind(&mut self, len: usize) {
+        assert!(!self.stepping && (1..=self.layers[0].prefix.len()).contains(&len));
+        for layer in &mut self.layers {
+            // A zero-row write forgets the suffix without touching the kept rows.
+            assert_eq!(layer.prefix.parts(len, 0).count(), 0);
+            layer.prefix.finish(len);
+        }
+        self.paths[0].clear();
+        self.packed = 0;
+        self.live = 1;
+        self.len = len;
+    }
+
     /// Starts a step in which text `i` continues what was text `parents[i]`.
     pub fn begin(&mut self, parents: &[usize]) {
         assert!(!self.stepping, "the last step was not committed");

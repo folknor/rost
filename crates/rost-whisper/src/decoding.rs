@@ -1,5 +1,6 @@
 //! The search for the text of one window.
 
+mod batch;
 mod rules;
 mod search;
 mod segments;
@@ -13,8 +14,9 @@ use crate::options::TranscribeOptions;
 use crate::token_model::TokenModel;
 use crate::transcript::Segment;
 use crate::vocab::Vocab;
+use batch::Session;
+pub(crate) use batch::decode_batch;
 use rules::{Rules, index, not_numbers};
-use search::{Choice, Random, Search};
 
 /// This many frames or fewer are too short to hold speech. A timestamp that leaves no more of the clip
 /// ends the text, and [`crate::Engine::transcribe`] starts no window for so little.
@@ -86,75 +88,59 @@ pub fn decode_window(
     window: Window,
     cancel: Cancel<'_>,
 ) -> Result<DecodedWindow> {
-    assert!(window.longest_advance() > 0, "a window without audio");
-    let width = options.search.width();
-    assert!(
-        (1..=model.max_beams()).contains(&width),
-        "a search {width} wide with a model for {} beams",
-        model.max_beams()
-    );
-    let Prompt {
-        tokens: prompt,
-        start,
-    } = prompt(vocab, options, model.context_limit())?;
-    let last = prompt.len() - 1;
-    let rules = Rules::new(vocab, options, window);
-    let search = Search {
-        isa,
-        rules: &rules,
-        options,
-        prompt: prompt.len(),
-    };
-    let thresholds = &options.thresholds;
+    decode_window_with_draft(model, vocab, isa, options, window, &[], cancel)
+}
 
-    // The model was trained to say at the start of the transcript whether there is speech. After
-    // the caller's text, so that is in what it says.
-    model.prefill(&prompt, &[last, start], cancel)?;
-    let no_speech_prob = probability(isa, model.logits(1), vocab.special().no_speech)?;
-    let looks_silent = no_speech_prob > thresholds.no_speech_prob;
-    let is_unlikely = |avg_logprob: f64| avg_logprob < f64::from(thresholds.avg_logprob);
+/// As [decode_window], with candidate tokens from an earlier greedy
+/// preview of this same growing window. Verify up to 32 text tokens in
+/// one causal pass. Forcing even an agreed prefix would feed guesses
+/// back into the model, so every token is chosen anew. Wider beams and
+/// searches with fallback ignore the draft.
+pub fn decode_window_with_draft(
+    model: &mut dyn TokenModel,
+    vocab: &Vocab,
+    isa: Isa,
+    options: &TranscribeOptions,
+    window: Window,
+    draft: &[u32],
+    cancel: Cancel<'_>,
+) -> Result<DecodedWindow> {
+    decode_one(model, vocab, isa, options, window, draft, cancel).map(|(text, _)| text)
+}
 
-    let mut text = search.run(model, Choice::Likeliest { width }, cancel)?;
-    let mut random = Random::new(0);
-    for &temperature in &options.fallback_temperatures {
-        let is_bad = search.is_loop(&text) || (is_unlikely(text.avg_logprob()) && !looks_silent);
-        if !is_bad {
-            break;
-        }
-        model.prefill(&prompt, &[last], cancel)?;
-        let choice = Choice::Draw {
-            temperature,
-            random: &mut random,
-        };
-        text = search.run(model, choice, cancel)?;
+pub(crate) fn decode_one(
+    model: &mut dyn TokenModel,
+    vocab: &Vocab,
+    isa: Isa,
+    options: &TranscribeOptions,
+    window: Window,
+    draft: &[u32],
+    cancel: Cancel<'_>,
+) -> Result<(DecodedWindow, usize)> {
+    let mut prompt = prompt(vocab, options, model.context_limit())?;
+    let len = prompt.tokens.len();
+    let mut want = vec![len - 1, prompt.start];
+    if options.search.width() == 1 && options.fallback_temperatures.is_empty() {
+        // No score after the end token is useful. Bound speculative
+        // work even if the caller hands us a whole long transcript.
+        let room = (model.context_limit() - len).min(options.max_tokens.unwrap_or(usize::MAX));
+        prompt.tokens.extend(
+            draft
+                .iter()
+                .copied()
+                .take(room.min(32))
+                .take_while(|&id| id < vocab.special().end_of_text),
+        );
+        want.extend(len..prompt.tokens.len());
     }
-
-    let avg_logprob = text.avg_logprob();
-    let (segments, advance) = if looks_silent && is_unlikely(avg_logprob) {
-        (Vec::new(), window.longest_advance())
-    } else {
-        // A log-probability needs no more than single precision.
-        #[allow(clippy::cast_possible_truncation)]
-        let avg_logprob = avg_logprob as f32;
-        segments::cut(
-            text.counted(&rules),
-            &rules,
-            vocab,
-            window,
-            |start, end, text| Segment {
-                start,
-                end,
-                text,
-                no_speech_prob,
-                avg_logprob,
-            },
-        )
-    };
-    Ok(DecodedWindow {
-        segments,
-        tokens: text.tokens,
-        advance,
-    })
+    model.prefill(&prompt.tokens, &want, cancel)?;
+    let mut session = Session::new(model, vocab, isa, options, window, len)?;
+    let mut step = session.verify(model, &prompt.tokens[len..], cancel)?;
+    while !step.tokens.is_empty() {
+        model.step(&step.parents, &step.tokens, cancel)?;
+        step = session.next(model, cancel)?;
+    }
+    session.finish(vocab)
 }
 
 /// What the model is given before its first token of text.

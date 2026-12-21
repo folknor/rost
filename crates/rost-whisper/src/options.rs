@@ -31,10 +31,10 @@ pub struct TranscribeOptions {
     /// Stop a window early when the text repeats itself.
     pub stop_on_repetition: bool,
     /// When a window decodes badly by [`Thresholds`], decode it again by sampling one sequence at
-    /// each of these temperatures in turn, and keep the first that is good enough, or the last.
+    /// each of these temperatures. Keep the first good one in list order, or the last.
     /// Empty disables temperature fallback. By itself it leaves the engine's check for
-    /// missed speech enabled on timed text with no token limit. Sampling is seeded, so the same
-    /// clip gives the same text.
+    /// missed speech enabled on timed text with no token limit. Each ladder index seeds its own sampler, independent
+    /// of other attempts, batch size and thread count.
     pub fallback_temperatures: Vec<f32>,
     pub thresholds: Thresholds,
 }

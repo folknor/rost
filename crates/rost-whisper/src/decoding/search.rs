@@ -9,11 +9,10 @@
 //! last 32 tokens means repetition follows whisper.cpp. See `THIRD-PARTY-NOTICES.md`.
 
 use super::rules::{Last, Progress, Rules, index};
-use crate::cancel::Cancel;
 use crate::error::Result;
 use crate::kernels::Isa;
 use crate::options::TranscribeOptions;
-use crate::token_model::TokenModel;
+use crate::token_model::Step;
 
 /// The last tokens of a text, where repetition is looked for. A text of 32 counted tokens or fewer
 /// passes both the repetition stop and the entropy test, and that is on purpose: token repetition
@@ -70,14 +69,11 @@ impl Text {
 }
 
 /// How an attempt picks tokens.
-pub(super) enum Choice<'a> {
+pub(super) enum Choice {
     /// The likeliest, for this many texts side by side.
     Likeliest { width: usize },
     /// At random, for a single text.
-    Draw {
-        temperature: f32,
-        random: &'a mut Random,
-    },
+    Draw { temperature: f32, random: Random },
 }
 
 /// A way to continue a live text.
@@ -89,98 +85,112 @@ struct Candidate {
 
 pub(super) struct Search<'a> {
     pub isa: Isa,
-    pub rules: &'a Rules,
+    pub rules: Rules,
     pub options: &'a TranscribeOptions,
-    /// Tokens in the prompt, which must fit in the context of the model.
-    pub prompt: usize,
+    pub room: usize,
 }
 
-impl Search<'_> {
-    /// The best text it finds. The model must just have been given the prompt, with the scores that
-    /// follow it in row 0.
-    pub fn run(
-        &self,
-        model: &mut dyn TokenModel,
-        mut choice: Choice<'_>,
-        cancel: Cancel<'_>,
-    ) -> Result<Text> {
-        let width = match choice {
+/// A beam or one independent sample. Its rows are contiguous in the
+/// window's cache and get new indices whenever other samples finish.
+pub(super) struct Attempt {
+    choice: Choice,
+    live: Vec<Text>,
+    ended: Vec<Text>,
+    pub row: usize,
+}
+
+impl Attempt {
+    pub fn new(choice: Choice) -> Self {
+        Self {
+            choice,
+            live: vec![Text::default()],
+            ended: Vec::new(),
+            row: 0,
+        }
+    }
+
+    /// Consume one row of scores per live text. Append only the rows that
+    /// need another pass. A sampling attempt never competes with its neighbours.
+    pub fn pick<'a>(
+        &mut self,
+        search: &Search<'_>,
+        logits: impl Fn(usize) -> &'a [f32],
+        scores: &mut Vec<f32>,
+        step: &mut Step,
+    ) -> Result<Option<Text>> {
+        let width = match self.choice {
             Choice::Likeliest { width } => width,
             Choice::Draw { .. } => 1,
         };
-        let room = model.context_limit() - self.prompt;
-        let mut live = vec![Text::default()];
-        let mut ended: Vec<Text> = Vec::new();
-        let mut scores = Vec::new();
-        loop {
-            cancel.check()?;
-            let mut candidates = Vec::new();
-            for (parent, text) in live.iter().enumerate() {
-                scores.clear();
-                scores.extend_from_slice(model.logits(parent));
-                let total = self.rules.restrict(self.isa, &mut scores, &text.progress)?;
-                let picked = match &mut choice {
-                    Choice::Likeliest { width: 1 } => likeliest(&scores, 1),
-                    Choice::Likeliest { width } => {
-                        self.rules.merge_endings(&mut scores, &text.progress);
-                        // One more than needed, as one of them can be the end token.
-                        likeliest(&scores, *width + 1)
-                    }
-                    Choice::Draw {
-                        temperature,
-                        random,
-                    } => vec![draw(self.isa, &scores, *temperature, random)],
-                };
-                candidates.extend(picked.into_iter().map(|token| Candidate {
-                    parent,
-                    token,
-                    sum: text.sum + f64::from(scores[index(token)]) - f64::from(total),
-                }));
-            }
-            // Timestamps compete for places just like words. Even a near tie for the first
-            // segment end can change how many repetitions the model hears much later. On
-            // nb-whisper medium, two such paths cover the same audio but differ by a whole
-            // phrase before segment cutting. See reference/whisper-omissions.md.
-            candidates.sort_by(|a, b| b.sum.total_cmp(&a.sum));
+        let mut candidates = Vec::new();
+        for (parent, text) in self.live.iter().enumerate() {
+            scores.clear();
+            scores.extend_from_slice(logits(parent));
+            let total = search.rules.restrict(search.isa, scores, &text.progress)?;
+            let picked = match &mut self.choice {
+                Choice::Likeliest { width: 1 } => likeliest(scores, 1),
+                Choice::Likeliest { width } => {
+                    search.rules.merge_endings(scores, &text.progress);
+                    // One more than needed, as one of them can be the end token.
+                    likeliest(scores, *width + 1)
+                }
+                Choice::Draw {
+                    temperature,
+                    random,
+                } => vec![draw(search.isa, scores, *temperature, random)],
+            };
+            candidates.extend(picked.into_iter().map(|token| Candidate {
+                parent,
+                token,
+                sum: text.sum + f64::from(scores[index(token)]) - f64::from(total),
+            }));
+        }
+        // Timestamps compete for places just like words. Even a near tie for the first
+        // segment end can change how many repetitions the model hears much later. On
+        // nb-whisper medium, two such paths cover the same audio but differ by a whole
+        // phrase before segment cutting. See reference/whisper-omissions.md.
+        candidates.sort_by(|a, b| b.sum.total_cmp(&a.sum));
 
-            // Every ending on the way counts, also more than needed. When a limit ends all of them,
-            // the best by rank need not be among the first by sum.
-            let mut next = Vec::new();
-            let (mut parents, mut tokens) = (Vec::new(), Vec::new());
-            for candidate in candidates {
-                if next.len() == width {
-                    break;
-                }
-                let mut text = live[candidate.parent].clone();
-                text.tokens.push(candidate.token);
-                text.sum = candidate.sum;
-                if candidate.token != self.rules.end_of_text() {
-                    text.progress.push(self.rules.time(candidate.token));
-                }
-                if self.ends(&text, room) {
-                    ended.push(text);
-                } else {
-                    parents.push(candidate.parent);
-                    tokens.push(candidate.token);
-                    next.push(text);
-                }
-            }
-            if next.is_empty() || ended.len() >= width {
+        // Every ending on the way counts, also more than needed. When a limit ends all of them,
+        // the best by rank need not be among the first by sum.
+        let mut next = Vec::new();
+        let first = step.tokens.len();
+        for candidate in candidates {
+            if next.len() == width {
                 break;
             }
-            model.step(&parents, &tokens, cancel)?;
-            live = next;
+            let mut text = self.live[candidate.parent].clone();
+            text.tokens.push(candidate.token);
+            text.sum = candidate.sum;
+            if candidate.token != search.rules.end_of_text() {
+                text.progress.push(search.rules.time(candidate.token));
+            }
+            if search.ends(&text) {
+                self.ended.push(text);
+            } else {
+                step.parents.push(self.row + candidate.parent);
+                step.tokens.push(candidate.token);
+                next.push(text);
+            }
         }
-        Ok(self.best(ended))
+        if next.is_empty() || self.ended.len() >= width {
+            step.parents.truncate(first);
+            step.tokens.truncate(first);
+            return Ok(Some(search.best(std::mem::take(&mut self.ended))));
+        }
+        self.row = first;
+        self.live = next;
+        Ok(None)
     }
+}
 
-    /// Whether nothing may follow the last token of `text`. `room` is how many tokens the model can
-    /// take after the prompt.
-    fn ends(&self, text: &Text, room: usize) -> bool {
-        let counted = text.counted(self.rules);
+impl Search<'_> {
+    /// Whether nothing may follow the last token of `text`.
+    fn ends(&self, text: &Text) -> bool {
+        let counted = text.counted(&self.rules);
         let count = counted.len();
         if count < text.tokens.len()
-            || count > room
+            || count > self.room
             || self.options.max_tokens.is_some_and(|most| count >= most)
         {
             return true;
@@ -195,7 +205,7 @@ impl Search<'_> {
 
     /// Whether `text` fails the entropy threshold.
     pub fn is_loop(&self, text: &Text) -> bool {
-        let counted = text.counted(self.rules);
+        let counted = text.counted(&self.rules);
         counted.len() > TAIL
             && entropy(&counted[counted.len() - TAIL..])
                 < f64::from(self.options.thresholds.entropy)

@@ -3,6 +3,13 @@
 use crate::cancel::Cancel;
 use crate::error::Result;
 
+/// Continuations for one window. A finished window submits no rows.
+#[derive(Default)]
+pub(crate) struct Step {
+    pub parents: Vec<usize>,
+    pub tokens: Vec<u32>,
+}
+
 /// A model that continues several texts at once.
 ///
 /// The search only needs this much of the decoder, so it can be tested with a scripted model.
@@ -29,6 +36,11 @@ pub trait TokenModel {
     /// Panics if the prompt is empty or longer than [`Self::context_limit`], or if a wanted
     /// position is outside it.
     fn prefill(&mut self, prompt: &[u32], want: &[usize], cancel: Cancel<'_>) -> Result<()>;
+
+    /// Keep the first `len` tokens of the last prefill as one live text,
+    /// discarding later positions, forks and logits. Requires a completed
+    /// prefill and no interruption since.
+    fn rewind(&mut self, len: usize);
 
     /// Replaces the live texts: text `i` becomes what text `parents[i]` was before this call,
     /// followed by `tokens[i]`. A parent can be used several times, or not at all.

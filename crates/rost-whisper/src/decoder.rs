@@ -8,7 +8,7 @@ use crate::encoder::{Audio, EncoderState};
 use crate::error::Result;
 use crate::kernels::{Compute, Epilogue, Format, Rows};
 use crate::model::DecoderWeights;
-use crate::token_model::TokenModel;
+use crate::token_model::{Step, TokenModel};
 use activations::Activations;
 
 /// What a decoder computes in, kept from one transcription to the next so that it is allocated,
@@ -114,65 +114,84 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    /// Ends the step that is open in `self.text`. `tokens` has equally many for each live text, all
-    /// of one text before those of the next. `want` says after which of them to score what follows.
-    fn advance(
-        &mut self,
-        tokens: &[u32],
-        want: impl ExactSizeIterator<Item = usize>,
+    /// Each stream owns an audio cache and live paths. Only the row products
+    /// span streams. A finished stream contributes no more rows.
+    pub(crate) fn step_batch(
+        models: &mut [Self],
+        steps: &[Step],
         cancel: Cancel<'_>,
     ) -> Result<()> {
-        let Self {
-            weights,
-            compute,
-            ref mut storage,
-            ..
-        } = *self;
-        let Storage {
-            cross,
-            text,
-            activations,
-            logits,
-        } = &mut **storage;
-        let text = text.as_mut().expect("made by `new`");
-        let state = weights.norm.gain.len();
-        let each = tokens.len() / text.beams();
-        let before = text.len();
-
-        let rows = activations.start(tokens.len() * state);
-        for (i, (row, &token)) in rows.chunks_exact_mut(state).zip(tokens).enumerate() {
-            weights.embedding.weight.read_row(token as usize, row);
-            let position = &weights.positions[(before + i % each) * state..][..state];
-            for (x, position) in row.iter_mut().zip(position) {
-                *x += position;
+        assert_eq!(models.len(), steps.len());
+        for (model, step) in models.iter().zip(steps) {
+            if !step.tokens.is_empty() {
+                model.check_step(&step.parents, &step.tokens);
             }
         }
-        for (i, (layer, cross)) in weights.layers.iter().zip(&cross.layers).enumerate() {
-            cancel.check()?;
-            let (tail, seen) = text.layer(i);
-            activations.self_attention(
-                compute,
-                &layer.self_attention_norm,
-                &layer.self_attention,
-                vec![tail],
-                seen,
-            );
-            activations.cross_attention(
-                compute,
-                &layer.cross_attention_norm,
-                &layer.cross_attention,
-                cross,
-            );
-            activations.feed_forward(compute, &layer.feed_forward_norm, &layer.feed_forward);
+        for (model, step) in models.iter_mut().zip(steps) {
+            if !step.tokens.is_empty() {
+                model.scored = 0;
+                model.text().begin(&step.parents);
+            }
         }
+        let inputs: Vec<_> = steps.iter().map(|s| s.tokens.as_slice()).collect();
+        Self::advance(models, &inputs, None, cancel)
+    }
 
-        let scored = want.len();
+    pub(crate) fn prefill_batch(
+        models: &mut [Self],
+        prompt: &[u32],
+        want: &[usize],
+        cancel: Cancel<'_>,
+    ) -> Result<()> {
+        for model in models.iter() {
+            model.check_prompt(prompt, want);
+        }
+        for model in models.iter_mut() {
+            model.scored = 0;
+            model.text().reset();
+        }
+        Self::advance(models, &vec![prompt; models.len()], Some(want), cancel)
+    }
+
+    /// Finish the open steps. During prefill, score the same positions
+    /// in each prompt. During generation, score all the new rows.
+    fn advance(
+        models: &mut [Self],
+        inputs: &[&[u32]],
+        want: Option<&[usize]>,
+        cancel: Cancel<'_>,
+    ) -> Result<()> {
+        let weights = models[0].weights;
+        let compute = models[0].compute;
+        let state = weights.norm.gain.len();
+        let vocab = weights.embedding.weight.rows();
+        let total = inputs.iter().map(|t| t.len()).sum::<usize>();
+        // Borrow the first stream's scratch for the whole batch.
+        let mut activations = std::mem::take(&mut models[0].storage.activations);
+        let result = activations.forward(weights, compute, models, inputs, cancel);
+        models[0].storage.activations = activations;
+        result?;
+
+        let (first, rest) = models.split_first_mut().expect("at least one stream");
+        let Storage {
+            activations,
+            logits,
+            ..
+        } = &mut *first.storage;
+        let scored = want.map_or(total, |positions| positions.len() * inputs.len());
         if scored > 0 {
-            let len = scored * weights.embedding.weight.rows();
+            let len = scored * vocab;
             if logits.len() < len {
                 logits.resize(len, 0.0);
             }
-            let rows = activations.finish_some(compute, &weights.norm, want);
+            let rows = if let Some(positions) = want {
+                let indices: Vec<_> = (0..inputs.len())
+                    .flat_map(|i| positions.iter().map(move |p| i * inputs[0].len() + p))
+                    .collect();
+                activations.finish_some(compute, &weights.norm, indices.into_iter())
+            } else {
+                activations.finish_some(compute, &weights.norm, 0..total)
+            };
             compute.linear(
                 &weights.embedding,
                 Rows::dense(rows, state),
@@ -180,9 +199,52 @@ impl<'a> Decoder<'a> {
                 Epilogue::Store,
             );
         }
-        text.commit(each);
-        self.scored = scored;
+
+        let count = |tokens: &[u32]| want.map_or(tokens.len(), <[usize]>::len);
+        let mut offset = count(inputs[0]) * vocab;
+        for (model, tokens) in rest.iter_mut().zip(&inputs[1..]) {
+            let len = count(tokens) * vocab;
+            model.storage.logits.clear();
+            model
+                .storage
+                .logits
+                .extend_from_slice(&logits[offset..offset + len]);
+            offset += len;
+        }
+        for (model, tokens) in models.iter_mut().zip(inputs) {
+            if !tokens.is_empty() {
+                let text = model.text();
+                text.commit(tokens.len() / text.beams());
+            }
+            model.scored = count(tokens);
+        }
         Ok(())
+    }
+
+    fn check_prompt(&self, prompt: &[u32], want: &[usize]) {
+        let limit = self.context_limit();
+        assert!(
+            (1..=limit).contains(&prompt.len()),
+            "a prompt of {} tokens, where the model takes 1 to {limit}",
+            prompt.len()
+        );
+        assert!(
+            want.iter().all(|&i| i < prompt.len()),
+            "scores wanted after the prompt"
+        );
+        self.check_tokens(prompt);
+    }
+
+    fn check_step(&self, parents: &[usize], tokens: &[u32]) {
+        assert_eq!(parents.len(), tokens.len());
+        assert!((1..=self.max_beams()).contains(&parents.len()));
+        let live = self.text_ref().beams();
+        assert!(parents.iter().all(|&p| p < live), "{parents:?} of {live}");
+        assert!(
+            self.text_ref().len() < self.context_limit(),
+            "the texts are full"
+        );
+        self.check_tokens(tokens);
     }
 }
 
@@ -200,36 +262,22 @@ impl TokenModel for Decoder<'_> {
     }
 
     fn prefill(&mut self, prompt: &[u32], want: &[usize], cancel: Cancel<'_>) -> Result<()> {
-        let limit = self.context_limit();
-        assert!(
-            (1..=limit).contains(&prompt.len()),
-            "a prompt of {} tokens, where the model takes 1 to {limit}",
-            prompt.len()
-        );
-        assert!(
-            want.iter().all(|&i| i < prompt.len()),
-            "scores wanted after the prompt"
-        );
-        self.check_tokens(prompt);
+        self.check_prompt(prompt, want);
         self.scored = 0;
         self.text().reset();
-        self.advance(prompt, want.iter().copied(), cancel)
+        Self::advance(std::slice::from_mut(self), &[prompt], Some(want), cancel)
+    }
+
+    fn rewind(&mut self, len: usize) {
+        self.text().rewind(len);
+        self.scored = 0;
     }
 
     fn step(&mut self, parents: &[usize], tokens: &[u32], cancel: Cancel<'_>) -> Result<()> {
-        assert_eq!(parents.len(), tokens.len());
-        assert!((1..=self.max_beams()).contains(&parents.len()));
-        let live = self.text_ref().beams();
-        assert!(parents.iter().all(|&p| p < live), "{parents:?} of {live}");
-        assert!(
-            self.text_ref().len() < self.context_limit(),
-            "the texts are full"
-        );
-        self.check_tokens(tokens);
+        self.check_step(parents, tokens);
         self.scored = 0;
-        // The step is open from here on, so after any error the cache insists on a new prompt.
         self.text().begin(parents);
-        self.advance(tokens, 0..tokens.len(), cancel)
+        Self::advance(std::slice::from_mut(self), &[tokens], None, cancel)
     }
 
     fn logits(&self, row: usize) -> &[f32] {
@@ -403,6 +451,126 @@ mod tests {
             scores.extend(bits(decoder.logits(row)));
         }
         scores
+    }
+
+    #[test]
+    fn independent_streams_match_alone_even_when_one_restarts_or_stops() {
+        let cancel = Cancel::never();
+        let compute = compute(3);
+        for (format, _) in Format::WITH_TOLERANCE {
+            let mut tiny = Tiny::new(compute.isa(), format);
+            tiny.decoder.positions = reference::noise(56 * STATE, 51);
+            for cache in [F32, crate::kernels::Format::Bf16] {
+                let make = || {
+                    [
+                        in_format(&tiny, &compute, fresh(), &audio(4, 50), 3, cache),
+                        in_format(&tiny, &compute, fresh(), &audio(11, 55), 3, cache),
+                    ]
+                };
+                let mut models = make();
+                let mut alone = make();
+                let prompt = [2, 4, 1];
+                Decoder::prefill_batch(&mut models, &prompt, &[2, 0], cancel).expect("prompt");
+                for (batch, single) in models.iter().zip(&mut alone) {
+                    prefill(single, &prompt, &[2, 0]);
+                    for i in 0..2 {
+                        assert_eq!(bits(batch.logits(i)), bits(single.logits(i)));
+                    }
+                }
+                for i in 0..38 {
+                    if i == 23 {
+                        // Discard a packed, divergent beam history.
+                        models[0].rewind(prompt.len());
+                        prefill(&mut alone[0], &prompt, &[2]);
+                    }
+                    let steps = [
+                        if i >= 32 {
+                            Step::default()
+                        } else {
+                            Step {
+                                parents: if i == 0 || i == 23 {
+                                    vec![0, 0]
+                                } else {
+                                    vec![1, 0]
+                                },
+                                tokens: vec![i, 39 - i],
+                            }
+                        },
+                        Step {
+                            parents: vec![0],
+                            tokens: vec![i],
+                        },
+                    ];
+                    Decoder::step_batch(&mut models, &steps, cancel).expect("step");
+                    for ((batch, single), input) in models.iter().zip(&mut alone).zip(&steps) {
+                        if !input.tokens.is_empty() {
+                            step(single, &input.parents, &input.tokens);
+                            for row in 0..input.tokens.len() {
+                                assert_eq!(bits(batch.logits(row)), bits(single.logits(row)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sampling_rows_match_single_paths_when_other_rows_drop_out() {
+        let compute = compute(3);
+        for (format, _) in Format::WITH_TOLERANCE {
+            let mut tiny = Tiny::new(compute.isa(), format);
+            tiny.decoder.positions = reference::noise(64 * STATE, 12);
+            let make = || {
+                let mut model = decoder(&tiny, &compute, &audio(7, 53));
+                prefill(&mut model, &[1, 3, 5], &[2]);
+                model
+            };
+            let mut batch = make();
+            let mut singles = vec![make(), make(), make()];
+            for i in 0..40 {
+                let mut parents: Vec<_> = (0..singles.len()).collect();
+                if i == 0 {
+                    parents.fill(0);
+                } else if i == 6 || i == 31 {
+                    parents.remove(0);
+                    singles.remove(0);
+                }
+                let tokens = [i, 39 - i, 7];
+                step(&mut batch, &parents, &tokens[..parents.len()]);
+                for (row, single) in singles.iter_mut().enumerate() {
+                    step(single, &[0], &[tokens[row]]);
+                    assert_eq!(bits(batch.logits(row)), bits(single.logits(0)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn causal_draft_and_rewound_suffix_match_greedy_bit_for_bit() {
+        let compute = compute(4);
+        for (format, _) in Format::WITH_TOLERANCE {
+            let mut tiny = Tiny::new(compute.isa(), format);
+            tiny.decoder.positions = reference::noise(64 * STATE, 6);
+            let make = || decoder(&tiny, &compute, &audio(9, 22));
+            let mut draft = make();
+            let mut greedy = make();
+            let tokens: Vec<_> = (0..37).collect();
+            prefill(&mut draft, &tokens, &(2..37).collect::<Vec<_>>());
+            prefill(&mut greedy, &tokens[..3], &[2]);
+            for i in 2..=21 {
+                if i > 2 {
+                    step(&mut greedy, &[0], &tokens[i..=i]);
+                }
+                assert_eq!(bits(draft.logits(i - 2)), bits(greedy.logits(0)));
+            }
+            draft.rewind(22);
+            for token in [38, 35, 11] {
+                step(&mut draft, &[0], &[token]);
+                step(&mut greedy, &[0], &[token]);
+                assert_eq!(bits(draft.logits(0)), bits(greedy.logits(0)));
+            }
+        }
     }
 
     #[test]

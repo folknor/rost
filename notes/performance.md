@@ -18,53 +18,6 @@ with live text. The hunters' numbers are worked out from the code, not measured.
    and they are never deduplicated through git history. Carry the context
    inline instead.
 
-## PERF-006 - Width-1 decodes run alone at the worst efficiency: decode a batch of independent streams
-
-Reported by the decoder hunter as the big rewrite that unlocks the next wins, and by the whole-pass hunter as
-batched fallbacks (medium value, local).
-
-**Bottleneck.** The decoder assumes one search: every live text has the same length (`BeamCache::len`,
-one positional row per step), the same audio (one `cross`), and one owner
-(`TokenModel` is `&mut` for the search). So every decode runs alone, and a width-1 decode (every fallback
-temperature, `Search::Greedy`, every `recovery::retry` piece) streams about 290 MB of weights and logits
-matrix for one row, where 5 rows would cost little more. The fallback ladder (0.2 to 1.0) is sequential, so a
-bad window can cost up to 5 extra decodes. The whole-pass hunter's worst case for one window with recovery:
-(1 + 5) + 2 x (1 + 5) = 18 decodes and 3 encodes. Recovery's halves each run the full options, fallbacks
-included, though a half needing fallback is unlikely to pass `credible` (`avg_logprob >= -0.5` is stricter
-than the fallback threshold of -1.0).
-
-**Redesign.** `Decoder::step` takes rows from several streams, each with its own position,
-`BeamCache` and cross K/V reference. Weights are read once for all rows, and cross attention runs one
-group per distinct audio, as `attend` already groups by source. The search becomes independent `Search`
-state machines that submit rows and get logits back, with a driver loop. The kernels already promise a value
-is computed the same way whichever other rows are in the call, so a stream's result is bit-identical alone or
-batched. Then:
-- All remaining fallback temperatures at once as width-1 streams, keeping the first in order that passes and
-  stopping later ones when an earlier one passes. Worst case for a bad window goes from 1 + 5 decodes to about
-  1 + 1.3. This needs one RNG stream per temperature (for example `Random::new(index)`): today one `Random::new(0)`
-  is shared through the ladder, so each temperature's draws depend on how many numbers the earlier ones took.
-  Sampled texts change but stay seeded, deterministic and thread-independent.
-- Recovery's two pieces batched, `right` started speculatively; their audio differs, which the per-stream
-  cross reference handles. The whole-pass hunter also suggests running the halves with fallbacks off or capped.
-- `rost-live`: a cut piece's job and the growing piece's job could share passes.
-
-**Payoff.** Large on bad windows and live, nothing lost on the common single beam search. **Risk.** The most
-invasive change: `TokenModel`, `Search::run` and `decode_window` change shape; memory grows one self cache per
-stream, cheap now that a cache initializes only the chunks it is written to. Speculatively starting draws beside every beam search was judged
-wasteful by the whole-pass hunter.
-
-## PERF-007 - Verify draft tokens for greedy live previews
-
-Within the same tentative audio window, measure scoring a few tokens from the previous preview
-together. Return the chosen token IDs to the caller. Accept only the longest prefix that matches
-greedy decoding on the new audio, then resume at the first mismatch with the right cache length
-and search rules. Discard the draft when the preview start changes. Check cancellation during
-verification. This needs batched decoder support and a way to return tokens from the engine.
-
-A forced prefix would feed earlier guesses back into the model. That needs a change to the live
-text policy first. Do not promote agreement to a commitment or apply speculative greedy results
-to beam finals. Measure on kdbrain with `brokkr bench live-clock` and compare final digests.
-
 ## PERF-008 - Cross-attention and the decoder's attention are split by head only
 
 Reported by the kernels hunter (high conviction, with the cache format of F120) and the decoder hunter (medium,
@@ -144,15 +97,6 @@ f32 product once per weight row (changes rounding, which is allowed). Store scal
 time with integer shifts and a multiply by 2^112, no F16C needed (zero and subnormals handled by the multiply;
 q5_0 scales are never inf or NaN in practice, which should be stated): 8 % less decoder weight traffic,
 exactly the same result. The logits matrix benefits most.
-
-## PERF-012 - Every fallback temperature prefills the same prompt again
-
-Reported by the decoder and the whole-pass hunters, medium, local.
-
-`decode_window` calls `model.prefill(&prompt, ..)` before each temperature. The prompt's K/V depends only on the
-prompt and this window's audio, both unchanged. With a vocabulary prompt of up to about 223 tokens that is a
-full batched pass through every layer per temperature. Keep the prompt length and its rows
-in the shared prefix. Restore each layer to that length and discard the beam paths before the next retry.
 
 ## PERF-013 - The context margin is a direct multiplier on the encoder
 

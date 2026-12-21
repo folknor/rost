@@ -20,6 +20,7 @@ const LIMIT: usize = 10 * SAMPLE_RATE;
 pub(super) struct Preview {
     prefix: String,
     tail: String,
+    draft: Vec<u32>,
     visible: String,
     visible_end: usize,
     range: Range<usize>,
@@ -47,9 +48,11 @@ impl Preview {
         Some((open..self.visible_end, text))
     }
 
-    pub fn apply(&mut self, job: &Job, text: String) {
+    pub fn apply(&mut self, job: &Job, transcript: &rost_whisper::Transcript) {
         if self.pending.as_ref().is_some_and(|p| p.matches(job)) {
             self.pending = None;
+            let text = transcript.text();
+            self.draft.clone_from(&transcript.preview_tokens);
             let roll = job.range.start >= self.range.end;
             if roll {
                 join(&mut self.prefix, &self.tail);
@@ -121,12 +124,14 @@ impl Preview {
         } else {
             &mut inputs.tail
         };
-        Some(Job::request(
-            &mut self.pending,
-            input,
-            audio,
-            start..end,
-            true,
-        ))
+        let mut job = Job::request(&mut self.pending, input, audio, start..end, true);
+        // Only verify the last accepted preview of this same window.
+        // Rolling the display never supplies a prefix for a new window.
+        if start == self.range.start {
+            job.draft.clone_from(&self.draft);
+        } else {
+            self.draft.clear();
+        }
+        Some(job)
     }
 }
