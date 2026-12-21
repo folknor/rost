@@ -2,9 +2,9 @@ use std::io::Cursor;
 use std::path::Path;
 
 use super::{frames_first, load, read};
-use crate::engine::WeightFormat::{self, AsStored, F32};
 use crate::error::{Error, Result};
 use crate::kernels::{Compute, Isa, LayerNorm, Linear, Matrix, dequantize, f16_to_f32};
+use crate::loader::WeightFormat::{self, AsStored, F32};
 use crate::model::{Model, SelfAttention};
 
 const VOCAB: usize = 51_865;
@@ -214,9 +214,10 @@ impl Sample {
         }
         put(&mut out, self.pieces);
         for id in 0..self.pieces {
-            let piece = format!("<{id}>");
+            let piece =
+                u8::try_from(id).map_or_else(|_| format!("<{id}>").into_bytes(), |byte| vec![byte]);
             put(&mut out, piece.len());
-            out.extend(piece.bytes());
+            out.extend(piece);
         }
         for tensor in &self.tensors {
             put(&mut out, tensor.extents.len());
@@ -265,7 +266,7 @@ fn parse(bytes: &[u8], format: WeightFormat) -> Result<Model> {
 /// What is wrong with a file that must be refused as a bad model.
 fn refusal(bytes: &[u8]) -> String {
     match parse(bytes, AsStored) {
-        Err(Error::Model(what)) => what,
+        Err(Error::ModelFile { path, kind }) => format!("{}: {kind}", path.display()),
         Err(other) => panic!("the wrong kind of error: {other}"),
         Ok(_) => panic!("a bad file was loaded"),
     }
@@ -408,7 +409,7 @@ fn every_tensor_goes_to_its_place() {
             }
             assert_eq!((model.encoder.heads, model.decoder.heads), (2, 4));
             assert_same(&model.mel_filters.weights, &sample.filters());
-            assert_eq!(model.vocab.text(&[12, 50_256, 50_257]), "<12><50256>");
+            assert_eq!(model.vocab.text(&[12, 50_256, 50_257]), "\x0c<50256>");
         }
         sample.tensors.reverse();
         check(&sample, &sample.load(AsStored).expect("a good file"));
@@ -595,12 +596,27 @@ fn unusable_files_say_what_is_wrong() {
 }
 
 #[test]
+fn a_vocabulary_without_every_byte_is_refused_at_load() {
+    let sample = Sample::new(TYPE_F32);
+    let mut bytes = sample.bytes();
+    let first_piece = 15 * size_of::<u32>() + sample.filters().len() * size_of::<f32>();
+    bytes[first_piece + size_of::<u32>()] = 1;
+    assert!(matches!(
+        parse(&bytes, AsStored),
+        Err(Error::ModelFile {
+            kind: crate::ModelError::Vocabulary,
+            ..
+        })
+    ));
+}
+
+#[test]
 fn damaged_lengths_allocate_nothing() {
     let sample = Sample::new(TYPE_F32);
     let mut bytes = sample.bytes();
     // The length of the first piece, after 14 numbers, the filters and the vocabulary size.
     let at = 4 * (14 + BINS * 201 + 1);
-    assert_eq!(bytes[at..at + 4], 3u32.to_le_bytes());
+    assert_eq!(bytes[at..at + 4], 1u32.to_le_bytes());
     bytes[at..at + 4].copy_from_slice(&i32::MAX.to_le_bytes());
     assert!(refusal(&bytes).contains("string of 2147483647 bytes"));
 }

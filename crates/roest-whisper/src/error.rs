@@ -15,6 +15,8 @@ pub enum Error {
     },
     /// The model file is damaged or of a kind the engine does not support.
     Model(String),
+    /// The model file failed validation.
+    ModelFile { path: PathBuf, kind: ModelError },
     /// Not a language code Whisper knows.
     UnknownLanguage(String),
     /// An option has a value that cannot work, alone or with this model.
@@ -43,6 +45,9 @@ impl fmt::Display for Error {
                 path,
                 source,
             } => write!(f, "cannot {operation} {}: {source}", path.display()),
+            Self::ModelFile { path, kind } => {
+                write!(f, "unusable model: {}: {kind}", path.display())
+            }
             Self::Model(what) => write!(f, "unusable model: {what}"),
             Self::UnknownLanguage(code) => write!(f, "unknown language code {code:?}"),
             Self::Options(what) => write!(f, "invalid option: {what}"),
@@ -71,6 +76,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io { source, .. } | Self::Threads { source, .. } => Some(source),
+            Self::ModelFile { kind, .. } => Some(kind),
             Self::Model(_)
             | Self::UnknownLanguage(_)
             | Self::Options(_)
@@ -171,3 +177,62 @@ impl fmt::Display for OptionError {
         }
     }
 }
+
+/// Why a model file could not be loaded.
+#[derive(Debug)]
+pub enum ModelError {
+    Gguf,
+    Magic,
+    Truncated(String),
+    Vocabulary,
+    TensorType {
+        tensor: String,
+        number: u32,
+        name: &'static str,
+    },
+    MissingTensor(String),
+    ExtraTensor(String),
+    DuplicateTensor(String),
+    TensorShape {
+        tensor: String,
+        found: Vec<usize>,
+        expected: Vec<usize>,
+    },
+    Invalid(String),
+}
+
+impl fmt::Display for ModelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Gguf => f.write_str("a GGUF file; only legacy GGML Whisper files are supported"),
+            Self::Magic => f.write_str("not a legacy GGML Whisper file"),
+            Self::Truncated(what) => write!(f, "the file is incomplete: it ends inside {what}"),
+            Self::Vocabulary => f.write_str("a vocabulary that cannot encode text"),
+            Self::TensorType {
+                tensor,
+                number,
+                name,
+            } => write!(
+                f,
+                "tensor {tensor} has type {number} ({name}); only f32, f16 and q5_0 are supported"
+            ),
+            Self::MissingTensor(name) => write!(f, "tensor {name} is missing"),
+            Self::ExtraTensor(name) => write!(
+                f,
+                "tensor {name} does not belong in a Whisper model of this size"
+            ),
+            Self::DuplicateTensor(name) => write!(f, "tensor {name} is there twice"),
+            Self::TensorShape {
+                tensor,
+                found,
+                expected,
+            } => write!(
+                f,
+                "tensor {tensor} has shape {found:?} instead of {expected:?}"
+            ),
+            Self::Invalid(what) => f.write_str(what),
+        }
+    }
+}
+
+impl std::error::Error for ModelError {}

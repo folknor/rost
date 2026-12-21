@@ -216,13 +216,7 @@ pub(crate) fn prompt(vocab: &Vocab, options: &TranscribeOptions, limit: usize) -
         prompt.extend(tokens);
     }
     let start = prompt.len();
-    prompt.push(special.start_of_transcript);
-    if let Some(language) = special.language(options.language)? {
-        prompt.extend([language, special.transcribe]);
-    }
-    if !options.timestamps {
-        prompt.push(special.no_timestamps);
-    }
+    prompt.extend(special.transcription_prompt(options.language, options.timestamps)?);
     if prompt.len() > limit {
         return Err(Error::Options(OptionError::TextContext {
             required: prompt.len(),

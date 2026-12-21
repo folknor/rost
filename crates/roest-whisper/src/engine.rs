@@ -9,7 +9,7 @@ use crate::encoder::{EncoderState, encode};
 use crate::error::{OptionError, Result};
 use crate::frame_time;
 use crate::kernels::{Compute, Format, Isa, Level};
-use crate::loader;
+use crate::loader::{self, WeightFormat};
 use crate::mel::{Mel, Spectrogram, log_mel};
 use crate::model::Model;
 use crate::options::{AudioContext, FALLBACK_BATCH_CAP, TranscribeOptions};
@@ -35,17 +35,6 @@ pub struct EngineOptions {
     pub decoder_weights: WeightFormat,
     /// Storage for decoder cross-attention keys and values. Defaults to [`Format::F32`].
     pub audio_cache: Format,
-}
-
-/// The form the weight matrices are kept in. Which one is faster depends on the CPU, and can differ
-/// between encoder and decoder.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum WeightFormat {
-    /// As in the file, with half-precision floats widened to `f32`.
-    #[default]
-    AsStored,
-    /// Everything expanded to `f32`.
-    F32,
 }
 
 /// A loaded model, ready to transcribe.

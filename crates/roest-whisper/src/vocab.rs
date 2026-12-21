@@ -54,6 +54,17 @@ impl SpecialTokens {
         })
     }
 
+    pub(crate) fn transcription_prompt(
+        &self,
+        language: Language,
+        timestamps: bool,
+    ) -> Result<impl Iterator<Item = u32>> {
+        let language = self.language(language)?;
+        Ok(std::iter::once(self.start_of_transcript)
+            .chain(language.into_iter().flat_map(|id| [id, self.transcribe]))
+            .chain((!timestamps).then_some(self.no_timestamps)))
+    }
+
     /// English-only models take no language and no task token in their prompt.
     pub fn is_multilingual(&self) -> bool {
         self.languages > 0
@@ -200,6 +211,10 @@ impl Vocab {
             merge(part.as_bytes(), ids, &mut tokens);
         }
         Ok(tokens)
+    }
+
+    pub(crate) fn can_encode(&self) -> bool {
+        self.ids.is_some()
     }
 
     pub(crate) fn blank(&self) -> Option<u32> {

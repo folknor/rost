@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use crate::error::{Error, Result};
+use crate::error::{Error, ModelError, Result};
 use crate::kernels::{Q5_0_BLOCK, Q5_0_BLOCK_BYTES, f16_to_f32};
 use crate::mel::{FFT_SIZE, MelFilters};
 use crate::model::Dims;
@@ -36,7 +36,7 @@ pub(super) enum TensorType {
 }
 
 impl TensorType {
-    fn from_number(number: u32, tensor: &str) -> Result<Self> {
+    fn from_number(number: u32, tensor: &str) -> std::result::Result<Self, ModelError> {
         let name = match number {
             0 => return Ok(Self::F32),
             1 => return Ok(Self::F16),
@@ -47,9 +47,11 @@ impl TensorType {
             8 => "q8_0",
             _ => "unknown",
         };
-        Err(Error::Model(format!(
-            "tensor {tensor} has type {number} ({name}); only f32, f16 and q5_0 are supported"
-        )))
+        Err(ModelError::TensorType {
+            tensor: tensor.to_owned(),
+            number,
+            name,
+        })
     }
 
     /// The size of a tensor, or `None` if its rows are not whole blocks or it is absurdly large.
@@ -105,7 +107,7 @@ impl<'p, R: Read + Seek> ModelFile<'p, R> {
                 )));
             }
             if records.contains_key(&name) {
-                return Err(Error::Model(format!("tensor {name} is there twice")));
+                return Err(input.invalid(ModelError::DuplicateTensor(name)));
             }
             records.insert(name, record);
         }
@@ -127,15 +129,16 @@ impl<'p, R: Read + Seek> ModelFile<'p, R> {
     /// Reads the tensor `name`, which must have these extents, the length of a row first. Each can
     /// be taken once.
     pub fn take(&mut self, name: &str, extents: &[usize]) -> Result<(TensorType, Vec<u8>)> {
-        let record = self
-            .records
-            .remove(name)
-            .ok_or_else(|| Error::Model(format!("tensor {name} is missing")))?;
+        let record = self.records.remove(name).ok_or_else(|| {
+            self.input
+                .invalid(ModelError::MissingTensor(name.to_owned()))
+        })?;
         if record.extents != without_final_ones(extents) {
-            return Err(Error::Model(format!(
-                "tensor {name} has shape {:?} instead of {extents:?}",
-                record.extents
-            )));
+            return Err(self.input.invalid(ModelError::TensorShape {
+                tensor: name.to_owned(),
+                found: record.extents,
+                expected: extents.to_vec(),
+            }));
         }
         self.input.seek(record.offset)?;
         let bytes = self.input.bytes(record.bytes, name)?;
@@ -151,9 +154,7 @@ impl<'p, R: Read + Seek> ModelFile<'p, R> {
     pub fn finish(self) -> Result<(MelFilters, Vocab)> {
         // The first by name, so that the message is the same every time.
         if let Some(name) = self.records.keys().min() {
-            return Err(Error::Model(format!(
-                "tensor {name} does not belong in a Whisper model of this size"
-            )));
+            return Err(self.input.invalid(ModelError::ExtraTensor(name.to_owned())));
         }
         Ok((self.mel_filters, self.vocab))
     }
@@ -207,11 +208,9 @@ fn read_header(input: &mut Input<'_, impl Read + Seek>) -> Result<(Dims, u32)> {
     match input.array("the header")? {
         MAGIC => {}
         [b'G', b'G', b'U', b'F'] => {
-            return Err(Error::Model(
-                "a GGUF file; only legacy GGML Whisper files are supported".to_owned(),
-            ));
+            return Err(input.invalid(ModelError::Gguf));
         }
-        _ => return Err(Error::Model("not a legacy GGML Whisper file".to_owned())),
+        _ => return Err(input.invalid(ModelError::Magic)),
     }
     let mut next = || input.count("the header");
     let vocab = next()?;
@@ -255,8 +254,9 @@ fn check_contexts(dims: &Dims, special: &SpecialTokens) -> Result<()> {
             dims.audio_context
         )));
     }
-    // The start, then the language and the task if there is a choice, then "no timestamps".
-    let prompt = if special.is_multilingual() { 4 } else { 2 };
+    let prompt = special
+        .transcription_prompt(crate::Language::ENGLISH, false)?
+        .count();
     if dims.text_context <= prompt {
         return Err(Error::Model(format!(
             "a text context of {} tokens, with no room for text after the prompt",
@@ -307,7 +307,11 @@ fn read_vocab(
     let pieces = (0..count)
         .map(|_| input.string(LONGEST_PIECE, what))
         .collect::<Result<_>>()?;
-    Ok(Vocab::new(pieces, special))
+    let vocab = Vocab::new(pieces, special);
+    if !vocab.can_encode() {
+        return Err(input.invalid(ModelError::Vocabulary));
+    }
+    Ok(vocab)
 }
 
 /// Reads what comes before a tensor's data, and skips the data.
@@ -325,7 +329,7 @@ fn read_record(input: &mut Input<'_, impl Read + Seek>) -> Result<(String, Recor
     let name = input.string_of(name_len, LONGEST_NAME, what)?;
     let name = String::from_utf8(name)
         .map_err(|error| Error::Model(format!("a tensor with a damaged name: {error}")))?;
-    let kind = TensorType::from_number(kind, &name)?;
+    let kind = TensorType::from_number(kind, &name).map_err(|kind| input.invalid(kind))?;
     let bytes = kind
         .bytes(&extents)
         .filter(|&bytes| bytes > 0)
@@ -376,7 +380,7 @@ impl<'p, R: Read + Seek> Input<'p, R> {
             .ok()
             .and_then(|count| self.position.checked_add(count))
             .filter(|&end| end <= self.len)
-            .ok_or_else(|| ends_inside(what))
+            .ok_or_else(|| self.invalid(ModelError::Truncated(what.to_owned())))
     }
 
     fn fill(&mut self, out: &mut [u8], what: &str) -> Result<()> {
@@ -385,7 +389,7 @@ impl<'p, R: Read + Seek> Input<'p, R> {
             .read_exact(out)
             .map_err(|source| match source.kind() {
                 // It has become shorter since it was opened.
-                ErrorKind::UnexpectedEof => ends_inside(what),
+                ErrorKind::UnexpectedEof => self.invalid(ModelError::Truncated(what.to_owned())),
                 _ => Error::Io {
                     operation: format!("read {what} from"),
                     path: self.path.to_owned(),
@@ -440,6 +444,13 @@ impl<'p, R: Read + Seek> Input<'p, R> {
         self.seek(end)
     }
 
+    fn invalid(&self, kind: ModelError) -> Error {
+        Error::ModelFile {
+            path: self.path.to_owned(),
+            kind,
+        }
+    }
+
     fn seek(&mut self, position: u64) -> Result<()> {
         self.inner
             .seek(SeekFrom::Start(position))
@@ -451,8 +462,4 @@ impl<'p, R: Read + Seek> Input<'p, R> {
         self.position = position;
         Ok(())
     }
-}
-
-fn ends_inside(what: &str) -> Error {
-    Error::Model(format!("the file is incomplete: it ends inside {what}"))
 }

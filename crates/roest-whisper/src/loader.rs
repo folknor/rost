@@ -18,8 +18,7 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek};
 use std::path::Path;
 
-use crate::engine::WeightFormat;
-use crate::error::{Error, Result};
+use crate::error::{Error, ModelError, Result};
 use crate::kernels::{
     Compute, LayerNorm, Linear, Matrix, Q5_0_BLOCK, Q5_0_BLOCK_BYTES, dequantize,
 };
@@ -30,12 +29,23 @@ use crate::model::{
 
 use file::{ModelFile, TensorType, floats};
 
+/// The form the weight matrices are kept in. Which one is faster depends on the CPU, and can differ
+/// between encoder and decoder.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WeightFormat {
+    /// As in the file, with half-precision floats widened to `f32`.
+    #[default]
+    AsStored,
+    /// Everything expanded to `f32`.
+    F32,
+}
+
 /// Loads the model at `path`, with its matrices packed for `compute`.
 ///
 /// Tensors can be `f32` or `f16`, and matrices other than the convolutions also q5_0. Matrices that
 /// [`crate::model`] stacks into one must be all q5_0 or all floats.
 ///
-/// A damaged, truncated or unsupported file is an [`crate::Error::Model`] that says what is wrong.
+/// A damaged, truncated or unsupported file is an [`crate::Error::ModelFile`] that says what is wrong.
 pub fn load(
     path: &Path,
     compute: &Compute,
@@ -89,7 +99,10 @@ fn read(
         })
     };
     build().map_err(|error| match error {
-        Error::Model(what) => Error::Model(format!("{}: {what}", path.display())),
+        Error::Model(what) => Error::ModelFile {
+            path: path.to_owned(),
+            kind: ModelError::Invalid(what),
+        },
         other => other,
     })
 }
