@@ -2,7 +2,6 @@
 
 use crate::Error;
 use crate::FRAMES_PER_POSITION;
-use crate::options::TranscribeOptions;
 use crate::token_model::Window;
 use crate::vocab::{SpecialTokens, Token, Vocab};
 
@@ -69,12 +68,17 @@ pub(crate) struct Rules<'a> {
 }
 
 impl<'a> Rules<'a> {
-    pub fn new(vocab: &'a Vocab, options: &TranscribeOptions, window: Window) -> Self {
+    pub fn new(
+        vocab: &'a Vocab,
+        window: Window,
+        timestamps: bool,
+        suppress_non_speech: bool,
+    ) -> Self {
         Self {
             special: *vocab.special(),
-            suppressed: vocab.suppressed(options.suppress_non_speech),
+            suppressed: vocab.suppressed(suppress_non_speech),
             blank: vocab.blank(),
-            latest_step: options.timestamps.then_some(window.positions()),
+            latest_step: timestamps.then_some(window.positions()),
             window,
         }
     }

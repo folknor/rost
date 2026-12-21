@@ -94,14 +94,13 @@ pub enum OptionError {
         width: usize,
         capacity: usize,
     },
-    ZeroTokenLimit,
     AudioContext {
         positions: usize,
-        full: Option<usize>,
     },
-    ZeroFullAudioContext,
     FallbackTemperature(f32),
-    Threshold(&'static str),
+    AverageLogProb(f32),
+    NoSpeechProb(f32),
+    Entropy(f32),
     LanguageUnavailable(crate::Language),
     SpectrogramRange {
         range: std::ops::Range<usize>,
@@ -116,11 +115,6 @@ pub enum OptionError {
         available: usize,
     },
     WrongEngine,
-    Preview {
-        width: usize,
-        timestamps: bool,
-        fallback_count: usize,
-    },
 }
 
 impl fmt::Display for OptionError {
@@ -132,21 +126,26 @@ impl fmt::Display for OptionError {
             Self::BeamWidth { width, capacity } => {
                 write!(f, "beam width {width}, expected 1 to {capacity}")
             }
-            Self::ZeroTokenLimit => f.write_str("a token limit of 0"),
-            Self::AudioContext {
-                positions,
-                full: Some(full),
-            } => write!(
+            Self::AudioContext { positions } => write!(
                 f,
-                "an audio context of {positions}, where the model takes 1 to {full}"
+                "an audio context of {positions}, expected 1 to {}",
+                crate::WINDOW_POSITIONS
             ),
-            Self::AudioContext {
-                positions,
-                full: None,
-            } => write!(f, "an audio context of {positions}, expected at least 1"),
-            Self::ZeroFullAudioContext => f.write_str("a full audio context of 0"),
-            Self::FallbackTemperature(t) => write!(f, "a fallback temperature of {t}"),
-            Self::Threshold(name) => write!(f, "threshold {name} is NaN"),
+            Self::FallbackTemperature(t) => write!(
+                f,
+                "a fallback temperature of {t}, expected a positive finite number"
+            ),
+            Self::AverageLogProb(t) => write!(
+                f,
+                "average log-probability threshold {t}, expected a finite number at most zero"
+            ),
+            Self::NoSpeechProb(t) => {
+                write!(f, "no-speech probability threshold {t}, expected 0 to 1")
+            }
+            Self::Entropy(t) => write!(
+                f,
+                "entropy threshold {t}, expected a nonnegative finite number"
+            ),
             Self::LanguageUnavailable(language) => {
                 write!(f, "language {language}, which the model does not know")
             }
@@ -166,14 +165,6 @@ impl fmt::Display for OptionError {
                 "starting text needs {required} tokens, but the model text context holds {available}"
             ),
             Self::WrongEngine => f.write_str("options belong to another engine"),
-            Self::Preview {
-                width,
-                timestamps,
-                fallback_count,
-            } => write!(
-                f,
-                "preview requires untimed greedy decoding without fallback (width {width}, timestamps {timestamps}, {fallback_count} fallback temperatures)"
-            ),
         }
     }
 }

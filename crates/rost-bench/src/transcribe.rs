@@ -1,11 +1,12 @@
-use std::num::{NonZeroU8, NonZeroU16, NonZeroU32};
+use std::num::{NonZeroU16, NonZeroU32};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 use roest::transcribe::policy;
+use roest_whisper::{AudioContext, BeamWidth};
 
-use crate::cli::{self, Cache, Switch, Weights, Window};
+use crate::cli::{Cache, Switch, Weights, Window};
 use crate::engine::{self, Run};
 use crate::report::{self, micros};
 use crate::wav;
@@ -20,8 +21,8 @@ pub struct Args {
     #[arg(long)]
     recording: PathBuf,
     /// Beams to search with. 1 is greedy decoding
-    #[arg(long, value_parser = cli::beam)]
-    beam: NonZeroU8,
+    #[arg(long)]
+    beam: BeamWidth,
     #[arg(long)]
     threads: NonZeroU16,
     /// Whether to decode a bad window again at higher temperatures
@@ -78,7 +79,7 @@ enum Engine {
 }
 
 pub fn run(args: &Args) -> Result<()> {
-    let config = match args.engine {
+    let (config, prompt) = match args.engine {
         Engine::WhisperCpp => {
             ensure!(
                 args.prompt.is_none()
@@ -90,30 +91,34 @@ pub fn run(args: &Args) -> Result<()> {
                 args.context != ContextMode::FitThenFull,
                 "whisper.cpp has no retry at the full context here"
             );
-            None
+            (None, String::new())
         }
-        Engine::Rost => Some(engine::rost::Settings {
-            prompt: args.prompt.as_deref().context("rost requires --prompt")?,
-            audio_cache: args.audio_cache.context("rost requires --audio-cache")?,
-            encoder_weights: args
-                .encoder_weights
-                .context("rost requires --encoder-weights")?,
-            retry_full: args.context == ContextMode::FitThenFull,
-        }),
+        Engine::Rost => (
+            Some(engine::rost::Settings {
+                audio_cache: args.audio_cache.context("rost requires --audio-cache")?,
+                encoder_weights: args
+                    .encoder_weights
+                    .context("rost requires --encoder-weights")?,
+                retry_full: args.context == ContextMode::FitThenFull,
+            }),
+            args.prompt.clone().context("rost requires --prompt")?,
+        ),
     };
-    let options = cli::options(
-        policy::LANGUAGE,
-        args.beam,
-        String::new(),
-        args.fallback,
-        args.context.window().context(args.margin),
-    );
     let run = Run {
         model: &args.model,
         threads: args.threads,
         passes: args.passes,
     };
     let samples = wav::read(&args.recording)?;
+    let positions = args.context.window().fixed(args.margin, samples.len());
+    let options = policy::Policy {
+        language: policy::LANGUAGE,
+        beam: args.beam,
+        prompt,
+        fallback: args.fallback.into(),
+        audio_context: AudioContext::Positions(positions),
+    }
+    .options();
     let outcome = match config {
         Some(config) => engine::rost::transcribe(&run, &samples, config, options)?,
         None => engine::whisper_cpp::transcribe(&run, &samples, &options)?,
@@ -140,7 +145,7 @@ pub fn run(args: &Args) -> Result<()> {
         threads_used: outcome.threads_used,
         beam: args.beam.get(),
         fallback: args.fallback == Switch::On,
-        audio_context: outcome.audio_context,
+        audio_context: positions.get(),
         samples: samples.len(),
         load_us: micros(outcome.load),
         best_pass_us: passes.iter().copied().min().context("no passes")?,

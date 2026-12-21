@@ -4,16 +4,22 @@ Paths in the table are relative to `crates/roest-whisper/src`.
 
 | Setting | Default or limit | Source |
 |---|---|---|
-| Fallback quality thresholds | Average log probability -1.0, no-speech probability 0.6, tail entropy 2.4 nats | `options.rs`, `Thresholds::default` |
+| Fallback quality thresholds | Average log probability -1.0, no-speech probability 0.6, tail entropy 2.4 nats | `options.rs` and `options/thresholds.rs`, `Thresholds::default` |
 | Fallback temperatures | 0.2, 0.4, 0.6, 0.8, 1.0 | `options.rs`, `DEFAULT_FALLBACK_TEMPERATURES` |
 | Beam width and fallback batch capacity | 8 each. Longer temperature ladders span multiple batches | `options.rs`, `MAX_BEAM_WIDTH` and `FALLBACK_BATCH_CAP` |
 | Search repetition | Last 32 tokens, repeated phrases up to 8 tokens | `decoding/search.rs`, `TAIL` and `LONGEST_PHRASE` |
 | Latest first timestamp | 50 encoder positions (1 s) | `token_model/scoring/rules.rs`, `LATEST_FIRST_STEP` |
 | Minimum window | 10 frames or fewer produce no text | `token_model/window.rs`, `TOO_SHORT` |
 | Draft verification | Up to 32 candidate tokens per pass | `decoding.rs`, `DRAFT_TOKENS` |
-| Omission recovery | Enabled by default. The selection constants and their rationale are in [Omissions](whisper-omissions.md) | `options.rs`, `recover_missed_speech`, and `engine/recovery.rs` |
+| Omission recovery | Enabled by default. The selection constants and their rationale are in [Omissions](whisper-omissions.md) | `options.rs`, `Timing::Recover`, and `engine/recovery.rs` |
 | Mel scheduling | 16 frames per task, 3000 per batch | `mel.rs`, `TASK_FRAMES` and `BATCH_FRAMES` |
 | Pool waits | 2 ms idle spin before sleep, 50 us before yielding or waiting on a condition variable, 4096 spins before yielding to a peer within a region | `pool.rs`, `SPIN` and `SPIN_HARD`, and `pool/region.rs`, `YIELD_AFTER_SPINS` |
+
+The engine prepares a plan for one model in `decoding/plan.rs`. It
+reserves enough rows for the wider of the initial beam and the fallback
+batch. The last cached token still predicts one output token. If that
+output reaches the model and caller limits together, the report gives
+the model context limit. A draft only needs scores up to this output.
 
 The search checks for periodic tokens to stop decoding early. Recovery looks
 for any two disjoint copies of an eight-word passage before accepting a

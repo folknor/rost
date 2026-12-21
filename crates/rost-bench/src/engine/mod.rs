@@ -19,7 +19,6 @@ pub struct Outcome {
     pub text: Option<String>,
     pub threads_used: Option<usize>,
     pub work: Option<roest_whisper::transcript::Work>,
-    pub audio_context: usize,
     /// Which build of the engine this is, and the instructions it uses.
     pub build: String,
 }

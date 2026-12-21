@@ -227,10 +227,10 @@ of the audio and the missing speech comes *before* them.
 
 ### Recovery in Engine::transcribe
 
-Recovery is enabled by default and can be disabled with
-`TranscribeOptions::recover_missed_speech`. With recovery enabled, only
-consider a whole advance with the end token, timestamps enabled
-and no explicit token limit. Require at least nine seconds of audio in
+The default `TranscribeOptions::timing` is `Timing::Recover`. It requests
+timestamps and leaves the token limit to the model. Both `Timing::Timed`
+and `Timing::Untimed` disable recovery and allow an explicit token limit.
+With recovery enabled, only consider a whole advance with the end token. Require at least nine seconds of audio in
 the window and three seconds after the last segment. Allow one second
 of timestamp error before checking the remaining signal. Use the tenth
 and ninetieth percentiles of power in 10 ms frames. Require a factor of

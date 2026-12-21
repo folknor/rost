@@ -1,0 +1,134 @@
+//! Resolve the search once, before the first window or recovery pair.
+
+use crate::error::{Error, OptionError, Result};
+use crate::vocab::Vocab;
+use crate::{
+    AudioContext, BeamWidth, StopReason, TemperatureLadder, Thresholds, Timing, TranscribeOptions,
+};
+
+pub(crate) struct Plan {
+    pub audio_context: AudioContext,
+    pub recover: bool,
+    pub(super) prompt: Prompt,
+    pub beam: BeamWidth,
+    /// Rows shared by the initial beam and subsequent temperature batches.
+    pub capacity: usize,
+    pub(super) context: usize,
+    pub(super) draft_tokens: usize,
+    pub fallback: TemperatureLadder,
+    pub thresholds: Thresholds,
+    pub stop_on_repetition: bool,
+    pub timestamps: bool,
+    pub suppress_non_speech: bool,
+    pub(super) limit: TokenLimit,
+}
+
+impl Plan {
+    pub fn new(vocab: &Vocab, options: TranscribeOptions, context: usize) -> Result<Self> {
+        let prompt = prompt(vocab, &options, context)?;
+        let width = usize::from(options.beam.get());
+        let capacity = width.max(options.fallback.batch_size());
+        let limit = TokenLimit::new(options.timing, context - prompt.tokens.len());
+        Ok(Self {
+            audio_context: options.audio_context,
+            recover: options.timing == Timing::Recover,
+            prompt,
+            beam: options.beam,
+            capacity,
+            context,
+            // The last possible output never has to go back into the model.
+            draft_tokens: (limit.count - 1).min(super::DRAFT_TOKENS),
+            fallback: options.fallback,
+            thresholds: options.thresholds,
+            stop_on_repetition: options.stop_on_repetition,
+            timestamps: options.timing.timestamps(),
+            suppress_non_speech: options.suppress_non_speech,
+            limit,
+        })
+    }
+
+    // The engine allocates exactly the planned capacity. An independently
+    // supplied TokenModel can have fewer rows, even for a valid beam width.
+    #[cfg(test)]
+    pub(super) fn for_model(
+        model: &dyn super::TokenModel,
+        vocab: &Vocab,
+        options: TranscribeOptions,
+    ) -> Result<Self> {
+        let mut plan = Self::new(vocab, options, model.context_limit())?;
+        let width = usize::from(plan.beam.get());
+        if width > model.max_beams() {
+            return Err(Error::Options(OptionError::BeamWidth {
+                width,
+                capacity: model.max_beams(),
+            }));
+        }
+        plan.capacity = plan.capacity.min(model.max_beams());
+        Ok(plan)
+    }
+}
+
+pub(super) struct TokenLimit {
+    count: usize,
+    reason: StopReason,
+}
+
+impl TokenLimit {
+    fn new(timing: Timing, room: usize) -> Self {
+        // The last cached token still scores one more token. At a tie
+        // the model context has always taken precedence in the report.
+        match timing.max_tokens() {
+            Some(max) if max.get() <= room => Self {
+                count: max.get(),
+                reason: StopReason::TokenLimit,
+            },
+            _ => Self {
+                count: room + 1,
+                reason: StopReason::ContextLimit,
+            },
+        }
+    }
+
+    pub fn stop(&self, count: usize) -> Option<StopReason> {
+        (count >= self.count).then_some(self.reason)
+    }
+}
+
+/// What the model is given before its first token of text.
+pub(super) struct Prompt {
+    pub tokens: Vec<u32>,
+    /// Where the start of the transcript is in `tokens`, after the caller's text.
+    pub start: usize,
+}
+
+/// Prefix the transcript with the caller's text as OpenAI does (see
+/// `THIRD-PARTY-NOTICES.md`). Check the language and both prompt limits here.
+pub(super) fn prompt(vocab: &Vocab, options: &TranscribeOptions, limit: usize) -> Result<Prompt> {
+    let special = vocab.special();
+    let mut prompt = Vec::new();
+    let text = options.prompt.trim();
+    if !text.is_empty() {
+        let tokens = vocab.encode(&format!(" {text}"))?;
+        let most = (limit / 2).saturating_sub(1);
+        if tokens.len() > most {
+            return Err(Error::Options(OptionError::PromptLength {
+                tokens: tokens.len(),
+                maximum: most,
+            }));
+        }
+        prompt.push(special.previous_text);
+        prompt.extend(tokens);
+    }
+    let start = prompt.len();
+    prompt.extend(special.transcription_prompt(options.language, options.timing.timestamps())?);
+    if prompt.len() > limit {
+        return Err(Error::Options(OptionError::TextContext {
+            required: prompt.len(),
+            available: limit,
+        }));
+    }
+    Ok(Prompt {
+        tokens: prompt,
+        start,
+    })
+}

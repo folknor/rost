@@ -3,6 +3,7 @@
 mod rules;
 mod tiles;
 
+use crate::BeamWidth;
 use crate::kernels::Isa;
 pub use rules::InvalidScores;
 pub(crate) use rules::{Last, Progress, Rules, index};
@@ -35,38 +36,7 @@ pub enum Selection<'a> {
 pub struct RankRequest<'a> {
     pub(crate) rules: &'a Rules<'a>,
     pub(crate) progress: Progress,
-    pub(crate) ranking: Ranking,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum Ranking {
-    Greedy,
-    Beam { width: usize },
-}
-
-impl Ranking {
-    pub(crate) fn new(width: usize) -> Self {
-        match width {
-            0 => unreachable!("validated beam width"),
-            1 => Self::Greedy,
-            _ => Self::Beam { width },
-        }
-    }
-
-    pub(crate) fn width(self) -> usize {
-        match self {
-            Self::Greedy => 1,
-            Self::Beam { width } => width,
-        }
-    }
-
-    fn count(self) -> usize {
-        match self {
-            Self::Greedy => 1,
-            // One more than needed, as one of them can be the end token.
-            Self::Beam { width } => width + 1,
-        }
-    }
+    pub(crate) beam: BeamWidth,
 }
 
 /// The final tile contains the end token and all timestamps. On a raw
@@ -130,6 +100,15 @@ impl Groups {
 }
 
 impl RankRequest<'_> {
+    fn count(&self) -> usize {
+        // A beam needs an extra candidate in case one ends the text.
+        if self.beam == BeamWidth::GREEDY {
+            1
+        } else {
+            usize::from(self.beam.get()) + 1
+        }
+    }
+
     pub(crate) fn raw(&self, isa: Isa, scores: &mut [f32]) -> Result<Ranked, InvalidScores> {
         let distribution = self.rules.restrict(isa, scores, &self.progress)?;
         Ok(self.finish(distribution, 0, scores, std::iter::empty()))
@@ -142,10 +121,10 @@ impl RankRequest<'_> {
         suffix: &mut [f32],
         prefix: impl Iterator<Item = (f32, u32)>,
     ) -> Ranked {
-        if matches!(self.ranking, Ranking::Beam { .. }) {
+        if self.beam != BeamWidth::GREEDY {
             self.rules.merge_endings(offset, suffix, &self.progress);
         }
-        let count = self.ranking.count();
+        let count = self.count();
         let mut best = Vec::with_capacity(count + 1);
         if !distribution.timestamps_only {
             extend_best(&mut best, count, prefix);

@@ -261,6 +261,12 @@ fn read_header(input: &mut Input<'_, impl Read + Seek>) -> Result<(Dims, u32)> {
 fn check_contexts(dims: &Dims, special: &SpecialTokens) -> std::result::Result<(), ModelError> {
     // Live piece sizing relies on this guarantee. Supporting other contexts
     // would require sizing pieces from the loaded model at run time.
+    // The supported vocabulary sizes determine this suffix, including
+    // both zero and the timestamp at the end of a full window.
+    assert_eq!(
+        dims.vocab - special.timestamp_begin as usize,
+        WINDOW_POSITIONS + 1
+    );
     let full = WINDOW_POSITIONS;
     if dims.audio_context != full {
         return Err(ModelError::AudioContext {

@@ -83,7 +83,7 @@ impl Tiles {
                     row.best.clear();
                     extend_best(
                         &mut row.best,
-                        rank.ranking.count(),
+                        rank.count(),
                         scores.iter().copied().zip(ids(offset)),
                     );
                     row.groups.max = row.best.first().map_or(f32::NEG_INFINITY, |x| x.0);

@@ -98,23 +98,26 @@ pub fn options(config: &SttConfig) -> Result<TranscribeOptions> {
         .language
         .parse()
         .context("Cannot use the language in [stt]")?;
-    let options = policy::options(language, config.beam_size, prompt(&config.vocabulary));
-    // Reject invalid configuration before loading the model.
-    options
-        .validate()
-        .context("Cannot use the options in [stt]")?;
-    Ok(options)
+    let beam = config
+        .beam_size
+        .get()
+        .try_into()
+        .context("Cannot use beam_size in [stt]")?;
+    Ok(policy::Policy {
+        language,
+        beam,
+        prompt: prompt(&config.vocabulary),
+        ..Default::default()
+    }
+    .options())
 }
 
 /// The text whisper reads before every window: the names and words of
 /// `[stt] vocabulary` as a list, "Horpestad, Pollestad, Vigrestad.". Nothing if
 /// the list is empty, so that whisper then gets no prompt at all.
 fn prompt(vocabulary: &[String]) -> String {
-    let words: Vec<&str> = vocabulary
-        .iter()
-        .map(|word| word.trim())
-        .filter(|word| !word.is_empty())
-        .collect();
+    // The deserializer rejects blank words but keeps the original spacing.
+    let words: Vec<&str> = vocabulary.iter().map(|word| word.trim()).collect();
     if words.is_empty() {
         String::new()
     } else {
@@ -137,11 +140,17 @@ mod tests {
 
     #[test]
     fn the_vocabulary_is_a_list_or_nothing() {
-        let list =
-            |words: &[&str]| prompt(&words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>());
-        assert_eq!(list(&[]), "");
-        assert_eq!(list(&[" ", ""]), "");
-        assert_eq!(list(&["Horpestad", " Undheim ", ""]), "Horpestad, Undheim.");
+        let parse = |words: &str| {
+            toml::from_str::<SttConfig>(&format!("model_path = 'model'\nvocabulary = {words}"))
+        };
+        let list = |words| {
+            options(&parse(words).expect("config"))
+                .expect("options")
+                .prompt
+        };
+        assert_eq!(list("[]"), "");
+        assert!(parse("[' ', '']").is_err());
+        assert_eq!(list("['Horpestad', ' Undheim ']"), "Horpestad, Undheim.");
     }
 
     #[test]
@@ -149,7 +158,7 @@ mod tests {
         let default: SttConfig = toml::from_str("model_path = 'model'").expect("config");
         assert_eq!(
             options(&default).expect("options"),
-            policy::options(policy::LANGUAGE, policy::BEAM, String::new())
+            policy::Policy::default().options()
         );
         assert!(options(&config("nb", 1)).is_err());
         assert!(options(&config("no", u8::MAX)).is_err());

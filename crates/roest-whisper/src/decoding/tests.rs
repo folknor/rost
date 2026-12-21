@@ -1,12 +1,24 @@
 use std::cell::Cell;
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
+use super::plan::prompt;
 use super::*;
 use crate::language::Language;
-use crate::options::Search as Width;
+use crate::options::{AverageLogProb, PreviewOptions, TemperatureLadder, Timing};
 use crate::token_model::scoring::Progress;
 use crate::token_model::{Scored, Selection};
 use crate::vocab::SpecialTokens;
+
+fn limited_to(max: usize) -> Timing {
+    Timing::Timed {
+        max_tokens: NonZeroUsize::new(max),
+    }
+}
+
+fn ladder(values: Vec<f32>) -> TemperatureLadder {
+    TemperatureLadder::new(values).expect("temperatures")
+}
 
 const BLANK: u32 = 0;
 const A: u32 = 1;
@@ -168,14 +180,14 @@ impl<F: Fn(&[u32]) -> Vec<(u32, f32)>> TokenModel for Scripted<F> {
 
 fn options() -> TranscribeOptions {
     TranscribeOptions {
-        fallback_temperatures: Vec::new(),
+        fallback: TemperatureLadder::OFF,
         ..TranscribeOptions::new(Language::NORWEGIAN)
     }
 }
 
-fn beam(width: usize) -> TranscribeOptions {
+fn beam(width: u8) -> TranscribeOptions {
     TranscribeOptions {
-        search: Width::Beam { width },
+        beam: width.try_into().expect("width"),
         ..options()
     }
 }
@@ -300,7 +312,7 @@ fn rules_overrule_the_model() {
     let split = vec![(A, 0.4), (t(0), 0.25), (t(2), 0.3)];
     assert_eq!(first(split.clone(), &usual, WINDOW), t(2));
     let untimed = TranscribeOptions {
-        timestamps: false,
+        timing: Timing::Untimed { max_tokens: None },
         ..options()
     };
     assert_eq!(first(split, &untimed, WINDOW), A);
@@ -326,7 +338,7 @@ fn every_segment_takes_time() {
             _ => vec![(B, 0.5), (END, 0.4)],
         };
         let limited = TranscribeOptions {
-            max_tokens: Some(5),
+            timing: limited_to(5),
             ..options()
         };
         let decoded = decode(&mut Scripted::new(script), &limited, WINDOW);
@@ -382,7 +394,7 @@ fn prompts_follow_the_options_and_the_model() {
     assert_eq!(model.prompts, [[11, NORWEGIAN, SPECIAL.transcribe]]);
 
     let untimed = TranscribeOptions {
-        timestamps: false,
+        timing: Timing::Untimed { max_tokens: None },
         ..options()
     };
     let mut model = Scripted::new(says(&[A, B]));
@@ -416,7 +428,7 @@ fn limits_keep_the_token_that_reached_them() {
     let endless = |text: &[u32]| vec![(if text.len() % 2 == 0 { A } else { B }, 0.9)];
     for width in [1, 3] {
         let limited = TranscribeOptions {
-            max_tokens: Some(3),
+            timing: limited_to(3),
             ..beam(width)
         };
         let decoded = decode(&mut Scripted::new(endless), &limited, WINDOW);
@@ -435,7 +447,7 @@ fn limits_keep_the_token_that_reached_them() {
     }
     // Half a letter is not text.
     let limited = TranscribeOptions {
-        max_tokens: Some(2),
+        timing: limited_to(2),
         ..options()
     };
     let decoded = decode(&mut Scripted::new(says(&[A, HALF, A])), &limited, WINDOW);
@@ -467,9 +479,9 @@ fn a_beam_of_one_is_greedy() {
         [_] => vec![(END, 0.5), (C, 0.45)],
         _ => vec![(END, 1.0)],
     };
-    for max_tokens in [None, Some(2)] {
+    for max_tokens in [None, NonZeroUsize::new(2)] {
         let one = TranscribeOptions {
-            max_tokens,
+            timing: Timing::Timed { max_tokens },
             ..beam(1)
         };
         let decoded = decode(&mut Scripted::new(script), &one, WINDOW);
@@ -536,7 +548,7 @@ fn at_a_limit_the_best_text_wins_and_not_the_likeliest() {
         _ => vec![(END, 0.6), (A, 0.4)],
     };
     let limited = TranscribeOptions {
-        max_tokens: Some(2),
+        timing: limited_to(2),
         ..beam(2)
     };
     let decoded = decode(&mut Scripted::new(script), &limited, WINDOW);
@@ -554,7 +566,7 @@ fn at_a_limit_the_best_text_wins_and_not_the_likeliest() {
         _ => vec![([A, B, C, D][text.len() * text.len() % 7 % 4], 1.0)],
     };
     let limited = TranscribeOptions {
-        max_tokens: Some(33),
+        timing: limited_to(33),
         ..beam(2)
     };
     let decoded = decode(&mut Scripted::new(script), &limited, WINDOW);
@@ -574,7 +586,7 @@ fn an_ending_that_finishes_the_segment_stays_next_to_one_that_does_not() {
         None => vec![(END, 0.55), (t(92), 0.44)],
     };
     let vocab = vocab();
-    let rules = Rules::new(&vocab, &options(), window);
+    let rules = Rules::new(&vocab, window, true, false);
     let mut progress = Progress::default();
     for token in said {
         progress.push(SPECIAL.classify(token));
@@ -600,7 +612,7 @@ fn better_when_sampled(text: &[u32]) -> Vec<(u32, f32)> {
 #[test]
 fn a_bad_text_is_tried_again_at_each_temperature() {
     let retries = TranscribeOptions {
-        fallback_temperatures: vec![1.0; 40],
+        fallback: ladder(vec![1.0; 40]),
         ..options()
     };
     let once = decode(&mut Scripted::new(better_when_sampled), &options(), WINDOW);
@@ -630,7 +642,7 @@ fn a_bad_text_is_tried_again_at_each_temperature() {
 #[test]
 fn silence_needs_both_signs() {
     let retries = TranscribeOptions {
-        fallback_temperatures: vec![1.0; 3],
+        fallback: ladder(vec![1.0; 3]),
         ..options()
     };
     // Unlikely text in a silent window is dropped, without trying again.
@@ -658,7 +670,7 @@ fn repetition_stops_early_and_is_tried_again() {
     assert_eq!(decoded.report.stop, crate::StopReason::Repetition);
 
     let retries = TranscribeOptions {
-        fallback_temperatures: vec![0.5, 1.0],
+        fallback: ladder(vec![0.5, 1.0]),
         ..options()
     };
     let mut model = Scripted::new(endless);
@@ -670,7 +682,7 @@ fn repetition_stops_early_and_is_tried_again() {
 
     let unchecked = TranscribeOptions {
         stop_on_repetition: false,
-        max_tokens: Some(100),
+        timing: limited_to(100),
         ..options()
     };
     let decoded = decode(&mut Scripted::new(endless), &unchecked, WINDOW);
@@ -751,7 +763,7 @@ fn it_can_be_cancelled_at_every_token() {
         };
         let mut model = Scripted::new(better_when_sampled);
         let retries = TranscribeOptions {
-            fallback_temperatures: vec![1.0; 3],
+            fallback: ladder(vec![1.0; 3]),
             ..options()
         };
         let cancel = Cancel::when(&stop);
@@ -768,8 +780,8 @@ fn it_can_be_cancelled_at_every_token() {
 #[test]
 fn sampling_is_independent_of_batch_capacity_and_keeps_ladder_order() {
     let mut opts = options();
-    opts.fallback_temperatures = vec![1.0; 13];
-    opts.max_tokens = Some(7);
+    opts.fallback = ladder(vec![1.0; 13]);
+    opts.timing = limited_to(7);
     let run = |capacity, options: &TranscribeOptions| {
         let mut model = Scripted::new(|text| match text.first() {
             None => vec![(A, 0.45), (B, 0.3), (C, 0.25)],
@@ -783,27 +795,40 @@ fn sampling_is_independent_of_batch_capacity_and_keeps_ladder_order() {
         decoded
     };
     // The first draw takes longer to finish than the second.
-    opts.thresholds.avg_logprob = -0.9;
+    opts.thresholds.avg_logprob = AverageLogProb::new(-0.9).expect("threshold");
     let first = run(1, &opts);
     assert_eq!(first.tokens, [C, C, C, C, C, END]);
     for capacity in [2, 3, 5] {
         assert_eq!(run(capacity, &opts), first);
     }
     // No draw passes. Even in the last partial batch the same seed wins.
-    opts.thresholds.avg_logprob = f32::INFINITY;
+    opts.thresholds.avg_logprob = AverageLogProb::ALWAYS_SUSPECT;
     for capacity in [2, 3, 5] {
         assert_eq!(run(capacity, &opts), run(1, &opts));
     }
 }
 
+fn decode_window_with_draft(
+    model: &mut dyn TokenModel,
+    vocab: &Vocab,
+    options: &PreviewOptions,
+    window: Window,
+    draft: &[u32],
+    cancel: Cancel<'_>,
+) -> Result<DecodedWindow> {
+    let plan = Plan::for_model(model, vocab, options.clone().into_options())?;
+    decode_one(model, vocab, &plan, window, draft, cancel).map(|(text, _)| text)
+}
+
 #[test]
 fn draft_verification_uses_the_greedy_rules_and_stops_at_the_first_mismatch() {
     let opts = TranscribeOptions {
-        timestamps: false,
+        timing: Timing::Untimed { max_tokens: None },
         ..options()
     };
     let tokens = [A, B, C, D];
     let expected = decode(&mut Scripted::new(says(&tokens)), &opts, WINDOW);
+    let opts = PreviewOptions::from(&opts);
     for (draft, steps) in [
         (&[B, C, D][..], 4),
         (&[A, C, D], 3),
@@ -843,4 +868,49 @@ fn beam_width_beyond_model_capacity_returns_an_options_error() {
     model.capacity = 1;
     let result = decode_window(&mut model, &vocab(), &beam(2), WINDOW, Cancel::never());
     assert!(matches!(result, Err(Error::Options(_))));
+}
+
+#[test]
+fn draft_and_search_share_the_limit_and_context_wins_a_tie() {
+    let tokens = [A, B, C, D];
+    // The untimed prompt fills four positions. Its last score can
+    // still choose the first token even with no cache room left.
+    for (context, cap, count, reason) in [
+        (4, 1, 1, crate::StopReason::ContextLimit),
+        (6, 3, 3, crate::StopReason::ContextLimit),
+        (7, 3, 3, crate::StopReason::TokenLimit),
+        (7, 1, 1, crate::StopReason::TokenLimit),
+    ] {
+        let mut model = Scripted::new(says(&tokens));
+        model.context = context;
+        let preview = PreviewOptions {
+            max_tokens: NonZeroUsize::new(cap),
+            ..PreviewOptions::from(&options())
+        };
+        let result = decode_window_with_draft(
+            &mut model,
+            &vocab(),
+            &preview,
+            WINDOW,
+            &tokens,
+            Cancel::never(),
+        )
+        .expect("limited draft");
+        assert_eq!(result.tokens, tokens[..count]);
+        assert_eq!(result.report.stop, reason);
+        assert_eq!(model.steps, 0);
+    }
+}
+
+#[test]
+fn plan_reserves_the_larger_of_the_beam_and_a_fallback_batch() {
+    for (width, attempts, capacity) in [(1, 0, 1), (5, 2, 5), (2, 5, 5), (2, 40, 8)] {
+        let options = TranscribeOptions {
+            fallback: ladder(vec![0.5; attempts]),
+            ..beam(width)
+        };
+        let plan = Plan::new(&vocab(), options, 448).expect("plan");
+        assert_eq!(plan.capacity, capacity);
+        assert!(plan.recover && plan.timestamps);
+    }
 }

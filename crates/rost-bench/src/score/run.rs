@@ -1,4 +1,3 @@
-use std::num::NonZeroU8;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -6,10 +5,10 @@ use anyhow::{Context, Result};
 use clap::ValueEnum;
 use roest::live::{Decoders, Dictation, Settings, Source, Update};
 use roest::transcribe::{Cleaner, policy};
-use roest_whisper::{Cancel, Engine, EngineOptions, Language, TranscribeOptions};
+use roest_whisper::{BeamWidth, Cancel, Engine, EngineOptions, Language, TranscribeOptions};
 
 use super::align::{Counts, compare, reference};
-use crate::cli::{self, Cache, Switch};
+use crate::cli::{Cache, Switch};
 use crate::corpus;
 
 #[derive(clap::Args)]
@@ -34,8 +33,8 @@ pub struct Args {
     #[arg(long)]
     clean: bool,
     /// Beams to search with. 1 is greedy decoding
-    #[arg(long, default_value_t = policy::BEAM, value_parser = cli::beam)]
-    beam: NonZeroU8,
+    #[arg(long, default_value_t = policy::DEFAULT_BEAM)]
+    beam: BeamWidth,
     /// Extra 20 ms positions after the remaining audio, capped by the 30 s window
     #[arg(long, default_value_t = policy::CONTEXT_MARGIN)]
     margin: u16,
@@ -55,13 +54,14 @@ fn name(value: &impl ValueEnum) -> String {
 
 /// The options of one prompt's run, from the command line.
 fn run_options(args: &Args, prompt: String, language: Language) -> TranscribeOptions {
-    cli::options(
+    policy::Policy {
         language,
-        args.beam,
+        beam: args.beam,
         prompt,
-        args.fallback,
-        policy::fit(args.margin),
-    )
+        fallback: args.fallback.into(),
+        audio_context: policy::fit(args.margin),
+    }
+    .options()
 }
 
 impl Counts {
@@ -221,10 +221,10 @@ mod tests {
             run_options(&args, String::new(), policy::LANGUAGE)
         };
         let defaults = parse(&[]);
-        assert_eq!(defaults, cli::live_options());
+        assert_eq!(defaults, crate::cli::live_options());
         let shorter = parse(&["--margin", "50", "--beam", "1", "--fallback", "off"]);
-        assert!(shorter.fallback_temperatures.is_empty());
-        assert_eq!(shorter.search, roest_whisper::Search::Greedy);
+        assert!(shorter.fallback.as_slice().is_empty());
+        assert_eq!(shorter.beam, BeamWidth::GREEDY);
         assert_eq!(shorter.audio_context, policy::fit(50));
     }
 }

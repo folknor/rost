@@ -35,7 +35,7 @@ fn audio() -> Vec<f32> {
 #[test]
 fn keeps_both_pieces_on_one_clock_even_when_the_original_was_the_suffix() {
     let mut original = piece(300, " six seven").segments;
-    retry(
+    split(
         &mut original,
         &audio(),
         &mut Work::default(),
@@ -72,7 +72,7 @@ fn needs_a_long_gap_and_activity_after_the_last_segment() {
         (300, vec![0.01; 1200 * SAMPLES_PER_FRAME]),
         (300, vec![0.; 1200 * SAMPLES_PER_FRAME]),
     ] {
-        retry(
+        split(
             &mut piece(end, " test").segments,
             &samples,
             &mut Work::default(),
@@ -80,7 +80,7 @@ fn needs_a_long_gap_and_activity_after_the_last_segment() {
         )
         .expect("unchanged");
     }
-    retry(&mut Vec::new(), &audio(), &mut Work::default(), |_, _| {
+    split(&mut Vec::new(), &audio(), &mut Work::default(), |_, _| {
         panic!("empty window")
     })
     .expect("no speech");
@@ -91,7 +91,7 @@ fn rejects_a_partial_uncertain_or_runaway_piece() {
     let original = piece(300, " one two").segments;
     for bad in 0..5 {
         let mut result = original.clone();
-        retry(
+        split(
             &mut result,
             &audio(),
             &mut Work::default(),
@@ -137,7 +137,7 @@ fn extra_words_cannot_pay_for_a_lost_phrase() {
 #[test]
 fn cancellation_during_recovery_reaches_the_caller() {
     let mut original = piece(300, " one two").segments;
-    let result = retry(&mut original, &audio(), &mut Work::default(), |_, _| {
+    let result = split(&mut original, &audio(), &mut Work::default(), |_, _| {
         Err(Error::Cancelled)
     });
     assert!(matches!(result, Err(Error::Cancelled)));
@@ -149,11 +149,37 @@ fn failed_recovery_keeps_the_original_and_counts_the_failure() {
     let before = piece(300, " one two").segments;
     let mut original = before.clone();
     let mut work = Work::default();
-    retry(&mut original, &audio(), &mut work, |_, _| {
+    split(&mut original, &audio(), &mut work, |_, _| {
         Err(Error::Model("invalid scores".to_owned()))
     })
     .expect("original survives");
     assert_eq!(original, before);
     assert_eq!(work.recovery_failures, 1);
     assert_eq!(work.recovery_halves, 0);
+}
+
+#[test]
+fn only_a_full_advance_at_the_end_token_can_trigger_recovery() {
+    let window = Window {
+        start: 0,
+        encoded: 1200,
+        remaining: 1200,
+    };
+    for (advance, stop) in [
+        (1199, crate::StopReason::EndToken),
+        (1200, crate::StopReason::ContextLimit),
+    ] {
+        let mut decoded = piece(300, " test");
+        decoded.advance = advance;
+        decoded.report.stop = stop;
+        let outcome = retry(
+            &mut decoded,
+            window,
+            &audio(),
+            &mut Work::default(),
+            |_, _| panic!("unexpected retry"),
+        )
+        .expect("no retry");
+        assert_eq!(outcome, Recovery::NotAttempted);
+    }
 }

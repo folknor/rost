@@ -7,7 +7,7 @@
 //! the same as long as the next step could be the first token of a fresh transcription. Nothing is
 //! decoded, so there is no text to compare; the transcribe bench does that.
 
-use std::num::{NonZeroU8, NonZeroU16, NonZeroU32, NonZeroUsize};
+use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -15,9 +15,9 @@ use anyhow::{Context, Result, ensure};
 use roest_whisper::decoder::{Decoder, Storage};
 use roest_whisper::encoder::{EncoderState, encode};
 use roest_whisper::mel::log_mel;
-use roest_whisper::{Cancel, EngineOptions, FRAMES_PER_POSITION};
+use roest_whisper::{BeamWidth, Cancel, EngineOptions, FRAMES_PER_POSITION};
 
-use crate::cli::{self, Cache, Weights, Window};
+use crate::cli::{Cache, Weights, Window};
 use crate::report::micros;
 use crate::wav;
 
@@ -29,8 +29,8 @@ pub struct Args {
     #[arg(long)]
     recording: PathBuf,
     /// Beams the decoder is made ready for
-    #[arg(long, value_parser = cli::beam)]
-    beam: NonZeroU8,
+    #[arg(long)]
+    beam: BeamWidth,
     #[arg(long)]
     threads: NonZeroU16,
     #[arg(long)]
@@ -59,8 +59,7 @@ pub fn run(args: &Args) -> Result<()> {
     let engine = roest_whisper::Engine::load(&args.model, &options)?;
     let load = start.elapsed();
     let (model, compute) = (engine.model(), engine.compute());
-    let full = model.dims.audio_context;
-    let positions = cli::positions(args.context.context(args.margin), samples.len(), full)?;
+    let positions = args.context.fixed(args.margin, samples.len()).get();
     let format = args.audio_cache.into();
     let cancel = Cancel::never();
     let mut mel_times: Vec<Duration> = Vec::new();

@@ -11,15 +11,19 @@ It knows nothing about audio devices, wake words or voice detection; `roest` doe
 ```rust,no_run
 use std::path::Path;
 
-use roest_whisper::{Cancel, Engine, EngineOptions, Language, TranscribeOptions};
+use roest_whisper::{BeamWidth, Cancel, Engine, EngineOptions, Language, PreviewOptions, TranscribeOptions};
 
 fn main() -> roest_whisper::Result<()> {
     let engine = Engine::load(
         Path::new("models/stt/nb-whisper-small-q5_0.bin"),
         &EngineOptions::default(),
     )?;
-    // Check the options and read the prompt once, then transcribe as often as you like.
-    let options = engine.prepare_options(TranscribeOptions::new(Language::NORWEGIAN))?;
+    let settings = TranscribeOptions {
+        beam: BeamWidth::try_from(5)?,
+        ..TranscribeOptions::new(Language::NORWEGIAN)
+    };
+    let previews = engine.prepare_preview_options(PreviewOptions::from(&settings))?;
+    let options = engine.prepare_options(settings)?;
 
     let samples: Vec<f32> = vec![0.0; 16_000]; // 16 kHz mono, of any length
     let report = engine.transcribe(&samples, &options, Cancel::never())?;
@@ -27,6 +31,16 @@ fn main() -> roest_whisper::Result<()> {
     Ok(())
 }
 ```
+
+Preparation checks the language, tokenizes the prompt and resolves the search
+limits once for that engine. Reuse the prepared options across clips. Width
+one is greedy. `Timing::Recover` is the default. To cap a window at a positive
+number of tokens, choose `Timing::Timed` or `Timing::Untimed` and supply
+`max_tokens`. Both disable missed-speech recovery. `TemperatureLadder::OFF`
+disables temperature retries independently.
+
+Use `previews` with `Engine::preview_mel` for untimed greedy decoding without
+retries. It can verify a draft from an earlier preview of the same growing clip.
 
 An `Engine` can be shared between threads. `Cancel::when` stops a transcription early.
 

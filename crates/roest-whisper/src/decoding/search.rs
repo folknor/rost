@@ -8,13 +8,13 @@
 //! The loop is adapted from svod. The repetition check on the last 32 tokens follows
 //! whisper.cpp. See `THIRD-PARTY-NOTICES.md`.
 
-use crate::StopReason;
+use super::Plan;
 use crate::error::Result;
 use crate::kernels::Isa;
-use crate::options::TranscribeOptions;
-use crate::token_model::scoring::{Last, Progress, RankRequest, Ranking, Rules, index};
+use crate::token_model::scoring::{Last, Progress, RankRequest, Rules, index};
 use crate::token_model::{InvalidScores, Ranked, Scored, Selection, Step};
 use crate::vocab::Token;
+use crate::{BeamWidth, StopReason};
 
 /// The last tokens of a text, where repetition is looked for. A text of 32 counted tokens or fewer
 /// passes both the repetition stop and the entropy test, and that is on purpose: token repetition
@@ -74,7 +74,7 @@ impl Text {
 /// How an attempt picks tokens.
 pub(super) enum Choice {
     /// The likeliest, for this many texts side by side.
-    Likeliest(Ranking),
+    Likeliest(BeamWidth),
     /// At random, for a single text.
     Draw { temperature: f32, random: Random },
 }
@@ -89,10 +89,10 @@ impl Choice {
         let rules = &search.rules;
         let isa = search.reductions;
         match self {
-            Self::Likeliest(ranking) => RankRequest {
+            Self::Likeliest(beam) => RankRequest {
                 rules,
                 progress,
-                ranking: *ranking,
+                beam: *beam,
             }
             .raw(isa, scores),
             Self::Draw {
@@ -120,8 +120,7 @@ struct Candidate {
 pub(super) struct Search<'a> {
     pub reductions: Isa,
     pub rules: Rules<'a>,
-    pub options: &'a TranscribeOptions,
-    pub room: usize,
+    pub plan: &'a Plan,
 }
 
 /// One append to the attempt's token arena. Forks keep the same
@@ -186,10 +185,10 @@ impl Attempt {
 
     pub fn selections<'a>(&'a self, rules: &'a Rules<'_>) -> impl Iterator<Item = Selection<'a>> {
         self.live.iter().map(move |path| match self.choice {
-            Choice::Likeliest(ranking) => Selection::Rank(RankRequest {
+            Choice::Likeliest(beam) => Selection::Rank(RankRequest {
                 rules,
                 progress: path.progress,
-                ranking,
+                beam,
             }),
             Choice::Draw { .. } => Selection::Raw,
         })
@@ -206,7 +205,7 @@ impl Attempt {
         step: &mut Step,
     ) -> Result<Option<Text>> {
         let width = match self.choice {
-            Choice::Likeliest(ranking) => ranking.width(),
+            Choice::Likeliest(beam) => usize::from(beam.get()),
             Choice::Draw { .. } => 1,
         };
         let mut candidates = Vec::new();
@@ -291,11 +290,8 @@ impl Attempt {
 impl Search<'_> {
     /// Whether nothing may follow the last token of `text`.
     fn stop(&self, text: &Path, count: usize, arena: &[Node]) -> Option<StopReason> {
-        if count > self.room {
-            return Some(StopReason::ContextLimit);
-        }
-        if self.options.max_tokens.is_some_and(|most| count >= most) {
-            return Some(StopReason::TokenLimit);
+        if let Some(reason) = self.plan.limit.stop(count) {
+            return Some(reason);
         }
         let progress = &text.progress;
         // Not if the first token is such a timestamp: it can be wrong, and the words come after it.
@@ -305,7 +301,7 @@ impl Search<'_> {
         if at_clip_end {
             return Some(StopReason::ClipEnd);
         }
-        if self.options.stop_on_repetition && count > TAIL {
+        if self.plan.stop_on_repetition && count > TAIL {
             let mut tail = [0; TAIL];
             text.suffix(arena, &mut tail);
             if repeats_tail(&tail) {
@@ -320,7 +316,7 @@ impl Search<'_> {
         let counted = text.counted();
         counted.len() > TAIL
             && entropy(&counted[counted.len() - TAIL..])
-                < f64::from(self.options.thresholds.entropy)
+                < f64::from(self.plan.thresholds.entropy.get())
     }
 
     /// The highest ranked text, or among equals the first. A repetition loop has confident tokens,

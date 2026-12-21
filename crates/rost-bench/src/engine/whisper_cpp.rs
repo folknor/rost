@@ -3,25 +3,23 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use roest_whisper::options::Thresholds;
-use roest_whisper::{Search, TranscribeOptions};
+use roest_whisper::{AudioContext, BeamWidth, Timing, TranscribeOptions, WINDOW_POSITIONS};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
 use super::{Outcome, Run};
-use crate::cli;
 
 pub fn transcribe(args: &Run<'_>, samples: &[f32], options: &TranscribeOptions) -> Result<Outcome> {
-    let mut params = parameters(options, args.threads.get().into())?;
+    let params = parameters(options, args.threads.get().into())?;
     // Without this whisper.cpp logs to stderr.
     whisper_rs::install_logging_hooks();
     let start = Instant::now();
     let context = load(args.model)?;
     let load = start.elapsed();
 
-    let audio_context = cli::positions(
-        options.audio_context,
-        samples.len(),
-        usize::try_from(context.n_audio_ctx())?,
-    )?;
+    ensure!(
+        usize::try_from(context.n_audio_ctx())? == WINDOW_POSITIONS,
+        "whisper.cpp comparison requires a standard 30 s audio window"
+    );
     let mut outcome = Outcome {
         load,
         passes: Vec::new(),
@@ -29,14 +27,12 @@ pub fn transcribe(args: &Run<'_>, samples: &[f32], options: &TranscribeOptions) 
         // whisper.cpp exposes the configured thread count through FullParams only.
         threads_used: None,
         work: None,
-        audio_context,
         build: format!(
             "whisper.cpp {}, {}",
             whisper_rs::WHISPER_CPP_VERSION,
             whisper_rs::print_system_info().trim()
         ),
     };
-    params.set_audio_ctx(i32::try_from(audio_context)?);
     for pass in 1..=args.passes.get() {
         let start = Instant::now();
         let mut state = context
@@ -66,18 +62,15 @@ fn load(path: &Path) -> Result<WhisperContext> {
 }
 
 fn parameters(options: &TranscribeOptions, threads: i32) -> Result<FullParams<'static, 'static>> {
-    options.validate()?;
     let TranscribeOptions {
         language,
         prompt,
-        search,
-        audio_context: _, // Resolved against the loaded model and recording.
-        timestamps,
-        recover_missed_speech,
+        beam,
+        audio_context,
+        timing,
         suppress_non_speech,
-        max_tokens,
         stop_on_repetition,
-        fallback_temperatures,
+        fallback,
         thresholds:
             Thresholds {
                 avg_logprob,
@@ -90,17 +83,17 @@ fn parameters(options: &TranscribeOptions, threads: i32) -> Result<FullParams<'s
         "whisper.cpp comparison requires an empty prompt"
     );
     ensure!(
-        max_tokens.is_none(),
+        timing.max_tokens().is_none(),
         "whisper.cpp has a per-segment token limit"
     );
     // Whisper.cpp uses native window advancement and entropy-based stopping.
     // This comparison keeps both engines' native behavior for these policies.
     ensure!(
-        *recover_missed_speech && *stop_on_repetition,
+        *timing == Timing::Recover && *stop_on_repetition,
         "whisper.cpp comparison requires the default recovery and repetition policies"
     );
     // Whisper.cpp adds a fixed increment up to temperature 1.0.
-    let increment = match fallback_temperatures.as_slice() {
+    let increment = match fallback.as_slice() {
         [] => 0.0,
         [a, b, c, d, e]
             if [*a, *b, *c, *d, *e].map(f32::to_bits)
@@ -110,23 +103,28 @@ fn parameters(options: &TranscribeOptions, threads: i32) -> Result<FullParams<'s
         }
         _ => anyhow::bail!("whisper.cpp comparison supports the 0.2 through 1.0 ladder"),
     };
-    let mut params = FullParams::new(match search {
-        Search::Greedy | Search::Beam { width: 1 } => SamplingStrategy::Greedy { best_of: 1 },
-        Search::Beam { width } => SamplingStrategy::BeamSearch {
-            beam_size: i32::try_from(*width)?,
+    let mut params = FullParams::new(if *beam == BeamWidth::GREEDY {
+        SamplingStrategy::Greedy { best_of: 1 }
+    } else {
+        SamplingStrategy::BeamSearch {
+            beam_size: beam.get().into(),
             patience: -1.0,
-        },
+        }
     });
+    let AudioContext::Positions(positions) = audio_context else {
+        anyhow::bail!("whisper.cpp comparison needs one fixed window size");
+    };
+    params.set_audio_ctx(i32::try_from(positions.get())?);
     params.set_n_threads(threads);
     params.set_language(Some(language.code()));
     params.set_no_context(true);
-    params.set_no_timestamps(!timestamps);
+    params.set_no_timestamps(!timing.timestamps());
     params.set_suppress_nst(*suppress_non_speech);
     params.set_temperature(0.0);
     params.set_temperature_inc(increment);
-    params.set_logprob_thold(*avg_logprob);
-    params.set_no_speech_thold(*no_speech_prob);
-    params.set_entropy_thold(*entropy);
+    params.set_logprob_thold(avg_logprob.get());
+    params.set_no_speech_thold(no_speech_prob.get());
+    params.set_entropy_thold(entropy.get());
     params.set_print_special(false);
     params.set_print_progress(false);
     params.set_print_realtime(false);
@@ -138,12 +136,17 @@ fn parameters(options: &TranscribeOptions, threads: i32) -> Result<FullParams<'s
 mod tests {
     use super::*;
     use roest::transcribe::policy;
+    use roest_whisper::TemperatureLadder;
 
     #[test]
     fn comparison_accepts_the_current_policy_with_or_without_fallback() {
-        let mut options = policy::options(policy::LANGUAGE, policy::BEAM, String::new());
+        let mut options = policy::Policy {
+            audio_context: AudioContext::Positions(crate::cli::Window::Fit.fixed(100, 16000)),
+            ..Default::default()
+        }
+        .options();
         assert!(parameters(&options, 1).is_ok());
-        options.fallback_temperatures.clear();
+        options.fallback = TemperatureLadder::OFF;
         assert!(parameters(&options, 1).is_ok());
     }
 
@@ -153,14 +156,16 @@ mod tests {
         for (options, field) in [
             (
                 TranscribeOptions {
-                    max_tokens: Some(32),
+                    timing: Timing::Timed {
+                        max_tokens: std::num::NonZeroUsize::new(32),
+                    },
                     ..defaults.clone()
                 },
                 "token limit",
             ),
             (
                 TranscribeOptions {
-                    recover_missed_speech: false,
+                    timing: Timing::Timed { max_tokens: None },
                     ..defaults.clone()
                 },
                 "recovery",
@@ -174,7 +179,7 @@ mod tests {
             ),
             (
                 TranscribeOptions {
-                    fallback_temperatures: vec![0.3],
+                    fallback: TemperatureLadder::new(vec![0.3]).expect("temperature"),
                     ..defaults
                 },
                 "ladder",

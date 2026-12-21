@@ -4,11 +4,14 @@
 use std::num::NonZeroU8;
 
 use roest_whisper::{
-    AudioContext, Language, SAMPLES_PER_POSITION, Search, TranscribeOptions, WINDOW_POSITIONS,
+    AudioContext, BeamWidth, Language, PreviewOptions, SAMPLES_PER_POSITION, TemperatureLadder,
+    TranscribeOptions, WINDOW_POSITIONS,
 };
 
 pub const LANGUAGE: Language = Language::NORWEGIAN;
-pub const BEAM: NonZeroU8 = NonZeroU8::new(5).expect("positive beam width");
+pub const DEFAULT_BEAM: BeamWidth = BeamWidth::new(5).expect("supported default width");
+/// Default for the configuration's numeric beam field.
+pub const BEAM: NonZeroU8 = NonZeroU8::new(DEFAULT_BEAM.get()).expect("positive beam width");
 
 /// Encoder positions of silence (up to 2 s) given to whisper after the audio.
 ///
@@ -35,40 +38,53 @@ pub const LONGEST_CLIP: usize = (WINDOW_POSITIONS - CONTEXT_MARGIN as usize) * S
 pub fn fit(margin: u16) -> AudioContext {
     AudioContext::Fit {
         margin: margin.into(),
-        minimum: 0,
+        minimum: None,
     }
 }
 
-/// Keep timestamps even for plain text. Without them nb-whisper lost and
-/// repeated more words both here and with whisper.cpp.
-pub fn options(language: Language, beam: NonZeroU8, prompt: String) -> TranscribeOptions {
-    TranscribeOptions {
-        search: match beam.get() {
-            1 => Search::Greedy,
-            width => Search::Beam {
-                width: width.into(),
-            },
-        },
-        audio_context: fit(CONTEXT_MARGIN),
-        suppress_non_speech: true,
-        prompt,
-        ..TranscribeOptions::new(language)
+/// Inputs shared by dictation, scoring and timed comparisons.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Policy {
+    pub language: Language,
+    pub beam: BeamWidth,
+    pub prompt: String,
+    pub audio_context: AudioContext,
+    pub fallback: TemperatureLadder,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            language: LANGUAGE,
+            beam: DEFAULT_BEAM,
+            prompt: String::new(),
+            audio_context: fit(CONTEXT_MARGIN),
+            fallback: TemperatureLadder::default(),
+        }
     }
 }
 
-/// Use a fast, untimed search for previews, keeping the prompt of the final.
-pub fn preview_options(options: &TranscribeOptions) -> TranscribeOptions {
-    // A timestamp-free decode also skips recovery. Keep the caller's static
-    // prompt. Feeding guesses back into the next window can propagate errors.
-    TranscribeOptions {
-        search: Search::Greedy,
-        timestamps: false,
-        fallback_temperatures: Vec::new(),
-        // Bound preview cost with the usual fitted context even when a
-        // caller requests full context or a different margin for finals.
-        // Whole-recording transcription never schedules previews.
+impl Policy {
+    /// Keep timestamps even for plain text. Without them nb-whisper lost and
+    /// repeated more words both here and with whisper.cpp.
+    pub fn options(self) -> TranscribeOptions {
+        TranscribeOptions {
+            beam: self.beam,
+            prompt: self.prompt,
+            audio_context: self.audio_context,
+            fallback: self.fallback,
+            suppress_non_speech: true,
+            ..TranscribeOptions::new(self.language)
+        }
+    }
+}
+
+/// Keep the final's static prompt. Bound preview cost with the usual
+/// margin even when a caller requests a different context for finals.
+pub fn preview_options(options: &TranscribeOptions) -> PreviewOptions {
+    PreviewOptions {
         audio_context: fit(CONTEXT_MARGIN),
-        ..options.clone()
+        ..PreviewOptions::from(options)
     }
 }
 
@@ -88,12 +104,10 @@ mod tests {
 
     #[test]
     fn the_longest_clip_keeps_its_margin() {
-        let context = options(LANGUAGE, BEAM, String::new()).audio_context;
+        let context = Policy::default().audio_context;
         let positions = |samples: usize| {
             let frames = samples / SAMPLES_PER_FRAME;
-            context
-                .positions(frames, WINDOW_POSITIONS)
-                .expect("context")
+            context.positions(frames).get()
         };
         let margin = usize::from(CONTEXT_MARGIN);
         assert_eq!(
@@ -108,22 +122,29 @@ mod tests {
 
     #[test]
     fn only_previews_change_the_search() {
-        let mut options = options(LANGUAGE, BEAM, "Bergen".into());
-        options.audio_context = roest_whisper::AudioContext::Full;
+        let options = Policy {
+            prompt: "Bergen".into(),
+            audio_context: AudioContext::Full,
+            ..Policy::default()
+        }
+        .options();
         let preview = preview_options(&options);
-        assert_eq!(preview.search, Search::Greedy);
         assert_eq!(preview.audio_context, fit(CONTEXT_MARGIN));
-        assert!(!preview.timestamps);
-        assert!(preview.fallback_temperatures.is_empty());
         assert_eq!(preview.prompt, options.prompt);
-        assert!(options.timestamps && !options.fallback_temperatures.is_empty());
+        assert!(options.timing.timestamps() && !options.fallback.as_slice().is_empty());
     }
 
     #[test]
     fn retry_preserves_the_requested_search_and_prompt() {
-        let mut first = options(Language::ENGLISH, NonZeroU8::MIN, "Oslo".into());
-        assert_eq!(first.search, Search::Greedy);
-        assert!(first.timestamps && first.suppress_non_speech);
+        let mut first = Policy {
+            language: Language::ENGLISH,
+            beam: BeamWidth::GREEDY,
+            prompt: "Oslo".into(),
+            ..Policy::default()
+        }
+        .options();
+        assert_eq!(first.beam, BeamWidth::GREEDY);
+        assert!(first.timing.timestamps() && first.suppress_non_speech);
         let retry = full_context_retry(&first);
         first.audio_context = AudioContext::Full;
         assert_eq!(retry, first);

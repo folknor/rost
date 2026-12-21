@@ -525,7 +525,7 @@ mod tests {
     #[test]
     fn a_single_stream_can_request_both_ranked_and_raw_rows() {
         use crate::token_model::Window;
-        use crate::token_model::scoring::{Progress, RankRequest, Ranking, Rules};
+        use crate::token_model::scoring::{Progress, RankRequest, Rules};
         use crate::vocab::{SpecialTokens, Vocab};
 
         let compute = compute(2);
@@ -544,20 +544,20 @@ mod tests {
             timestamp_begin: 28,
         };
         let vocab = Vocab::new(Vec::new(), special);
-        let options = crate::TranscribeOptions::new(crate::Language::ENGLISH);
         let rules = Rules::new(
             &vocab,
-            &options,
             Window {
                 start: 0,
                 encoded: 8,
                 remaining: 8,
             },
+            true,
+            false,
         );
         let rank = RankRequest {
             rules: &rules,
             progress: Progress::default(),
-            ranking: Ranking::Greedy,
+            beam: crate::BeamWidth::GREEDY,
         };
         let (parents, tokens) = ([0, 0, 0], [4, 5, 6]);
         prefill(&mut model, &[1, 2], &[]);

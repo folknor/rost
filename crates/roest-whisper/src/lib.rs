@@ -52,7 +52,10 @@ pub use engine::{Engine, EngineOptions, PreparedOptions, PreparedPreview};
 pub use error::{Error, ModelError, OptionError, Result};
 pub use language::Language;
 pub use loader::WeightFormat;
-pub use options::{AudioContext, Search, Thresholds, TranscribeOptions};
+pub use options::{
+    AudioContext, BeamWidth, Positions, PreviewOptions, TemperatureLadder, Thresholds, Timing,
+    TranscribeOptions,
+};
 pub use transcript::{
     Recovery, Segment, StopReason, Transcript, TranscriptionReport, WindowReport,
 };

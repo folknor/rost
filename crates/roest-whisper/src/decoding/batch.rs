@@ -3,29 +3,28 @@
 //! together and use the same cache layout as branching beams.
 
 use super::search::{Attempt, Choice, Random, Search, Text};
-use super::{DecodedWindow, Prepared, Rules, Window, probability, segments};
+use super::{DecodedWindow, Plan, Rules, Window, probability, segments};
 use crate::decoder::Decoder;
-use crate::token_model::scoring::Ranking;
 use crate::token_model::{Scored, Selection, Step, TokenModel};
-use crate::{Cancel, Result, Segment, TranscribeOptions, vocab::Vocab};
+use crate::{Cancel, Result, Segment, vocab::Vocab};
 
 /// Independent audio with a common model and options. A short search
 /// can start sampling while another is still doing beam search.
 pub(crate) fn decode_batch(
     models: &mut [Decoder<'_>],
     vocab: &Vocab,
-    prepared: &Prepared<'_>,
+    plan: &Plan,
     windows: &[Window],
     cancel: Cancel<'_>,
 ) -> Result<Vec<(DecodedWindow, usize)>> {
     assert_eq!(models.len(), windows.len());
-    let prompt = prepared.prompt;
+    let prompt = &plan.prompt;
     let len = prompt.tokens.len();
     Decoder::prefill_batch(models, &prompt.tokens, &[len - 1, prompt.start], cancel)?;
     let mut sessions = models
         .iter()
         .zip(windows)
-        .map(|(model, &window)| Session::new(model, vocab, prepared.options, window, len))
+        .map(|(model, &window)| Session::new(model, vocab, plan, window))
         .collect::<Result<Vec<_>>>()?;
     loop {
         let steps = sessions
@@ -48,7 +47,6 @@ pub(crate) fn decode_batch(
 pub(super) struct Session<'a> {
     search: Search<'a>,
     no_speech_prob: f32,
-    prompt: usize,
     // First-token scores survive the first attempt, just like the
     // prompt rows in the cache. No more no-speech checks are needed.
     first: Vec<f32>,
@@ -62,19 +60,12 @@ impl<'a> Session<'a> {
     pub fn new(
         model: &dyn TokenModel,
         vocab: &'a Vocab,
-        options: &'a TranscribeOptions,
+        plan: &'a Plan,
         window: Window,
-        prompt: usize,
     ) -> Result<Self> {
         assert!(window.longest_advance() > 0);
-        let width = options.search.width();
-        if !(1..=model.max_beams()).contains(&width) {
-            return Err(crate::Error::Options(crate::OptionError::BeamWidth {
-                width,
-                capacity: model.max_beams(),
-            }));
-        }
-        let first = if options.fallback_temperatures.is_empty() {
+        debug_assert!(model.max_beams() >= plan.capacity);
+        let first = if plan.fallback.as_slice().is_empty() {
             Vec::new()
         } else {
             model.scores(0).raw().to_vec()
@@ -83,9 +74,8 @@ impl<'a> Session<'a> {
         Ok(Self {
             search: Search {
                 reductions,
-                rules: Rules::new(vocab, options, window),
-                options,
-                room: model.context_limit() - prompt,
+                rules: Rules::new(vocab, window, plan.timestamps, plan.suppress_non_speech),
+                plan,
             },
             // Row one scores the start-of-transcript position, after
             // the static vocabulary prompt and before any draft.
@@ -95,10 +85,9 @@ impl<'a> Session<'a> {
                 vocab.special().no_speech,
             )
             .map_err(|error| error.at(window.start, 0, 1))?,
-            prompt,
             first,
             scores: Vec::new(),
-            active: vec![Attempt::new(Choice::Likeliest(Ranking::new(width)))],
+            active: vec![Attempt::new(Choice::Likeliest(plan.beam))],
             started: 0,
             winner: None,
         })
@@ -128,11 +117,11 @@ impl<'a> Session<'a> {
                 &mut step,
             )? {
                 self.winner = Some(Ok(text));
-                model.rewind(self.prompt + accepted);
+                model.rewind(self.search.plan.prompt.tokens.len() + accepted);
                 return Ok(step);
             }
             if draft.get(accepted) != step.tokens.first() {
-                model.rewind(self.prompt + accepted);
+                model.rewind(self.search.plan.prompt.tokens.len() + accepted);
                 return Ok(step);
             }
         }
@@ -146,18 +135,18 @@ impl<'a> Session<'a> {
     }
 
     fn silent(&self) -> bool {
-        self.no_speech_prob > self.search.options.thresholds.no_speech_prob
+        self.no_speech_prob > self.search.plan.thresholds.no_speech_prob.get()
     }
 
     fn unlikely(&self, text: &Text) -> bool {
-        text.avg_logprob() < f64::from(self.search.options.thresholds.avg_logprob)
+        text.avg_logprob() < f64::from(self.search.plan.thresholds.avg_logprob.get())
     }
 
     /// In ladder order, retain an acceptable finish only until an earlier
     /// attempt succeeds. Later rows (even errors) cannot then affect it.
     pub fn next(&mut self, model: &mut dyn TokenModel, cancel: Cancel<'_>) -> Result<Step> {
         let mut step = Step::default();
-        let temperatures = &self.search.options.fallback_temperatures;
+        let temperatures = self.search.plan.fallback.as_slice();
         let mut restarting = false;
         while !self.active.is_empty() {
             let mut attempts = std::mem::take(&mut self.active).into_iter();
@@ -200,13 +189,13 @@ impl<'a> Session<'a> {
             if !self.active.is_empty() || self.winner.is_some() {
                 break;
             }
-            model.rewind(self.prompt);
+            model.rewind(self.search.plan.prompt.tokens.len());
             restarting = true;
-            let end = (self.started + model.max_beams()).min(temperatures.len());
+            let end = (self.started + self.search.plan.capacity).min(temperatures.len());
             for (i, &temperature) in temperatures.iter().enumerate().take(end).skip(self.started) {
                 self.active.push(Attempt::new(Choice::Draw {
                     temperature,
-                    random: Random::for_attempt(i, model.context_limit()),
+                    random: Random::for_attempt(i, self.search.plan.context),
                 }));
             }
             self.started = end;

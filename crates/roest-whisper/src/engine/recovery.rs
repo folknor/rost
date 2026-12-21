@@ -2,7 +2,7 @@
 //! for. The words can even be from the *end* of the recording, timed much too early.
 //! Appending a decode from the timestamp would then repeat them. See reference/whisper-omissions.md.
 
-use crate::decoding::DecodedWindow;
+use crate::decoding::{DecodedWindow, Window};
 use crate::error::{Error, Result};
 use crate::transcript::{Segment, Work};
 use crate::{
@@ -25,6 +25,23 @@ const REPEATED_WORD_SPAN: usize = 8;
 
 /// Try two disjoint pieces once. Neither can itself retry or move the next window.
 pub(super) fn retry(
+    decoded: &mut DecodedWindow,
+    window: Window,
+    samples: &[f32],
+    work: &mut Work,
+    decode: impl FnMut(usize, usize) -> Result<(DecodedWindow, DecodedWindow, usize)>,
+) -> Result<Recovery> {
+    if decoded.advance != window.longest_advance()
+        || decoded.report.stop != crate::StopReason::EndToken
+    {
+        return Ok(Recovery::NotAttempted);
+    }
+    let start = window.start * SAMPLES_PER_FRAME;
+    let end = start + decoded.advance * SAMPLES_PER_FRAME;
+    split(&mut decoded.segments, &samples[start..end], work, decode)
+}
+
+fn split(
     original: &mut Vec<Segment>,
     samples: &[f32],
     work: &mut Work,

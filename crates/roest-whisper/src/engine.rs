@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::cancel::Cancel;
 use crate::cpu::{Isa, Level, physical_cores};
 use crate::decoder::{self, Decoder};
-use crate::decoding::{self, DecodedWindow, Prepared, Prompt, TOO_SHORT, Window};
+use crate::decoding::{self, DecodedWindow, Plan, TOO_SHORT, Window};
 use crate::encoder::{EncoderState, encode};
 use crate::error::{OptionError, Result};
 use crate::frame_time;
@@ -13,7 +13,7 @@ use crate::kernels::{CacheFormat, Compute};
 use crate::loader::{self, WeightFormat};
 use crate::mel::{Mel, Spectrogram, log_mel};
 use crate::model::Model;
-use crate::options::{AudioContext, FALLBACK_BATCH_CAP, TranscribeOptions};
+use crate::options::{AudioContext, PreviewOptions, TranscribeOptions};
 use crate::transcript::Transcript;
 
 mod recovery;
@@ -65,36 +65,26 @@ struct Workspace {
 /// Validated options and tokenized prompt for a particular loaded engine.
 pub struct PreparedOptions {
     identity: Arc<()>,
-    options: TranscribeOptions,
-    prompt: Prompt,
+    plan: Plan,
 }
 
-/// Engine-bound options checked for untimed greedy preview decoding.
+/// The plan for repeated previews on a particular engine.
 pub struct PreparedPreview(PreparedOptions);
 
 impl Engine {
-    /// Validate options and tokenize the prompt for repeated transcription.
+    /// Check the language, tokenize the prompt and resolve the search limits once.
     pub fn prepare_options(&self, options: TranscribeOptions) -> Result<PreparedOptions> {
-        options.validate()?;
-        options
-            .audio_context
-            .positions(0, self.model.dims.audio_context)?;
-        let prompt = decoding::prompt(&self.model.vocab, &options, self.model.dims.text_context)?;
         Ok(PreparedOptions {
             identity: Arc::clone(&self.identity),
-            options,
-            prompt,
+            plan: Plan::new(&self.model.vocab, options, self.model.dims.text_context)?,
         })
     }
 
-    fn checked_options<'a>(&self, prepared: &'a PreparedOptions) -> Result<Prepared<'a>> {
+    fn checked_options<'a>(&self, prepared: &'a PreparedOptions) -> Result<&'a Plan> {
         if !Arc::ptr_eq(&self.identity, &prepared.identity) {
             return Err(crate::Error::Options(OptionError::WrongEngine));
         }
-        Ok(Prepared {
-            options: &prepared.options,
-            prompt: &prepared.prompt,
-        })
+        Ok(&prepared.plan)
     }
 
     /// Transcribes 16 kHz mono audio of any length.
@@ -104,11 +94,9 @@ impl Engine {
     /// What is left counts in complete frames of 10 ms, and the minimum window length is set by `TOO_SHORT`:
     /// they give no text, whether they are a whole clip or its end.
     ///
-    /// If a timed text ends early with substantial sound left, the engine may try the window
-    /// once more in two independent parts. Each uses the configured audio context. This does
-    /// not change where the next window starts. Disabling timestamps or setting an
-    /// explicit token limit disables this retry. It can also be disabled with
-    /// [`TranscribeOptions::recover_missed_speech`].
+    /// With [`crate::Timing::Recover`], a timed text that ends early with substantial
+    /// sound left may be tried once more in two independent parts. Each uses the configured
+    /// audio context. This does not change where the next window starts.
     ///
     /// Prepare options on this engine with [`Self::prepare_options`].
     pub fn transcribe(
@@ -119,7 +107,7 @@ impl Engine {
     ) -> Result<crate::TranscriptionReport> {
         let prepared = self.checked_options(options)?;
         let mel = log_mel(&self.model.mel_filters, &self.compute, samples, cancel)?;
-        self.transcribe_mel_in_workspace(&mel, samples, &prepared, None, cancel)
+        self.transcribe_mel_in_workspace(&mel, samples, prepared, None, cancel)
     }
 
     /// Transcribe a sample range of a growing spectrogram as an independent clip.
@@ -135,16 +123,16 @@ impl Engine {
         self.section(
             spectrogram,
             range,
-            &self.checked_options(options)?,
+            self.checked_options(options)?,
             None,
             cancel,
         )
     }
 
     /// Validate options for repeated speculative previews.
-    pub fn prepare_preview_options(&self, options: TranscribeOptions) -> Result<PreparedPreview> {
-        Self::check_preview(&options)?;
-        self.prepare_options(options).map(PreparedPreview)
+    pub fn prepare_preview_options(&self, options: PreviewOptions) -> Result<PreparedPreview> {
+        self.prepare_options(options.into_options())
+            .map(PreparedPreview)
     }
 
     /// Tentative text from a growing clip. Only the first window can
@@ -161,7 +149,7 @@ impl Engine {
         self.section(
             spectrogram,
             range,
-            &self.checked_options(&options.0)?,
+            self.checked_options(&options.0)?,
             Some(draft),
             cancel,
         )
@@ -199,25 +187,11 @@ impl Engine {
         &self.compute
     }
 
-    fn check_preview(options: &TranscribeOptions) -> Result<()> {
-        if options.search.width() != 1
-            || options.timestamps
-            || !options.fallback_temperatures.is_empty()
-        {
-            return Err(crate::Error::Options(OptionError::Preview {
-                width: options.search.width(),
-                timestamps: options.timestamps,
-                fallback_count: options.fallback_temperatures.len(),
-            }));
-        }
-        Ok(())
-    }
-
     fn section(
         &self,
         spectrogram: &Spectrogram,
         range: std::ops::Range<usize>,
-        prepared: &Prepared<'_>,
+        prepared: &Plan,
         draft: Option<&[u32]>,
         cancel: Cancel<'_>,
     ) -> Result<crate::TranscriptionReport> {
@@ -235,7 +209,7 @@ impl Engine {
         &self,
         mel: &Mel,
         samples: &[f32],
-        prepared: &Prepared<'_>,
+        prepared: &Plan,
         draft: Option<&[u32]>,
         cancel: Cancel<'_>,
     ) -> Result<crate::TranscriptionReport> {
@@ -254,13 +228,11 @@ impl Engine {
         workspace: &mut Workspace,
         mel: &Mel,
         samples: &[f32],
-        prepared: &Prepared<'_>,
+        prepared: &Plan,
         draft: Option<&[u32]>,
         cancel: Cancel<'_>,
     ) -> Result<crate::TranscriptionReport> {
-        let options = prepared.options;
         let model = &self.model;
-        let full = model.dims.audio_context;
         let Workspace {
             audio,
             decoder,
@@ -275,8 +247,7 @@ impl Engine {
         let mut windows = Vec::new();
         let mut transcript = transcribe_windows(
             mel.audio_frames(),
-            options.audio_context,
-            full,
+            prepared.audio_context,
             |first, window, work| {
                 let mut stream = pass.stream(decoder, audio, mel, first, window)?;
                 let hints = draft.filter(|_| first == 0);
@@ -292,19 +263,9 @@ impl Engine {
                 if hints.is_some() {
                     preview_tokens = std::mem::take(&mut decoded.tokens);
                 }
-                if options.recover_missed_speech
-                    && options.timestamps
-                    && options.max_tokens.is_none()
-                    && decoded.advance == window.longest_advance()
-                    && decoded.tokens.last() == Some(&model.vocab.special().end_of_text)
-                {
-                    let start = first * crate::SAMPLES_PER_FRAME;
-                    let end = start + decoded.advance * crate::SAMPLES_PER_FRAME;
-                    decoded.report.recovery = recovery::retry(
-                        &mut decoded.segments,
-                        &samples[start..end],
-                        work,
-                        |cut, remaining| {
+                if prepared.recover {
+                    decoded.report.recovery =
+                        recovery::retry(&mut decoded, window, samples, work, |cut, remaining| {
                             let parts =
                                 [mel.section(first, cut), mel.section(first + cut, remaining)];
                             let pair = pass.pair(
@@ -316,8 +277,7 @@ impl Engine {
                             )?;
                             let [(left, a), (right, b)] = pair;
                             Ok((left, right, a + b))
-                        },
-                    )?;
+                        })?;
                 }
                 decoded.report.start = frame_time(first);
                 windows.push(decoded.report);
@@ -335,7 +295,7 @@ impl Engine {
 
 struct Pass<'a> {
     engine: &'a Engine,
-    prepared: &'a Prepared<'a>,
+    prepared: &'a Plan,
     cancel: Cancel<'a>,
 }
 
@@ -360,21 +320,12 @@ impl Pass<'_> {
             audio,
             self.cancel,
         )?;
-        // The default ladder fits in one batch. Bound extra storage
-        // even for arbitrarily long caller-supplied ladders.
-        let capacity = self.prepared.options.search.width().max(
-            self.prepared
-                .options
-                .fallback_temperatures
-                .len()
-                .min(FALLBACK_BATCH_CAP),
-        );
         Decoder::new(
             &engine.model.decoder,
             &engine.compute,
             storage,
             audio,
-            capacity,
+            self.prepared.capacity,
             engine.audio_cache,
             self.cancel,
         )
@@ -388,14 +339,9 @@ impl Pass<'_> {
         starts: [usize; 2],
         lengths: [usize; 2],
     ) -> Result<[(DecodedWindow, usize); 2]> {
-        let full = self.engine.model.dims.audio_context;
-        let window = |start, remaining| {
-            Window::for_remaining(start, self.prepared.options.audio_context, remaining, full)
-        };
-        let windows = [
-            window(starts[0], lengths[0])?,
-            window(starts[1], lengths[1])?,
-        ];
+        let window =
+            |start, remaining| Window::for_remaining(start, self.prepared.audio_context, remaining);
+        let windows = [window(starts[0], lengths[0]), window(starts[1], lengths[1])];
         let [left, right] = storage;
         let mut streams = [
             self.stream(left, audio, &parts[0], 0, windows[0])?,
@@ -417,12 +363,10 @@ impl Pass<'_> {
 
 /// Goes through a clip of `frames` mel frames, and puts the segments of its windows on one clock.
 ///
-/// `transcribe` gets the frame a window starts at and what the window covers. `full` is the model's
-/// audio context.
+/// `transcribe` gets the frame a window starts at and what the window covers.
 fn transcribe_windows(
     frames: usize,
     context: AudioContext,
-    full: usize,
     mut transcribe: impl FnMut(usize, Window, &mut crate::transcript::Work) -> Result<DecodedWindow>,
 ) -> Result<Transcript> {
     let mut transcript = Transcript::default();
@@ -430,7 +374,7 @@ fn transcribe_windows(
     let mut seen = 0usize;
     while frames - first > TOO_SHORT {
         let remaining = frames - first;
-        let window = Window::for_remaining(first, context, remaining, full)?;
+        let window = Window::for_remaining(first, context, remaining);
         let end = first + window.longest_advance();
         transcript.work.windows += 1;
         // An unfinished segment can move the next start back into audio already encoded.
@@ -463,12 +407,16 @@ mod tests {
     use crate::error::Error;
     use crate::language::Language;
     use crate::loader::tests::sample_model;
-    use crate::options::Search;
+    use crate::options::{AverageLogProb, BeamWidth, NoSpeechProb, TemperatureLadder, Timing};
     use crate::transcript::Segment;
+
+    fn fixed() -> AudioContext {
+        AudioContext::Positions(50.try_into().expect("positions"))
+    }
 
     const FIT: AudioContext = AudioContext::Fit {
         margin: 5,
-        minimum: 0,
+        minimum: None,
     };
 
     /// What a scripted window gives: its segments in frames from its start, and its advance.
@@ -480,7 +428,7 @@ mod tests {
 
     fn scripted(frames: usize, context: AudioContext, script: &[Scripted<'_>]) -> Windows {
         let mut asked = Vec::new();
-        let transcript = transcribe_windows(frames, context, 50, |first, window, _| {
+        let transcript = transcribe_windows(frames, context, |first, window, _| {
             let (segments, advance) = script[asked.len()];
             asked.push((first, window.encoded, window.remaining));
             let segments = segments.iter().map(|&(start, end, text)| Segment {
@@ -512,24 +460,24 @@ mod tests {
         let script: [Scripted<'_>; 4] = [
             (&[(0, 20, " a"), (24, 40, " b")], 40),
             (&[(20, 60, " c")], 100),
-            (&[], 71),
+            (&[], 2971),
             (&[(2, 30, " d")], 30),
         ];
-        let (asked, segments) = scripted(241, FIT, &script);
+        let (asked, segments) = scripted(3141, FIT, &script);
         assert_eq!(
             asked,
             [
-                (0, 100, 241),
-                (40, 100, 201),
-                (140, 100, 101),
-                (211, 40, 30)
+                (0, 3000, 3141),
+                (40, 3000, 3101),
+                (140, 3000, 3001),
+                (3111, 40, 30)
             ]
         );
         let expected = [
             (0, 20, " a"),
             (24, 40, " b"),
             (60, 100, " c"),
-            (213, 241, " d"),
+            (3113, 3141, " d"),
         ];
         assert_eq!(segments, expected.map(|(a, b, t)| (a, b, t.to_owned())));
     }
@@ -538,18 +486,18 @@ mod tests {
     fn ten_frames_are_too_short_for_a_window() {
         for frames in 0..=10 {
             assert_eq!(scripted(frames, FIT, &[]), (Vec::new(), Vec::new()));
-            let (asked, _) = scripted(100 + frames, AudioContext::Full, &[(&[], 100)]);
+            let (asked, _) = scripted(100 + frames, fixed(), &[(&[], 100)]);
             assert_eq!(asked, [(0, 100, 100 + frames)]);
         }
         assert_eq!(scripted(11, FIT, &[(&[], 11)]).0, [(0, 22, 11)]);
-        let two = scripted(111, AudioContext::Full, &[(&[], 100), (&[], 11)]).0;
+        let two = scripted(111, fixed(), &[(&[], 100), (&[], 11)]).0;
         assert_eq!(two, [(0, 100, 111), (100, 100, 11)]);
     }
 
     #[test]
     fn a_window_that_fails_ends_the_transcription() {
         let mut windows = 0;
-        let result = transcribe_windows(300, AudioContext::Full, 50, |_, window, _| {
+        let result = transcribe_windows(300, fixed(), |_, window, _| {
             windows += 1;
             if windows == 2 {
                 return Err(Error::Cancelled);
@@ -627,10 +575,6 @@ mod tests {
             second.transcribe(&[], &prepared, Cancel::never()),
             Err(Error::Options(_))
         ));
-        assert!(matches!(
-            first.prepare_options(options(AudioContext::Positions(usize::MAX))),
-            Err(Error::Options(_))
-        ));
     }
 
     /// A tone that changes all the time.
@@ -646,7 +590,7 @@ mod tests {
 
     fn options(audio_context: AudioContext) -> TranscribeOptions {
         TranscribeOptions {
-            search: Search::Beam { width: 2 },
+            beam: BeamWidth::new(2).expect("width"),
             audio_context,
             ..TranscribeOptions::new(Language::NORWEGIAN)
         }
@@ -666,9 +610,8 @@ mod tests {
         } = engine;
         let cancel = Cancel::never();
         let mel = log_mel(&model.mel_filters, compute, samples, cancel).expect("a spectrogram");
-        let full = model.dims.audio_context;
         let context = options.audio_context;
-        transcribe_windows(mel.audio_frames(), context, full, |first, window, _| {
+        transcribe_windows(mel.audio_frames(), context, |first, window, _| {
             let mut audio = EncoderState::default();
             let positions = window.positions();
             encode(
@@ -699,9 +642,7 @@ mod tests {
     fn windows_leave_nothing_behind_and_threads_change_nothing() {
         for isa in Isa::all() {
             // Windows of equal size, and a full one followed by a short one.
-            for (frames, context, windows) in
-                [(350, AudioContext::Positions(50), 4), (3200, FIT, 2)]
-            {
+            for (frames, context, windows) in [(350, fixed(), 4), (3200, FIT, 2)] {
                 let (samples, options) = (sound(frames), options(context));
                 let one = load(1, Some(isa.level()));
                 let prepared = one.prepare_options(options.clone()).expect("options");
@@ -716,7 +657,7 @@ mod tests {
                 assert_eq!(found.work.windows, windows);
                 // The buffers of a transcription with other options, and of this one, change nothing.
                 let greedy = TranscribeOptions {
-                    search: Search::Greedy,
+                    beam: BeamWidth::GREEDY,
                     audio_context: AudioContext::Full,
                     ..options.clone()
                 };
@@ -753,11 +694,13 @@ mod tests {
     fn a_growing_section_matches_a_fresh_clip_including_temperature_retries() {
         for isa in Isa::all() {
             let engine = load(2, Some(isa.level()));
-            let mut options = options(AudioContext::Positions(50));
-            options.thresholds.avg_logprob = f32::INFINITY;
-            options.thresholds.no_speech_prob = 1.0;
-            options.fallback_temperatures = vec![0.3, 0.7];
-            options.max_tokens = Some(5);
+            let mut options = options(fixed());
+            options.thresholds.avg_logprob = AverageLogProb::ALWAYS_SUSPECT;
+            options.thresholds.no_speech_prob = NoSpeechProb::NEVER_DROP;
+            options.fallback = TemperatureLadder::new(vec![0.3, 0.7]).expect("ladder");
+            options.timing = Timing::Timed {
+                max_tokens: NonZeroUsize::new(5),
+            };
             let options = engine.prepare_options(options).expect("options");
             let audio = sound(210);
             let mut stream = Spectrogram::default();
@@ -814,19 +757,21 @@ mod tests {
             for width in [1, 3] {
                 for fallback in [false, true] {
                     let mut options = options(FIT);
-                    options.search = Search::Beam { width };
-                    options.max_tokens = Some(6);
+                    options.beam = width.try_into().expect("width");
+                    options.timing = Timing::Timed {
+                        max_tokens: NonZeroUsize::new(6),
+                    };
                     if fallback {
-                        options.thresholds.avg_logprob = f32::INFINITY;
-                        options.thresholds.no_speech_prob = 1.0;
+                        options.thresholds.avg_logprob = AverageLogProb::ALWAYS_SUSPECT;
+                        options.thresholds.no_speech_prob = NoSpeechProb::NEVER_DROP;
                     } else {
-                        options.fallback_temperatures.clear();
+                        options.fallback = TemperatureLadder::OFF;
                     }
-                    let options = engine.prepare_options(options).expect("options");
-                    let prepared = engine.checked_options(&options).expect("same engine");
+                    let prepared = engine.prepare_options(options).expect("options");
+                    let prepared = engine.checked_options(&prepared).expect("same engine");
                     let pass = Pass {
                         engine: &engine,
-                        prepared: &prepared,
+                        prepared,
                         cancel,
                     };
                     let Workspace {
@@ -842,21 +787,22 @@ mod tests {
                         let window = Window {
                             start: 0,
                             remaining,
-                            encoded: 2 * FIT.positions(remaining, 1500).expect("context"),
+                            encoded: 2 * FIT.positions(remaining).get(),
                         };
                         let mut stream = pass
                             .stream(decoder, audio, part, 0, window)
                             .expect("stream");
-                        let one = decoding::decode_window(
+                        let single = decoding::decode_one(
                             &mut stream,
                             &engine.model.vocab,
-                            prepared.options,
+                            prepared,
                             window,
+                            &[],
                             cancel,
                         )
                         .expect("single");
-                        assert_eq!(text, one);
-                        assert_eq!(count, prepared.options.fallback_temperatures.len());
+                        assert_eq!((text, count), single);
+                        assert_eq!(count, prepared.fallback.as_slice().len());
                     }
                 }
             }
@@ -868,10 +814,7 @@ mod tests {
         for isa in Isa::all() {
             let engine = load(3, Some(isa.level()));
             let cancel = Cancel::never();
-            let mut options = options(FIT);
-            options.search = Search::Greedy;
-            options.timestamps = false;
-            options.fallback_temperatures.clear();
+            let options = PreviewOptions::from(&options(FIT));
             let options = engine
                 .prepare_preview_options(options)
                 .expect("preview options");
@@ -904,7 +847,7 @@ mod tests {
 
     #[test]
     fn overlap_counts_real_frames_seen_again_but_never_silence() {
-        let transcript = transcribe_windows(205, AudioContext::Full, 50, |first, window, _| {
+        let transcript = transcribe_windows(205, fixed(), |first, window, _| {
             Ok(DecodedWindow {
                 report: Default::default(),
                 segments: Vec::new(),
@@ -924,9 +867,7 @@ mod tests {
     #[test]
     fn the_caller_can_stop_it_at_any_point() {
         let (engine, samples) = (engine(2), sound(250));
-        let options = engine
-            .prepare_options(options(AudioContext::Positions(50)))
-            .expect("options");
+        let options = engine.prepare_options(options(fixed())).expect("options");
         let mut stops = 0;
         loop {
             let asked = Cell::new(0);
@@ -950,22 +891,18 @@ mod tests {
             .transcribe(&[], &prepared, Cancel::never())
             .expect("empty clip");
         assert_eq!(none.transcript, Transcript::default());
-        assert!(engine.prepare_preview_options(good.clone()).is_err());
-        let bad = [
-            options(AudioContext::Positions(1501)),
-            TranscribeOptions {
-                max_tokens: Some(0),
-                ..good.clone()
-            },
-            TranscribeOptions {
-                language: "yue".parse().expect("a language of newer models"),
-                ..good
-            },
-        ];
-        for options in bad {
-            let result = engine.prepare_options(options);
-            assert!(matches!(result, Err(Error::Options(_))));
-        }
+        let bad = TranscribeOptions {
+            language: "yue".parse().expect("a language of newer models"),
+            ..good
+        };
+        assert!(matches!(
+            engine.prepare_preview_options(PreviewOptions::from(&bad)),
+            Err(Error::Options(_))
+        ));
+        assert!(matches!(
+            engine.prepare_options(bad),
+            Err(Error::Options(_))
+        ));
     }
 
     #[test]

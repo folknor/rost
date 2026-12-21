@@ -1,4 +1,4 @@
-use crate::{FRAMES_PER_POSITION, Result};
+use crate::FRAMES_PER_POSITION;
 
 /// This many frames or fewer are too short to hold speech. A timestamp that leaves no more of the clip
 /// ends the text, and [`crate::Engine::transcribe`] starts no window for so little.
@@ -24,13 +24,12 @@ impl Window {
         start: usize,
         context: crate::AudioContext,
         remaining: usize,
-        full: usize,
-    ) -> Result<Self> {
-        Ok(Self {
+    ) -> Self {
+        Self {
             start,
-            encoded: FRAMES_PER_POSITION * context.positions(remaining, full)?,
+            encoded: FRAMES_PER_POSITION * context.positions(remaining).get(),
             remaining,
-        })
+        }
     }
 
     pub(crate) fn positions(&self) -> usize {

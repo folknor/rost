@@ -1,5 +1,4 @@
 use super::*;
-use crate::TranscribeOptions;
 use crate::kernels::{Compute, Epilogue, Linear, Rows};
 use crate::token_model::Window;
 use crate::vocab::{SpecialTokens, Vocab};
@@ -47,9 +46,7 @@ fn compare(c: &Compute, size: usize) {
     let product = c.vector_product(&layer).expect("vector kernel");
     let mut tiles = Tiles::default();
     for suppress in [false, true] {
-        let mut options = TranscribeOptions::new(crate::Language::NORWEGIAN);
-        options.suppress_non_speech = suppress;
-        let rules = Rules::new(&vocab, &options, window);
+        let rules = Rules::new(&vocab, window, true, suppress);
         let rank = |last, width, finished| {
             Selection::Rank(RankRequest {
                 rules: &rules,
@@ -58,7 +55,7 @@ fn compare(c: &Compute, size: usize) {
                     time: 10,
                     finished,
                 },
-                ranking: Ranking::new(width),
+                beam: BeamWidth::new(width).expect("width"),
             })
         };
         let closing = rank(Last::Closing, 5, Some(10));
@@ -97,7 +94,7 @@ fn compare(c: &Compute, size: usize) {
                         let got = result.expect("valid");
                         assert_eq!(expected.total.to_bits(), got.total.to_bits());
                         assert_eq!(expected.best, got.best);
-                        if rank.progress.last == Last::Words && rank.ranking.width() == 8 {
+                        if rank.progress.last == Last::Words && rank.beam.get() == 8 {
                             let has = |token| got.best.iter().any(|&(_, id)| id == token);
                             assert_eq!(has(1023), !suppress);
                             assert!(has(special.end_of_text));

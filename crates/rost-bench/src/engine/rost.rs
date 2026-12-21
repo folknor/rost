@@ -3,15 +3,14 @@ use std::time::Instant;
 
 use anyhow::{Result, ensure};
 use roest::transcribe::policy;
-use roest_whisper::{AudioContext, Cancel, EngineOptions, TranscribeOptions};
+use roest_whisper::{Cancel, EngineOptions, TranscribeOptions};
 
 use super::{Outcome, Run};
-use crate::cli::{self, Cache, Weights};
+use crate::cli::{Cache, Weights};
 
 #[derive(Clone, Copy)]
-pub struct Settings<'a> {
+pub struct Settings {
     pub audio_cache: Cache,
-    pub prompt: &'a str,
     pub encoder_weights: Weights,
     pub retry_full: bool,
 }
@@ -19,10 +18,9 @@ pub struct Settings<'a> {
 pub fn transcribe(
     args: &Run<'_>,
     samples: &[f32],
-    config: Settings<'_>,
-    mut options: TranscribeOptions,
+    config: Settings,
+    options: TranscribeOptions,
 ) -> Result<Outcome> {
-    options.prompt = config.prompt.to_owned();
     let start = Instant::now();
     let load_options = EngineOptions {
         audio_cache: config.audio_cache.into(),
@@ -33,9 +31,6 @@ pub fn transcribe(
     let engine = roest_whisper::Engine::load(args.model, &load_options)?;
     let load = start.elapsed();
 
-    let full = engine.model().dims.audio_context;
-    let audio_context = cli::positions(options.audio_context, samples.len(), full)?;
-    options.audio_context = AudioContext::Positions(audio_context);
     // In fit-then-full, time both calls regardless of the text. Only the app filters the first
     // result and decides whether it warrants another attempt.
     let retry = config
@@ -49,7 +44,6 @@ pub fn transcribe(
         text: None,
         threads_used: Some(engine.compute().threads()),
         work: None,
-        audio_context,
         build: crate::report::build(engine.compute().isa()),
     };
     for pass in 1..=args.passes.get() {

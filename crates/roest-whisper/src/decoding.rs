@@ -1,23 +1,26 @@
 //! The search for the text of one window.
 
 mod batch;
+mod plan;
 mod search;
 mod segments;
 #[cfg(test)]
 mod tests;
 
 use crate::cancel::Cancel;
-use crate::error::{Error, OptionError, Result};
+use crate::error::Result;
 use crate::kernels::Isa;
-use crate::options::TranscribeOptions;
 pub(crate) use crate::token_model::TOO_SHORT;
 use crate::token_model::TokenModel;
 pub use crate::token_model::Window;
 use crate::token_model::scoring::{InvalidScores, Rules, index};
 use crate::transcript::Segment;
 use crate::vocab::Vocab;
+#[cfg(test)]
+use crate::{Error, TranscribeOptions};
 use batch::Session;
 pub(crate) use batch::decode_batch;
+pub(crate) use plan::Plan;
 
 /// Maximum candidate tokens verified in one causal pass.
 const DRAFT_TOKENS: usize = 32;
@@ -45,7 +48,7 @@ pub struct DecodedWindow {
 }
 
 /// Finds the text of a window, including the retries of
-/// [`TranscribeOptions::fallback_temperatures`].
+/// [`TranscribeOptions::fallback`].
 ///
 /// As whisper.cpp does by default, a text cannot begin with a blank or end at once, and a timestamp
 /// it begins with is at most one second. Unlike there, a timestamp that ends a segment is always
@@ -58,11 +61,11 @@ pub struct DecodedWindow {
 /// is trusted that nothing is said between the segment before and this one.
 ///
 /// A text that reaches a limit is kept as it is, including the token that reached it. That limit is
-/// [`TranscribeOptions::max_tokens`], or having no room left to give the model the next token.
+/// [`crate::Timing::max_tokens`], or having no room left to give the model the next token.
 ///
 /// Log-probabilities are the model's own at every temperature, out of the tokens that could follow.
 ///
-/// `options` must pass [`TranscribeOptions::validate`], `window` must have encoded audio, and `model`
+/// `window` must have encoded audio, and `model`
 /// must know the tokens of `vocab` and allow as many beams as the search is wide.
 #[cfg(test)]
 pub(crate) fn decode_window(
@@ -72,60 +75,35 @@ pub(crate) fn decode_window(
     window: Window,
     cancel: Cancel<'_>,
 ) -> Result<DecodedWindow> {
-    decode_window_with_draft(model, vocab, options, window, &[], cancel)
-}
-
-/// As [decode_window], with candidate tokens from an earlier greedy
-/// preview of this same growing window. Verify up to 32 text tokens in
-/// one causal pass. Forcing even an agreed prefix would feed guesses
-/// back into the model, so every token is chosen anew. Wider beams and
-/// searches with fallback ignore the draft.
-#[cfg(test)]
-pub(crate) fn decode_window_with_draft(
-    model: &mut dyn TokenModel,
-    vocab: &Vocab,
-    options: &TranscribeOptions,
-    window: Window,
-    draft: &[u32],
-    cancel: Cancel<'_>,
-) -> Result<DecodedWindow> {
-    let prompt = prompt(vocab, options, model.context_limit())?;
-    let prepared = Prepared {
-        options,
-        prompt: &prompt,
-    };
-    decode_one(model, vocab, &prepared, window, draft, cancel).map(|(text, _)| text)
+    let plan = Plan::for_model(model, vocab, options.clone())?;
+    decode_one(model, vocab, &plan, window, &[], cancel).map(|(text, _)| text)
 }
 
 pub(crate) fn decode_one(
     model: &mut dyn TokenModel,
     vocab: &Vocab,
-    prepared: &Prepared<'_>,
+    plan: &Plan,
     window: Window,
     draft: &[u32],
     cancel: Cancel<'_>,
 ) -> Result<(DecodedWindow, usize)> {
-    let options = prepared.options;
-    let prompt = prepared.prompt;
+    let prompt = &plan.prompt;
     let mut tokens = std::borrow::Cow::Borrowed(prompt.tokens.as_slice());
     let len = prompt.tokens.len();
     let mut want = vec![len - 1, prompt.start];
-    if !draft.is_empty() && options.search.width() == 1 && options.fallback_temperatures.is_empty()
-    {
-        // No score after the end token is useful. Bound speculative
-        // work even if the caller hands us a whole long transcript.
-        let room = (model.context_limit() - len).min(options.max_tokens.unwrap_or(usize::MAX));
+    if !draft.is_empty() {
+        // Only the first window of a preview receives a draft.
         tokens.to_mut().extend(
             draft
                 .iter()
                 .copied()
-                .take(room.min(DRAFT_TOKENS))
+                .take(plan.draft_tokens)
                 .take_while(|&id| vocab.special().is_text(id)),
         );
         want.extend(len..tokens.len());
     }
     model.prefill(&tokens, &want, cancel)?;
-    let mut session = Session::new(model, vocab, options, window, len)?;
+    let mut session = Session::new(model, vocab, plan, window)?;
     let mut step = session.verify(model, &tokens[len..], cancel)?;
     while !step.tokens.is_empty() {
         model.step(
@@ -137,51 +115,6 @@ pub(crate) fn decode_one(
         step = session.next(model, cancel)?;
     }
     session.finish(vocab)
-}
-
-pub(crate) struct Prepared<'a> {
-    pub options: &'a TranscribeOptions,
-    pub prompt: &'a Prompt,
-}
-
-/// What the model is given before its first token of text.
-pub(crate) struct Prompt {
-    pub tokens: Vec<u32>,
-    /// Where the start of the transcript is in `tokens`, after the caller's text.
-    pub start: usize,
-}
-
-/// What the model is given before its first token of text: the caller's text if there is any, and
-/// then the start of the transcript, as OpenAI gives it (see `THIRD-PARTY-NOTICES.md`). Fails if the model does not know the language, if the caller's
-/// text is too long or cannot be encoded, or if `limit`, the text context, has no room.
-pub(crate) fn prompt(vocab: &Vocab, options: &TranscribeOptions, limit: usize) -> Result<Prompt> {
-    let special = vocab.special();
-    let mut prompt = Vec::new();
-    let text = options.prompt.trim();
-    if !text.is_empty() {
-        let tokens = vocab.encode(&format!(" {text}"))?;
-        let most = (limit / 2).saturating_sub(1);
-        if tokens.len() > most {
-            return Err(Error::Options(OptionError::PromptLength {
-                tokens: tokens.len(),
-                maximum: most,
-            }));
-        }
-        prompt.push(special.previous_text);
-        prompt.extend(tokens);
-    }
-    let start = prompt.len();
-    prompt.extend(special.transcription_prompt(options.language, options.timestamps)?);
-    if prompt.len() > limit {
-        return Err(Error::Options(OptionError::TextContext {
-            required: prompt.len(),
-            available: limit,
-        }));
-    }
-    Ok(Prompt {
-        tokens: prompt,
-        start,
-    })
 }
 
 /// The probability of `token`, out of all tokens.
