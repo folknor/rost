@@ -15,12 +15,6 @@
 
 Filed from the hygiene hunt. This file covers `crates/rost-vad`, `crates/rost-onnx` and `crates/rost-live`, and the values the library crates share with the binary. The other areas are in `notes/hygiene-app.md`, `notes/hygiene-whisper.md`, `notes/hygiene-vad-live.md` and `notes/hygiene-bench.md`, and the defects in `notes/bugs.md`. Each entry names the scope reports it came from, in parentheses. Unverified: hunters read the code and did not run it.
 
-## VL-001 - The wake model sample rate is implicit
-
-The bundled wake models require 16 kHz audio, but rost-wake exposes no
-rate constant. Decide whether to expose the rate, introduce a rate-bearing
-input type, or keep the requirement in the streaming API documentation.
-
 ## VL-006 - rost-live's piece and preview policy are private consts, partly unnamed, and the bench cannot sweep them
 
 - `boundary.rs`: `PIECE_FRAMES`, `MIN_PIECE_FRAMES`, `MIN_WORD_GAP` (a raw 10

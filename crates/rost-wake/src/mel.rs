@@ -44,7 +44,8 @@ impl Mel {
         Ok(Self { basis, filters })
     }
 
-    /// Eight frames in dB, from samples already rounded to the PCM16 range.
+    /// Eight frames in dB, from mono audio at [`crate::SAMPLE_RATE`] Hz already
+    /// rounded to the PCM16 range.
     /// The floor depends on the maximum across this entire call.
     pub fn compute(&self, pcm: &[f32; SAMPLES]) -> Result<[[f32; BINS]; FRAMES]> {
         let mut frames = [[0.0f32; BINS]; FRAMES];

@@ -13,6 +13,9 @@ pub use classifier::Classifier;
 pub use embedding::Encoder;
 pub use mel::Mel;
 
+/// Sample rate in Hz required by the openWakeWord mel model.
+pub const SAMPLE_RATE: usize = 16_000;
+
 /// Audio per call, including the 480 samples retained from the previous hop.
 pub const SAMPLES: usize = 1760;
 pub const HOP: usize = 1280;
