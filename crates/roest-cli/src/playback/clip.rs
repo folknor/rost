@@ -1,3 +1,4 @@
+use std::fmt;
 use std::fs::File;
 use std::path::Path;
 
@@ -13,6 +14,20 @@ use tracing::{debug, info};
 const MAX_CLIP_SECONDS: usize = 10;
 // Bound memory even if the source advertises a very high sample rate.
 const MAX_CLIP_SAMPLES: usize = MAX_CLIP_SECONDS * 192_000;
+
+#[derive(Debug)]
+struct ClipTooLarge;
+
+impl fmt::Display for ClipTooLarge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Wake sound exceeds {MAX_CLIP_SECONDS} seconds or {MAX_CLIP_SAMPLES} samples"
+        )
+    }
+}
+
+impl std::error::Error for ClipTooLarge {}
 
 /// A sound file decoded to mono samples.
 pub struct SoundClip {
@@ -92,7 +107,7 @@ fn decode(path: &Path) -> Result<(Vec<f32>, u32)> {
         let max_samples = MAX_CLIP_SAMPLES.min((this as usize).saturating_mul(MAX_CLIP_SECONDS));
         ensure!(
             audio.frames() <= max_samples.saturating_sub(samples.len()),
-            "Wake sound exceeds {MAX_CLIP_SECONDS} seconds or {MAX_CLIP_SAMPLES} samples"
+            ClipTooLarge
         );
         audio.copy_to_vec_interleaved(&mut interleaved);
         samples.extend(
@@ -153,10 +168,15 @@ mod tests {
     fn oversized_wake_sound_is_refused() -> Result<()> {
         let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
         let path = folder.path().join("wake.wav");
-        let samples = vec![0; 8_000 * MAX_CLIP_SECONDS + 1];
+        let mut samples = vec![0; 8_000 * MAX_CLIP_SECONDS];
+        std::fs::write(&path, wav(1, 8_000, &samples))?;
+        let (decoded, _) = decode(&path)?;
+        assert_eq!(decoded.len(), samples.len());
+
+        samples.push(0);
         std::fs::write(&path, wav(1, 8_000, &samples))?;
         let error = decode(&path).expect_err("oversized wake sound");
-        assert!(error.to_string().contains("Wake sound exceeds"));
+        assert!(error.is::<ClipTooLarge>(), "{error:#}");
         Ok(())
     }
 

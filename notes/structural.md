@@ -200,14 +200,6 @@ costs little. `MAX_MONO_SAMPLES` also caps `pcm16_header`'s multi-channel total,
 so the name is wrong for `playback/clip.rs`'s stereo use. The rate is CON-001, the
 writer CON-052. (live T11, T12, lateral)
 
-## The program's OS edges
-
-### STR-056 - The oversized wake sound test matches error text
-
-`playback::clip::tests::oversized_wake_sound_is_refused` checks the rejection
-through a string. Assert the size-limit failure without depending on its wording.
-
-
 ## The bench
 
 ### STR-062 - The bench should drive the product's types, not rebuild them

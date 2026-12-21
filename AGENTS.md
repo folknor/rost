@@ -24,11 +24,14 @@ Use `brokkr` (not `cargo`) for check/test/clippy. Output is never capped or scop
 - `brokkr check` - gremlins + clippy + all tests
 - `brokkr check -p <crate>` - scope to one package
 - `brokkr check -- --test <file>` - forward args to `cargo test` (args after the second `--` go to the test binary)
-- `brokkr test -p <crate> <NAME>` - release-mode focused single-test runner. Always passes `--release --include-ignored --nocapture --test-threads=1`. `<NAME>` is a case-sensitive substring filter (matches both unit and integration tests). Streams the test's own stdout/stderr live and prints a `[test] PASS/FAIL` footer with wall time. Defaults to `--all-features`; runs a second sweep if `[check].consumer_features` is set in `brokkr.toml`.  - `-p, --package <PKG>` - cargo package. Required in this workspace - no default package, and overrides `[test] default_package` in `brokkr.toml` if set.
-  - `-N, --repeat <N>` - run the test N times per sweep (flaky-test hunting).
-  - `-j, --jobs <N>` - parallel cargo compile jobs.
-  - `--raw` - bypass output filtering, print everything cargo emits.
-  - `--debug` - build and run the test in dev profile instead of release. Use this for subprocess-lifecycle / IPC / boot-path tests where release-LTO compile time dominates wall time and the optimization level doesn't change the behavior under test. `BROKKR_TEST_BIN_DIR` points at `<target>/debug` accordingly.
+- `brokkr test -p <crate> <NAME>` - run unit and integration tests matching a case-sensitive substring. Use `brokkr check -p <crate>` for the whole package.
+  - This workspace requires `-p` (`--package`) and runs one `--all-features` sweep in dev mode by default (`[test] debug = true` in `brokkr.toml`).
+  - Each matching harness runs separately with `--include-ignored` and `--nocapture`. Brokkr streams test output and reports pass or fail with elapsed time per harness. The selected profile sets the test thread count, defaulting to one.
+  - `--timings` lists the tests that ran, slowest first, excluding build time.
+  - `--debug` or `--release` overrides the sweep's build profile, which in turn overrides `[test] debug`. A sweep requiring the other profile is skipped. `BROKKR_TEST_BIN_DIR` points to the selected build directory.
+  - `--sweep <LABEL>` selects one named sweep from the default profile.
+  - `-N, --repeat <N>` repeats the matches N times per sweep. `-j, --jobs <N>` sets parallel compile jobs.
+  - `--timeout <SECS>` runs each matching test in its own process and sets the time limit for that entire process.
 
 - `brokkr bench` - the benchmarks. `brokkr.d/bench.toml` says what each measures, how to compare
   engines or commits, and how to read the results. Their program is `crates/rost-bench`.

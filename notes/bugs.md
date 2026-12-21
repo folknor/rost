@@ -83,11 +83,3 @@ preserve the two existing cases. (whisper-kernels lateral)
 scale. It generates synthetic noise in [-1, 1) while the WAV reader
 divides by 32767. Describe the synthetic range and keep the test inputs
 unchanged. (whisper-kernels lateral)
-
-## BUG-200 - The focused test instructions list an unavailable flag
-
-`AGENTS.md` lists `--raw` for `brokkr test`. The installed command
-rejects it as an unexpected argument. Its help lists `--timings` to
-show the tests that ran and describes profile and thread selection
-that can vary by sweep. Update the command summary from the current
-help. (options lateral)
