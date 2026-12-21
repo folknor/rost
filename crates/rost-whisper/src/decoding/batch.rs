@@ -37,7 +37,8 @@ pub(crate) fn decode_batch(
         if steps.iter().all(|s| s.tokens.is_empty()) {
             break;
         }
-        Decoder::step_batch(models, &steps, cancel)?;
+        let mut requests: Vec<_> = sessions.iter_mut().flat_map(Session::selections).collect();
+        Decoder::step_batch(models, &steps, &mut requests, cancel)?;
     }
     sessions
         .into_iter()
@@ -128,6 +129,12 @@ impl<'a> Session<'a> {
             }
         }
         unreachable!("one more score than draft tokens")
+    }
+
+    pub fn selections(&mut self) -> impl Iterator<Item = super::Selection<'_>> {
+        self.active
+            .iter_mut()
+            .flat_map(|a| a.selections(&self.search.rules, self.search.isa))
     }
 
     fn silent(&self) -> bool {

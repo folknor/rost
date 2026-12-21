@@ -556,7 +556,7 @@ fn an_ending_that_finishes_the_segment_stays_next_to_one_that_does_not() {
         progress.push(rules.time(token));
     }
     let mut scores = Scripted::<fn(&[u32]) -> Vec<(u32, f32)>>::scores(&script(&said));
-    rules.merge_endings(&mut scores, &progress);
+    rules.merge_endings(0, &mut scores, &progress);
     assert!(scores[index(END)].is_finite() && scores[index(t(92))].is_finite());
     assert!(!scores[index(t(94))].is_finite());
 }

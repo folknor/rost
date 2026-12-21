@@ -173,32 +173,7 @@ impl Rules {
     /// the likeliest other token, only they are left. That rule does not count in the result, as
     /// the choice it makes says nothing about how sure the model is of one of them.
     pub fn restrict(&self, isa: Isa, scores: &mut [f32], progress: &Progress) -> Result<f32> {
-        let end = index(self.special.end_of_text);
-        let (words, times) = scores.split_at_mut(index(self.special.timestamp_begin));
-        words[end + 1..].fill(f32::NEG_INFINITY);
-        for &id in &self.suppressed {
-            words[index(id)] = f32::NEG_INFINITY;
-        }
-
-        let mut latest = self.latest_step;
-        let mut earliest = progress.time / FRAMES_PER_POSITION;
-        match progress.last {
-            Last::Nothing => {
-                words[end] = f32::NEG_INFINITY;
-                if let Some(blank) = self.blank {
-                    words[index(blank)] = f32::NEG_INFINITY;
-                }
-                latest = latest.map(|step| step.min(LATEST_FIRST_STEP));
-            }
-            // A segment takes time, so that no window ends where it began.
-            Last::Words => earliest += 1,
-            Last::Opening => latest = None,
-            Last::Closing => words[..end].fill(f32::NEG_INFINITY),
-        }
-        let after = latest.map_or(0, |step| step + 1).min(times.len());
-        times[after..].fill(f32::NEG_INFINITY);
-        times[..earliest.min(after)].fill(f32::NEG_INFINITY);
-
+        let (words, times) = self.mask_suffix(0, scores, progress);
         let all_times = isa.log_sum_exp(times);
         let total = isa.log_sum_exp(&[isa.log_sum_exp(words), all_times]);
         if !total.is_finite() {
@@ -211,15 +186,70 @@ impl Rules {
         Ok(total)
     }
 
+    pub fn mask_words(&self, first: usize, words: &mut [f32], progress: &Progress) {
+        if progress.last == Last::Closing {
+            words.fill(f32::NEG_INFINITY);
+            return;
+        }
+        let start = self.suppressed.partition_point(|&id| index(id) < first);
+        for &id in &self.suppressed[start..] {
+            let Some(score) = words.get_mut(index(id) - first) else {
+                break;
+            };
+            *score = f32::NEG_INFINITY;
+        }
+        if progress.last == Last::Nothing
+            && let Some(blank) = self.blank
+            && let Some(score) = words.get_mut(index(blank).wrapping_sub(first))
+        {
+            *score = f32::NEG_INFINITY;
+        }
+    }
+
+    pub fn timestamps(&self) -> usize {
+        index(self.special.timestamp_begin)
+    }
+
+    pub fn limit(&self, progress: &Progress) -> usize {
+        let latest = match progress.last {
+            Last::Opening => None,
+            Last::Nothing => self.latest_step.map(|n| n.min(LATEST_FIRST_STEP)),
+            _ => self.latest_step,
+        };
+        self.timestamps() + latest.map_or(0, |step| step + 1)
+    }
+
+    /// Last product tile, or the whole raw row for sampling and prefill.
+    pub fn mask_suffix<'a>(
+        &self,
+        first: usize,
+        scores: &'a mut [f32],
+        progress: &Progress,
+    ) -> (&'a mut [f32], &'a mut [f32]) {
+        let end = index(self.special.end_of_text) - first;
+        let (words, times) = scores.split_at_mut(self.timestamps() - first);
+        self.mask_words(first, &mut words[..end], progress);
+        words[end + 1..].fill(f32::NEG_INFINITY);
+        if progress.last == Last::Nothing {
+            words[end] = f32::NEG_INFINITY;
+        }
+        let earliest =
+            progress.time / FRAMES_PER_POSITION + usize::from(progress.last == Last::Words);
+        let after = (self.limit(progress) - self.timestamps()).min(times.len());
+        times[after..].fill(f32::NEG_INFINITY);
+        times[..earliest.min(after)].fill(f32::NEG_INFINITY);
+        (words, times)
+    }
+
     /// Of the tokens that would end the text with the same words and the same advance, leaves only
     /// the likeliest. Otherwise they fill a beam with copies of one text, and end its search.
-    pub fn merge_endings(&self, scores: &mut [f32], progress: &Progress) {
+    pub fn merge_endings(&self, offset: usize, scores: &mut [f32], progress: &Progress) {
         let clip_end = self
             .remaining
             .saturating_sub(TOO_SHORT)
             .div_ceil(FRAMES_PER_POSITION);
-        let first = (index(self.special.timestamp_begin) + clip_end).min(scores.len());
-        let end = index(self.special.end_of_text);
+        let first = (self.timestamps() - offset + clip_end).min(scores.len());
+        let end = index(self.special.end_of_text) - offset;
         let end = match progress.last {
             Last::Nothing | Last::Opening => return,
             // After a finished segment the end token is another matter: it leaves this one to the

@@ -713,7 +713,7 @@ fn projection_and_attention_are_their_steps_one_by_one() {
         compute.linear(&out, input, &mut expected, Epilogue::Add);
 
         let mut queries = vec![0.0; count * STATE];
-        let parts = joined.parts(3, count).collect();
+        let parts = joined.parts(3, count);
         let input = Rows::dense(&before, STATE);
         compute.project(&norm(), &wide, input, &mut queries, parts);
         joined.finish(3 + count);
@@ -742,7 +742,7 @@ fn projections_go_to_the_right_text_and_leave_old_positions() {
                     cache
                 });
                 let mut queries = vec![0.0; 5 * each * STATE];
-                let parts = caches.iter_mut().flat_map(|c| c.parts(17, each)).collect();
+                let parts = caches.iter_mut().flat_map(|c| c.parts(17, each));
                 compute.project(&norm(), &layer, input, &mut queries, parts);
                 let look = |cache: &KeyValues| {
                     let run = Run {
@@ -902,7 +902,7 @@ fn single_tile_window_layers_match_the_decoder_operations_bit_for_bit() {
                         let mut expected = before.clone();
                         let mut queries = vec![0.0; before.len()];
                         let mut old = KeyValues::new(isa, heads, STATE, count);
-                        let parts = old.parts(0, count).collect();
+                        let parts = old.parts(0, count);
                         serial.project(
                             &norm(),
                             &attention.query_key_value,
@@ -1057,6 +1057,40 @@ fn stacked_audio_matches_independent_products_bit_for_bit() {
                     }
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn causal_tiles_follow_each_query_across_partition_boundaries() {
+    const WIDTH: usize = 40;
+    let values = noise(2 * WIDTH * 349, 80);
+    let data = noise(116 * WIDTH, 81);
+    let queries = Rows::dense(&data, WIDTH);
+    for isa in vectors() {
+        let mut cache = KeyValues::new(isa, 2, WIDTH, 349);
+        cache.store(0, Rows::dense(&values, 2 * WIDTH));
+        let serial = compute(isa, 1);
+        let mut expected = vec![0.; data.len()];
+        for (i, row) in expected.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
+            let run = Run {
+                source: &cache,
+                queries: 1,
+                seen: Seen::First(234 + i),
+            };
+            serial.attention(queries.slice(i, 1), &[run], row);
+        }
+        for threads in [1, 3, 6] {
+            let team = compute(isa, threads);
+            let mut got = vec![0.; data.len()];
+            let run = Run {
+                source: &cache,
+                queries: 116,
+                seen: Seen::Causal { before: 233 },
+            };
+            team.pool()
+                .region(|| team.attention(queries, &[run], &mut got));
+            assert_eq!(bits(&expected), bits(&got));
         }
     }
 }

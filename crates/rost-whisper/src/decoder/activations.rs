@@ -26,6 +26,20 @@ fn part(buffer: &mut Vec<f32>, len: usize) -> &mut [f32] {
     &mut buffer[..len]
 }
 
+/// One search or the two halves of a recovery fit on the stack.
+fn with_streams<T>(mut items: impl Iterator<Item = T>, use_all: impl FnOnce(&mut [T])) {
+    let first = items.next().expect("a live stream");
+    let Some(second) = items.next() else {
+        return use_all(&mut [first]);
+    };
+    let Some(third) = items.next() else {
+        return use_all(&mut [first, second]);
+    };
+    let mut all = vec![first, second, third];
+    all.extend(items);
+    use_all(&mut all);
+}
+
 impl Activations {
     /// Replaces the rows with `len` values in all, for the caller to write. They hold whatever was
     /// there before.
@@ -66,16 +80,17 @@ impl Activations {
                 .filter(|(_, tokens)| !tokens.is_empty())
                 .map(|(model, tokens)| {
                     let (tail, seen) = model.text().layer(i);
-                    (tail, seen, tokens.len())
-                })
-                .collect();
-            self.self_attention(
-                compute,
-                &layer.self_attention_norm,
-                &layer.self_attention,
-                tails,
-            );
-            let audio: Vec<_> = models
+                    (Some(tail), seen, tokens.len())
+                });
+            with_streams(tails, |tails| {
+                self.self_attention(
+                    compute,
+                    &layer.self_attention_norm,
+                    &layer.self_attention,
+                    tails,
+                );
+            });
+            let audio = models
                 .iter()
                 .zip(inputs)
                 .filter(|(_, tokens)| !tokens.is_empty())
@@ -86,14 +101,15 @@ impl Activations {
                         queries: tokens.len(),
                         seen: Seen::First(source.len()),
                     }
-                })
-                .collect();
-            self.cross_attention(
-                compute,
-                &layer.cross_attention_norm,
-                &layer.cross_attention,
-                &audio,
-            );
+                });
+            with_streams(audio, |audio| {
+                self.cross_attention(
+                    compute,
+                    &layer.cross_attention_norm,
+                    &layer.cross_attention,
+                    audio,
+                );
+            });
             self.feed_forward(compute, &layer.feed_forward_norm, &layer.feed_forward);
         }
         Ok(())
@@ -105,28 +121,25 @@ impl Activations {
         compute: &Compute,
         norm: &LayerNorm,
         weights: &SelfAttention,
-        tails: Vec<(Tail<'_>, Seen<'_>, usize)>,
+        tails: &mut [(Option<Tail<'_>>, Seen<'_>, usize)],
     ) {
         let state = norm.gain.len();
         let queries = part(&mut self.queries, self.rows.len());
-        let mut tails = tails;
         let parts = tails
             .iter_mut()
-            .flat_map(|(tail, _, count)| tail.parts(*count))
-            .collect();
+            .flat_map(|(tail, _, count)| tail.as_mut().expect("open").parts(*count));
         let input = Rows::dense(&self.rows, state);
         // Each row of the product is a query, then its key and value.
         compute.project(norm, &weights.query_key_value, input, queries, parts);
-        let runs: Vec<Run<'_>> = tails
-            .into_iter()
-            .map(|(tail, seen, each)| Run {
-                source: tail.finish(each),
-                queries: each,
-                seen,
-            })
-            .collect();
+        let runs = tails.iter_mut().map(|(tail, seen, each)| Run {
+            source: tail.take().expect("open").finish(*each),
+            queries: *each,
+            seen: *seen,
+        });
         let queries = Rows::dense(queries, state);
-        compute.add_attention(queries, &runs, &weights.out, &mut self.rows);
+        with_streams(runs, |runs| {
+            compute.add_attention(queries, runs, &weights.out, &mut self.rows);
+        });
     }
 
     /// A single run per audio, however many texts share it.

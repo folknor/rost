@@ -51,6 +51,19 @@ pub trait TokenModel {
     /// live, or if the texts are already at [`Self::context_limit`].
     fn step(&mut self, parents: &[usize], tokens: &[u32], cancel: Cancel<'_>) -> Result<()>;
 
+    /// A search step may consume scores directly at the product. The
+    /// default supplies raw rows, just like step. Each unfilled request
+    /// is then answered by the search from logits.
+    fn step_search(
+        &mut self,
+        parents: &[usize],
+        tokens: &[u32],
+        _requests: &mut [crate::decoding::Selection<'_>],
+        cancel: Cancel<'_>,
+    ) -> Result<()> {
+        self.step(parents, tokens, cancel)
+    }
+
     /// The raw scores of every token for row `row` of the last call. Nothing has been suppressed
     /// or normalized.
     fn logits(&self, row: usize) -> &[f32];

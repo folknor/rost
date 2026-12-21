@@ -126,8 +126,9 @@ fn attention_in<S: Simd, U: Unit>(
                 *score = dot;
             }
         }
-        let row = &mut scores[..len];
-        if len == run.seen(0) {
+        let visible = run.seen(i);
+        let row = &mut scores[..len.min(visible - start)];
+        if row.len() == visible {
             softmax_body(s, row, scale);
         } else {
             let max = scale_scores(s, row, scale);
@@ -136,7 +137,19 @@ fn attention_in<S: Simd, U: Unit>(
         }
     }
     sums.fill([0.0; LINE]);
-    sum_values(s, scores, stride, source, lines_of, head, seen, sums);
+    let common = seen.min(run.seen(0) - start);
+    sum_values(s, scores, stride, source, lines_of, head, common, sums);
+    if common < seen {
+        causal_values(
+            s,
+            source,
+            head,
+            lines_of,
+            Rows::new(scores, count, seen, stride),
+            common,
+            sums,
+        );
+    }
     if let Some(branches) = suffix {
         sum_panels(
             s,
@@ -160,6 +173,44 @@ fn attention_in<S: Simd, U: Unit>(
                     }
                 }
             }
+        }
+    }
+}
+
+#[inline(always)]
+fn causal_values<S: Simd, U: Unit>(
+    s: S,
+    source: &KeyValues,
+    head: usize,
+    lines_of: &[U],
+    scores: Rows<'_>,
+    common: usize,
+    sums: &mut [[f32; LINE]],
+) {
+    let count = scores.count();
+    // Never multiply a masked weight by a future value, even by zero.
+    // Continue the same dot product over the short triangular fringe.
+
+    let step = source.padded_width() / LINE;
+    for i in 1..count {
+        let mut at = common;
+        let end = scores.width().min(common + i);
+        while at < end {
+            let lane = at % LINE;
+            let depth = (end - at).min(LINE - lane);
+            let row = Rows::dense(&scores.row(i)[at..][..depth], depth);
+            for (strip, sum) in sums[i..].iter_mut().step_by(count).enumerate() {
+                let base = source.line(head, at - lane) + source.width() + lane * step + strip;
+                let panel = Panel {
+                    data: &lines_of[base..],
+                    depth,
+                    step,
+                    segments: 1,
+                    stride: 0,
+                };
+                float_tile::<S, U, 1>(s, row, 0, panel, std::slice::from_mut(sum));
+            }
+            at += depth;
         }
     }
 }

@@ -1,6 +1,9 @@
 //! The search for the text of one window.
 
 mod batch;
+mod head;
+pub use head::Selection;
+pub(crate) use head::Tiles;
 mod rules;
 mod search;
 mod segments;
@@ -137,7 +140,12 @@ pub(crate) fn decode_one(
     let mut session = Session::new(model, vocab, isa, options, window, len)?;
     let mut step = session.verify(model, &prompt.tokens[len..], cancel)?;
     while !step.tokens.is_empty() {
-        model.step(&step.parents, &step.tokens, cancel)?;
+        model.step_search(
+            &step.parents,
+            &step.tokens,
+            &mut session.selections().collect::<Vec<_>>(),
+            cancel,
+        )?;
         step = session.next(model, cancel)?;
     }
     session.finish(vocab)

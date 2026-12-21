@@ -2,7 +2,7 @@
 //! how many positions it sees, even when it shares part of a beam history.
 
 use super::buffer::{self, LINE};
-use super::{Compute, Rows, Run, vector};
+use super::{ATTENTION_BLOCK, Compute, Rows, Run, Seen, vector};
 use crate::pool::Tile;
 
 /// Three nearly equal pieces give an integral number of tasks per core
@@ -18,12 +18,32 @@ struct Batch<'a> {
     lines: usize,
 }
 
-pub(super) fn compute(
-    compute: &Compute,
-    queries: Rows<'_>,
-    groups: &[(usize, Run<'_>)],
-    out: &mut [f32],
-) {
+pub(super) fn compute(compute: &Compute, queries: Rows<'_>, runs: &[Run<'_>], out: &mut [f32]) {
+    // Causal rows can share a tile up to the next change in piece
+    // boundaries. Only the last piece then has a different visible end.
+    let mut groups = [(0, runs[0]); ATTENTION_BLOCK];
+    let (mut n, mut row) = (0, 0);
+    for &run in runs {
+        let mut i = 0;
+        while i < run.queries {
+            let mut group = run;
+            if let Seen::Causal { before } = run.seen {
+                group.seen = Seen::Causal { before: before + i };
+                let step = partition(run.seen(i));
+                group.queries = 1;
+                while i + group.queries < run.queries
+                    && partition(run.seen(i + group.queries)) == step
+                {
+                    group.queries += 1;
+                }
+            }
+            groups[n] = (row, group);
+            n += 1;
+            i += group.queries;
+            row += group.queries;
+        }
+    }
+    let groups = &groups[..n];
     let heads = groups[0].1.prefix().heads();
     let width = queries.width() / heads;
     let batch = Batch {
@@ -68,18 +88,18 @@ pub(super) fn compute(
     }
 }
 
+fn partition(seen: usize) -> Option<usize> {
+    (seen > WHOLE).then(|| seen.div_ceil(PIECES).next_multiple_of(LINE))
+}
+
 impl Batch<'_> {
     /// Each task owns one head and one piece, including all queries that
     /// share the same cache. Result layout per group is [strip][query].
     fn part(&self, isa: super::Isa, head: usize, piece: usize, out: &mut [[f32; LINE]]) {
         let queries = self.queries.columns(head * self.width, self.width);
         for &(first, run) in self.groups {
-            let seen = run.seen(0);
-            let step = if seen > WHOLE {
-                seen.div_ceil(PIECES).next_multiple_of(LINE)
-            } else {
-                seen
-            };
+            let seen = run.most_seen();
+            let step = partition(seen).unwrap_or(seen);
             let start = piece * step;
             if start >= seen {
                 continue;

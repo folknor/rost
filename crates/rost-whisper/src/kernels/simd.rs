@@ -47,7 +47,10 @@ pub trait Simd: Copy {
     fn power_of_two(self, n: Self::F) -> Self::F;
 
     /// Rounds to nearest, ties to even. For values from -127 to 127.
-    fn to_bytes(self, x: [Self::F; 4]) -> [i8; 32];
+    /// Also returns both packed pair corrections for the q5_0 dot.
+    fn to_bytes(self, x: [Self::F; 4]) -> ([i8; 32], i32);
+    /// Largest absolute activation in a quantization block.
+    fn largest(self, x: Self::F) -> f32;
     fn bytes(self, x: &[u8; 32]) -> Self::I;
     fn store_bytes(self, x: Self::I, out: &mut [u8; 32]);
     fn and(self, a: Self::I, b: Self::I) -> Self::I;
@@ -193,21 +196,40 @@ mod x86 {
             }
 
             #[inline(always)]
-            fn to_bytes(self, x: [__m256; 4]) -> [i8; 32] {
+            fn largest(self, x: __m256) -> f32 {
+                let lo = cpu!(_mm256_castps256_ps128(x));
+                let hi = cpu!(_mm256_extractf128_ps::<1>(x));
+                let x = cpu!(_mm_max_ps(lo, hi));
+                let x = cpu!(_mm_max_ps(x, _mm_movehl_ps(x, x)));
+                cpu!(_mm_cvtss_f32(_mm_max_ss(x, _mm_shuffle_ps::<0x55>(x, x))))
+            }
+
+            #[inline(always)]
+            fn to_bytes(self, x: [__m256; 4]) -> ([i8; 32], i32) {
                 // The rounding mode is always to nearest: Rust code may not change it.
                 let words = x.map(|x| {
                     let (low, high) = halves(cpu!(_mm256_cvtps_epi32(x)));
                     cpu!(_mm_packs_epi32(low, high))
                 });
-                let mut out = [[0; 16]; 2];
-                for (out, i) in out.iter_mut().zip([0, 2]) {
-                    let bytes = cpu!(_mm_packs_epi16(words[i], words[i + 1]));
-                    cpu!(_mm_storeu_si128(out.as_mut_ptr().cast(), bytes));
-                }
-                let mut joined = [0; 32];
-                joined[..16].copy_from_slice(&out[0]);
-                joined[16..].copy_from_slice(&out[1]);
-                joined
+                let a = cpu!(_mm_packs_epi16(words[0], words[1]));
+                let b = cpu!(_mm_packs_epi16(words[2], words[3]));
+                let mut bytes = [0; 32];
+                cpu!(_mm_storeu_si128(bytes.as_mut_ptr().cast(), a));
+                cpu!(_mm_storeu_si128(bytes.as_mut_ptr().add(16).cast(), b));
+                // Sum adjacent signed bytes, keeping the two pairs
+                // of each quad separate through the horizontal reduction.
+                let ones = cpu!(_mm_set1_epi8(1));
+                let x = cpu!(_mm_add_epi16(
+                    _mm_maddubs_epi16(ones, a),
+                    _mm_maddubs_epi16(ones, b)
+                ));
+                let x = cpu!(_mm_add_epi16(x, _mm_srli_si128::<8>(x)));
+                let x = cpu!(_mm_add_epi16(x, _mm_srli_si128::<4>(x)));
+                let x = cpu!(_mm_slli_epi16::<4>(x));
+                (
+                    bytes,
+                    cpu!(_mm_cvtsi128_si32(_mm_sub_epi16(_mm_setzero_si128(), x))),
+                )
             }
         };
     }

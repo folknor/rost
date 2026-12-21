@@ -219,7 +219,7 @@ impl Window {
         let products = self.wide.floats(3 * rows.len());
         Gemm::new(compute, qkv, x).write(products, Epilogue::Store);
         let products = Rows::dense(products, 3 * state);
-        compute.store_window(cache, products.columns(state, 2 * state));
+        cache.store_window(compute.pool(), products.columns(state, 2 * state));
         let queries = products.columns(0, state);
         let found = self.narrow.attend(compute, queries, cache, &layer.out);
         Gemm::new(compute, &layer.out, found).write(rows, Epilogue::Add);
@@ -267,24 +267,5 @@ impl Compute {
         } else {
             Gemm::new(self, layer, Input::Floats(input)).write(out, Epilogue::Gelu);
         }
-    }
-
-    /// Scatter by cache chunk, leaving the queries in the product buffer.
-    /// No chunk is visible to attention until every task has finished.
-    fn store_window(&self, cache: &mut KeyValues, rows: Rows<'_>) {
-        let mut first = 0;
-        let mut chunks: Vec<_> = cache
-            .parts(0, rows.count())
-            .map(|part| {
-                let chunk = rows.slice(first, part.count());
-                first += part.count();
-                Some((part, chunk))
-            })
-            .collect();
-        self.pool.for_each_chunk(&mut chunks, 1, &|_, chunk| {
-            let (part, rows) = chunk[0].take().expect("one write per chunk");
-            part.write(rows);
-        });
-        cache.finish(rows.count());
     }
 }

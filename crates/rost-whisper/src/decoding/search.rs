@@ -8,6 +8,7 @@
 //! The loop is adapted from svod, `likeliest` and its unit test from oxinfer. That low entropy of the
 //! last 32 tokens means repetition follows whisper.cpp. See `THIRD-PARTY-NOTICES.md`.
 
+use super::head::{Ranked, Selection};
 use super::rules::{Last, Progress, Rules, index};
 use crate::error::Result;
 use crate::kernels::Isa;
@@ -29,8 +30,8 @@ const TAIL: usize = 32;
 /// has an entropy of at most ln 8 = 2.08, so the default threshold always rejects such a text.
 const LONGEST_PHRASE: usize = 8;
 
-/// A text in the making.
-#[derive(Clone, Default)]
+/// A completed text, materialized only for ranking and output.
+#[derive(Default)]
 pub(super) struct Text {
     /// Every token chosen, the end token included.
     pub tokens: Vec<u32>,
@@ -90,11 +91,49 @@ pub(super) struct Search<'a> {
     pub room: usize,
 }
 
+/// One append to the attempt's token arena. Forks keep the same
+/// parent index. Repetition checks walk back at most TAIL links.
+struct Node {
+    parent: Option<usize>,
+    token: u32,
+}
+
+#[derive(Default)]
+struct Path {
+    last: Option<usize>,
+    sum: f64,
+    progress: Progress,
+    ranked: Option<Result<Ranked>>,
+}
+
+impl Path {
+    fn suffix(&self, arena: &[Node], out: &mut [u32]) {
+        let mut link = self.last;
+        for token in out.iter_mut().rev() {
+            let node = &arena[link.expect("one node per token")];
+            *token = node.token;
+            link = node.parent;
+        }
+    }
+
+    fn finish(&self, arena: &[Node], len: usize) -> Text {
+        let mut tokens = vec![0; len];
+        self.suffix(arena, &mut tokens);
+        Text {
+            tokens,
+            sum: self.sum,
+            progress: self.progress,
+        }
+    }
+}
+
 /// A beam or one independent sample. Its rows are contiguous in the
 /// window's cache and get new indices whenever other samples finish.
 pub(super) struct Attempt {
     choice: Choice,
-    live: Vec<Text>,
+    live: Vec<Path>,
+    arena: Vec<Node>,
+    depth: usize,
     ended: Vec<Text>,
     pub row: usize,
 }
@@ -103,10 +142,30 @@ impl Attempt {
     pub fn new(choice: Choice) -> Self {
         Self {
             choice,
-            live: vec![Text::default()],
+            live: vec![Path::default()],
+            arena: Vec::new(),
+            depth: 0,
             ended: Vec::new(),
             row: 0,
         }
+    }
+
+    pub fn selections<'a>(
+        &'a mut self,
+        rules: &'a Rules,
+        isa: Isa,
+    ) -> impl Iterator<Item = Selection<'a>> {
+        let width = match self.choice {
+            Choice::Likeliest { width } => width,
+            Choice::Draw { .. } => 0,
+        };
+        self.live.iter_mut().map(move |path| Selection {
+            rules,
+            isa,
+            progress: path.progress,
+            width,
+            answer: &mut path.ranked,
+        })
     }
 
     /// Consume one row of scores per live text. Append only the rows that
@@ -123,14 +182,23 @@ impl Attempt {
             Choice::Draw { .. } => 1,
         };
         let mut candidates = Vec::new();
-        for (parent, text) in self.live.iter().enumerate() {
+        for (parent, text) in self.live.iter_mut().enumerate() {
+            if let Some(ranked) = text.ranked.take() {
+                let Ranked { total, best } = ranked?;
+                candidates.extend(best.into_iter().map(|(score, token)| Candidate {
+                    parent,
+                    token,
+                    sum: text.sum + f64::from(score) - f64::from(total),
+                }));
+                continue;
+            }
             scores.clear();
             scores.extend_from_slice(logits(parent));
             let total = search.rules.restrict(search.isa, scores, &text.progress)?;
             let picked = match &mut self.choice {
                 Choice::Likeliest { width: 1 } => likeliest(scores, 1),
                 Choice::Likeliest { width } => {
-                    search.rules.merge_endings(scores, &text.progress);
+                    search.rules.merge_endings(0, scores, &text.progress);
                     // One more than needed, as one of them can be the end token.
                     likeliest(scores, *width + 1)
                 }
@@ -155,18 +223,28 @@ impl Attempt {
         // the best by rank need not be among the first by sum.
         let mut next = Vec::new();
         let first = step.tokens.len();
+        self.depth += 1;
         for candidate in candidates {
             if next.len() == width {
                 break;
             }
-            let mut text = self.live[candidate.parent].clone();
-            text.tokens.push(candidate.token);
-            text.sum = candidate.sum;
-            if candidate.token != search.rules.end_of_text() {
+            let parent = &self.live[candidate.parent];
+            let mut text = Path {
+                last: Some(self.arena.len()),
+                sum: candidate.sum,
+                progress: parent.progress,
+                ranked: None,
+            };
+            self.arena.push(Node {
+                parent: parent.last,
+                token: candidate.token,
+            });
+            let end = candidate.token == search.rules.end_of_text();
+            if !end {
                 text.progress.push(search.rules.time(candidate.token));
             }
-            if search.ends(&text) {
-                self.ended.push(text);
+            if end || search.ends(&text, self.depth, &self.arena) {
+                self.ended.push(text.finish(&self.arena, self.depth));
             } else {
                 step.parents.push(self.row + candidate.parent);
                 step.tokens.push(candidate.token);
@@ -186,13 +264,8 @@ impl Attempt {
 
 impl Search<'_> {
     /// Whether nothing may follow the last token of `text`.
-    fn ends(&self, text: &Text) -> bool {
-        let counted = text.counted(&self.rules);
-        let count = counted.len();
-        if count < text.tokens.len()
-            || count > self.room
-            || self.options.max_tokens.is_some_and(|most| count >= most)
-        {
+    fn ends(&self, text: &Path, count: usize, arena: &[Node]) -> bool {
+        if count > self.room || self.options.max_tokens.is_some_and(|most| count >= most) {
             return true;
         }
         let progress = &text.progress;
@@ -200,7 +273,12 @@ impl Search<'_> {
         let at_clip_end = count > 1
             && matches!(progress.last, Last::Opening | Last::Closing)
             && self.rules.is_clip_end(progress.time);
-        at_clip_end || (self.options.stop_on_repetition && repeats(counted))
+        at_clip_end
+            || (self.options.stop_on_repetition && count > TAIL && {
+                let mut tail = [0; TAIL];
+                text.suffix(arena, &mut tail);
+                repeats_tail(&tail)
+            })
     }
 
     /// Whether `text` fails the entropy threshold.
@@ -232,11 +310,15 @@ impl Search<'_> {
 
 /// Whether the tail is one short phrase over and over. Timestamps count as tokens, and they only go
 /// up. So something that is really said many times can be told from a loop if the model times it.
+#[cfg(test)]
 fn repeats(tokens: &[u32]) -> bool {
     if tokens.len() <= TAIL {
         return false;
     }
-    let tail = &tokens[tokens.len() - TAIL..];
+    repeats_tail(&tokens[tokens.len() - TAIL..])
+}
+
+fn repeats_tail(tail: &[u32]) -> bool {
     (1..=LONGEST_PHRASE).any(|phrase| tail[phrase..] == tail[..TAIL - phrase])
 }
 
@@ -257,9 +339,24 @@ fn entropy(tokens: &[u32]) -> f64 {
 /// The tokens with the `count` highest scores, highest first, and among equals the lowest id first.
 /// Fewer if the others are negative infinity.
 fn likeliest(scores: &[f32], count: usize) -> Vec<u32> {
-    let mut best: Vec<(f32, u32)> = Vec::with_capacity(count + 1);
-    let mut lowest = f32::NEG_INFINITY;
-    for (&score, id) in scores.iter().zip(0..) {
+    let mut best = Vec::with_capacity(count + 1);
+    extend_best(&mut best, count, scores.iter().copied().zip(0..));
+    best.into_iter().map(|(_, id)| id).collect()
+}
+
+/// Tiles arrive in token order. Inserting after equals preserves the
+/// lower token id on a tie, including across a tile boundary.
+pub(super) fn extend_best(
+    best: &mut Vec<(f32, u32)>,
+    count: usize,
+    scores: impl Iterator<Item = (f32, u32)>,
+) {
+    let mut lowest = if best.len() == count {
+        best[count - 1].0
+    } else {
+        f32::NEG_INFINITY
+    };
+    for (score, id) in scores {
         if score > lowest {
             let at = best.partition_point(|&(other, _)| other >= score);
             best.insert(at, (score, id));
@@ -269,7 +366,6 @@ fn likeliest(scores: &[f32], count: usize) -> Vec<u32> {
             }
         }
     }
-    best.into_iter().map(|(_, id)| id).collect()
 }
 
 /// A random token, as likely as its score at `temperature` makes it.

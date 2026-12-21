@@ -252,29 +252,65 @@ impl KeyValues {
         } else {
             end.div_ceil(shape.lanes)
         };
-        let chunks: Vec<PartData<'_>> = match &mut self.data {
-            Data::Floats(data) => data
-                .chunks_exact_mut(shape.chunk())
-                .take(after)
-                .skip(begin)
-                .map(PartData::Floats)
-                .collect(),
-            Data::Halves(data) => data
-                .chunks_exact_mut(shape.chunk() / LINE)
-                .take(after)
-                .skip(begin)
-                .map(PartData::Halves)
-                .collect(),
+        let (floats, halves): (&mut [f32], &mut [Half]) = match &mut self.data {
+            Data::Floats(data) => (data, &mut []),
+            Data::Halves(data) => (&mut [], data),
         };
-        (begin..).zip(chunks).map(move |(i, data)| {
-            let start = i * shape.lanes;
+        let chunks = floats
+            .chunks_exact_mut(shape.chunk())
+            .map(PartData::Floats)
+            .chain(
+                halves
+                    .chunks_exact_mut(shape.chunk().div_ceil(LINE))
+                    .map(PartData::Halves),
+            );
+        (begin..after)
+            .zip(chunks.skip(begin))
+            .map(move |(i, data)| {
+                let start = i * shape.lanes;
+                Part {
+                    shape,
+                    data,
+                    first: first.max(start) - start,
+                    end: end.min(start + shape.lanes) - start,
+                }
+            })
+    }
+
+    /// Scatter directly into the chunk slices. The pool splits them
+    /// before the write so there is no per-layer list of destinations.
+    pub(super) fn store_window(&mut self, pool: &crate::pool::Pool, rows: Rows<'_>) {
+        let shape = self.shape;
+        let count = rows.count();
+        // Prepare exactly this write, as for a sequential store.
+        drop(self.parts(0, count));
+        let write = |i: usize, data: PartData<'_>| {
+            let first = i * shape.lanes;
+            let end = shape.lanes.min(count - first);
             Part {
                 shape,
+                first: 0,
+                end,
                 data,
-                first: first.max(start) - start,
-                end: end.min(start + shape.lanes) - start,
             }
-        })
+            .write(rows.slice(first, end));
+        };
+        let chunks = count.div_ceil(shape.lanes);
+        match &mut self.data {
+            Data::Floats(data) => {
+                let size = shape.chunk();
+                pool.for_each_chunk(&mut data[..chunks * size], size, &|i, data| {
+                    write(i, PartData::Floats(data));
+                });
+            }
+            Data::Halves(data) => {
+                let size = shape.chunk() / LINE;
+                pool.for_each_chunk(&mut data[..chunks * size], size, &|i, data| {
+                    write(i, PartData::Halves(data));
+                });
+            }
+        }
+        self.finish(count);
     }
 
     /// A stacked product owns each head across all positions. Split
@@ -447,6 +483,7 @@ impl KeyValues {
     }
 
     /// Where in [`Self::lines`] the head of the chunk that begins at `position` begins.
+    #[inline(always)]
     pub(super) fn line(&self, head: usize, position: usize) -> usize {
         assert!(self.shape.lanes == LINE && position.is_multiple_of(LINE));
         assert!(head < self.shape.heads && position < self.len);
@@ -655,14 +692,19 @@ impl<'a> Run<'a> {
     }
 
     /// The part of `runs` for `count` query rows from `first` on.
-    pub(super) fn slice(runs: &[Run<'a>], first: usize, count: usize) -> Vec<Run<'a>> {
+    pub(super) fn slice<'b>(
+        runs: &[Run<'a>],
+        first: usize,
+        count: usize,
+        some: &'b mut [Run<'a>],
+    ) -> &'b [Run<'a>] {
         let mut start = 0;
-        let mut some = Vec::new();
+        let mut n = 0;
         for run in runs {
             let skip = first.max(start) - start;
             let end = (first + count).min(start + run.queries);
             if start + skip < end {
-                some.push(Run {
+                some[n] = Run {
                     source: run.source,
                     queries: end - start - skip,
                     seen: match run.seen {
@@ -675,11 +717,12 @@ impl<'a> Run<'a> {
                             before: before + skip,
                         },
                     },
-                });
+                };
+                n += 1;
             }
             start += run.queries;
         }
-        some
+        &some[..n]
     }
 
     pub(super) fn most_seen(&self) -> usize {
@@ -846,8 +889,9 @@ mod tests {
         };
         for first in 0..5 {
             for end in first..=5 {
-                let some = Run::slice(&runs, first, end - first);
-                assert_eq!(seen(&some), [5, 6, 7, 7, 7][first..end]);
+                let mut buf = runs;
+                let some = Run::slice(&runs, first, end - first, &mut buf);
+                assert_eq!(seen(some), [5, 6, 7, 7, 7][first..end]);
             }
         }
     }

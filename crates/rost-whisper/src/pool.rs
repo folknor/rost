@@ -1,13 +1,11 @@
 //! A thread pool for many short parallel loops.
 //!
-//! Decoding one token takes a hundred or so parallel loops of a few dozen microseconds each, so
-//! starting threads, or waking sleeping ones, for every loop would cost more than the work. Workers
-//! therefore keep spinning for a moment after each loop. After that they sleep until there is work,
-//! without any timeout, so an idle engine uses no CPU time at all.
-//!
-//! The caller takes part in its own loop and finishes it alone if it must: it waits only for workers
-//! that have joined, never for one that has not been scheduled yet.
+//! Ordinary loops hand out work dynamically. A decoder step can instead
+//! keep its workers inside a region and give each a static range per phase.
+//! Between jobs workers spin briefly and then sleep without a timeout.
 
+mod region;
+use region::Region;
 use std::any::Any;
 use std::cell::{Cell, UnsafeCell};
 use std::collections::BTreeSet;
@@ -45,7 +43,10 @@ struct Word(u64);
 
 impl Word {
     const OPEN: u64 = 1 << 31;
-    const INSIDE: u64 = Self::OPEN - 1;
+    // Every worker is needed even if the last job it saw was exactly
+    // 2^32 jobs ago and the number has wrapped.
+    const REGION: u64 = 1 << 30;
+    const INSIDE: u64 = Self::REGION - 1;
 
     fn number(self) -> u64 {
         self.0 >> 32
@@ -65,7 +66,7 @@ impl Word {
 
     /// Whether a worker that last joined loop `last` should join.
     fn wants(self, last: u64) -> bool {
-        self.is_open() && self.number() != last
+        self.is_open() && (self.number() != last || self.0 & Self::REGION != 0)
     }
 }
 
@@ -223,6 +224,7 @@ pub struct Pool {
     workers: Vec<JoinHandle<()>>,
     /// Held for the length of a loop: callers on different threads take turns.
     turn: Mutex<()>,
+    region: Region,
 }
 
 impl Pool {
@@ -247,6 +249,7 @@ impl Pool {
             shared,
             workers: Vec::with_capacity(threads.get() - 1),
             turn: Mutex::new(()),
+            region: Region::new(threads.get() - 1),
         };
         for i in 1..threads.get() {
             let shared = Arc::clone(&pool.shared);
@@ -266,20 +269,37 @@ impl Pool {
     /// Calls `task` with every number below `count`, spread over the threads, and returns when all
     /// calls have.
     ///
-    /// If a task panics, no new ones are started and this panics the same way. Called from inside a
-    /// task it runs everything on the current thread.
+    /// If a task panics, the caller resumes the panic once all borrows have
+    /// returned. Inside a task, a nested loop runs on the current thread.
     pub fn run(&self, count: usize, task: &Task<'_>) {
-        if count <= 1 || self.workers.is_empty() || IN_TASK.get() {
+        if self.workers.is_empty() || IN_TASK.get() || (count <= 1 && !self.in_region()) {
             (0..count).for_each(task);
             return;
         }
         // Each thread takes one index too many to learn that none are left, which must not wrap.
         assert!(count <= usize::MAX / 2, "too many tasks");
+        if self.in_region() {
+            self.region.phase(count, task);
+            return;
+        }
+        self.dispatch(count, task, false, || self.shared.work(task, count));
+    }
+
+    fn dispatch<R>(
+        &self,
+        count: usize,
+        task: &Task<'_>,
+        region: bool,
+        caller: impl FnOnce() -> R,
+    ) -> R {
         let turn = lock(&self.turn);
+        if region {
+            self.region.reset();
+        }
         let shared = &*self.shared;
         // SAFETY: only the lifetime changes. `close` below returns once no worker is inside and
         // none can join, so the task is not used after this function, which cannot unwind before
-        // that: `work` catches every panic of the task.
+        // that: both the caller and worker tasks run under catch_unwind.
         let task_forever =
             unsafe { std::mem::transmute::<*const Task<'_>, *const Task<'static>>(task) };
         // SAFETY: the last loop was closed with nobody inside, and `turn` keeps other callers out,
@@ -292,19 +312,23 @@ impl Pool {
         }
         shared.next.store(0, Ordering::Relaxed);
         let open = shared.word(Ordering::Acquire).next_open();
-        shared.word.store(open.0, Ordering::SeqCst);
+        shared.word.store(
+            open.0 | if region { Word::REGION } else { 0 },
+            Ordering::SeqCst,
+        );
         if shared.sleepers.load(Ordering::SeqCst) > 0 {
             // A sleeper that has not seen the open loop holds this lock until it waits.
             drop(lock(&shared.sleep));
             shared.wake.notify_all();
         }
-        shared.work(task, count);
+        let result = catch_unwind(AssertUnwindSafe(caller));
         shared.close();
         let panic = lock(&shared.panic).take();
         drop(turn);
         if let Some(payload) = panic {
             resume_unwind(payload);
         }
+        result.unwrap_or_else(|panic| resume_unwind(panic))
     }
 
     /// Cuts `data` into pieces of `size`, the last one possibly shorter, and calls `task` with the
@@ -381,7 +405,17 @@ pub struct Tile<'a, T> {
     data: PhantomData<&'a mut [T]>,
 }
 
-impl<T> Tile<'_, T> {
+impl<'a, T> Tile<'a, T> {
+    pub(crate) fn dense(data: &'a mut [T], width: usize) -> Self {
+        assert!(width > 0 && data.len().is_multiple_of(width));
+        Self {
+            start: data.as_mut_ptr(),
+            width,
+            rows: data.len() / width,
+            cols: width,
+            data: PhantomData,
+        }
+    }
     pub fn rows(&self) -> usize {
         self.rows
     }

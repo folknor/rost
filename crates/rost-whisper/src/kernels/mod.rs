@@ -29,6 +29,7 @@ mod simd;
 mod tests;
 mod vector;
 mod window;
+pub(crate) use vector::{accumulate, relative};
 
 pub(crate) use window::{Inputs as AudioInputs, Window};
 
@@ -39,7 +40,7 @@ pub use key_values::{Branches, Format, KeyValues, Run, Seen};
 pub use matrix::Matrix;
 pub use q5_0::{BLOCK as Q5_0_BLOCK, BLOCK_BYTES as Q5_0_BLOCK_BYTES, dequantize, f16_to_f32};
 
-pub(crate) use buffer::LINE as PANEL;
+pub(crate) use buffer::{LINE as PANEL, with_floats};
 pub(crate) use key_values::Part;
 
 use crate::error::Result;
@@ -60,6 +61,7 @@ pub struct Rows<'a> {
 
 impl<'a> Rows<'a> {
     /// `count` rows of `width` values, each starting `stride` values after the one before.
+    #[inline(always)]
     pub fn new(data: &'a [f32], count: usize, width: usize, stride: usize) -> Self {
         assert!(count > 0 && width > 0);
         // Kernels rely on this for safety, so it must hold for any numbers.
@@ -80,6 +82,7 @@ impl<'a> Rows<'a> {
     }
 
     /// All of `data` as rows of `width` values with nothing between them.
+    #[inline(always)]
     pub fn dense(data: &'a [f32], width: usize) -> Self {
         assert!(width > 0 && data.len().is_multiple_of(width));
         Self::new(data, data.len() / width, width, width)
@@ -94,6 +97,7 @@ impl<'a> Rows<'a> {
     }
 
     /// `count` of the rows, from `first` on.
+    #[inline(always)]
     pub(crate) fn slice(&self, first: usize, count: usize) -> Self {
         assert!(first < self.count);
         let data = &self.data[first * self.stride..];
@@ -101,11 +105,13 @@ impl<'a> Rows<'a> {
     }
 
     /// `width` values of every row, from `first` on.
+    #[inline(always)]
     pub(crate) fn columns(&self, first: usize, width: usize) -> Self {
         assert!(first < self.width && width <= self.width - first);
         Self::new(&self.data[first..], self.count, width, self.stride)
     }
 
+    #[inline(always)]
     pub fn row(&self, i: usize) -> &'a [f32] {
         assert!(i < self.count);
         &self.data[i * self.stride..][..self.width]
@@ -176,6 +182,12 @@ impl Compute {
         self.pool.threads()
     }
 
+    /// One team for the layer loop and the output projection. The
+    /// caller owns the cache writes and checks cancellation between layers.
+    pub(crate) fn decoder_step<R>(&self, step: impl FnOnce() -> R) -> R {
+        self.pool.region(step)
+    }
+
     /// Calls `task` for blocks of at most `most` rows of `data`, with the number of the first row.
     /// With many rows the threads take different blocks, with few `task` has all threads to itself.
     fn for_blocks(
@@ -240,8 +252,9 @@ impl Compute {
         self.check_runs(queries, runs);
         self.for_blocks(out, state, ATTENTION_BLOCK, &|first, out| {
             let count = out.len() / state;
-            let runs = Run::slice(runs, first, count);
-            self.attend(queries.slice(first, count), &runs, out);
+            let mut block = [runs[0]; ATTENTION_BLOCK];
+            let runs = Run::slice(runs, first, count, &mut block);
+            self.attend(queries.slice(first, count), runs, out);
         });
     }
 
@@ -275,37 +288,7 @@ impl Compute {
             scalar::attention(&self.pool, queries, runs, out);
             return;
         }
-        // Queries that look at the same positions go over them together.
-        let mut groups: Vec<(usize, Run<'_>)> = Vec::new();
-        let mut row = 0;
-        for run in runs {
-            if let Seen::Branches(_) = run.seen {
-                groups.push((row, *run));
-                row += run.queries;
-                continue;
-            }
-            for i in 0..run.queries {
-                let seen = run.seen(i);
-                match groups.last_mut() {
-                    Some((_, last))
-                        if std::ptr::eq(last.source, run.source)
-                            && matches!(last.seen, Seen::First(n) if n == seen) =>
-                    {
-                        last.queries += 1;
-                    }
-                    _ => groups.push((
-                        row,
-                        Run {
-                            source: run.source,
-                            queries: 1,
-                            seen: Seen::First(seen),
-                        },
-                    )),
-                }
-                row += 1;
-            }
-        }
-        attention::compute(self, queries, &groups, out);
+        attention::compute(self, queries, runs, out);
     }
 
     /// Normalizes every row of `input`, `[rows][state]`, into `out`.
@@ -314,8 +297,7 @@ impl Compute {
         assert_eq!(norm.bias.len(), state);
         assert_eq!(input.len(), out.len());
         assert!(state > 0 && input.len().is_multiple_of(state));
-        self.pool.for_each_chunk(out, 4 * state, &|i, out| {
-            let input = &input[i * 4 * state..][..out.len()];
+        let normalize = |input: &[f32], out: &mut [f32]| {
             for (input, out) in input.chunks_exact(state).zip(out.chunks_exact_mut(state)) {
                 if self.isa.level() == Level::Scalar {
                     scalar::layer_norm(norm, input, out);
@@ -323,7 +305,14 @@ impl Compute {
                     vector::layer_norm(self.isa, norm, input, out);
                 }
             }
-        });
+        };
+        if input.len() / state <= PRODUCT_BLOCK {
+            normalize(input, out);
+        } else {
+            self.pool.for_each_chunk(out, 4 * state, &|i, out| {
+                normalize(&input[i * 4 * state..][..out.len()], out);
+            });
+        }
     }
 
     /// Adds to every row, `[rows][state]`, what a feed-forward block makes of it: the row is
@@ -363,9 +352,10 @@ impl Compute {
         self.check_runs(queries, runs);
         self.for_blocks(rows, state, ATTENTION_BLOCK, &|first, rows| {
             let count = rows.len() / state;
-            let runs = Run::slice(runs, first, count);
+            let mut block = [runs[0]; ATTENTION_BLOCK];
+            let runs = Run::slice(runs, first, count, &mut block);
             buffer::with_floats(rows.len(), |found| {
-                self.attend(queries.slice(first, count), &runs, found);
+                self.attend(queries.slice(first, count), runs, found);
                 self.product(project, Rows::dense(found, state), rows, Epilogue::Add);
             });
         });
@@ -373,84 +363,40 @@ impl Compute {
 
     /// Normalizes and projects decoder self-attention rows into queries
     /// and the corresponding cache parts.
-    pub(crate) fn project(
+    pub(crate) fn project<'a>(
         &self,
         norm: &LayerNorm,
         layer: &Linear,
         input: Rows<'_>,
         queries: &mut [f32],
-        parts: Vec<Part<'_>>,
+        parts: impl Iterator<Item = Part<'a>>,
     ) {
-        struct Batch<'a> {
-            first: usize,
-            queries: &'a mut [f32],
-            parts: Vec<Part<'a>>,
-        }
-
         let (wide, count, state) = (layer.weight.rows(), input.count(), input.width());
         assert_eq!(wide, 3 * state);
         assert_eq!(queries.len(), count * state);
-        assert_eq!(parts.iter().map(Part::count).sum::<usize>(), count);
-
-        // Form whole batches before choosing how to divide the work.
-        // Switching to row parallelism must not turn every 16-position
-        // chunk into another pass over the entire weight matrix.
-        let mut batches: Vec<(usize, Vec<Part<'_>>)> = Vec::new();
-        for part in parts {
-            match batches.last_mut() {
-                Some((rows, parts)) if *rows + part.count() <= LINEAR_BLOCK => {
-                    *rows += part.count();
-                    parts.push(part);
-                }
-                _ => batches.push((part.count(), vec![part])),
-            }
-        }
-        let spread = batches.len() >= self.threads();
-        let mut done = 0;
-        let mut rest = queries;
-        let mut batches: Vec<Batch<'_>> = batches
-            .into_iter()
-            .map(|(rows, parts)| {
-                let first = done;
-                done += rows;
-                Batch {
-                    first,
-                    queries: rest.split_off_mut(..rows * state).expect("enough"),
-                    parts,
-                }
-            })
-            .collect();
-
-        let work = |batch: &mut Batch<'_>| {
-            let parts = std::mem::take(&mut batch.parts);
-            let count = parts.iter().map(Part::count).sum();
-            let input = input.slice(batch.first, count);
-            buffer::with_floats(count * wide, |products| {
-                buffer::with_floats(count * state, |normed| {
-                    for (i, row) in normed.chunks_exact_mut(state).enumerate() {
-                        self.layer_norm(norm, input.row(i), row);
-                    }
-                    self.product(layer, Rows::dense(normed, state), products, Epilogue::Store);
-                });
-                let rows = products.chunks_exact(wide);
-                for (to, from) in batch.queries.chunks_exact_mut(state).zip(rows) {
-                    to.copy_from_slice(&from[..state]);
-                }
-                let keys_values = Rows::dense(products, wide).columns(state, 2 * state);
-                let mut first = 0;
-                for part in parts {
-                    let count = part.count();
-                    part.write(keys_values.slice(first, count));
-                    first += count;
-                }
+        assert_eq!(input.stride, state);
+        // The product already divides long prompts into row blocks. Keep
+        // those boundaries independent of the cache's position chunks.
+        buffer::with_floats(count * wide, |products| {
+            buffer::with_floats(count * state, |normed| {
+                self.layer_norm(norm, &input.data[..count * state], normed);
+                self.linear(layer, Rows::dense(normed, state), products, Epilogue::Store);
             });
-        };
-        if spread {
-            self.pool
-                .for_each_chunk(&mut batches, 1, &|_, batch| work(&mut batch[0]));
-        } else {
-            batches.iter_mut().for_each(work);
-        }
+            for (to, from) in queries
+                .chunks_exact_mut(state)
+                .zip(products.chunks_exact(wide))
+            {
+                to.copy_from_slice(&from[..state]);
+            }
+            let keys_values = Rows::dense(products, wide).columns(state, 2 * state);
+            let mut first = 0;
+            for part in parts {
+                let n = part.count();
+                part.write(keys_values.slice(first, n));
+                first += n;
+            }
+            assert_eq!(first, count);
+        });
     }
 }
 

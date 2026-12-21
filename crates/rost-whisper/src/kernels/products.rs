@@ -33,8 +33,13 @@ pub fn linear(
     epilogue: Epilogue,
 ) {
     let rows = layer.weight.rows();
-    let spread = |panel: usize, out: &mut [f32], task: &Task<'_>| {
-        let some = rows.div_ceil(panel).div_ceil(4 * pool.threads()) * panel;
+    prepared(isa, layer, input, |panel, task| {
+        let ranges = if pool.in_region() {
+            pool.threads()
+        } else {
+            4 * pool.threads()
+        };
+        let some = rows.div_ceil(panel).div_ceil(ranges) * panel;
         pool.for_each_tile(out, rows, (input.count(), some), &|_, first, out| {
             let finish = Finish {
                 isa,
@@ -45,10 +50,46 @@ pub fn linear(
             };
             task(finish);
         });
-    };
+    });
+}
+
+/// Reuse the normal product kernels, but let the search consume fixed
+/// vocabulary ranges as each finishes. Quantize the input only once.
+impl super::Compute {
+    pub(crate) fn logits<T: Send>(
+        &self,
+        layer: &Linear,
+        input: Rows<'_>,
+        tiles: &mut [T],
+        consume: impl Fn(usize, &mut T, &dyn Fn(usize, &mut [f32])) + Sync,
+    ) {
+        let isa = self.isa();
+        assert_eq!(layer.weight.isa(), isa);
+        assert_eq!(layer.weight.cols(), input.width());
+        prepared(isa, layer, input, |panel, task| {
+            self.pool().for_each_chunk(tiles, 1, &|i, tile| {
+                consume(i, &mut tile[0], &|first, data| {
+                    let width = data.len() / input.count();
+                    assert!(first.is_multiple_of(panel) && width <= layer.weight.rows() - first);
+                    let mut out = Tile::dense(data, width);
+                    assert_eq!(out.rows(), input.count());
+                    task(Finish {
+                        isa,
+                        layer,
+                        epilogue: Epilogue::Store,
+                        first,
+                        out: &mut out,
+                    });
+                });
+            });
+        });
+    }
+}
+
+fn prepared(isa: Isa, layer: &Linear, input: Rows<'_>, spread: impl FnOnce(usize, &Task<'_>)) {
     match layer.weight.weights() {
         Weights::F32Panels(weights) => {
-            spread(LINE, out, &|to| floats(weights.lines(), input, to));
+            spread(LINE, &|to| floats(weights.lines(), input, to));
         }
         Weights::Q5_0Panels(groups) => {
             let per_row = layer.weight.cols() / BLOCK;
@@ -56,7 +97,7 @@ pub fn linear(
                 for (i, blocks) in blocks.chunks_exact_mut(per_row).enumerate() {
                     vector::quantize(isa, input.row(i), blocks);
                 }
-                spread(GROUP, out, &|to| integers(groups, blocks, per_row, to));
+                spread(GROUP, &|to| integers(groups, blocks, per_row, to));
             });
         }
         Weights::F32(_) | Weights::Q5_0(_) => unreachable!("weights for the scalar kernels"),

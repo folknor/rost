@@ -98,6 +98,32 @@ entry! {
     log_sum_exp => log_sum_exp_body(x: &[f32]) -> f32
 }
 
+entry! {
+    /// Word probabilities relative to the maximum of the entire row.
+    relative => relative_body(x: &mut [f32], max: f32)
+}
+entry! {
+    /// Continue the same eight sums across a vocabulary tile boundary.
+    accumulate => accumulate_body(x: &[f32], lanes: &mut [f32; 8])
+}
+
+#[inline(always)]
+fn relative_body<S: Simd>(s: S, x: &mut [f32], max: f32) {
+    for block in x.chunks_mut(8) {
+        let shifted = s.sub(load_part(s, block, f32::NEG_INFINITY), s.splat(max));
+        store_part(s, exp(s, shifted), block);
+    }
+}
+
+#[inline(always)]
+fn accumulate_body<S: Simd>(s: S, x: &[f32], lanes: &mut [f32; 8]) {
+    let mut sum = s.load(lanes);
+    for block in x.chunks(8) {
+        sum = s.add(sum, load_part(s, block, 0.0));
+    }
+    s.store(sum, lanes);
+}
+
 /// A line of 16 values, as the kernels read it.
 trait Unit: Copy {
     fn load<S: Simd>(&self, s: S) -> [S::F; 2];
@@ -140,6 +166,7 @@ impl<'a, U> Panel<'a, U> {
     }
 
     /// Whether it has `rows` lines, all of them inside `data`.
+    #[inline(always)]
     fn fits(&self, rows: usize) -> bool {
         let last = |count: usize, step: usize| count.checked_sub(1)?.checked_mul(step);
         self.depth.checked_mul(self.segments) == Some(rows)
@@ -400,7 +427,7 @@ fn quantize_body<S: Simd>(s: S, row: &[f32], out: &mut [InputBlock]) {
             x[i] = s.load(&parts[i]);
             largest = s.max(largest, size_of(s, x[i]));
         }
-        let largest = highest(s, largest);
+        let largest = s.largest(largest);
         if largest < Matrix::SMALLEST_ACTIVATION {
             *out = InputBlock::default();
             continue;
@@ -409,20 +436,14 @@ fn quantize_body<S: Simd>(s: S, row: &[f32], out: &mut [InputBlock]) {
         for x in &mut x {
             *x = s.mul(*x, inverse);
         }
-        let bytes = s.to_bytes(x);
+        let (bytes, correction) = s.to_bytes(x);
         out.scale = largest / 127.0;
         out.values.copy_from_slice(bytes.as_chunks().0);
         // Each lane starts with -16 times its 16 inputs. Each dot replaces
         // two coefficients of -16 by weights in -16..=15. Even intermediate
         // sums fit i16: 16 * 16 * 127 = 32512. The pair dot itself is at
         // most 2 * 31 * 127, so it never saturates. Widen just once at the end.
-        let mut a = 0i16;
-        let mut b = 0i16;
-        for [x, y, z, w] in out.values {
-            a -= 16 * (i16::from(x) + i16::from(y));
-            b -= 16 * (i16::from(z) + i16::from(w));
-        }
-        out.correction = i32::from(a.cast_unsigned()) | (i32::from(b) << 16);
+        out.correction = correction;
     }
 }
 
