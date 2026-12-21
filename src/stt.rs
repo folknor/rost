@@ -87,6 +87,7 @@ impl Transcriber {
         info!("Loading whisper model from {model_path}");
         let engine = Engine::load(Path::new(model_path), &EngineOptions::default())
             .context("Failed to load whisper model")?;
+        info!(compute = %engine.compute(), "Whisper compute");
         let full_context_options = engine
             .prepare_options(TranscribeOptions {
                 audio_context: AudioContext::Full,
@@ -145,6 +146,9 @@ impl Transcriber {
         cancel: Cancel<'_>,
     ) -> rost_whisper::Result<String> {
         let report = self.engine.transcribe_prepared(audio, options, cancel)?;
+        for window in report.windows {
+            debug!(?window, "Whisper window");
+        }
         Ok(join_and_filter(&report.transcript.segments))
     }
 }

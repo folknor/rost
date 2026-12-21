@@ -15,49 +15,17 @@
 
 Filed from the hygiene hunt. This file covers `crates/rost-whisper`: the engine, decoding, the pool and the kernels. The other areas are in `notes/hygiene-app.md`, `notes/hygiene-whisper.md`, `notes/hygiene-vad-live.md` and `notes/hygiene-bench.md`, and the defects in `notes/bugs.md`. Each entry names the scope reports it came from, in parentheses. Unverified: hunters read the code and did not run it.
 
-## WSP-003 - Engine decisions that explain lost words are not reported to the operator
+## WSP-003 - Live and VAD decisions that explain lost words are not reported
 
-`rost-whisper` and `rost-live` have no logging, by design, and `brokkr.toml`
-keeps `rost-whisper` free of dependencies. But they make decisions that someone
-debugging "it dropped my words" needs to see, and return only some of them:
-- `rost-whisper`: `Work.recovery_halves` counts recovery attempts, but not
-  whether one was accepted or which test (`credible`, `recovers`, `retains`)
-  rejected it. A window dropped as silence (`Session::finish` with
-  `silent() && unlikely()`) is counted nowhere. `Work.fallbacks` counts the
-  attempts started, not the temperature that won. A text cut by `max_tokens` or
-  the context limit, or stopped by `repeats_tail`, is not reported. When
-  `Spectrogram::section` falls back to a full recompute because `try_lock`
-  failed, it reports `reused = 0` with no other signal.
-- The chosen ISA and thread count are never logged. The app has no call to
-  `isa()` under `src/`. A silent fall to `Scalar` on the second program's
-  AVX-only CPU (XSAVE disabled in the OS, a VM masking AVX) would cost many
-  times the run time with nothing saying why. `physical_cores()` does not say
-  whether it counted from sysfs or fell back to logical CPUs (WSP-009).
-- `rost-live`: `frame_done` swallows detector errors
-  (`d.push(frame).ok()`) into "not quiet". That is the safe direction for the
-  final text, and the crate doc makes it policy, but a detector that fails on
-  every frame turns into "no frame is ever quiet": nothing is shown (previews
-  need `is_speech`), every cut is forced, no piece is dropped, and there is no
-  signal. `Live::cut` throws away `Cut::in_pause`, which `Dictation` exposes as
-  `Piece::forced`, so the second program cannot tell whether a word may have
-  been split. Dropped quiet pieces and jobs cancelled by a cut or a candidate
-  change are not reported. `pieces()` yields bare ranges.
-- `rost-vad`: `Silero::load` reports which known fingerprint or version it found
-  only on refusal. On success the app logs "Loading" and "loaded", without the
-  version, which is the most useful fact when a user swaps model files.
-
-Suggested: without a logging dependency, return the facts. `Work` or a
-per-window `WindowReport` in `Transcript` gets `silent_windows`,
-`recovery_accepted`, `stop_reason` and `winning_temperature`. `Compute` gets a
-one-line `Display` of ISA and threads, and every consumer logs it once at load.
-`Snapshot` or a `pieces()` item type carries `forced`, `dropped_quiet` and a
-detector-failure count or first error. `Silero::version()` exists. The app logs
-all of these through tracing. Enforcement: a test per stop reason, the API
-shape, and a text rule flagging `.ok()` that discards a `Result` in production
-code (the workspace denies `ok_expect` and `let_underscore_must_use`, but
-nothing flags `.ok()`). That the load line exists cannot be enforced
-mechanically. (whisper-engine 3.1, 11.1; whisper-kernels 3.1; live 3.1, 4.1,
-lateral; vad-onnx 3.2)
+- In `rost-live`, `frame_done` treats detector errors as "not quiet". Report
+  detector failures alongside cut and job decisions, including forced cuts
+  (currently discarded by `Live::cut`), dropped quiet pieces and jobs
+  cancelled by a cut or candidate change. Surface these to the operator.
+- Expose the recognized Silero model version or fingerprint on successful
+  load and include it in the app's VAD startup log.
+- At consumer entry points outside `src/stt.rs`, surface the engine's compute
+  configuration at load and use the prepared decode reports where operator
+  diagnostics are needed.
 
 ## WSP-005 - The AVX kernel tested on the dev host is not the AVX kernel that ships, and other arches do not build
 
