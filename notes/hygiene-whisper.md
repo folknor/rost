@@ -369,9 +369,3 @@ test that bounds the free-list capacity after a full-context window, and an
 allocation-counting test in the bench. The scheduling split is structural and
 cannot be linted. (whisper-kernels 1.9, 5.1, 5.2, 6.1, 7.1, 7.2, 7.3, 8.1, 8.2,
 other)
-
-## WSP-115 - Vocab::encode obscures when text encoding fails
-
-The error clause in `vocab.rs` says "which no Whisper model's can". Say that
-encoding requires nonempty, unique text pieces and one piece for each byte.
-`Vocab::encode` returns a model error when the encoder table is absent.

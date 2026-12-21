@@ -187,7 +187,9 @@ impl Vocab {
     /// rank of a merge, and the file needs no list of merges. Special tokens are never produced:
     /// text that looks like one is encoded as ordinary text.
     ///
-    /// Fails if the vocabulary cannot encode text, which no Whisper model's can.
+    /// Returns a model error if the encoder table is absent. Building that table requires
+    /// unique nonempty text pieces and a single-byte piece for each byte value. Empty
+    /// pieces are skipped when building the table.
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
         let ids = self
             .ids
