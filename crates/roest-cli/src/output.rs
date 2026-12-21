@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 
 use anyhow::{Context, Result};
 use crossbeam_channel::Receiver;
-use roest::live::{Update, Updates};
+use roest::live::{DictationId, Update, Updates};
 use tracing::{debug, error, info};
 
 use crate::playback::AudioPlayer;
@@ -25,7 +25,7 @@ pub fn spawn(
     mut wake_sound: Option<AudioPlayer>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<JoinHandle<()>> {
-    let (typing, texts) = crossbeam_channel::unbounded::<(u64, String)>();
+    let (typing, texts) = crossbeam_channel::unbounded::<(DictationId, String)>();
     let typist = std::thread::Builder::new()
         .name("typist".into())
         .spawn(move || typist(&texts, &shutdown))
@@ -36,30 +36,33 @@ pub fn spawn(
             for update in &updates {
                 match update {
                     Update::Started { id } => {
-                        info!(dictation_id = id, "Wake word detected! Listening...");
+                        info!(dictation_id = id.get(), "Wake word detected! Listening...");
                         if let Some(sound) = &mut wake_sound {
                             sound.play();
                         }
                     }
                     Update::Cut { id, forced, .. } => {
-                        debug!(dictation_id = id, forced, "Cut a piece off the dictation");
+                        debug!(
+                            dictation_id = id.get(),
+                            forced, "Cut a piece off the dictation"
+                        );
                     }
                     Update::Text { .. } => {}
                     Update::Ended { id, reason } => {
-                        info!(dictation_id = id, reason, "Dictation finished");
+                        info!(dictation_id = id.get(), %reason, "Dictation finished");
                         info!("Listening for wake word...");
                     }
                     Update::Abandoned { id, reason } => {
-                        info!(dictation_id = id, reason, "Dictation abandoned");
+                        info!(dictation_id = id.get(), %reason, "Dictation abandoned");
                         info!("Listening for wake word...");
                     }
                     Update::Done { id, text, .. } => {
                         if text.has_text() {
-                            info!(dictation_id = id, "Dictation queued for typing");
+                            info!(dictation_id = id.get(), "Dictation queued for typing");
                             // The typist lives until this sender goes.
                             typing.send((id, text.render(GAP_MARK))).ok();
                         } else {
-                            info!(dictation_id = id, "Transcription was empty, ignoring");
+                            info!(dictation_id = id.get(), "Transcription was empty, ignoring");
                         }
                     }
                 }
@@ -73,10 +76,10 @@ pub fn spawn(
         .context("Failed to spawn the output thread")
 }
 
-fn typist(texts: &Receiver<(u64, String)>, shutdown: &AtomicBool) {
+fn typist(texts: &Receiver<(DictationId, String)>, shutdown: &AtomicBool) {
     let mut typist = Typist::default();
     for (id, text) in texts {
-        let span = tracing::info_span!("dictation", dictation_id = id);
+        let span = tracing::info_span!("dictation", dictation_id = id.get());
         let _entered = span.enter();
         // The last chance to take the text back. Once dispatched, ydotool may
         // continue typing even after røst exits.

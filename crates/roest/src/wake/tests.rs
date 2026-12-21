@@ -51,8 +51,8 @@ fn all_installed_words_give_a_score() {
             continue;
         }
         let mut word = Classifier::load(&path).expect("classifier");
-        let score = word.score(&vec![0.0; word.window() * DIM]).expect("score");
-        assert!((0.0..=1.0).contains(&score));
+        let score = word.score(&vec![[0.0; DIM]; word.window()]).expect("score");
+        assert!((0.0..=1.0).contains(&score.get()));
         count += 1;
     }
     if count == 0 {
@@ -77,7 +77,9 @@ fn wake_word_matches_onnx_runtime() {
         return;
     };
     let mut front_end = FrontEnd::from_bytes(&mel, &embedding).expect("front end");
-    let mut jarvis = Detector::new(Word::from_bytes("jarvis", &jarvis, 0.5).expect("classifier"));
+    let mut jarvis = Detector::new(
+        Word::from_bytes("jarvis", &jarvis, ThresholdSource::Default.value()).expect("classifier"),
+    );
     let golden: Vec<Vec<f32>> = include_str!("golden.txt")
         .lines()
         .map(|line| {
@@ -121,7 +123,7 @@ fn wake_word_matches_onnx_runtime() {
     let scores: Vec<_> = embeddings
         .iter()
         .filter_map(|(_, embedding)| jarvis.push(embedding).expect("score"))
-        .map(|score| score.confidence)
+        .map(|score| score.confidence.get())
         .collect();
     compare(&scores, 4, 1e-5);
 }

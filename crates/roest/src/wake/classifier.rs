@@ -4,12 +4,13 @@
 
 mod read;
 
-use crate::error::{Result, ensure};
-use crate::wake::{DIM, accumulate};
+use crate::Probability;
+use crate::error::{Context, Result, ensure};
+use crate::wake::{DIM, Embedding, accumulate};
 
 pub struct Classifier {
     first: Network,
-    verifier: Option<(f32, Network)>,
+    verifier: Option<(Probability, Network)>,
 }
 
 struct Network {
@@ -37,13 +38,14 @@ impl Classifier {
     }
 
     /// Classify one window, oldest embedding first.
-    pub fn score(&mut self, input: &[f32]) -> Result<f32> {
-        let expected = self.first.inputs();
+    pub fn score(&mut self, input: &[Embedding]) -> Result<Probability> {
+        let expected = self.window();
         ensure!(
             input.len() == expected,
-            "incorrect classifier window length: got {} values, expected {expected}",
+            "incorrect classifier window length: got {} embeddings, expected {expected}",
             input.len()
         );
+        let input = input.as_flattened();
         let score = self.first.run(input)?;
         if let Some((threshold, verifier)) = &mut self.verifier
             && score >= *threshold
@@ -60,13 +62,13 @@ impl Network {
         dense.weights.len() / dense.bias.len()
     }
 
-    fn run(&mut self, input: &[f32]) -> Result<f32> {
+    fn run(&mut self, input: &[f32]) -> Result<Probability> {
         let [first, second] = &mut self.hidden;
         let values = second.run(first.run(input)?)?;
         let mut logit = [self.output.bias[0]];
         accumulate(&mut logit, values, &self.output.weights);
         ensure!(logit[0].is_finite(), "non-finite classifier output");
-        Ok(1.0 / (1.0 + (-logit[0]).exp()))
+        Probability::new(1.0 / (1.0 + (-logit[0]).exp())).context("invalid classifier probability")
     }
 }
 
@@ -115,14 +117,14 @@ mod tests {
     fn verifier_replaces_the_score_at_the_boundary() {
         let mut c = Classifier {
             first: constant(0.0),
-            verifier: Some((0.5, constant(-3.0))),
+            verifier: Some((Probability::new(0.5).expect("half"), constant(-3.0))),
         };
-        let input = [0.0; DIM];
+        let input = [[0.0; DIM]];
         assert_eq!(c.window(), 1);
-        assert!(c.score(&input[..DIM - 1]).is_err());
-        assert!(c.score(&input).expect("verified") < 0.05);
+        assert!(c.score(&[]).is_err());
+        assert!(c.score(&input).expect("verified").get() < 0.05);
         c.first = constant(-0.1);
-        assert!((0.47..0.5).contains(&c.score(&input).expect("original")));
-        assert!(c.score(&[f32::NAN; DIM]).is_err());
+        assert!((0.47..0.5).contains(&c.score(&input).expect("original").get()));
+        assert!(c.score(&[[f32::NAN; DIM]]).is_err());
     }
 }

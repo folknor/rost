@@ -1,9 +1,9 @@
 //! The listener's recording. Only the listener built with live needs the
 //! transcription window. Standalone word detection has no engine dependency.
 
-use crate::listen::{Heard, Observation};
+use crate::listen::{Dropped, Heard, Kept};
 use crate::segmentation::{Boundary, Sealed};
-use crate::vad::{End, EndpointOptions, Endpointer, FRAME_SAMPLES, Threshold};
+use crate::vad::{End, EndpointOptions, Endpointer, FRAME_SAMPLES, Score, Threshold};
 
 pub(crate) struct Recording {
     boundary: Boundary,
@@ -12,13 +12,7 @@ pub(crate) struct Recording {
 
 pub(crate) enum Progress {
     Continued(Option<Sealed>),
-    Finished {
-        reason: &'static str,
-        word_removed: bool,
-    },
-    Abandoned {
-        reason: &'static str,
-    },
+    Ended(Result<Kept, Dropped>),
 }
 
 impl Recording {
@@ -50,51 +44,29 @@ impl Recording {
     pub(crate) fn push(
         &mut self,
         frame: &[f32; FRAME_SAMPLES],
-        probability: Option<f32>,
+        score: Score,
         heard: Heard,
-        observe: &mut dyn FnMut(Observation<'_>),
     ) -> Progress {
-        self.boundary.push_frame(frame, probability);
-        let end = self.endpointer.as_mut().and_then(|e| e.push(probability));
-        if end == Some(End::Fault) {
-            observe(Observation::VadFault);
-        }
-        if heard.cancel {
-            return Progress::Abandoned {
-                reason: "cancel word",
-            };
-        }
-        if heard.submit {
-            let word_removed = self.boundary.remove_last_word();
-            if !word_removed {
-                observe(Observation::SubmitWithoutPause);
-            }
-            return Progress::Finished {
-                reason: "submit word",
-                word_removed,
-            };
-        }
-        let reason = match end {
-            None => return Progress::Continued(self.boundary.cut()),
-            Some(End::Silence) => "silence",
-            Some(End::Limit) => "it reached the maximum length",
-            Some(End::Fault) => {
-                let reason = "the VAD keeps failing";
-                if !self.qualified() {
-                    return Progress::Abandoned { reason };
-                }
-                reason
-            }
-            Some(End::NoSpeech) => {
-                return Progress::Abandoned {
-                    reason: "no speech",
-                };
+        self.boundary.push_frame(frame, score);
+        let end = self.endpointer.as_mut().and_then(|e| e.push(score));
+        // Cancel wins even when both words rise on the same embedding.
+        let outcome = if heard.cancel {
+            Err(Dropped::CancelWord)
+        } else if heard.submit {
+            Ok(Kept::SubmitWord {
+                removed: self.boundary.remove_last_word(),
+            })
+        } else {
+            match end {
+                None => return Progress::Continued(self.boundary.cut()),
+                Some(End::Silence) => Ok(Kept::Silence),
+                Some(End::Limit) => Ok(Kept::Limit),
+                Some(End::Fault) if self.qualified() => Ok(Kept::VadFault),
+                Some(End::Fault) => Err(Dropped::VadFault),
+                Some(End::NoSpeech) => Err(Dropped::NoSpeech),
             }
         };
-        Progress::Finished {
-            reason,
-            word_removed: false,
-        }
+        Progress::Ended(outcome)
     }
 
     pub(crate) fn seal_rest(&mut self, tail: &[f32]) -> Sealed {

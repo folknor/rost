@@ -1,32 +1,32 @@
 use super::{Classifier, Embedding};
-use crate::error::{Context, Result, ensure};
+use crate::Probability;
+use crate::error::{Context, Result};
 
 /// One openWakeWord classifier and the score at which its word is heard.
 pub struct Word {
     name: String,
     classifier: Classifier,
-    threshold: f32,
+    threshold: Probability,
 }
 
 impl Word {
     /// Load a classifier from the contents of its ONNX file. `name` is only
     /// for diagnostics. `threshold` is between 0 and 1.
-    pub fn from_bytes(name: impl Into<String>, classifier: &[u8], threshold: f32) -> Result<Self> {
-        Self::new(name, Classifier::read(classifier)?, threshold)
+    pub fn from_bytes(
+        name: impl Into<String>,
+        classifier: &[u8],
+        threshold: Probability,
+    ) -> Result<Self> {
+        Ok(Self::new(name, Classifier::read(classifier)?, threshold))
     }
 
-    /// Use a classifier already read, for a caller that needs its errors
-    /// before it knows the threshold.
-    pub fn new(name: impl Into<String>, classifier: Classifier, threshold: f32) -> Result<Self> {
-        ensure!(
-            (0.0..=1.0).contains(&threshold),
-            "word threshold {threshold} is not between 0 and 1"
-        );
-        Ok(Self {
+    /// Use a classifier already read.
+    pub fn new(name: impl Into<String>, classifier: Classifier, threshold: Probability) -> Self {
+        Self {
             name: name.into(),
             classifier,
             threshold,
-        })
+        }
     }
 
     pub fn name(&self) -> &str {
@@ -38,7 +38,7 @@ impl Word {
         self.classifier.window()
     }
 
-    pub fn threshold(&self) -> f32 {
+    pub fn threshold(&self) -> Probability {
         self.threshold
     }
 }
@@ -46,7 +46,7 @@ impl Word {
 /// A classifier score, and whether it is the first of a run at or above the threshold.
 #[derive(Debug, Clone, Copy)]
 pub struct Score {
-    pub confidence: f32,
+    pub confidence: Probability,
     pub rose: bool,
 }
 
@@ -58,8 +58,8 @@ struct RisingEdge {
 }
 
 impl RisingEdge {
-    fn update(&mut self, score: f32, threshold: f32) -> bool {
-        let was_above = std::mem::replace(&mut self.above, score >= threshold);
+    fn update(&mut self, above: bool) -> bool {
+        let was_above = std::mem::replace(&mut self.above, above);
         self.above && !was_above
     }
 }
@@ -102,7 +102,7 @@ impl Detector {
         let confidence = self
             .word
             .classifier
-            .score(self.window.as_flattened())
+            .score(&self.window)
             .with_context(|| {
                 format!(
                     "Classifier window starts at embedding frame {} since reset",
@@ -110,7 +110,7 @@ impl Detector {
                 )
             })
             .inspect_err(|_| self.reset())?;
-        let rose = self.edge.update(confidence, self.word.threshold);
+        let rose = self.edge.update(confidence >= self.word.threshold);
         Ok(Some(Score { confidence, rose }))
     }
 
@@ -130,12 +130,12 @@ mod tests {
     fn edge_fires_once_per_run_above_threshold() {
         let mut edge = RisingEdge::default();
         let scores = [0.1, 0.5, 0.9, 0.6, 0.4, 0.8, 0.8];
-        let rises: Vec<bool> = scores.iter().map(|&s| edge.update(s, 0.5)).collect();
+        let rises: Vec<bool> = scores.iter().map(|&s| edge.update(s >= 0.5)).collect();
         assert_eq!(rises, [false, true, false, false, false, true, false]);
     }
 
     #[test]
     fn edge_fires_on_a_high_first_score() {
-        assert!(RisingEdge::default().update(0.9, 0.5));
+        assert!(RisingEdge::default().update(true));
     }
 }

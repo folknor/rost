@@ -27,6 +27,8 @@ impl Encoder {
     pub const HOPS_TO_FIRST_EMBEDDING: usize = (INITIAL_MEL_FRAMES_TO_SKIP + 76) / FRAMES;
 
     pub fn read(file: &[u8]) -> Result<Self> {
+        // The fingerprint pins the operations and attributes, including
+        // MaxPool strides. This extracts layers from that one export.
         let graph = file::fixed(file, 0xb1ba_7006_e304_1444, "embedding")?;
         let mut layers = Vec::new();
         let mut bins = BINS;
@@ -40,8 +42,7 @@ impl Encoder {
                 }
                 "MaxPool" => {
                     bins /= 2;
-                    let pair =
-                        matches!(node.attribute("strides"), Some(Value::Ints(v)) if v[0] == 2);
+                    let pair = matches!(node.attribute("strides"), Some(Value::Ints(v)) if v.first() == Some(&2));
                     layers.push(Layer::Pool(Pool {
                         channels,
                         pair,
@@ -49,7 +50,7 @@ impl Encoder {
                         output: vec![0.0; bins * channels],
                     }));
                 }
-                // Reshapes leave memory order alone. Activation is folded into Conv.
+                // In this export reshapes preserve memory order. Activation is folded into Conv.
                 _ => {}
             }
         }

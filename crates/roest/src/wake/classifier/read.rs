@@ -30,11 +30,8 @@ impl Classifier {
             None
         } else {
             let test = reader.take("GreaterOrEqual", &[score], 1)?;
-            let threshold = reader.scalar(test.inputs[1])?;
-            ensure!(
-                (0.0..=1.0).contains(&threshold),
-                "invalid verifier threshold"
-            );
+            let threshold = crate::Probability::new(reader.scalar(test.inputs[1])?)
+                .context("invalid verifier threshold")?;
             let cast = reader.take("Cast", &[test.outputs[0]], 0)?;
             ensure!(
                 cast.attribute("to") == Some(&Value::Int(9)),

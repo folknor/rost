@@ -29,7 +29,7 @@ use roest_whisper::{
 };
 
 use super::job::{Guess, Reply};
-use crate::listen::Listener;
+use crate::listen::{DictationId, Dropped, Kept, Listener, Lost};
 use crate::live::{Job, ListenerEvent, LiveListener, Snapshot};
 use crate::transcribe::{Cleaner, FinalText, Note, policy, preview_text};
 use crate::vad::{SAMPLE_RATE, Stream, Threshold};
@@ -40,18 +40,6 @@ const AUDIO_BUDGET: usize = 30 * SAMPLE_RATE;
 /// Bytes of text updates waiting for the consumer. A dictation whose text
 /// would go past it is abandoned, since updates are never merged or dropped.
 const UPDATE_BUDGET: usize = 8 << 20;
-
-/// Why a dictation was abandoned because its updates were not read.
-pub const CONSUMER_LAG: &str = "the updates were not read";
-
-/// Why a dictation was abandoned because audio was refused.
-pub const OVERFLOW: &str = "audio came faster than it was handled";
-
-/// Why a dictation was abandoned at shutdown.
-pub const SHUTDOWN: &str = "shutting down";
-
-/// Why a dictation was abandoned when the transcription thread panicked.
-pub const WORKER_DIED: &str = "the transcription thread panicked";
 
 /// The engine and how it is asked, for finals and, optionally, previews.
 pub struct Decoders {
@@ -105,26 +93,26 @@ pub enum Source {
 #[derive(Clone, Debug)]
 pub enum Update {
     /// A dictation began.
-    Started { id: u64 },
+    Started { id: DictationId },
     /// The text of the dictation going on changed.
-    Text { id: u64, view: Snapshot },
+    Text { id: DictationId, view: Snapshot },
     /// A piece was cut off the dictation going on, which goes on.
     Cut {
-        id: u64,
+        id: DictationId,
         range: Range<usize>,
         forced: bool,
     },
     /// No more audio for this dictation. Its final text follows.
-    Ended { id: u64, reason: &'static str },
+    Ended { id: DictationId, reason: Kept },
     /// The final text, and the last text given for it before it ended. `shown`
     /// is `None` if no text was given while it was spoken.
     Done {
-        id: u64,
+        id: DictationId,
         text: FinalText,
         shown: Option<Snapshot>,
     },
     /// The dictation is over and has no text.
-    Abandoned { id: u64, reason: &'static str },
+    Abandoned { id: DictationId, reason: Dropped },
 }
 
 /// How a job went, for [`Diagnostic::Job`].
@@ -175,9 +163,9 @@ pub struct Overflow;
 enum Message {
     Audio(Vec<f32>),
     /// Audio was refused here, or lost before it came.
-    Lost(&'static str),
+    Lost(Lost),
     EndOfInput,
-    Cancel(u64),
+    Cancel(DictationId),
     Completed(Completion),
     /// The worker panicked, with what it panicked with.
     WorkerDied(Box<dyn std::any::Any + Send>),
@@ -295,8 +283,6 @@ impl Dictation {
             dropped: Arc::clone(&dropped),
             settings,
             busy: false,
-            current: None,
-            published: None,
             shown: HashMap::new(),
             input_ended: false,
         };
@@ -330,7 +316,7 @@ impl Dictation {
         if self.queued.load(Ordering::SeqCst) + audio.len() > AUDIO_BUDGET {
             if !self.gap_sent {
                 self.gap_sent = true;
-                self.send(Message::Lost(OVERFLOW));
+                self.send(Message::Lost(Lost::Overflow));
             }
             return Err(Overflow);
         }
@@ -372,9 +358,9 @@ impl Dictation {
     }
 
     /// The audio stopped, and what comes next does not follow it.
-    pub fn lost(&mut self, reason: &'static str) {
+    pub fn lost(&mut self) {
         self.gap_sent = false;
-        self.send(Message::Lost(reason));
+        self.send(Message::Lost(Lost::Interrupted));
     }
 
     /// No more audio comes. The driver stops once every dictation has ended.
@@ -383,7 +369,7 @@ impl Dictation {
     }
 
     /// Drop dictation `id` if it has not had its `Done` yet.
-    pub fn cancel(&self, id: u64) {
+    pub fn cancel(&self, id: DictationId) {
         self.send(Message::Cancel(id));
     }
 
@@ -434,12 +420,8 @@ struct Owner {
     settings: Settings,
     /// A job is on the worker.
     busy: bool,
-    /// The dictation going on.
-    current: Option<u64>,
-    /// The text last given for the dictation going on.
-    published: Option<Snapshot>,
-    /// The text last given for each dictation that ended without `Done` yet.
-    shown: HashMap<u64, Option<Snapshot>>,
+    /// Last text published for each dictation still awaiting its final.
+    shown: HashMap<DictationId, Snapshot>,
     input_ended: bool,
 }
 
@@ -476,7 +458,7 @@ impl Owner {
                 Message::EndOfInput => {
                     if !self.input_ended {
                         self.input_ended = true;
-                        events.extend(self.live.end_of_input());
+                        events.extend(self.live.audio_lost(Lost::EndOfInput));
                     }
                 }
                 Message::Cancel(id) => self.cancel(id),
@@ -498,16 +480,15 @@ impl Owner {
             }
         }
         // Every dictation that started ends once.
-        let open: Vec<u64> = self
-            .current
-            .take()
+        let open = self
+            .live
+            .active()
             .into_iter()
-            .chain(self.live.finished().map(|f| f.dictation_id))
-            .collect();
+            .chain(self.live.finished().map(|f| f.dictation_id));
         let reason = if died.is_some() {
-            WORKER_DIED
+            Dropped::WorkerDied
         } else {
-            SHUTDOWN
+            Dropped::Shutdown
         };
         for id in open {
             self.send(Update::Abandoned { id, reason });
@@ -530,78 +511,50 @@ impl Owner {
 
     fn event(&mut self, event: ListenerEvent) {
         match event {
-            ListenerEvent::Started { dictation_id } => {
-                self.current = Some(dictation_id);
-                self.published = None;
-                self.send(Update::Started { id: dictation_id });
+            ListenerEvent::Started { id } => self.send(Update::Started { id }),
+            ListenerEvent::Piece { id, range, forced } => {
+                self.send(Update::Cut { id, range, forced });
             }
-            ListenerEvent::Piece { range, forced } => {
-                if let Some(id) = self.current {
-                    self.send(Update::Cut { id, range, forced });
-                }
-            }
-            ListenerEvent::Finished {
-                dictation_id,
-                reason,
-            } => {
-                self.current = None;
-                self.shown.insert(dictation_id, self.published.take());
-                self.send(Update::Ended {
-                    id: dictation_id,
-                    reason,
-                });
-            }
-            ListenerEvent::Abandoned { reason } => {
-                if let Some(id) = self.current.take() {
-                    self.published = None;
-                    self.send(Update::Abandoned { id, reason });
-                }
-            }
+            ListenerEvent::Finished { id, reason } => self.send(Update::Ended { id, reason }),
+            ListenerEvent::Abandoned { id, reason } => self.abandon(id, reason),
         }
     }
 
-    fn cancel(&mut self, id: u64) {
+    fn abandon(&mut self, id: DictationId, reason: Dropped) {
+        self.shown.remove(&id);
+        self.send(Update::Abandoned { id, reason });
+    }
+
+    fn cancel(&mut self, id: DictationId) {
         if self.live.cancel(id) {
-            if self.current == Some(id) {
-                self.current = None;
-                self.published = None;
-            }
-            self.shown.remove(&id);
-            self.send(Update::Abandoned {
-                id,
-                reason: "cancelled",
-            });
+            self.abandon(id, Dropped::Cancelled);
         }
     }
 
     /// Give the text of the dictation going on if it changed.
     fn publish(&mut self) {
-        let (Some(id), Some(view)) = (self.current, self.live.snapshot()) else {
+        let (Some(id), Some(view)) = (self.live.active(), self.live.snapshot()) else {
             return;
         };
-        let changed = self.published.as_ref().is_none_or(|shown| {
+        let previous = self.shown.get(&id);
+        let changed = previous.is_none_or(|shown| {
             shown.committed != view.committed
                 || shown.tentative != view.tentative
                 || shown.gaps != view.gaps
         });
         if !changed
-            || (self.published.is_none() && view.committed.is_empty() && view.tentative.is_empty())
+            || (previous.is_none() && view.committed.is_empty() && view.tentative.is_empty())
         {
             return;
         }
         let cost = cost(&view);
         if self.queued_updates.load(Ordering::SeqCst) + cost > UPDATE_BUDGET {
             self.live.cancel(id);
-            self.current = None;
-            self.published = None;
-            self.send(Update::Abandoned {
-                id,
-                reason: CONSUMER_LAG,
-            });
+            self.abandon(id, Dropped::ConsumerLag);
             return;
         }
         self.queued_updates.fetch_add(cost, Ordering::SeqCst);
-        self.published = Some(view.clone());
+        self.shown.insert(id, view.clone());
         self.send(Update::Text { id, view });
     }
 
@@ -610,7 +563,7 @@ impl Owner {
     fn finish(&mut self) {
         while let Some(finished) = self.live.pop_finished() {
             let id = finished.dictation_id;
-            let shown = self.shown.remove(&id).flatten();
+            let shown = self.shown.remove(&id);
             self.send(Update::Done {
                 id,
                 text: finished.into_final_text(),

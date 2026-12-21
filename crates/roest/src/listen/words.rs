@@ -1,13 +1,8 @@
-use crate::listen::{Observation, Role};
+use crate::listen::{Classification, Role, Roles, WordObservation, Words};
 use crate::wake::{Detector, FrontEnd, Score, Word};
 
 /// Which words were newly heard in a chunk of audio.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Heard {
-    pub wake: bool,
-    pub submit: bool,
-    pub cancel: bool,
-}
+pub type Heard = Roles<bool>;
 
 /// The wake, submit and cancel detectors, fed by one shared front end.
 ///
@@ -29,18 +24,12 @@ pub struct WakeWords {
 }
 
 impl WakeWords {
-    pub fn new(
-        front_end: FrontEnd,
-        wake: Word,
-        submit: Option<Word>,
-        cancel: Option<Word>,
-    ) -> Self {
+    pub fn new(front_end: FrontEnd, words: Words) -> Self {
         Self {
             detectors: Detectors {
                 front_end,
-                wake: Detector::new(wake),
-                submit: submit.map(Detector::new),
-                cancel: cancel.map(Detector::new),
+                words: words.by_role().map(|_, word| word.map(Detector::new)),
+                classifications: Vec::new(),
                 pending_reset: false,
             },
             fed: 0,
@@ -49,12 +38,20 @@ impl WakeWords {
 
     /// The word for a role, if there is one.
     pub fn word(&self, role: Role) -> Option<&Word> {
-        self.detectors.word(role)
+        self.detectors.words.get(role).as_ref().map(Detector::word)
+    }
+
+    /// Build a value for each configured word.
+    pub fn map<T>(&self, mut f: impl FnMut(&Word) -> T) -> Roles<Option<T>> {
+        self.detectors
+            .words
+            .each_ref()
+            .map(|_, detector| detector.as_ref().map(Detector::word).map(&mut f))
     }
 
     /// Forget all audio, for when the next does not follow the last, such as
     /// after losing the microphone. Not for changes of state, see above. The
-    /// next call to [`Self::process`] reports [`Observation::Reset`] first.
+    /// next call to [`Self::process`] reports [`WordObservation::Reset`] first.
     pub fn reset(&mut self) {
         self.detectors.reset();
         self.detectors.pending_reset = true;
@@ -65,7 +62,11 @@ impl WakeWords {
     ///
     /// An inference error clears whatever would otherwise span the gap, and
     /// counts as nothing heard.
-    pub fn process(&mut self, audio: &[f32], observe: impl FnMut(u64, Observation<'_>)) -> Heard {
+    pub fn process(
+        &mut self,
+        audio: &[f32],
+        observe: impl FnMut(u64, WordObservation<'_>),
+    ) -> Heard {
         self.fed += audio.len() as u64;
         self.detectors.hear(audio, self.fed, observe)
     }
@@ -73,7 +74,7 @@ impl WakeWords {
     /// Report each classifier score with its wake, submit or cancel role.
     pub fn observe_scores(&mut self, audio: &[f32], mut observe: impl FnMut(Role, Score)) -> Heard {
         self.process(audio, |_, observation| {
-            if let Observation::Score { role, score } = observation {
+            for (_, role, score) in observation.scores() {
                 observe(role, score);
             }
         })
@@ -84,21 +85,12 @@ impl WakeWords {
 /// supplies the end position of each chunk on its own input clock.
 pub(super) struct Detectors {
     front_end: FrontEnd,
-    wake: Detector,
-    submit: Option<Detector>,
-    cancel: Option<Detector>,
+    words: Roles<Option<Detector>>,
+    classifications: Vec<Classification>,
     pending_reset: bool,
 }
 
 impl Detectors {
-    pub(super) fn word(&self, role: Role) -> Option<&Word> {
-        match role {
-            Role::Wake => Some(self.wake.word()),
-            Role::Submit => self.submit.as_ref().map(Detector::word),
-            Role::Cancel => self.cancel.as_ref().map(Detector::word),
-        }
-    }
-
     pub(super) fn reset(&mut self) {
         self.front_end.reset();
         self.reset_classifiers();
@@ -106,9 +98,10 @@ impl Detectors {
     }
 
     fn reset_classifiers(&mut self) {
-        self.wake.reset();
-        for d in [&mut self.submit, &mut self.cancel].into_iter().flatten() {
-            d.reset();
+        for (_, detector) in self.words.each_mut() {
+            if let Some(detector) = detector {
+                detector.reset();
+            }
         }
     }
 
@@ -116,52 +109,49 @@ impl Detectors {
         &mut self,
         audio: &[f32],
         at: u64,
-        mut observe: impl FnMut(u64, Observation<'_>),
+        mut observe: impl FnMut(u64, WordObservation<'_>),
     ) -> Heard {
         let start = at - audio.len() as u64;
         if std::mem::take(&mut self.pending_reset) {
-            observe(start, Observation::Reset);
+            observe(start, WordObservation::Reset);
         }
-        let embeddings = match self.front_end.process(audio) {
-            Ok(embeddings) => embeddings,
-            Err(e) => {
-                observe(at, Observation::FrontEndFailed(&e));
-                self.reset_classifiers();
-                Vec::new()
-            }
-        };
-        let mut hear = |role, detector: &mut Detector| {
-            let mut heard = false;
-            for (end, embedding) in &embeddings {
-                let position = start + *end as u64;
-                match detector.push(embedding) {
-                    Ok(Some(score)) => {
-                        observe(position, Observation::Score { role, score });
-                        heard |= score.rose;
-                    }
-                    Ok(None) => {}
-                    Err(error) => observe(
-                        position,
-                        Observation::ClassifierFailed {
+        self.classifications.clear();
+        let mut heard = Heard::default();
+        let results = self.front_end.process(audio);
+        let classifications = match &results {
+            Ok(embeddings) => {
+                for (end, embedding) in embeddings {
+                    for (role, detector) in self.words.each_mut() {
+                        let Some(detector) = detector else { continue };
+                        let result = match detector.push(embedding) {
+                            Ok(None) => continue,
+                            Ok(Some(score)) => {
+                                *heard.get_mut(role) |= score.rose;
+                                Ok(score)
+                            }
+                            Err(error) => Err(error),
+                        };
+                        self.classifications.push(Classification {
+                            at: start + *end as u64,
                             role,
-                            error: &error,
-                        },
-                    ),
+                            result,
+                        });
+                    }
                 }
+                Ok(self.classifications.as_slice())
             }
-            heard
-        };
-        let heard = Heard {
-            wake: hear(Role::Wake, &mut self.wake),
-            submit: self.submit.as_mut().is_some_and(|d| hear(Role::Submit, d)),
-            cancel: self.cancel.as_mut().is_some_and(|d| hear(Role::Cancel, d)),
+            Err(error) => {
+                self.reset_classifiers();
+                Err(error)
+            }
         };
         let peak = audio.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
         observe(
             at,
-            Observation::Fed {
+            WordObservation::Chunk {
                 samples: audio.len(),
                 peak,
+                classifications,
             },
         );
         heard
@@ -183,21 +173,28 @@ mod tests {
         let Some(bytes) = fixtures::model(&dir, fixtures::JARVIS) else {
             return;
         };
-        let word = Word::from_bytes("jarvis", &bytes, 0.0).expect("classifier");
+        let word = Word::from_bytes(
+            "jarvis",
+            &bytes,
+            crate::Probability::new(0.0).expect("zero"),
+        )
+        .expect("classifier");
         let first = FrontEnd::FIRST_EMBEDDING_SAMPLES + (word.window() - 1) * HOP;
         let audio = vec![0.0; first + HOP + 13];
-        let mut words = WakeWords::new(front_end, word, None, None);
+        let mut words = WakeWords::new(front_end, Words::wake_only(word));
 
         words.process(&audio[..7], |_, _| {});
         words.reset();
         let mut events = Vec::new();
         let heard = words.process(&audio, |at, event| match event {
-            Observation::Reset => events.push((at, "reset")),
-            Observation::Score { score, .. } => {
-                events.push((at, if score.rose { "rise" } else { "held" }));
+            WordObservation::Reset => events.push((at, "reset")),
+            WordObservation::Chunk { .. } => {
+                for (pos, role, score) in event.scores() {
+                    assert_eq!(role, Role::Wake);
+                    events.push((pos, if score.rose { "rise" } else { "held" }));
+                }
+                events.push((at, "fed"));
             }
-            Observation::Fed { .. } => events.push((at, "fed")),
-            _ => panic!("{event:?}"),
         });
         assert!(heard.wake);
         assert_eq!(
@@ -218,10 +215,9 @@ mod tests {
         let mut scores = Vec::new();
         for chunk in audio.chunks(crate::vad::FRAME_SAMPLES) {
             at += chunk.len() as u64;
-            detectors.hear(chunk, at, |position, event| match event {
-                Observation::Score { .. } => scores.push(position),
-                Observation::Fed { .. } => assert_eq!(position, at),
-                _ => panic!("{event:?}"),
+            detectors.hear(chunk, at, |position, event| {
+                assert_eq!(position, at);
+                scores.extend(event.scores().map(|(pos, _, _)| pos));
             });
         }
         assert_eq!(scores, [123 + first as u64, 123 + (first + HOP) as u64]);

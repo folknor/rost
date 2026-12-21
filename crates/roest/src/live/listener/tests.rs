@@ -1,12 +1,10 @@
 use super::*;
-use crate::listen::{Heard, Observation, Recording, Script as Scores, lose, record};
+use crate::listen::Heard;
 use crate::segmentation::PIECE_FRAMES;
-use crate::vad::{EndpointOptions, FRAME_SAMPLES, Threshold};
+use crate::vad::{EndpointOptions, FRAME_SAMPLES, Score, Threshold};
 
-const SPEECH: Option<f32> = Some(0.9);
-const QUIET: Option<f32> = Some(0.1);
-
-fn ignore(_: Observation<'_>) {}
+const SPEECH: Score = Score::heard(0.9);
+const QUIET: Score = Score::heard(0.1);
 
 fn endpoint() -> EndpointOptions {
     EndpointOptions {
@@ -39,115 +37,72 @@ fn frames(range: &Range<usize>) -> String {
     )
 }
 
-/// The listener's part of each dictation, with scripted words and scores,
-/// driving the text as `LiveListener` does. Every sample holds the number
-/// of its frame in the dictation.
+/// Exercise the production frame assembly, state transitions and text together.
 struct Script {
-    sessions: Sessions,
-    recording: Option<Recording>,
+    live: LiveListener,
+    scores: std::sync::mpsc::Sender<(Heard, Score)>,
     events: Vec<ListenerEvent>,
     refuse_pieces: bool,
-    dictations: u64,
     frames: usize,
-}
-
-/// A driver over the script's sessions that records events.
-macro_rules! driver {
-    ($script:expr) => {{
-        let refuse = $script.refuse_pieces;
-        let events = &mut $script.events;
-        Driver::new(&mut $script.sessions, move |event: ListenerEvent| {
-            let accepted = !(refuse && matches!(event, ListenerEvent::Piece { .. }));
-            events.push(event);
-            accepted
-        })
-    }};
 }
 
 impl Script {
     fn new() -> Self {
+        let (scores, read) = std::sync::mpsc::channel();
+        let listener = Listener::scripted(
+            move || read.try_recv().expect("one score per frame"),
+            endpoint(),
+        );
         Self {
-            sessions: Sessions::new(true),
-            recording: None,
+            live: LiveListener::new(listener),
+            scores,
             events: Vec::new(),
             refuse_pieces: false,
-            dictations: 0,
             frames: 0,
         }
     }
 
     fn wake(&mut self) {
-        assert!(self.recording.is_none());
-        self.dictations += 1;
-        self.frames = 0;
-        let mut driver = driver!(self);
-        self.recording = Some(Recording::endpointed(&endpoint()));
-        let started = listen::Event::Started {
-            dictation_id: self.dictations,
-        };
-        if !driver.event(started) {
-            self.recording = None;
-        }
-    }
-
-    fn frame(&mut self, probability: Option<f32>, heard: Heard) {
-        let mut driver = driver!(self);
-        let Some(recording) = self.recording.take() else {
-            return;
-        };
-        let frame = [self.frames as f32; FRAME_SAMPLES];
-        self.frames += 1;
-        let (recording, event) = record(
-            recording,
-            &frame,
-            probability,
-            heard,
-            &mut driver,
-            &mut ignore,
+        assert!(self.live.active().is_none());
+        self.frame(
+            Score::Failed,
+            Heard {
+                wake: true,
+                ..Heard::default()
+            },
         );
-        self.recording = recording;
-        if let Some(event) = event
-            && !driver.event(event)
-        {
-            self.recording = None;
-        }
+        self.frames = 0;
     }
 
-    fn feed(&mut self, probabilities: &[Option<f32>]) {
+    fn frame(&mut self, score: Score, heard: Heard) {
+        self.scores.send((heard, score)).expect("listener");
+        self.live
+            .process(&[self.frames as f32; FRAME_SAMPLES], |event| {
+                let accepted =
+                    !(self.refuse_pieces && matches!(event, ListenerEvent::Piece { .. }));
+                self.events.push(event);
+                accepted
+            });
+        self.frames += 1;
+    }
+
+    fn feed(&mut self, probabilities: &[Score]) {
         for &p in probabilities {
             self.frame(p, Heard::default());
         }
     }
 
     fn lost(&mut self, tail: usize) {
-        let mut driver = driver!(self);
-        let Some(recording) = self.recording.take() else {
-            return;
-        };
-        let event = lose(
-            recording,
-            &vec![self.frames as f32; tail],
-            "lost",
-            &mut driver,
-        );
-        driver.event(event);
-    }
-
-    fn job(&mut self) -> Option<Job> {
-        self.sessions
-            .job(self.recording.as_ref().map(Recording::boundary))
-    }
-
-    fn snapshot(&self) -> Option<Snapshot> {
-        self.sessions
-            .snapshot(self.recording.as_ref().map(Recording::boundary), 0)
+        self.live
+            .process(&vec![self.frames as f32; tail], |_| panic!("partial frame"));
+        self.events.extend(self.live.audio_lost(Lost::Interrupted));
     }
 
     /// Run every job there is, each final giving the frames it covers.
     fn run_all(&mut self) {
-        while let Some(job) = self.job() {
+        while let Some(job) = self.live.job() {
             if job.is_preview() {
-                self.sessions.complete(job.failed());
+                self.live.complete(job.failed());
                 // Previews of the dictation going on would never end.
                 break;
             }
@@ -155,7 +110,7 @@ impl Script {
             let expected: Vec<f32> = job.range().map(|i| (i / FRAME_SAMPLES) as f32).collect();
             assert_eq!(job.samples(), expected);
             let text = frames(&job.range());
-            self.sessions.complete(job.answer(text, Vec::new()));
+            self.live.complete(job.answer(text, Vec::new()));
         }
     }
 
@@ -177,7 +132,7 @@ enum Ending {
     Lost(usize),
 }
 
-fn heard(i: usize, probabilities: &[Option<f32>], ending: &Ending) -> Heard {
+fn heard(i: usize, probabilities: &[Score], ending: &Ending) -> Heard {
     match ending {
         Ending::Submit if i + 1 == probabilities.len() => SUBMIT,
         _ => Heard::default(),
@@ -185,7 +140,7 @@ fn heard(i: usize, probabilities: &[Option<f32>], ending: &Ending) -> Heard {
 }
 
 /// The pieces of the live text, and the script that made them.
-fn live_ranges(probabilities: &[Option<f32>], ending: &Ending) -> (Vec<Range<usize>>, Script) {
+fn live_ranges(probabilities: &[Score], ending: &Ending) -> (Vec<Range<usize>>, Script) {
     let mut script = Script::new();
     script.wake();
     for (i, &p) in probabilities.iter().enumerate() {
@@ -194,15 +149,15 @@ fn live_ranges(probabilities: &[Option<f32>], ending: &Ending) -> (Vec<Range<usi
     if let Ending::Lost(tail) = *ending {
         script.lost(tail);
     }
-    assert!(script.recording.is_none());
+    assert!(script.live.active().is_none());
     script.run_all();
-    let finished = script.sessions.pop_finished().expect("all text there");
-    assert_eq!(finished.dictation_id, 1);
+    let finished = script.live.pop_finished().expect("all text there");
+    assert_eq!(finished.dictation_id.get(), 1);
     let pieces = finished.live.pieces().collect();
     (pieces, script)
 }
 
-fn pause_at_400(len: usize) -> Vec<Option<f32>> {
+fn pause_at_400(len: usize) -> Vec<Score> {
     let mut probabilities = vec![SPEECH; len];
     probabilities[400..420].fill(QUIET);
     probabilities
@@ -250,26 +205,26 @@ fn a_refused_piece_drops_the_dictation_before_the_next_frame() {
     script.refuse_pieces = true;
     script.wake();
     script.feed(&probabilities[..PIECE_FRAMES - 1]);
-    let candidate = script.job().expect("the likely cut");
+    let candidate = script.live.job().expect("the likely cut");
     assert!(!candidate.is_preview());
     assert_eq!(frames(&candidate.range()), "0-410");
     script.feed(&probabilities[PIECE_FRAMES - 1..]);
     assert_eq!(script.piece_events(), vec![0..410 * FRAME_SAMPLES]);
-    assert!(script.recording.is_none());
+    assert!(script.live.active().is_none());
     assert!(candidate.cancelled());
     script
-        .sessions
+        .live
         .complete(candidate.answer("late".into(), Vec::new()));
-    assert!(script.snapshot().is_none());
-    assert!(script.job().is_none());
+    assert!(script.live.snapshot().is_none());
+    assert!(script.live.job().is_none());
     // No more audio of it reaches anything, and the next wake starts afresh.
     script.feed(&[SPEECH]);
     script.refuse_pieces = false;
     script.wake();
     script.feed(&[SPEECH; 20]);
-    let snapshot = script.snapshot().expect("a new dictation");
+    let snapshot = script.live.snapshot().expect("a new dictation");
     assert_eq!(snapshot.received, 20 * FRAME_SAMPLES);
-    assert!(script.sessions.finished.is_empty());
+    assert!(script.live.finished().next().is_none());
 }
 
 #[test]
@@ -280,35 +235,52 @@ fn an_outstanding_final_survives_the_end_and_a_new_wake() {
     script.feed(&[QUIET; 12]);
     script.feed(&[SPEECH; 10]);
     // Asked for while the dictation goes on, at the possible submit word.
-    let first = script.job().expect("a speculative final of the first");
+    let first = script.live.job().expect("a speculative final of the first");
     assert!(!first.is_preview());
     assert_eq!(frames(&first.range()), "0-62");
     script.frame(SPEECH, SUBMIT);
     assert!(matches!(
         script.events.last(),
         Some(ListenerEvent::Finished {
-            dictation_id: 1,
-            reason: "submit word"
-        })
+            id,
+            reason: Kept::SubmitWord { removed: true }
+        }) if id.get() == 1
     ));
     assert!(!first.cancelled());
-    assert!(script.job().is_none());
+    assert!(script.live.job().is_none());
 
     script.wake();
     script.feed(&[SPEECH; 20]);
-    let second = script.job().expect("a preview of the second");
+    let second = script.live.job().expect("a preview of the second");
     assert!(second.is_preview());
     assert!(!first.cancelled());
-    assert!(script.sessions.pop_finished().is_none());
+    assert!(script.live.pop_finished().is_none());
 
-    script
-        .sessions
-        .complete(first.answer("one".into(), Vec::new()));
-    let finished = script.sessions.pop_finished().expect("the first is done");
-    assert_eq!(finished.dictation_id, 1);
+    script.live.complete(first.answer("one".into(), Vec::new()));
+    let finished = script.live.pop_finished().expect("the first is done");
+    assert_eq!(finished.dictation_id.get(), 1);
     assert_eq!(finished.live.text().as_deref(), Some("one"));
     assert!(!second.cancelled());
-    assert!(script.snapshot().is_some());
+    assert!(script.live.snapshot().is_some());
+}
+
+#[test]
+fn cancelling_a_finished_id_leaves_the_active_recording_alone() {
+    let mut script = Script::new();
+    script.wake();
+    let first = script.live.active().expect("first");
+    script.feed(&[SPEECH; 20]);
+    script.lost(0);
+    let job = script.live.job().expect("first final");
+    script.wake();
+    let second = script.live.active().expect("second");
+    assert_ne!(first, second);
+    assert!(script.live.cancel(first));
+    assert!(job.cancelled());
+    assert!(!script.live.cancel(first));
+    assert_eq!(script.live.active(), Some(second));
+    assert!(script.live.cancel(second));
+    assert!(script.live.is_empty());
 }
 
 #[test]
@@ -322,17 +294,15 @@ fn finished_dictations_are_taken_in_the_order_they_ended() {
         script.feed(&[SPEECH; 10]);
         script.frame(SPEECH, SUBMIT);
     }
-    let first = script.job().expect("first");
-    let second = script.job().expect("second");
+    let first = script.live.job().expect("first");
+    let second = script.live.job().expect("second");
     script
-        .sessions
+        .live
         .complete(second.answer("two".into(), Vec::new()));
-    assert!(script.sessions.pop_finished().is_none());
-    script
-        .sessions
-        .complete(first.answer("one".into(), Vec::new()));
-    let ids: Vec<_> = std::iter::from_fn(|| script.sessions.pop_finished())
-        .map(|f| f.dictation_id)
+    assert!(script.live.pop_finished().is_none());
+    script.live.complete(first.answer("one".into(), Vec::new()));
+    let ids: Vec<_> = std::iter::from_fn(|| script.live.pop_finished())
+        .map(|f| f.dictation_id.get())
         .collect();
     assert_eq!(ids, [1, 2]);
 }
@@ -342,39 +312,42 @@ fn abandoning_revokes_every_job_and_rejects_late_results() {
     let mut script = Script::new();
     script.wake();
     script.feed(&pause_at_400(PIECE_FRAMES));
-    let sealed = script.job().expect("the final of the cut piece");
+    let sealed_id = script.live.active().expect("first recording");
+    let sealed = script.live.job().expect("the final of the cut piece");
     assert_eq!(frames(&sealed.range()), "0-410");
     script.feed(&[SPEECH; 30]);
     script.feed(&[QUIET; 12]);
     script.feed(&[SPEECH; 10]);
-    let speculative = script.job().expect("a final at the possible submit word");
+    let speculative = script
+        .live
+        .job()
+        .expect("a final at the possible submit word");
     assert!(!speculative.is_preview());
     assert_eq!(frames(&speculative.range()), "410-917");
-    let preview = script.job().expect("a preview");
+    let preview = script.live.job().expect("a preview");
     assert!(preview.is_preview());
     script.frame(SPEECH, CANCEL);
     assert_eq!(
         script.events.last(),
         Some(&ListenerEvent::Abandoned {
-            reason: "cancel word"
+            id: sealed_id,
+            reason: Dropped::CancelWord
         })
     );
     let jobs = [sealed, speculative, preview];
     assert!(jobs.iter().all(Job::cancelled));
-    assert!(script.snapshot().is_none());
-    assert!(script.job().is_none());
+    assert!(script.live.snapshot().is_none());
+    assert!(script.live.job().is_none());
 
     // The results come late, while another dictation goes on.
     script.wake();
     script.feed(&[SPEECH; 20]);
     for job in &jobs {
-        script
-            .sessions
-            .complete(job.answer("late".into(), Vec::new()));
+        script.live.complete(job.answer("late".into(), Vec::new()));
     }
-    let snapshot = script.snapshot().expect("the new dictation");
+    let snapshot = script.live.snapshot().expect("the new dictation");
     assert!(snapshot.committed.is_empty());
-    assert!(script.sessions.pop_finished().is_none());
+    assert!(script.live.pop_finished().is_none());
 }
 
 #[test]
@@ -384,27 +357,27 @@ fn a_failed_speculative_final_is_asked_again_whenever_it_fails() {
         let mut script = Script::new();
         script.wake();
         script.feed(&probabilities[..PIECE_FRAMES - 1]);
-        let candidate = script.job().expect("the likely cut");
+        let candidate = script.live.job().expect("the likely cut");
         assert!(!candidate.is_preview());
         if fail_before_the_cut {
-            script.sessions.complete(candidate.failed());
+            script.live.complete(candidate.failed());
             // Not asked again before the cut.
-            assert!(script.job().is_none_or(|job| job.is_preview()));
+            assert!(script.live.job().is_none_or(|job| job.is_preview()));
         }
         script.feed(&probabilities[PIECE_FRAMES - 1..]);
         assert_eq!(script.piece_events(), vec![0..410 * FRAME_SAMPLES]);
         if !fail_before_the_cut {
             assert!(!candidate.cancelled());
-            script.sessions.complete(candidate.failed());
+            script.live.complete(candidate.failed());
         }
-        let again = script.job().expect("the cut piece once more");
+        let again = script.live.job().expect("the cut piece once more");
         assert!(!again.is_preview());
         assert_eq!(again.range(), candidate.range());
         let text = frames(&again.range());
-        script.sessions.complete(again.answer(text, Vec::new()));
+        script.live.complete(again.answer(text, Vec::new()));
         script.lost(0);
         script.run_all();
-        let finished = script.sessions.pop_finished().expect("done");
+        let finished = script.live.pop_finished().expect("done");
         let snapshot = finished.live.snapshot();
         assert!(snapshot.gaps.is_empty());
         assert_eq!(snapshot.committed, format!("0-410 410-{PIECE_FRAMES}"));
@@ -416,12 +389,19 @@ fn a_failed_preview_is_asked_for_again() {
     let mut script = Script::new();
     script.wake();
     script.feed(&[SPEECH; 20]);
-    let preview = script.job().expect("a preview");
+    let preview = script.live.job().expect("a preview");
     assert!(preview.is_preview());
-    script.sessions.complete(preview.failed());
+    script.live.complete(preview.failed());
     assert!(!preview.cancelled());
-    assert!(script.snapshot().expect("going on").tentative.is_empty());
-    let again = script.job().expect("the preview once more");
+    assert!(
+        script
+            .live
+            .snapshot()
+            .expect("going on")
+            .tentative
+            .is_empty()
+    );
+    let again = script.live.job().expect("the preview once more");
     assert_eq!(again.range(), preview.range());
 }
 
@@ -431,17 +411,15 @@ fn a_failed_final_leaves_a_gap_and_completes_the_text() {
     script.wake();
     script.feed(&pause_at_400(PIECE_FRAMES + 50));
     script.lost(0);
-    let first = script.job().expect("the first piece");
-    let second = script.job().expect("the second piece");
-    script.sessions.complete(first.failed());
-    assert!(script.sessions.pop_finished().is_none());
-    script
-        .sessions
-        .complete(second.answer("b".into(), Vec::new()));
+    let first = script.live.job().expect("the first piece");
+    let second = script.live.job().expect("the second piece");
+    script.live.complete(first.failed());
+    assert!(script.live.pop_finished().is_none());
+    script.live.complete(second.answer("b".into(), Vec::new()));
     assert!(!first.cancelled());
-    assert!(script.job().is_none());
+    assert!(script.live.job().is_none());
     let finished = script
-        .sessions
+        .live
         .pop_finished()
         .expect("done despite the failure");
     let snapshot = finished.live.snapshot();
@@ -474,9 +452,9 @@ fn the_live_text_commits_the_pieces_the_listener_cuts() {
     let mut probabilities = vec![QUIET; PIECE_FRAMES + 40];
     let mut speech = vec![SPEECH; 2 * PIECE_FRAMES];
     speech[400..420].fill(QUIET);
-    speech[700..705].fill(None);
+    speech[700..705].fill(Score::Failed);
     speech[1050..1070].fill(QUIET);
-    speech[1300..1340].fill(Some(0.4));
+    speech[1300..1340].fill(Score::heard(0.4));
     speech[1720..1730].fill(QUIET);
     probabilities.extend(speech);
     probabilities.extend([QUIET; 10]);
@@ -500,7 +478,7 @@ fn the_public_loop_divides_chunked_audio_and_keeps_the_tail_at_a_loss() {
         cancel: false,
     };
     // The wake frame, then the dictation.
-    let mut scores = vec![(wake, None)];
+    let mut scores = vec![(wake, Score::Failed)];
     let spoken = PIECE_FRAMES + 30;
     scores.extend(
         pause_at_400(spoken)
@@ -508,11 +486,11 @@ fn the_public_loop_divides_chunked_audio_and_keeps_the_tail_at_a_loss() {
             .map(|p| (Heard::default(), p)),
     );
     let mut next = 0;
-    let script: Scores = Box::new(move |_| {
+    let script = move || {
         let score = scores[next];
         next += 1;
         score
-    });
+    };
     let mut live = LiveListener::new(Listener::scripted(script, endpoint()));
 
     // Every sample holds the number of its frame, the wake frame being 0.
@@ -526,12 +504,15 @@ fn the_public_loop_divides_chunked_audio_and_keeps_the_tail_at_a_loss() {
             true
         });
     }
+    let id = live.active().expect("first dictation");
+    assert_eq!(id.get(), 1);
     let cut = 0..410 * FRAME_SAMPLES;
     assert_eq!(
         events,
         [
-            ListenerEvent::Started { dictation_id: 1 },
+            ListenerEvent::Started { id },
             ListenerEvent::Piece {
+                id,
                 range: cut.clone(),
                 forced: false
             }
@@ -541,10 +522,10 @@ fn the_public_loop_divides_chunked_audio_and_keeps_the_tail_at_a_loss() {
     assert_eq!(snapshot.received, spoken * FRAME_SAMPLES + TAIL);
 
     assert_eq!(
-        live.audio_lost("lost"),
+        live.audio_lost(Lost::Interrupted),
         Some(ListenerEvent::Finished {
-            dictation_id: 1,
-            reason: "lost"
+            id,
+            reason: Kept::AudioLost(Lost::Interrupted)
         })
     );
     assert!(live.snapshot().is_none());
@@ -559,31 +540,4 @@ fn the_public_loop_divides_chunked_audio_and_keeps_the_tail_at_a_loss() {
     assert!(live.job().is_none());
     let finished = live.pop_finished().expect("done");
     assert_eq!(finished.live.text(), Some(format!("0-410 410-{spoken}")));
-}
-
-#[test]
-#[should_panic(expected = "in the middle of a dictation")]
-fn a_listener_already_recording_is_refused() {
-    let wake = Heard {
-        wake: true,
-        submit: false,
-        cancel: false,
-    };
-    /// Takes every event and reads nothing.
-    struct Accept;
-
-    impl RecordingHook for Accept {
-        fn continued(&mut self, _: &Boundary, _: Option<Sealed>) {}
-
-        fn finished(&mut self, _: Boundary, _: Sealed, _: bool) {}
-
-        fn event(&mut self, _: listen::Event) -> bool {
-            true
-        }
-    }
-
-    let script: Scores = Box::new(move |_| (wake, Some(0.9)));
-    let mut listener = Listener::scripted(script, endpoint());
-    listener.process_with(&[0.0; FRAME_SAMPLES], &mut Accept);
-    let _ = LiveListener::new(listener);
 }

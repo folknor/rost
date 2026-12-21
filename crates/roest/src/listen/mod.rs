@@ -8,18 +8,20 @@
 #[cfg(feature = "live")]
 mod listener;
 mod observation;
+mod outcome;
 #[cfg(feature = "live")]
 mod recording;
+mod roles;
 mod words;
 
 pub use crate::wake::{Error, Score, Word};
 #[cfg(feature = "live")]
 pub use listener::Listener;
 #[cfg(feature = "live")]
-pub(crate) use listener::{Event, RecordingHook};
-#[cfg(all(feature = "live", test))]
-pub(crate) use listener::{Script, lose, record};
-pub use observation::{Observation, Role};
+pub(crate) use listener::{Listening, RecordingHook};
+pub use observation::{Classification, Observation, WordObservation};
+pub use outcome::{DictationId, Dropped, Kept, Lost};
 #[cfg(all(feature = "live", test))]
 pub(crate) use recording::{Progress, Recording};
+pub use roles::{Role, Roles, Words};
 pub use words::{Heard, WakeWords};

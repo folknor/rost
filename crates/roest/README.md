@@ -23,7 +23,11 @@ All are on by default. Each is a module of the same name.
 - `wav`: reading and writing PCM-16 WAV files.
 
 Nothing in the library logs. A listener can be given an observer, which gets what is worth
-reporting.
+reporting. `WakeWords::process` reports all classifications for a chunk together.
+Each score has its own end sample, even when the chunk spans several embeddings.
+`wake::ThresholdSource::load` reads the classifier's optional JSON sidecar.
+Supply a decoder for its optional `probability_cutoff` field. The sidecar wins
+over a configured probability, with 0.5 as the fallback.
 
 ## Examples
 
@@ -38,13 +42,20 @@ cleaned of known hallucinations and repetition loops as `rost` types it, and the
 shown before the end, since the two can differ. `Source::Whole` makes a whole file one
 dictation, with no wake word.
 
+Every update carries a `DictationId` assigned by the listener. Pass that ID to
+`Dictation::cancel` to withdraw a dictation still awaiting its final text.
+`Ended` gives the `Kept` reason, including whether a submit word was removed.
+`Abandoned` gives the `Dropped` reason. Call `Dictation::lost()` at an audio
+interruption. The listener keeps qualified speech, clears word history and
+starts the VAD afresh on the next wake.
+
 ```rust,no_run
 use std::sync::Arc;
 
-use roest::listen::{Listener, WakeWords, Word};
+use roest::listen::{Listener, WakeWords, Word, Words};
 use roest::live::{Decoders, Dictation, Settings, Source, Update};
 use roest::vad::{EndpointOptions, Silero, Threshold};
-use roest::wake::FrontEnd;
+use roest::wake::{FrontEnd, ThresholdSource};
 use roest_whisper::{Engine, EngineOptions, Language, TranscribeOptions};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -55,10 +66,10 @@ fn listener() -> Result<Listener> {
     let wake = Word::from_bytes(
         "hey_jarvis",
         &read("models/wake_word/hey_jarvis_v0.1.onnx")?,
-        0.5,
+        ThresholdSource::Default.value(),
     )?;
-    // Optional submit and cancel words go in place of the two Nones.
-    let words = WakeWords::new(front_end, wake, None, None);
+    // Use the submit and cancel fields of Words for optional ending words.
+    let words = WakeWords::new(front_end, Words::wake_only(wake));
     let vad = Silero::from_bytes(&read("models/vad/silero_vad.onnx")?)?.stream();
     let endpoint = EndpointOptions {
         threshold: Threshold::default(),
