@@ -19,13 +19,12 @@ pub const GAP_MARK: &str = "[...]";
 /// it fails, the command does not start, and the first dictation does not wait
 /// for anything that is only set up once.
 pub fn decoders(config: &SttConfig, previews: bool) -> Result<Arc<Decoders>> {
-    let options = options(config)?;
     let model_path = &config.model_path;
     info!(path = %model_path.display(), "Loading whisper model");
     let engine = Engine::load(model_path, &EngineOptions::default())
         .context("Failed to load whisper model")?;
     info!(compute = %engine.compute(), "Whisper compute");
-    let decoders = Decoders::new(Arc::new(engine), options, previews)
+    let decoders = Decoders::new(Arc::new(engine), options(config), previews)
         .context("Cannot prepare whisper options")?;
 
     info!("Warming up whisper model with 1s of silence");
@@ -92,35 +91,24 @@ pub(crate) fn log(note: Note<'_>) {
     }
 }
 
-pub fn options(config: &SttConfig) -> Result<TranscribeOptions> {
-    let language = config
-        .language
-        .parse()
-        .context("Cannot use the language in [stt]")?;
-    let beam = config
-        .beam_size
-        .get()
-        .try_into()
-        .context("Cannot use beam_size in [stt]")?;
-    Ok(policy::Policy {
-        language,
-        beam,
+fn options(config: &SttConfig) -> TranscribeOptions {
+    policy::Policy {
+        language: config.language,
+        beam: config.beam_size,
         prompt: prompt(&config.vocabulary),
         ..Default::default()
     }
-    .options())
+    .options()
 }
 
 /// The text whisper reads before every window: the names and words of
 /// `[stt] vocabulary` as a list, "Horpestad, Pollestad, Vigrestad.". Nothing if
 /// the list is empty, so that whisper then gets no prompt at all.
 fn prompt(vocabulary: &[String]) -> String {
-    // The deserializer rejects blank words but keeps the original spacing.
-    let words: Vec<&str> = vocabulary.iter().map(|word| word.trim()).collect();
-    if words.is_empty() {
+    if vocabulary.is_empty() {
         String::new()
     } else {
-        format!("{}.", words.join(", "))
+        format!("{}.", vocabulary.join(", "))
     }
 }
 
@@ -128,38 +116,27 @@ fn prompt(vocabulary: &[String]) -> String {
 mod tests {
     use super::*;
 
-    fn config(language: &str, beam_size: u8) -> SttConfig {
-        SttConfig {
-            model_path: Default::default(),
-            language: language.into(),
-            beam_size: beam_size.try_into().expect("not zero"),
-            vocabulary: Vec::new(),
-        }
+    fn parse(settings: &str) -> TranscribeOptions {
+        options(&toml::from_str(&format!("model_path = 'model'\n{settings}")).expect("config"))
     }
 
     #[test]
     fn the_vocabulary_is_a_list_or_nothing() {
-        let parse = |words: &str| {
-            toml::from_str::<SttConfig>(&format!("model_path = 'model'\nvocabulary = {words}"))
-        };
-        let list = |words| {
-            options(&parse(words).expect("config"))
-                .expect("options")
-                .prompt
-        };
-        assert_eq!(list("[]"), "");
-        assert!(parse("[' ', '']").is_err());
-        assert_eq!(list("['Horpestad', ' Undheim ']"), "Horpestad, Undheim.");
+        assert_eq!(parse("vocabulary = []").prompt, "");
+        assert_eq!(
+            parse("vocabulary = ['Horpestad', ' Undheim ']").prompt,
+            "Horpestad, Undheim."
+        );
     }
 
     #[test]
-    fn config_is_checked_before_loading_a_model() {
-        let default: SttConfig = toml::from_str("model_path = 'model'").expect("config");
-        assert_eq!(
-            options(&default).expect("options"),
-            policy::Policy::default().options()
-        );
-        assert!(options(&config("nb", 1)).is_err());
-        assert!(options(&config("no", u8::MAX)).is_err());
+    fn settings_override_the_policy() {
+        assert_eq!(parse(""), policy::Policy::default().options());
+        let policy = policy::Policy {
+            language: roest_whisper::Language::NYNORSK,
+            beam: roest_whisper::BeamWidth::GREEDY,
+            ..Default::default()
+        };
+        assert_eq!(parse("language = 'nn'\nbeam_size = 1"), policy.options());
     }
 }

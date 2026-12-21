@@ -106,6 +106,7 @@ installed config, put the models relative to that file or set absolute paths.
 All commands that read configuration reject unknown sections and keys.
 Subcommands require only the sections they use. For example, `transcribe` only
 requires `[stt]` and uses the default VAD settings when `[vad]` is absent.
+A section that is present must be valid, also for commands that do not use it.
 `devices` runs without a config file.
 
 ### Audio devices

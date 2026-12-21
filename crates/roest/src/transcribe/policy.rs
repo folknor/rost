@@ -1,8 +1,6 @@
 //! Røst's tuned transcription settings. Live callers may choose other final
 //! options. The piece limit and fast previews use the default margin.
 
-use std::num::NonZeroU8;
-
 use roest_whisper::{
     AudioContext, BeamWidth, Language, Positions, PreviewOptions, TemperatureLadder,
     TranscribeOptions, WINDOW_POSITIONS,
@@ -10,8 +8,6 @@ use roest_whisper::{
 
 pub const LANGUAGE: Language = Language::NORWEGIAN;
 pub const DEFAULT_BEAM: BeamWidth = BeamWidth::new(5).expect("supported default width");
-/// Default for the configuration's numeric beam field.
-pub const BEAM: NonZeroU8 = NonZeroU8::new(DEFAULT_BEAM.get()).expect("positive beam width");
 
 /// Silence (up to 2 s) given to whisper after the audio.
 ///

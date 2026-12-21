@@ -1,11 +1,11 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
-use std::num::NonZeroU8;
 use std::time::Duration;
 
 use roest::transcribe::policy;
 use roest::vad::{EndpointOptions, Threshold};
+use roest_whisper::{BeamWidth, Language};
 use serde::de::Error;
 use serde::{Deserialize, Deserializer};
 
@@ -226,12 +226,13 @@ fn threshold<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Threshold, D:
 pub struct SttConfig {
     pub model_path: PathBuf,
     /// Whisper's code for it.
-    #[serde(default = "default_language")]
-    pub language: String,
-    #[serde(default = "default_beam_size")]
+    #[serde(default = "default_language", deserialize_with = "language")]
+    pub language: Language,
     /// Texts that the search keeps at a time. 1 is greedy decoding.
-    pub beam_size: NonZeroU8,
+    #[serde(default = "default_beam_size", deserialize_with = "beam_size")]
+    pub beam_size: BeamWidth,
     /// Names and words whisper should expect, spelled as they should be typed.
+    /// Trimmed, and none is blank or has a comma at either end.
     #[serde(default, deserialize_with = "vocabulary")]
     pub vocabulary: Vec<String>,
 }
@@ -287,35 +288,31 @@ fn default_min_speech() -> Duration {
 fn default_no_speech_timeout() -> Duration {
     Duration::from_secs(5)
 }
-fn default_language() -> String {
-    policy::LANGUAGE.code().into()
+fn default_language() -> Language {
+    policy::LANGUAGE
 }
-fn default_beam_size() -> NonZeroU8 {
-    policy::BEAM
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Probability(f32);
-
-impl Probability {
-    pub fn get(self) -> f32 {
-        self.0
-    }
-}
-
-impl<'de> Deserialize<'de> for Probability {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = f32::deserialize(deserializer)?;
-        if (0.0..=1.0).contains(&value) {
-            Ok(Self(value))
-        } else {
-            Err(D::Error::custom("expected a value between 0 and 1"))
-        }
-    }
+fn default_beam_size() -> BeamWidth {
+    policy::DEFAULT_BEAM
 }
 
 fn volume<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {
-    Probability::deserialize(deserializer).map(Probability::get)
+    let volume = f32::deserialize(deserializer)?;
+    // The range excludes NaN too.
+    if (0.0..=1.0).contains(&volume) {
+        Ok(volume)
+    } else {
+        Err(D::Error::custom("expected a volume between 0 and 1"))
+    }
+}
+
+fn language<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Language, D::Error> {
+    String::deserialize(deserializer)?
+        .parse()
+        .map_err(D::Error::custom)
+}
+
+fn beam_size<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BeamWidth, D::Error> {
+    BeamWidth::try_from(u8::deserialize(deserializer)?).map_err(D::Error::custom)
 }
 
 fn positive_ms<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
@@ -323,9 +320,9 @@ fn positive_ms<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D
 }
 
 fn vocabulary<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
-    let words = Vec::<String>::deserialize(deserializer)?;
-    for (index, word) in words.iter().enumerate() {
-        let word = word.trim();
+    let mut words = Vec::<String>::deserialize(deserializer)?;
+    for (index, word) in words.iter_mut().enumerate() {
+        *word = word.trim().to_owned();
         if word.is_empty() || word.starts_with(',') || word.ends_with(',') {
             return Err(D::Error::custom(format!(
                 "vocabulary entry {} must contain text and have no leading or trailing comma",
@@ -417,6 +414,35 @@ mod tests {
             assert!(toml::from_str::<VadConfig>(input).is_err());
         }
         assert!(toml::from_str::<WakeWordConfig>("model = 'word'\nthreshold = 5").is_err());
-        assert!(toml::from_str::<SttConfig>("model_path = 'model'\nvocabulary = ['a,']").is_err());
+        for input in ["language = 'nb'", "beam_size = 0", "beam_size = 9"] {
+            assert!(stt(input).is_err(), "{input}");
+        }
+        for word in ["' '", "' ,a'", "'a, '"] {
+            let error = stt(&format!("vocabulary = ['Bergen', {word}]")).expect_err(word);
+            assert!(error.to_string().contains("vocabulary entry 2"), "{error}");
+        }
+    }
+
+    fn stt(settings: &str) -> Result<SttConfig, toml::de::Error> {
+        toml::from_str(&format!("model_path = 'model'\n{settings}"))
+    }
+
+    #[test]
+    fn stt_settings_are_stored_as_whisper_takes_them() -> Result<()> {
+        let config = stt("language = 'nn'\nvocabulary = ['Horpestad', ' Undheim ']")?;
+        assert_eq!(config.language, Language::NYNORSK);
+        assert_eq!(config.vocabulary, ["Horpestad", "Undheim"]);
+        assert_eq!(stt("beam_size = 1")?.beam_size, BeamWidth::GREEDY);
+        assert_eq!(stt("beam_size = 8")?.beam_size.get(), 8);
+        Ok(())
+    }
+
+    #[test]
+    fn sound_volume_includes_both_ends() -> Result<()> {
+        for (input, volume) in [("0.0", 0.0), ("1.0", 1.0)] {
+            let audio: AudioConfig = toml::from_str(&format!("sound_volume = {input}"))?;
+            assert_eq!(audio.sound_volume.to_bits(), f32::to_bits(volume));
+        }
+        Ok(())
     }
 }

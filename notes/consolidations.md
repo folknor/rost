@@ -39,13 +39,6 @@ can turn a ragged ending into an extra quiet frame that gives padding. `live`
 and `listen` hand the partial tail to `finish` unscored. Both deliberate, two
 answers. (vad lateral)
 
-## CON-013 - Give the CLI sound volume its own validation
-
-In `crates/roest-cli/src/config.rs`, only `volume` still uses the local
-`Probability`. Validate `sound_volume` as a volume in 0..=1 and remove
-the local probability type. Keep the existing checks for non-finite and
-out-of-range values. (cli-app 1.3)
-
 ## CON-018 - Move the wake score rechunking test beside the model fixtures
 
 Move `wake_probe_scores_and_times_survive_rechunking` from
@@ -56,10 +49,36 @@ rechunking test does not cover that classifier output.
 
 ## CON-020 - The shared wake front end is configured on one classifier
 
-`wakeword::load` reads mel and embedding from `wake.models_dir` and each word's
-classifier from its own `models_dir`, so a submit or cancel word with a
-different `models_dir` silently gets the wake word's front end. Owner: a
-config field of its own for the front end. (wake-listen 2.7)
+`wakeword::load` reads mel and embedding from `wake.models_dir`, though all
+words share them, and each word has a `models_dir` of its own. Another directory
+can never supply a different front end, since the loader accepts only the exports
+it knows. The defect is who owns the setting, not what the models compute.
+
+The design is settled: one table for the subsystem in the CLI's config.
+
+    [words]
+    models_dir = "models/wake_word"
+    [words.wake]
+    model = "hey_jarvis_v0.1"
+    [words.submit]
+    model = "custom/thank_you"
+
+- `WordsConfig` holds `models_dir`, a required `wake` and optional `submit` and
+  `cancel`, and refuses unknown keys at each level. `Config` holds it as an
+  option, `ListenConfig` borrows it, and the borrowed `WakeConfig` goes. The
+  sections `[wake_word]`, `[submit_word]` and `[cancel_word]` go.
+- The front end and every classifier come from `words.models_dir`, resolved
+  against the config file's folder also when it is omitted, as with a lone
+  `[words.wake]`. `model` is a name, or a path without `.onnx` relative to that
+  directory. An absolute path works too, so a classifier can live elsewhere.
+- Append `.onnx` as now: `with_extension` would cut `hey_jarvis_v0.1` short.
+- `[words.submit]` without `[words.wake]` fails for every command that reads the
+  config. That is intended.
+- Fold `embedding.rs` into `wakeword.rs`, and update `config.toml` and README.
+
+It has to change `roest-cli/src/commands/probe.rs`, both the parameter of
+`run_probe_wakeword` and the rechunking test (CON-018), and a needless borrow in
+`listener.rs`. (wake-listen 2.7)
 
 ## CON-030 - Use the window's clip boundary when starting the next window
 
@@ -92,12 +111,7 @@ text". Owner: `roest_whisper::transcript::join(segments)` serving the engine and
 the whisper.cpp adapter, with the filter stating where it differs. (bench 1.8;
 live lateral)
 
-## CON-035 - Use BeamWidth at the CLI configuration boundary and in benchmark validation
-
-`SttConfig::beam_size` in `crates/roest-cli/src/config.rs` is a
-`NonZeroU8`. Deserialize the number through `roest_whisper::BeamWidth::try_from`,
-use `policy::DEFAULT_BEAM` and drop both the numeric `policy::BEAM` and
-the conversion in `stt::options`. Test both bounds through TOML.
+## CON-035 - Check the benchmark's beam bounds with the selected harness
 
 `brokkr.d/bench.toml` has static beam bounds checked by
 `rost-bench/src/cli.rs`. Once brokkr#283 allows validation with the
@@ -160,13 +174,6 @@ Owner: a `FiniteF16` newtype held by `Packed::scales`, next to `scales`.
 State the boundary in `Listener::audio_lost_with`: a gap resets wake words and
 clears partial audio. VAD state is reset when the next model-backed dictation
 starts. Both microphone commands already share one receive and reopen loop.
-
-## CON-051 - Store the trimmed vocabulary at deserialization
-
-`config::vocabulary` validates trimmed entries but returns the original
-strings. Store the trimmed words in `SttConfig::vocabulary` so
-`stt::prompt` can join them directly. Preserve the indexed errors for
-blank and comma-edged entries and the empty list's empty prompt.
 
 ## CON-052 - PCM scale differs across the wake front end, WAV and test inputs
 
