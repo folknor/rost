@@ -25,11 +25,3 @@ comes from `--margin`, but `rost-live`'s `preview_options` in `job.rs`
 hard-codes `margin: 100` whatever the caller passes. If that is intended it is
 undocumented. If not, `preview_options` should keep the caller's
 `audio_context`. (bench-tooling lateral, live 2.3)
-
-## BUG-125 - Enrollment can keep embeddings from after the VAD endpoint
-
-`src/enroll.rs` passes the whole received chunk through the extractor before
-checking each complete VAD frame. If the endpoint is in an earlier frame of
-the chunk, the saved template and printed duration can include trailing audio.
-Test with the same samples split at different receive boundaries and stop
-embedding at the accepted endpoint.

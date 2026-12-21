@@ -15,17 +15,10 @@
 
 Filed from the hygiene hunt. This file covers `crates/rost-whisper`: the engine, decoding, the pool and the kernels. The other areas are in `notes/hygiene-app.md`, `notes/hygiene-whisper.md`, `notes/hygiene-vad-live.md` and `notes/hygiene-bench.md`, and the defects in `notes/bugs.md`. Each entry names the scope reports it came from, in parentheses. Unverified: hunters read the code and did not run it.
 
-## WSP-003 - Live and VAD decisions that explain lost words are not reported
+## WSP-003 - Report the loaded Silero model in the app
 
-- In `rost-live`, `frame_done` treats detector errors as "not quiet". Report
-  detector failures alongside cut and job decisions, including forced cuts
-  (currently discarded by `Live::cut`), dropped quiet pieces and jobs
-  cancelled by a cut or candidate change. Surface these to the operator.
-- Expose the recognized Silero model version or fingerprint on successful
-  load and include it in the app's VAD startup log.
-- At consumer entry points outside `src/stt.rs`, surface the engine's compute
-  configuration at load and use the prepared decode reports where operator
-  diagnostics are needed.
+Expose the recognized Silero model version or fingerprint on successful load
+in `rost-vad` and include it in the app's VAD startup log.
 
 ## WSP-005 - The AVX kernel tested on the dev host is not the AVX kernel that ships, and other arches do not build
 
@@ -63,13 +56,6 @@ on the avx monomorphisations of a Sandy Bridge build and grep for `vpbroadcast`,
 `vfmadd` and 256-bit integer ops. Add a
 `cargo check --target aarch64-unknown-linux-gnu` step. (whisper-kernels 6.2,
 10.4, 11.1, 11.4, 11.5)
-
-## WSP-007 - Live jobs still prepare Whisper options for every decode
-
-`rost-live/src/job.rs` uses raw options in both branches of `Job::run` and
-constructs preview options for every preview job. Prepare the final and
-preview sets once for the loaded engine using `Engine::prepare_options` and
-`Engine::prepare_preview_options`, then reuse them across jobs.
 
 ## WSP-008 - The ISA cannot be chosen, has many owners per process, and is layered by coincidence
 

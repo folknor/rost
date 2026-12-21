@@ -48,11 +48,6 @@ cwd-relative. Enforcement: config fields typed `PathBuf` and resolved in one
 against `"./` path literals. (app-host 1.9, 6.3, 11.1, 11.2; app-pipeline 1.5,
 6.2, 11.1; wake 1, 6, 11; vad-onnx 1.4, 11.1; live 11; bench-tooling 1.8, 11.2)
 
-## APP-003 - The daemon reopen delay has no test injection point
-
-The daemon retry loop in `src/main.rs` parks for two seconds after a failed
-reopen. Tests cannot drive that wait deterministically.
-
 ## APP-004 - The dictation's tunables have no index, and several cannot be injected
 
 - `src/dictation.rs`: `MAX_SECONDS = 300` is hard-coded into
@@ -68,11 +63,11 @@ reopen. Tests cannot drive that wait deterministically.
   fixed string typed into the user's window when a piece fails, in a program
   whose output is otherwise only the user's words.
 - `src/ydotool.rs`: `BASE_LIMIT`, `LIMIT_PER_BYTE`, `POLL_INTERVAL`.
-- The 3 s diagnostic periods (APP-005) and the VAD thresholds in `config.toml`.
+- The VAD thresholds in `config.toml`.
 - The wake word and enrollment tunables, which are scattered as well:
   `MAX_SAMPLE_SECONDS = 5`, headroom `0.05` and cap `2.0` inline in `enroll.rs`;
-  `LENGTH_SLACK = 3`, the 1500 ms refractory and the verbose cadence `6` in
-  `detect.rs`, the last two inline; the enrollment VAD values (600 ms silence,
+  `LENGTH_SLACK = 3` and the verbose cadence `6` in
+  `detect.rs`, the latter inline; the enrollment VAD values (600 ms silence,
   200 ms minimum speech) in `VadConfig::for_enrollment` in `config.rs`, away
   from `enroll.rs`; the default classifier threshold `0.5`; the `> 0.01` print
   cutoff in `run_probe_wakeword`, which AGENTS.md restates; and the openWakeWord
@@ -91,28 +86,6 @@ by config; name the model constants next to `rost-wake`'s third-party notice;
 and add a `reference/tunables.md` or a re-exporting module. Enforcement: partial.
 A test can compare the const names with the doc, and a const assert can hold
 `QUEUE_LEN`. (app-pipeline 2.1, 2.2, 3.5, 8.2, 12; wake 2)
-
-## APP-005 - The 3 s diagnostic window is spelled per detector and runs on wall time
-
-`src/vad.rs` and `src/wakeword.rs` each hard-code `Duration::from_secs(3)`, keep
-their own `Instant` and counters, and put the number into the message text
-(`"VAD diag (3s window)"`, `"(3s window)"`), which will lie if it changes.
-AGENTS.md documents "every 3 seconds" as one fact. Because the window reads
-`Instant::now()`, `probe-dictation` (which goes through `Listener`, so
-`SileroVad` and `WakeWordDetector`) logs one line per 3 s of CPU time rather
-than per 3 s of audio, unrelated to positions in the recording. `detect.rs`
-has a 1500 ms refractory on `Instant` too. Counting frames (93.75 per 3 s) or
-embeddings (24 per refractory) would be deterministic and mean the same thing
-live and from files, and then no clock is needed. `WakeWords::process` computes
-the frame peak for diagnostics, and each of three detectors then folds it into
-its own `diag_max_abs_audio`, so one value is tracked three times. `vad.rs`
-resets `min_prob`/`max_prob` to the sentinels 1.0 and 0.0, which would log as
-data for a window with no frames. Suggested: one `DiagWindow` helper that owns
-the period in audio time and puts the value in a field, with the diagnostics
-kept once in `WakeWords` with a maximum per word. Enforcement: the helper is the
-only holder of the constant, and `disallowed_methods` on `Instant::now` outside
-the audio and pulse modules. (app-pipeline 1.4, 6.1; wake 1, 6, other; vad-onnx
-1.7, 3.2, 6)
 
 ## APP-007 - Sizes and formats inside the audio host layer have more than one spelling
 
@@ -133,68 +106,18 @@ derived from it and the rate; a `SampleFormat` with `bytes()`. Enforcement: a
 test that runs the listener at both chunk sizes and compares the events; beyond
 that, review. (app-host 1.4, 1.5, 10.2)
 
-## APP-009 - Subcommands require unrelated config, and enrollment has separate settings
-
-- `src/main.rs` loads all config sections before dispatch. For example,
-  `transcribe` requires `[wake_word]` and `enroll` requires `[stt].model_path`.
-  The missing-file message lists the sections and points to the README.
-- `detect --threshold` still accepts an unchecked DTW distance. In
-  `src/enroll.rs`, `EnrollmentData` ignores unknown keys and the maximum DTW
-  distance is repeated in construction and parsing.
-- `VadConfig::for_enrollment` uses fixed 600/200 ms durations and takes only
-  the model path from the configured VAD settings. Decide which enrollment
-  settings should be configurable before exposing them.
-
 ## APP-010 - Route device listings through the CLI result reporter
 
 `src/audio.rs` emits microphone and speaker listings with `info!`.
 `rost devices` needs the listing even when tracing is filtered out. Return
 the listing to the command so it can report the result to stdout.
 
-## APP-011 - Log lines omit the dictation id, use levels without a rule, and flood on persistent faults
+## APP-011 - Identify failed audio devices and report persistent wake faults upstream
 
-- No line carries the dictation id. "Wake word detected! Listening...",
-  "Listening for wake word...", "Dictation finished", "Dictation abandoned" and
-  "STT failed" all omit `self.dictation`, which is what ties them to the
-  worker's lines. "Audio interrupted" does not name the device, and "Could not
-  play the sound" does not name the sink.
-- Errors are formatted inconsistently. `error!("STT failed: {e}")`,
-  `warn!("The second transcription failed: {e}")` and `warn!("VAD error: {e}")`
-  use `{e}`, while ydotool uses `{e:#}`. The wake warnings
-  (`"Wake word front end error: {e}"`, `"Classifier error in {}: {e}"`)
-  interpolate into the message, while neighbouring info lines use fields.
-  `EmbeddingExtractor::new` logs a path in Debug format.
-- Levels have no rule. A forced cut is `warn!`, a lost dictation `error!`. A
-  lost microphone is `error!` at first, and the retries are `warn!`/`debug!`.
-  A forced cut is logged in `Session::handle`, far from where the decision is
-  made.
-- Faults flood the log. A VAD frame error is a `warn!` on every frame, up to 31
-  lines a second until `End::Fault` fires, with no count and no id. If the wake
-  front end or a classifier keeps failing, `WakeWords::process` warns and resets
-  on every 512-sample frame forever, with no rate limit, no escalation and
-  nothing upstream told (`Heard::default()`). rost-vad's endpointer has a
-  `Fault` end, and wake has no equivalent.
-- Three wake diag lines go out at info every 3 s in normal operation. They drown
-  the events someone needs, and they name the model but not its role (wake,
-  submit or cancel), though one model file could serve two roles. "Score rose
-  across threshold" is logged at info for every rise, including submit and
-  cancel rises the listener ignores in its current state, and does not say
-  whether the rise was acted on.
-- `synthetic_probe` puts its label and value into the message, while `VAD diag`
-  uses fields.
-
-Suggested: a `tracing` span per dictation, entered in `Session` and the worker;
-`{e:#}` for anyhow errors everywhere; persistent faults counted, logged first
-and then periodically, and surfaced to `Listener`; the listener logs the action
-and the detector logs at debug. Enforcement: the span carries the id
-structurally. A brokkr text rule can flag `{e}"` inside `error!`/`warn!`. A test
-with a failing input stream covers flooding. (app-host 3.3, 3.4; app-pipeline
-3.3, 4.2; wake 3; vad-onnx 3.2)
-
-## APP-012 - Whisper reference inputs use a different PCM scale
-
-Whisper reference inputs use 32768 for full scale. Review that contract
-independently of recording dumps and probes, which use 32767.
+Include the selected microphone in interruption logs and the sink in playback
+failures. Decide how to tell the listener when the wake front end or a
+classifier keeps failing and how often to report those counts. Associate VAD
+fault diagnostics with the dictation ID as well as the failed frame count.
 
 ## APP-013 - VAD frame assembly and tail handling are separate across callers
 
@@ -205,53 +128,20 @@ can share streaming frame assembly while keeping the tail policies: the
 listener sends its tail into interrupted dictation, enrollment discards the
 partial VAD frame, and whole-clip classification pads.
 
-## APP-014 - Errors are flattened to strings and lose their subject
+## APP-014 - Whisper and bench errors lose their subject
 
-- Capture: `Capture::read` stores errors as `String` (`format!("{e:#}")`) in a
-  `OnceLock<String>`, `AudioStream` stores `Result<Capture, String>`, and
-  callers get `anyhow!("{reason}")`. The error chain and any downcast to an
-  `io::Error` kind are gone, and `main` dedupes by comparing formatted strings
-  (`reason == last_reason`).
-- The PulseAudio cookie: `cookie()` uses `.filter_map(|path| fs::read(path).ok())`
-  and skips files of the wrong length, then falls back to `vec![0; 256]` without
-  logging it. A permission error on a `PULSE_COOKIE` the user named explicitly
-  looks the same as absence, and the user later sees only "access denied" from
-  the server.
-- `rost-onnx` has `Error(pub String)`, with no byte offset and no field path
-  ("a field has the wrong type", "the file ends in the middle of a number").
-  `rost-vad` flattens it with `map_err(|e| Error::Model(e.to_string()))` in two
-  places, which loses `source()`. `Error::Model` and `Error::Options` are
-  strings, so a caller cannot tell an unknown fingerprint (the wrong file) from a
-  damaged file (download again) or non-finite weights without matching text.
-  `Tensor::read` gives a FLOAT tensor with no data `Data::Floats(vec![])`,
-  reported later as "has 0 elements, which does not fit its shape" rather than
-  "has no data".
-- `rost-whisper`'s `Error::Options` strings are built ad hoc at each site. "invalid
-  spectrogram range" omits the range and the length, and `rules::not_numbers()`
-  ("it gives scores that are not numbers") has no window start, step or row.
-  `prompt()` returns `Error::Model` for a text context too short to start a
-  text, which only options can cause. `Error::Io` displays "cannot read" even for
-  a failed seek. `Error::Threads` does not say how many threads were asked for.
-- Wake: `EmbeddingExtractor::new` propagates `Mel::read(...)?` and
-  `Encoder::read(...)?` without the path (`WakeWordDetector::new` contexts
-  both). `Classifier::score`'s "incorrect classifier window length" omits the
-  lengths.
-- The bench: `whisper_cpp` returns `state.full(params, samples)?` and
-  `context.create_state()?` with no context. In `live`, `receive.recv()?`
-  surfaces a panicked worker as "receiving on a closed channel", and which of
-  the two the operator sees depends on ordering. "invalid slowdown" omits the
-  value, and "the passes gave different texts" omits the pass.
-
-Suggested: an `AudioError` enum (`Lost`, `TooSlow`, `ServerRefused { code }`,
-`NotFound`), deduped by variant; an explicitly named cookie that cannot be read
-is an error, and the handshake failure says which guessed paths were tried;
-`rost_vad::Error::UnknownNetwork { fingerprint }` and
-`Error::Damaged(rost_onnx::Error)` with a source; rost-onnx errors with offset
-and field path; a structured `rost_whisper::Error::Options(OptionError)`; the
-window's first frame in scoring errors; the bench joins its worker and reports
-the panic. Enforcement: the types. Contexting at each site can only be reviewed.
-(app-host 4.2, 4.4, 3.6; vad-onnx 3.1, 4.1, lateral; whisper-engine 3.2, 4.4;
-wake 4; bench-tooling 4.3, 4.4)
+- `rost-whisper` builds `Error::Options` strings ad hoc. "invalid spectrogram
+  range" omits the range and length, and `rules::not_numbers()` omits the
+  window start, step and row. `prompt()` reports a text context too short to
+  start a text as `Error::Model` although options cause it. `Error::Io`
+  displays "cannot read" even for a failed seek, and `Error::Threads` omits the
+  requested count. Use a structured `OptionError` and include the operation and
+  relevant values.
+- The bench calls `state.full(params, samples)?` and `context.create_state()?`
+  without operation context. In `live`, `receive.recv()?` can surface a worker
+  panic as a closed channel depending on ordering. Join the worker and report
+  the panic. Include the value in "invalid slowdown" and the pass in "the
+  passes gave different texts".
 
 ## APP-015 - Typing failures and a dead worker are told only to the journal
 
@@ -359,8 +249,18 @@ queued for typing. Window focus can change before or during typing. Decide
 whether the user should be able to withdraw a finished dictation and how to
 identify it. Exercise any new policy with two dictations and a delayed worker.
 
-## APP-141 - The interactive enrollment prompt depends on terminal echo
+## APP-146 - App call sites omit error context and dedupe retry text
 
-`src/enroll.rs` writes the prompt without a newline and relies on terminal
-echo to separate it from the recording status. With redirected input or
-terminal echo disabled, both appear on the same stderr line.
+The microphone reopen loop compares rendered errors. Compare the typed cause
+so distinct messages for the same failure class can share the retry log policy.
+Keep the full chain available in the warning. `EmbeddingExtractor::new`
+should attach the mel and encoder model paths to their parse errors. The
+wake classifier caller can attach the window's first frame when reporting a
+scoring failure.
+
+## APP-151 - Config lookup can report access errors as a missing file
+
+`read_config` checks `Path::exists` before reading. That check returns false
+on metadata errors such as permission denied, triggering the missing-file
+instruction even when the caller needs to fix access. Read once and reserve
+that instruction for `ErrorKind::NotFound`.
