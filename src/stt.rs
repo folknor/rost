@@ -55,14 +55,19 @@ const FULL_CONTEXT: usize = 1500;
 /// up to about 75 and no rarer beyond this, while larger margins changed more
 /// of the text of long clips. Text that differs from the full 30 s context is
 /// not necessarily worse, since the full context sometimes skipped speech.
+///
+/// With rost-whisper at beam 5, 50 lost seven extra words on small in one
+/// clip. At 75 the totals improved, but medium missed more words on both
+/// short and long NPSC cuts. Even restricting the saving to clips up to
+/// 6 s would include the short losses. See reference/whisper-omissions.md.
 const CONTEXT_MARGIN: usize = 100;
 
 /// The most samples (28 s) that still leave room for `CONTEXT_MARGIN`.
 ///
-/// Longer audio is accepted, but then takes several windows, divided where
-/// whisper's own timestamps say, and that can lose speech: from 8 FLEURS clips
-/// in a row (69 s) half a sentence was missing that it got right from the clip
-/// alone.
+/// Longer audio is accepted. Between 28 and 30 s the margin shrinks. Beyond
+/// 30 s whisper needs several windows, divided where its own timestamps say.
+/// From 8 FLEURS clips in a row (69 s) it missed half a sentence that it got
+/// right from the clip alone.
 pub const LONGEST_CLIP: usize = (FULL_CONTEXT - CONTEXT_MARGIN) * SAMPLES_PER_POSITION;
 
 /// Minimum N-gram size for repetition detection.
@@ -117,6 +122,8 @@ impl Transcriber {
     pub fn transcribe(&self, audio: &[f32], cancel: Cancel<'_>) -> rost_whisper::Result<String> {
         let mut text = self.decode(audio, &self.options, cancel)?;
         if is_impossibly_long(&text, audio.len()) {
+            // Reserve the extra full decode for this symptom. Changing
+            // context can break a loop, but can also lose real speech.
             warn!("More text than fits in the audio, transcribing it again");
             let options = TranscribeOptions {
                 audio_context: AudioContext::Full,
@@ -323,14 +330,19 @@ mod tests {
     fn the_longest_clip_keeps_its_margin() {
         let context = options(&config("no", 5)).expect("options").audio_context;
         let positions = |samples: usize| {
-            let frames = samples.div_ceil(SAMPLES_PER_FRAME);
+            // Like Mel::audio_frames, count only complete 10 ms frames.
+            let frames = samples / SAMPLES_PER_FRAME;
             context.positions(frames, FULL_CONTEXT).expect("a context")
         };
         assert_eq!(LONGEST_CLIP, 28 * SAMPLE_RATE);
         assert_eq!(positions(LONGEST_CLIP), FULL_CONTEXT);
         assert_eq!(positions(5 * SAMPLE_RATE), 250 + CONTEXT_MARGIN);
-        // A partly filled position still needs covering
-        assert_eq!(positions(5 * SAMPLE_RATE + 1), 251 + CONTEXT_MARGIN);
+        assert_eq!(positions(5 * SAMPLE_RATE + 1), 250 + CONTEXT_MARGIN);
+        // An odd last frame needs a 20 ms position of its own.
+        assert_eq!(
+            positions(5 * SAMPLE_RATE + SAMPLES_PER_FRAME),
+            251 + CONTEXT_MARGIN
+        );
     }
 
     #[test]

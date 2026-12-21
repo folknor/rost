@@ -91,6 +91,92 @@ full context nor agreement between engines establishes the correct count.
 With 1286 positions Rust also returns six at widths 2, 3, 4, 6 and 8.
 At widths 1 and 5 the Rust texts were unchanged at 1, 4 and 12 threads.
 
+### How much silence to leave after speech
+
+Keep 100 positions (2 s). For each window, count the complete 10 ms frames
+left, round up to pairs, add the margin and cap at 1500 positions. A 3 s
+clip uses 250 positions. A 28 s clip still gets the whole margin.
+
+On bygg with the engine at 51590b2, run `brokkr run rost-bench -- score`
+with each `--folder` below, `--model models/stt/nb-whisper-small-q5_0.bin`
+or its medium counterpart and the indicated `--margin`. Use beam 5, timestamps,
+fallback on, f32 audio cache and no prompt. Score the engine output before
+application filters or the full-context retry. Each cell counts **wrong /
+missing / invented** words against the folder's key. In this comparison
+invented includes repeated insertions.
+
+| Model | Margin | `brokkr.d/speech` (5) | `recordings/second` (22) | `recordings/dialect` (4) | All 31 |
+|---|---:|---:|---:|---:|---:|
+| Small | 100 | 13 / 4 / 0 | 27 / 3 / 19 | 23 / 8 / 3 | 63 / 15 / 22 |
+| Small | 75 | 13 / 4 / 0 | 26 / 3 / 19 | 24 / 7 / 3 | 63 / 14 / 22 |
+| Small | 50 | 13 / 4 / 0 | 26 / 10 / 20 | 23 / 8 / 3 | 62 / 22 / 23 |
+| Medium | 100 | 7 / 8 / 0 | 15 / 3 / 29 | 21 / 8 / 3 | 43 / 19 / 32 |
+| Medium | 75 | 8 / 8 / 0 | 14 / 3 / 25 | 22 / 7 / 3 | 44 / 18 / 28 |
+| Medium | 50 | 8 / 8 / 2 | 14 / 4 / 25 | 21 / 8 / 3 | 43 / 20 / 30 |
+
+At 50, small lost seven extra words on one clip. At 75, total edits fell
+by one on small and four on medium. Three of the four came from fewer
+insertions against an empty reference. Medium made one more substitution
+on NPSC. The seven clips up to 6 s scored the same at all three margins
+(small 3 / 1 / 1, medium 5 / 0 / 0). Using a smaller margin only for
+those clips would therefore tie the baseline on both models.
+
+Check that tie against changes in where short clips end. Take every run
+of complete NPSC sentences up to 6 s in the five clips, using the corpus
+start and end times. Append 0, 250, 500, 1000 or 1500 ms of zeros, keep
+only results up to 6 s and exclude the unchanged originals. For longer
+speech compare the two leading margins on the 19 cuts and joins described
+under "Check against human transcripts" below. These are sensitivity
+checks on the same voices. Overlapping cuts can count one error repeatedly.
+
+| Margin | Small, 30 short | Medium, 30 short | Small, 19 longer | Medium, 19 longer |
+|---:|---:|---:|---:|---:|
+| 100 | 28 / 4 / 0 | 25 / 7 / 0 | 50 / 23 / 4 | 29 / 31 / 4 |
+| 75 | 29 / 4 / 0 | 24 / 8 / 0 | 48 / 22 / 4 | 30 / 33 / 3 |
+| 50 | 37 / 6 / 0 | 25 / 7 / 0 | untested | untested |
+
+Very short phrases can also cost a second decode. On 28 cuts at pauses
+from `dump.wav` and seven FLEURS recordings (0.78 to 6.22 s, no added
+quiet), raw text exceeded 20 letters and digits per second once on small
+and once on medium at 100. At 75 the counts were one and three, at 50
+zero and three. These are warnings only. Application filters run before
+the length check and the cuts have no word key.
+
+The modest gains at 75 on the original clips do not hold across cuts.
+Neither side of the 6 s split protects medium from additional omissions.
+Choosing a finer cutoff on these same few speakers risks fitting their
+particular pauses. Before reducing the margin, check new voices, a new
+model or different decoding settings against human keys, including short
+phrases and genuine repetitions.
+
+### Cost on a short dictation
+
+On the same engine and host, use `brokkr bench --iterations 1 encode` and
+`brokkr bench --iterations 1 transcribe --engine rost` with
+`--recording npsc-short` (4.373 s), `--model`, `--threads` and `--margin` as below.
+Compare margins within each model. These are median milliseconds per
+pass excluding the first, from one process per cell. The encode bench
+includes mel and decoder audio projections. Transcribe includes that
+work and wrote the text in one window without fallback or recovery.
+
+| Model | Threads | Margin | Positions | Encode ms | Transcribe ms | Encode and transcribe run IDs |
+|---|---:|---:|---:|---:|---:|---|
+| Small | 3 | 100 | 319 | 73.93 | 143.57 | 1dc5fcf1, f10d0d7a |
+| Small | 3 | 75 | 294 | 67.39 | 135.72 | fdfbe155, e58ce16d |
+| Small | 3 | 50 | 269 | 60.99 | 129.08 | 2817e4d5, 9f11c301 |
+| Medium | 16 | 100 | 319 | 57.18 | 187.09 | fc95a301, d9520e5a |
+| Medium | 16 | 75 | 294 | 52.68 | 181.57 | 97a7045c, b8320661 |
+| Medium | 16 | 50 | 269 | 47.74 | 173.59 | 19b786d1, 4ce3c810 |
+
+The bench pass counts changed during the comparison. Small at 100 had
+550 encode passes, other encode runs 1200 and all transcribe runs 700.
+Restricting each run to passes 2 through 550 changes every median by
+less than 0.2 ms. These runs measure neither variation between processes
+nor the cost of a full-context retry. The latter still encodes 1500
+positions regardless of the fitted margin. Sharing encoder products
+across recovery halves would only help when a split actually runs and
+would still require separate attention for each half.
+
 ## Controls
 
 On the eight complete FLEURS recordings, greedy decoding with the fitted

@@ -110,3 +110,14 @@ took 19.4 s (run 6694a306). Greedy npsc-window and npsc-long took 27.3 and 23.4 
 Beam 5 took 26.1, 31.9 and 27.4 s respectively for short, window and long.
 Check the pass counts against the 30 s minimum on the fastest intended configuration.
 Changing the work needs a new bench version so old walls stay comparable.
+
+## F480. The transcribe bench can fit one position more than the engine
+
+`crates/rost-bench/src/transcribe.rs` rounds the sample count up to 10 ms frames
+before fitting a context. The engine and the encode bench count complete frames.
+When a clip ends 1 to 159 samples into a 20 ms position, this can change the text
+even on a single window. For example, `brokkr.d/speech/npsc-short-east.wav`
+has 49392 samples. With margin 100, transcribe gives it 255 positions and score
+254. This clip is score-only in the bench manifest. The timed `npsc-short` gets
+319 in both. Align the frame counts and test the partial frame case, keeping the
+bench's deliberate fixed context across windows and checking for changed workloads.

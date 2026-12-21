@@ -4,12 +4,12 @@ use std::path::{Component, PathBuf};
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 use rost_whisper::kernels::Format;
-use rost_whisper::{
-    AudioContext, Cancel, Engine, EngineOptions, Language, Search, TranscribeOptions,
-};
+use rost_whisper::{Cancel, Engine, EngineOptions, Language, Search, TranscribeOptions};
 use serde::Deserialize;
 
-use crate::wav;
+use crate::{transcribe::fit, wav};
+
+const DEFAULT_MARGIN: u16 = 100;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -30,6 +30,9 @@ pub struct Args {
     /// Beams to search with. 1 is greedy decoding
     #[arg(long, default_value = "5")]
     beam: NonZeroU16,
+    /// Extra 20 ms positions after the remaining audio, capped by the 30 s window
+    #[arg(long, default_value_t = DEFAULT_MARGIN)]
+    margin: u16,
     /// Whether to decode a bad window again at higher temperatures, as røst does
     #[arg(long, default_value = "on")]
     fallback: Switch,
@@ -64,7 +67,7 @@ fn run_options(args: &Args, prompt: String) -> TranscribeOptions {
             width: beams.into(),
         },
     };
-    let mut options = with_search(prompt, search);
+    let mut options = with_search(prompt, search, args.margin);
     if args.fallback == Switch::Off {
         options.fallback_temperatures.clear();
     }
@@ -73,16 +76,13 @@ fn run_options(args: &Args, prompt: String) -> TranscribeOptions {
 
 /// How every clip is transcribed in `live`, and here at the defaults: beam 5 with fallback.
 pub fn options(prompt: String) -> TranscribeOptions {
-    with_search(prompt, Search::Beam { width: 5 })
+    with_search(prompt, Search::Beam { width: 5 }, DEFAULT_MARGIN)
 }
 
-fn with_search(prompt: String, search: Search) -> TranscribeOptions {
+fn with_search(prompt: String, search: Search, margin: u16) -> TranscribeOptions {
     TranscribeOptions {
         search,
-        audio_context: AudioContext::Fit {
-            margin: 100,
-            minimum: 0,
-        },
+        audio_context: fit(margin),
         suppress_non_speech: true,
         prompt,
         ..TranscribeOptions::new(Language::NORWEGIAN)
@@ -253,10 +253,11 @@ pub fn run(args: &Args) -> Result<()> {
 
     println!("Language: {}", key.language);
     println!(
-        "Beam {}, fallback {}, audio cache {}",
+        "Beam {}, fallback {}, audio cache {}, margin {}",
         args.beam,
         name(&args.fallback),
-        name(&args.audio_cache)
+        name(&args.audio_cache),
+        args.margin
     );
     let mut available = Vec::new();
     for clip in &key.clips {
@@ -348,6 +349,24 @@ pub fn run(args: &Args) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn score_fits_each_window_with_the_requested_margin() {
+        let parse = |extra: &[&str]| {
+            let args = ["rost-bench", "score", "--folder", ".", "--model", "model"];
+            let cli = crate::Cli::parse_from(args.iter().chain(extra));
+            let crate::Command::Score(args) = cli.command else {
+                panic!("expected score");
+            };
+            run_options(&args, String::new())
+        };
+        let defaults = parse(&[]);
+        assert_eq!(defaults, options(String::new()));
+        assert_eq!(defaults.audio_context, fit(100));
+        let shorter = parse(&["--margin", "50"]);
+        assert_eq!(shorter.audio_context, fit(50));
+    }
 
     fn score(json: &str, transcript: &str) -> Counts {
         let clip: Clip = serde_json::from_str(json).expect("valid synthetic clip");
