@@ -46,15 +46,6 @@ struct Spoken {
     speech: usize,
 }
 
-impl Spoken {
-    /// Frames between the two. 0 to itself.
-    fn gap_to(&self, other: &Self) -> usize {
-        let after = other.frames.start.saturating_sub(self.frames.end);
-        let before = self.frames.start.saturating_sub(other.frames.end);
-        after.max(before)
-    }
-}
-
 /// The ranges of a clip that have speech in them, in samples.
 ///
 /// `probabilities` has one for each frame of 512 samples, the last of which may
@@ -120,19 +111,28 @@ fn stretches(probabilities: &[f32], options: &ClipOptions) -> Vec<Range<usize>> 
     let min_speech = frames(options.min_speech_ms);
     let min_silence = frames(options.min_silence_ms);
     let attempts = attempts(probabilities, options.threshold);
-    let is_enough = |attempt: &Spoken| attempt.speech >= min_speech;
-    // Too little speech to count on its own may be a short word or the rest of
-    // one, but only next to speech that does count. A row of clicks must not
-    // reach far by each being near the next.
-    let is_near_enough = |attempt: &Spoken| {
-        attempts
-            .iter()
-            .any(|other| is_enough(other) && attempt.gap_to(other) < min_silence)
-    };
+    // Only the closest qualifying attempt on each side can be needed.
+    // Advance the iterator once per qualifying attempt, so short bursts
+    // cannot extend the reach and the grouping takes linear time.
+    let mut qualifying = attempts
+        .iter()
+        .filter(|attempt| attempt.speech >= min_speech)
+        .peekable();
+    let mut previous_end = None;
     let mut stretches: Vec<Range<usize>> = Vec::new();
     for attempt in &attempts {
-        if !is_near_enough(attempt) {
-            continue;
+        if attempt.speech >= min_speech {
+            previous_end = Some(attempt.frames.end);
+            qualifying.next();
+        } else {
+            let near_previous =
+                previous_end.is_some_and(|end| attempt.frames.start - end < min_silence);
+            let near_next = qualifying
+                .peek()
+                .is_some_and(|next| next.frames.start - attempt.frames.end < min_silence);
+            if !near_previous && !near_next {
+                continue;
+            }
         }
         match stretches.last_mut() {
             Some(last) if attempt.frames.start - last.end < min_silence => {

@@ -180,10 +180,3 @@ applied and abandoned; a test that a candidate-sourced final equals
 `transcribe`; a rate checked at `Live::new`, or a 16 kHz mono buffer type.
 Enforcement: the single entry point. (live 4.4, 5.1, 5.2, 7.2, 10.1 to 10.4, 11,
 lateral)
-
-## VL-096 - Clip grouping can scan all attempts for each short burst
-
-`rost-vad/src/clip.rs` checks each speech attempt against every attempt when
-looking for nearby qualifying speech. A long clip of isolated bursts below
-the minimum speech duration can make the number of checks quadratic. Use
-the closest qualifying attempts on either side to bound the grouping work.
