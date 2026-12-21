@@ -1,5 +1,5 @@
 use super::*;
-use crate::pulse::tests::{Event, FakeServer, recording};
+use crate::pulse::fake::{Event, FakeServer, recording};
 use crate::{CHUNK_SAMPLES, env};
 use roest::wav::wav_header;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,19 +34,13 @@ fn open_error_context_renders_each_message_once() {
     );
 }
 
-fn error(stream: &mut AudioStream) -> String {
-    stream
-        .recv()
-        .map_or_else(|e| e.to_string(), |a| format!("{} samples", a.len()))
-}
-
 /// Everything until the audio ends, and why it does.
-fn rest(stream: &mut AudioStream) -> (Vec<f32>, String) {
+fn rest(stream: &mut AudioStream) -> (Vec<f32>, AudioError) {
     let mut samples = Vec::new();
     loop {
         match stream.recv() {
             Ok(chunk) => samples.extend(chunk),
-            Err(e) => return (samples, e.to_string()),
+            Err(e) => return (samples, e),
         }
     }
 }
@@ -62,9 +56,11 @@ fn audio_comes_whole_whatever_the_server_cuts_it_into() -> Result<()> {
     server.tell(Event::Killed)?;
     let (heard, why) = rest(&mut stream);
     assert_eq!(heard, sent);
-    assert!(why.contains("ended the recording"), "{why}");
-    // And it stays that way.
-    assert_eq!(error(&mut stream), why);
+    let AudioError::Lost(reason) = why else {
+        panic!("expected lost capture, got {why}");
+    };
+    // Repeated reads report the same terminal error.
+    assert!(matches!(stream.recv(), Err(AudioError::Lost(again)) if Arc::ptr_eq(&reason, &again)));
     Ok(())
 }
 
@@ -83,8 +79,7 @@ fn a_microphone_that_stops_without_a_word_is_lost() -> Result<()> {
     std::thread::sleep(idle / 2);
     server.tell(Event::Suspended(false))?;
     server.send_bytes(&[])?;
-    let why = error(&mut stream);
-    assert!(why.contains("No audio"), "{why}");
+    assert!(matches!(stream.recv(), Err(AudioError::TimedOut(timeout)) if timeout == idle));
     assert!(started.elapsed() < NO_AUDIO_TIMEOUT);
     Ok(())
 }
@@ -100,7 +95,9 @@ fn a_packet_queued_across_suspend_is_rejected() -> Result<()> {
         }
     })?;
     server.send_audio(&[0.5; CHUNK_SAMPLES])?;
-    assert!(error(&mut stream).contains("No audio"));
+    assert!(
+        matches!(stream.recv(), Err(AudioError::TimedOut(timeout)) if timeout == FIRST_AUDIO_TIMEOUT)
+    );
     Ok(())
 }
 
@@ -126,7 +123,7 @@ fn audio_lost_under_load_ends_the_capture() -> Result<()> {
         .flat_map(|i| [i as f32; CHUNK_SAMPLES])
         .collect();
     assert!(heard == expected, "{} samples", heard.len());
-    assert!(why.contains("could not keep up"), "{why}");
+    assert!(matches!(why, AudioError::TooSlow), "{why}");
     Ok(())
 }
 

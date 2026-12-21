@@ -51,7 +51,7 @@ impl fmt::Display for TypeError {
 
 #[derive(Default)]
 pub struct Typist {
-    reaper: Option<std::thread::JoinHandle<()>>,
+    reaper: Option<std::thread::JoinHandle<Option<ExitStatus>>>,
     reaper_failed: bool,
 }
 
@@ -146,9 +146,11 @@ impl Typist {
         }
         let reaper = std::thread::Builder::new()
             .name("ydotool-reaper".into())
-            .spawn(move || {
-                if let Err(e) = child.wait() {
+            .spawn(move || match child.wait() {
+                Ok(status) => Some(status),
+                Err(e) => {
                     warn!("Failed to wait for the killed ydotool: {e}");
+                    None
                 }
             });
         match reaper {
@@ -203,6 +205,7 @@ mod tests {
         let mut typist = Typist {
             reaper: Some(std::thread::spawn(move || {
                 wait.recv().expect("release reaper");
+                None
             })),
             reaper_failed: false,
         };
@@ -233,20 +236,22 @@ mod tests {
 
     #[test]
     fn a_hanging_command_is_stopped() {
-        // Unit tests do not get CARGO_TARGET_TMPDIR. Use an absolute path
-        // under the workspace's target directory so the fixture does not depend
-        // on the working directory.
-        let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
-        std::fs::create_dir_all(&scratch).expect("should create the scratch directory");
-        let dir = tempfile::tempdir_in(scratch).expect("should create a directory");
-        let survived = dir.path().join("survived");
-        let mut command = shell("sleep 1; touch \"$0\"");
-        command.arg(&survived);
-        let error = run(command, "hei", Duration::from_millis(50)).expect_err("should time out");
-        assert!(matches!(error, TypeError::TimedOut(_)), "{error}");
-        assert!(!survived.exists());
-        std::thread::sleep(Duration::from_secs(2));
-        assert!(!survived.exists(), "it should have been killed");
+        use std::os::unix::process::ExitStatusExt;
+
+        let mut typist = Typist::default();
+        let limit = Duration::from_millis(50);
+        let error = typist
+            .run(shell("exec sleep 1"), "hei", limit)
+            .expect_err("should time out");
+        assert!(matches!(error, TypeError::TimedOut(actual) if actual == limit));
+        let status = typist
+            .reaper
+            .take()
+            .expect("reaper thread")
+            .join()
+            .expect("reaper exited")
+            .expect("child was reaped");
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
     }
 
     #[test]

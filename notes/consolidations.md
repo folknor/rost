@@ -21,7 +21,7 @@ the single owner should live. Shape and placement findings are in
 entry already covered the mechanism, this hunt's account was added to it
 instead: WSP-005, WSP-009, WSP-010, WSP-011, WSP-012 and WSP-013 in
 `notes/hygiene-whisper.md`, VL-006 in `notes/hygiene-vad-live.md`,
-APP-001, APP-015 and APP-020 in `notes/hygiene-app.md`, BEN-006 in
+APP-015 and APP-020 in `notes/hygiene-app.md`, BEN-006 in
 `notes/hygiene-bench.md`. Each entry names the scope reports it came from, in
 parentheses. Unverified: hunters read the code and did not run it.
 
@@ -71,60 +71,19 @@ other; whisper-model 4)
 
 `samples / SAMPLES_PER_FRAME` is written out in `roest_whisper::mel`
 (`audio_frames`), `engine/recovery.rs` (`samples.len() / SAMPLES_PER_FRAME`),
-the `policy.rs` test and `rost-bench` `settings::positions`;
-`Engine::transcribe_in` builds a sample range from frames by hand. Because
+the `policy.rs` test and `rost-bench` `cli::Window::fixed`.
+`recovery::retry` builds a sample range from frames by hand. Because
 `AudioContext::positions` takes frames, every caller repeats the conversion.
-Owner: `AudioContext::positions_for_samples(samples, full)`, or the typed
+Owner: `AudioContext::positions_for_samples(samples)`, or the typed
 `Samples`/`Frames` pair of STR-011, so the bench cannot count frames differently
 from the engine. (bench 2.2; whisper-model 1.1)
 
-## CON-004 - What a frame's speech score means
+## CON-008 - Decide who owns the listener's recording limit
 
-`Threshold::is_speech`, `is_quiet` (with hysteresis) and `is_known_quiet`;
-`Endpointer::push` counts anything below the threshold as silence on purpose,
-unknown separately; `cut::longest_pause` uses `is_known_quiet`;
-`clip::attempts` uses `is_speech` only. `Boundary::audible` keeps anything other
-than known quiet, while `Boundary::first_speech` requires a known speech score.
-"Silence" means "below the threshold" in `End::Silence` and "clearly quiet" in
-cuts and `Sealed::quiet`; both are deliberate, but share one word and nothing in
-the types separates them. A frame of 0.4 counts toward ending the recording, is
-not quiet enough to cut in, and keeps a piece audible. Owner:
-`Threshold::verdict(Score) -> Verdict { Speech, Unsure, Quiet, Unknown }`, each
-consumer matching the case it means (see STR-028). (vad 2.2)
-
-## CON-006 - Represent failed VAD frames in the score type
-
-`listen::listener::frame` converts a detector error to `None` and reports
-`Observation::VadFailed`. How unknown scores count is still expressed with
-`Option<f32>` at `Threshold::is_known_quiet`, `Boundary::first_speech` and
-`Endpointer::push`. Consider a shared score type alongside CON-004. (vad 2.5, 1.2)
-
-## CON-008 - The bench and the CLI build transcription options in stages
-
-`roest::transcribe::policy::options` sets the default margin, then the bench's
-`settings::options` overwrites the audio context and clears the fallback ladder
-for "off". Both `score::run_options` and `settings::Window::context` build the
-fitted context. Previews always use the default margin regardless of the
-requested final options.
-
-The CLI still sets `MAX_SECONDS` in `listener.rs`. Consider a listener default
-for this limit. The driver budgets audio in samples and updates in bytes,
-so there is no queue sized by a maximum piece count.
-
-Consider building final options from a `Policy { language, beam: BeamWidth,
-prompt, margin, fallback: Fallback }` whose `Default` is røst's tuning, built by
-the bench, score, the CLI config and the defaults test alike, so
-`benchmark_defaults_follow_the_transcription_policy` shrinks to "bench.toml
-defaults deserialize to `Policy::default()`" or vanishes. (live D6, D10, lateral;
-vad 2.7; cli-app 2.11; bench 2.4)
-
-## CON-009 - "Qualified speech" is applied separately in each user of `Attempt`
-
-`Attempt` (with `MAX_GAP`) is used by `Endpointer` (live) and `clip::attempts`
-(whole clip), but `speech >= min_speech` is applied in each:
-`self.qualified |= self.attempt.speech() >= self.min_speech` in one, and twice
-in `clip::stretches`. Owner: `Attempt::new(min_speech)` with `qualifies()`.
-(vad 3.3)
+`crates/roest-cli/src/listener.rs` supplies a 300 second limit to
+`VadConfig::endpoint`. Consider a listener default if other callers
+should share that limit. The driver budgets audio in samples and
+updates in bytes independently of the recording limit.
 
 ## CON-010 - Whether the last partial frame is judged
 
@@ -133,49 +92,20 @@ can turn a ragged ending into an extra quiet frame that gives padding. `live`
 and `listen` hand the partial tail to `finish` unscored. Both deliberate, two
 answers. (vad lateral)
 
-## CON-013 - "A probability in 0..=1" is checked in three places and typed only in the program
+## CON-013 - Give the CLI sound volume its own validation
 
-`listen::Word::new` checks `threshold` in `0.0..=1.0` (prose error);
-`classifier/read.rs` checks the verifier cutoff the same way;
-`roest-cli/src/config.rs` has a `Probability` newtype, and `wakeword.rs` says
-"The threshold is a Probability, so always in range" before calling
-`Word::new(..)?`, which cannot fire by that argument. `vad::Threshold` is a
-separate validated type, `Score { confidence: f32, rose }` and
-`Classifier::score -> f32` are bare, and `RisingEdge::update(score, threshold)`
-takes two swappable `f32`s. `sound_volume` is a `Probability` stripped to `f32`
-by a `volume` deserializer: a volume is not a probability, it shares the range.
+In `crates/roest-cli/src/config.rs`, only `volume` still uses the local
+`Probability`. Validate `sound_volume` as a volume in 0..=1 and remove
+the local probability type. Keep the existing checks for non-finite and
+out-of-range values. (cli-app 1.3)
 
-Owner: `roest` owns one `Probability` (or `vad::Threshold` becomes the general
-one), `Word::new` takes it and becomes infallible, `Classifier` stores its
-verifier cutoff as one, and the CLI config deserializes straight into it; a
-`Volume` in the CLI. (wake-listen 1.3; cli-app 1.3, lateral; vad 1.2)
+## CON-018 - Move the wake score rechunking test beside the model fixtures
 
-## CON-014 - Which threshold a word uses is decided in the program
-
-`wakeword.rs::ClassifierManifest::threshold` decides that the sidecar `.json`'s
-`probability_cutoff` beats the config, and the config beats 0.5. That is
-openWakeWord file semantics, like the verifier cutoff `read.rs` already takes
-from inside the ONNX, so a second program, or the bench, must re-implement both
-the precedence and the 0.5. Owner: `roest::wake` (or `listen::Word`) reads the
-sidecar and resolves `ThresholdSource { Manifest, Configured, Default }`; the
-CLI only logs the override warning from the typed result. (wake-listen 1.4;
-cli-app 2.4)
-
-## CON-016 - "A VAD frame is too short for a word to score twice" lives in prose
-
-`Heard` has one bool per role and words are heard in order because a VAD frame
-(`vad::FRAME_SAMPLES = 512`) yields at most one embedding (`wake::HOP = 1280`).
-If `FRAME_SAMPLES` ever exceeded `HOP`, `Heard` would merge two rises and
-"cancel wins over submit" would reorder words spoken in order. Owner: `const _:
-() = assert!(FRAME_SAMPLES <= HOP);` in `listen/listener.rs`. (wake-listen 2.2; vad 2.7)
-
-## CON-018 - The CLI probe test repeats the wake fixture directory lookup
-
-`wake_probe_scores_and_times_survive_rechunking` in `roest-cli/src/lib.rs`
-and `roest/src/wake/fixtures.rs` both resolve `ROST_TEST_WAKE_MODEL_DIR`
-and its fallback. The probe test feeds `WakeWords::process` directly.
-Consider moving its score and timestamp comparison into the library tests
-where the fixture helper is available under `cfg(test)`.
+Move `wake_probe_scores_and_times_survive_rechunking` from
+`roest-cli/src/commands/probe.rs` to the library's listener tests, where it can
+use the wake test fixtures. It feeds `WakeWords::process` directly and checks
+classifier score bits, rise flags and positions. The existing embedding
+rechunking test does not cover that classifier output.
 
 ## CON-020 - The shared wake front end is configured on one classifier
 
@@ -183,49 +113,6 @@ where the fixture helper is available under `cfg(test)`.
 classifier from its own `models_dir`, so a submit or cancel word with a
 different `models_dir` silently gets the wake word's front end. Owner: a
 config field of its own for the front end. (wake-listen 2.7)
-
-## CON-021 - The order of observations is a protocol written in prose on both sides
-
-`WakeDiag` relies on `Fed` coming after every other observation for the same
-audio (`front_end_failed_now`); `Observation::Fed`'s doc states the order and
-`Detectors::hear` produces it, while the listener interleaves its own
-observations (`Vad`, `RecordingStarted`) after `hear` returns. Consider
-a per-chunk summary (scores, failures, peak,
-samples) handed over once. (wake-listen 2.9, 3.3)
-
-## CON-024 - Whether a cut piece is reported
-
-`listen` emits `Event::Piece` only for a non-quiet cut; `Driver::continued` also calls `Sealed::cut_forced`
-before stashing `self.cut`, and `Driver::event(Piece)` then calls `.expect("a
-piece was cut")`; likewise `ended` with `expect("a dictation ended")`. The
-`continued`/`finished` callback followed by a separate `event` callback is a
-split transaction kept honest by panics. Owner: `RecordingHook` hands the
-`Sealed` and the event together, or the event carries the range. (live D5)
-
-## CON-026 - Whether a draft may be used: the sites already disagree
-
-`Engine::check_preview` requires width 1, timestamps off, no fallback;
-`decode_one` requires `!draft.is_empty() && width == 1 &&
-fallback_temperatures.is_empty()` and does not check timestamps, unreachable
-today only because the public entry is `preview_mel`; `transcribe_in` applies
-`draft.filter(|_| first == 0)`; `decode_window_with_draft`'s doc restates it.
-Owner: the preview options type of STR-013, which cannot express width,
-timestamps or fallback, leaving `decode_one` nothing to re-check.
-(whisper-model 2.2)
-
-## CON-027 - Whether a window is eligible for missed-speech recovery
-
-`transcribe_in` checks `recover_missed_speech && timestamps &&
-max_tokens.is_none() && advance == longest_advance() && last token ==
-end_of_text`; the `TranscribeOptions::recover_missed_speech` and
-`Engine::transcribe` docs restate the option half in prose; `recovery::retry`
-has a second gate (`frames < 3 * GAP`, gap after the last segment `< GAP`,
-`pause`). The option half is a property of the prepared options recomputed per
-window, and `validate` accepts the combination it excludes and silently ignores
-it. Owner: `PreparedOptions` (or the `Timing` type of STR-013) resolves the
-option half once; `recovery` owns the per-window half, including the "ended at
-the end token with the longest advance" test now in the engine. (whisper-model
-2.3, 1.4)
 
 ## CON-028 - Moving segments from a window's clock to the clip's
 
@@ -238,41 +125,12 @@ window-relative times to `longest_advance`. Both offset sites mutate the same
 Vec<Segment>`, or segments kept in frames until `Transcript` is built.
 (whisper-model 2.4)
 
-## CON-029 - Recovery checks the last token id again
-
-In `crates/roest-whisper/src/engine.rs`, `transcribe_in` compares
-`decoded.tokens.last()` with the vocabulary's end token before trying
-recovery. Use `decoded.report.stop == StopReason::EndToken` here. The
-search has already classified the chosen token and recorded why it stopped.
-
 ## CON-030 - Use the window's clip boundary when starting the next window
 
 `transcribe_windows` in `crates/roest-whisper/src/engine.rs` still compares
 `frames - first > TOO_SHORT` directly. Have the loop ask the same question as
 `Window::is_clip_end` at offset zero, before choosing an audio context. Keep
 the frame threshold private to `token_model/window.rs` and drop its re-exports.
-
-## CON-031 - The full audio context is a constant and a model field, and its validity is checked three times
-
-`WINDOW_POSITIONS` (lib.rs) and `Dims::audio_context` (from the file);
-`check_contexts` in `loader/file.rs` refuses any file where they differ, yet
-every call site threads `full = model.dims.audio_context` through
-`AudioContext::positions(frames, full)`, `Window::for_remaining(.., full)`,
-`Pass::pair` and rost-bench, while `roest::transcribe::policy` and `mel::BATCH_FRAMES`
-use the constant. `OptionError::ZeroFullAudioContext` exists for a value the
-loader makes impossible. Validity: `TranscribeOptions::validate`
-(`Positions(0)`), `AudioContext::positions` (outside `1..=full`, `full == 0`),
-and `Engine::prepare_options` calling `positions(0, full)` purely to trigger the
-second check. Implied but unchecked: `SpecialTokens::for_vocab_size` produces
-exactly `WINDOW_POSITIONS + 1` timestamps (only the vocab unit test asserts
-`+ 1501`), which `Rules` relies on via `latest_step = window.positions()`.
-
-Owner: keep the constant, delete the `full` parameter and
-`ZeroFullAudioContext`, make `check_contexts` also assert the timestamp count,
-and with `NonZero` positions (STR-013) validity collapses to a range check at
-construction. The alternative, the model as owner, would make `roest::live` size
-pieces from a loaded engine, which the loader comment says is deliberately
-avoided. (whisper-model 2.7, 2.8)
 
 ## CON-032 - Whether text is too long to have been said: two crates, two units
 
@@ -298,23 +156,17 @@ text". Owner: `roest_whisper::transcript::join(segments)` serving the engine and
 the whisper.cpp adapter, with the filter stating where it differs. (bench 1.8;
 live lateral)
 
-## CON-035 - Which beam widths are allowed is decided at five sites
+## CON-035 - Use BeamWidth at the CLI configuration boundary and in benchmark validation
 
-`roest_whisper::options::MAX_BEAM_WIDTH` and `TranscribeOptions::validate`;
-`cli::beam`, a clap parser re-checking `1..=MAX_BEAM_WIDTH`; `bench.toml`
-`bench_params.window.beam` `min = 1, max = 8`, kept in step by the pairwise test
-`benchmark_defaults_follow_the_transcription_policy`; the CLI config's
-`beam_size: NonZeroU8` then `validate()`; and `policy::options` mapping 1 to
-`Search::Greedy` and anything else to `Search::Beam { width }`.
-`Search::Beam { width: 1 }` is constructible and a second spelling of `Greedy`
-in the library API. `validate` also refuses
-`Beam { width: 0 }` at run time, and `Session::new` re-checks against
-`model.max_beams()`, which is a deliberate guard for `TokenModel` implementors.
-Owner: a `BeamWidth` newtype in roest-whisper (1..=MAX via `TryFrom<u8>` and
-`FromStr`, `Search::from(BeamWidth)` the only way to make a `Search`, `Beam`
-holding a width of at least 2), used by clap, serde and the policy; brokkr's
-`max = 8` checked by asking the binary (`rost-bench limits`). (bench 2.1;
-whisper-model 1.3, 2.12)
+`SttConfig::beam_size` in `crates/roest-cli/src/config.rs` is a
+`NonZeroU8`. Deserialize the number through `roest_whisper::BeamWidth::try_from`,
+use `policy::DEFAULT_BEAM` and drop both the numeric `policy::BEAM` and
+the conversion in `stt::options`. Test both bounds through TOML.
+
+`brokkr.d/bench.toml` has static beam bounds checked by
+`rost-bench/src/cli.rs`. Once brokkr#283 allows validation with the
+selected harness, use its beam parser for that check. Keep early
+validation for dry runs.
 
 ## CON-039 - Interrupting a sound server connection from another thread is done two ways
 
@@ -376,53 +228,18 @@ Owner: a `FiniteF16` newtype held by `Packed::scales`, next to `scales`.
 bench deriving `ValueEnum` through one adapter and the frozen display spelling
 in one table. (bench 2.9; whisper-kernels 1.1)
 
-## CON-046 - Which dictation an event belongs to has three identities
+## CON-049 - Document which listener state survives an audio gap
 
-Every public `live::Update` carries the dictation's id, but inside the library
-only `listen::Event::Started` and `ListenerEvent::Finished` do:
-`ListenerEvent::Abandoned` carries none, so the dictation driver's owner keeps
-`current` to know which dictation an abandon or a cut belongs to, and
-`LiveListener` tracks the same per-dictation state again in `Sessions::active`.
-The bare `u64` is swappable with sample positions in the observer signature
-`FnMut(u64, Observation)`. Owner: a `DictationId(NonZeroU64)` minted only by the
-listener and carried on every event. (cli-app 1.2, 2.2; live T6; wake-listen 1.5)
+State the boundary in `Listener::audio_lost_with`: a gap resets wake words and
+clears partial audio. VAD state is reset when the next model-backed dictation
+starts. Both microphone commands already share one receive and reopen loop.
 
-## CON-048 - Ctrl+C is handled twice
+## CON-051 - Store the trimmed vocabulary at deserialization
 
-`lib::set_ctrlc_handler` sets the flag and unparks on the first press, and exits
-with `EXIT_INTERRUPTED = 130` and a message on the second; `live_test::run` has
-its own inline handler with no unpark, a literal 130 and no message. Owner: one
-helper with the exit code once. (cli-app 2.6)
-
-## CON-049 - What happens when audio is lost differs per command
-
-The main loop loses the dictation via `audio_lost`, then reopens until shutdown;
-live-test loses the dictation, drains finals and returns, so "listens like røst"
-stops on the first interruption.
-Within the library, `Listener::audio_lost_with` resets the wake words but not
-the VAD, harmless because the VAD resets at each wake, but unstated and a third
-place deciding what a gap clears. Owner: the receive and reopen loop
-(`receive_until_shutdown`, `reopen_until_shutdown`) as a reusable driver that
-live-test also uses, and one statement of what a gap resets. (cli-app 2.7;
-wake-listen other)
-
-## CON-050 - The listener and its config sections are assembled from several shapes
-
-`listener::new(vad, wake, submit, cancel)` is called with the same four fields
-from main, probe-dictation and live-test, and `wakeword::load` from
-probe-wakeword; `Config`, `WakeConfig` and `DictationProbeConfig` each repeat
-the three word fields, though `DictationProbeConfig` already flattens
-`WakeConfig`. The main config and subcommand wrappers differ in how they
-handle unknown top-level fields (BUG-110). Owner: a `ListenConfig { vad, words: WakeConfig }` sub-struct with
-`listener::new(&ListenConfig)`, and one serde shape per section. (cli-app 2.8,
-2.9, 3.8)
-
-## CON-051 - Vocabulary validity is checked twice
-
-`config::vocabulary` rejects entries empty after trim or with edge commas;
-`stt::prompt` trims and filters empties again, dead given the first. Owner: the
-deserializer, with a `VocabularyWord` type saying it. The empty-string prompt
-convention behind it is in STR-063. (cli-app 2.10)
+`config::vocabulary` validates trimmed entries but returns the original
+strings. Store the trimmed words in `SttConfig::vocabulary` so
+`stt::prompt` can join them directly. Preserve the indexed errors for
+blank and comma-edged entries and the empty list's empty prompt.
 
 ## CON-052 - PCM scale differs across the wake front end, WAV and test inputs
 
@@ -467,5 +284,5 @@ trust brokkr's. (bench 2.11)
 context is not doubled, and decide from it whether a missing VAD is fatal, which
 works only because the caller knows which variants are possible. Owner:
 `roest::vad::Error`'s `Display`, or a `Silero::load` whose error already carries
-the path, as roest-whisper's loader does in `Error::Io`; see STR-030. (bench 1.6;
+the path, as roest-whisper's loader does in `Error::Io`. (bench 1.6;
 vad 1.4)

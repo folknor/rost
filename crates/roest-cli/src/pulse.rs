@@ -135,4 +135,6 @@ fn refusal(body: &[u8]) -> SetupError {
 }
 
 #[cfg(test)]
-pub mod tests;
+pub(crate) mod fake;
+#[cfg(test)]
+mod tests;

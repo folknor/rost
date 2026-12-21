@@ -54,12 +54,6 @@ reaped yet", for a state that never clears. Suggested: a typed
 `run_probe_vad` guards the average against an empty recording but not
 `global_rms`, which comes out as 0/0. (cli-app lateral)
 
-## BUG-110 - The subcommand config structs accept typos that `rost` refuses
-
-The flattened subcommand config wrappers accept unknown top-level sections
-that the main `Config` rejects. See CON-050 for the repeated word fields.
-(cli-app 2.9)
-
 ## BUG-114 - `probe-wakeword` hides the inference failures the main loop warns about
 
 `run_probe_wakeword` discards `WakeFaults` (its comment: "The probe never logged
@@ -90,13 +84,10 @@ scale. It generates synthetic noise in [-1, 1) while the WAV reader
 divides by 32767. Describe the synthetic range and keep the test inputs
 unchanged. (whisper-kernels lateral)
 
-## BUG-176 - A preview range includes leading silence that the decoder skipped
+## BUG-200 - The focused test instructions list an unavailable flag
 
-Feed an open recording 500 quiet frames followed by 10 speech frames.
-With the ten-frame lead-in, the first preview job covers frames 490..510.
-After a nonempty answer, `Preview::shown` in `live/preview.rs` reports
-0..510 in `Snapshot::tentative_range`. Its caller supplies the open piece's
-start, which `TextState::snapshot` also uses to locate held text at a cut.
-Track the first displayed window separately from the piece it belongs to,
-or clarify the range contract. The live benchmark reads only the end.
-Found by inspection. (live lateral)
+`AGENTS.md` lists `--raw` for `brokkr test`. The installed command
+rejects it as an unexpected argument. Its help lists `--timings` to
+show the tests that ran and describes profile and thread selection
+that can vary by sweep. Update the command summary from the current
+help. (options lateral)
