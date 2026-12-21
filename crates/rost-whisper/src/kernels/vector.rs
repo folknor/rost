@@ -45,6 +45,8 @@ macro_rules! entry {
     };
 }
 
+pub(super) mod flash;
+
 entry! {
     /// Adds to `sums`, one for each input, the products of the input with the weights in `panel`, a
     /// line for each column.
@@ -473,7 +475,7 @@ fn gelu_body<S: Simd>(s: S, x: &mut [f32]) {
 }
 
 #[inline(always)]
-fn softmax_body<S: Simd>(s: S, x: &mut [f32], scale: f32) {
+fn scale_scores<S: Simd>(s: S, x: &mut [f32], scale: f32) -> f32 {
     let scale = s.splat(scale);
     let mut max = s.splat(f32::NEG_INFINITY);
     for x in x.chunks_mut(8) {
@@ -481,13 +483,24 @@ fn softmax_body<S: Simd>(s: S, x: &mut [f32], scale: f32) {
         max = s.max(max, scaled);
         store_part(s, scaled, x);
     }
-    let max = s.splat(highest(s, max));
-    let mut sum = s.splat(0.0);
+    highest(s, max)
+}
+
+#[inline(always)]
+fn powers<S: Simd>(s: S, x: &mut [f32], max: f32, mut sum: S::F) -> S::F {
+    let max = s.splat(max);
     for x in x.chunks_mut(8) {
         let power = exp(s, s.sub(load_part(s, x, f32::NEG_INFINITY), max));
         sum = s.add(sum, power);
         store_part(s, power, x);
     }
+    sum
+}
+
+#[inline(always)]
+fn softmax_body<S: Simd>(s: S, x: &mut [f32], scale: f32) {
+    let max = scale_scores(s, x, scale);
+    let sum = powers(s, x, max, s.splat(0.0));
     let inverse = s.splat(1.0 / total(s, sum));
     for x in x.chunks_mut(8) {
         let y = s.mul(load_part(s, x, 0.0), inverse);
@@ -704,6 +717,7 @@ fn attention_in<S: Simd, U: Unit>(
         }
         softmax_body(s, &mut scores[..total], scale);
     }
+    sums.fill([0.0; LINE]);
     sum_values(s, scores, stride, source, lines_of, head, seen, sums);
     if let Some((branches, current)) = suffix {
         sum_panels(
@@ -783,7 +797,7 @@ fn panel_group(
 }
 
 /// The sums of the values of `seen` positions, weighted with `scores`, which has `stride` of them for
-/// each query. Writes `[lines of a value][queries]`.
+/// each query. Accumulates into `[lines of a value][queries]`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn sum_values<S: Simd, U: Unit>(
@@ -802,7 +816,6 @@ fn sum_values<S: Simd, U: Unit>(
 
     let count = scores.len() / stride;
     let step = source.padded_width() / LINE;
-    sums.fill([0.0; LINE]);
     for first in (0..seen).step_by(TOGETHER) {
         let some = (seen - first).min(TOGETHER);
         let whole = some / LINE;

@@ -49,7 +49,7 @@ impl Activations {
         let parts = tails.iter_mut().flat_map(|tail| tail.parts(each)).collect();
         let input = Rows::dense(&self.rows, state);
         // Each row of the product is a query, then its key and value.
-        compute.project(Some(norm), &weights.query_key_value, input, queries, parts);
+        compute.project(norm, &weights.query_key_value, input, queries, parts);
         let runs: Vec<Run<'_>> = tails
             .into_iter()
             .map(|tail| Run {

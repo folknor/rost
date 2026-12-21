@@ -323,7 +323,7 @@ fn check(sample: &Sample, model: &Model) {
         assert_same(conv.bias.as_deref().expect("a bias"), &values(name));
     }
     assert_same(&encoder.positions, &values("encoder.positional_embedding"));
-    check_norm(sample, &encoder.norm, "encoder.ln_post");
+    check_norm(sample, &model.decoder.audio.norm, "encoder.ln_post");
 
     let decoder = &model.decoder;
     let embedding = values("decoder.token_embedding.weight");
@@ -349,7 +349,7 @@ fn check(sample: &Sample, model: &Model) {
     check_linear(sample, &cross.query, &[&name("cross_attn.query")]);
     check_linear(
         sample,
-        &cross.key_value,
+        &decoder.audio.stacks[0],
         &[&name("cross_attn.key"), &name("cross_attn.value")],
     );
     check_linear(sample, &cross.out, &[&name("cross_attn.out")]);
@@ -398,7 +398,7 @@ fn every_tensor_goes_to_its_place() {
             let quantized = matrix == TYPE_Q5_0 && format == AsStored;
             for part in [
                 &model.encoder.layers[0].attention.query_key_value,
-                &model.decoder.layers[0].cross_attention.key_value,
+                &model.decoder.audio.stacks[0],
             ] {
                 assert_eq!(is_quantized(&part.weight), quantized);
             }
@@ -446,6 +446,50 @@ fn half_and_full_precision_can_be_stacked() {
 }
 
 #[test]
+fn stacks_stop_at_changes_of_cross_attention_format() {
+    let mut sample = Sample::new(TYPE_Q5_0);
+    sample.header[8] = 3;
+    for i in [1, 2] {
+        let layer: Vec<_> = sample
+            .tensors
+            .iter()
+            .filter(|t| t.name.starts_with("decoder.blocks.0."))
+            .map(|t| {
+                let name = t.name.replace("blocks.0", &format!("blocks.{i}"));
+                let kind = if i == 2 && t.kind == TYPE_Q5_0 {
+                    TYPE_F16
+                } else {
+                    t.kind
+                };
+                Tensor::new(&name, kind, &t.extents)
+            })
+            .collect();
+        sample.tensors.extend(layer);
+    }
+    let model = sample.load(AsStored).expect("mixed layers");
+    let stacks = &model.decoder.audio.stacks;
+    assert_eq!(stacks.len(), 2);
+    check_linear(
+        &sample,
+        &stacks[0],
+        &[
+            "decoder.blocks.0.cross_attn.key",
+            "decoder.blocks.0.cross_attn.value",
+            "decoder.blocks.1.cross_attn.key",
+            "decoder.blocks.1.cross_attn.value",
+        ],
+    );
+    check_linear(
+        &sample,
+        &stacks[1],
+        &[
+            "decoder.blocks.2.cross_attn.key",
+            "decoder.blocks.2.cross_attn.value",
+        ],
+    );
+}
+
+#[test]
 fn each_side_has_its_own_weight_format() {
     let bytes = Sample::new(TYPE_Q5_0).bytes();
     let path = Path::new("sample.bin");
@@ -453,6 +497,7 @@ fn each_side_has_its_own_weight_format() {
     let encoder = &model.encoder.layers[0].feed_forward.expand.weight;
     let decoder = &model.decoder.layers[0].feed_forward.expand.weight;
     assert!(!is_quantized(encoder) && is_quantized(decoder));
+    assert!(is_quantized(&model.decoder.audio.stacks[0].weight));
 }
 
 #[test]
@@ -617,7 +662,9 @@ fn check_norwegian_model(
         out[col].to_bits()
     };
     let last = &encoder.layers[layers - 1].attention.query_key_value;
-    let cross = &decoder.layers[4].cross_attention.key_value;
+    let cross = &decoder.audio.stacks[0];
+    assert_eq!(cross.weight.rows(), layers * 2 * width);
+    let offset = 4 * 2 * width;
     let found = [
         mel_filters.weights[203].to_bits(),
         mel_filters.weights[mel_filters.weights.len() - 2].to_bits(),
@@ -625,10 +672,10 @@ fn check_norwegian_model(
         at(&encoder.conv2.weight, 700, width + 301),
         at(&last.weight, width + 3, 50),
         at(&last.weight, 2 * width + 3, 50),
-        at(&cross.weight, 2 * width - 1, 13),
+        at(&cross.weight, offset + 2 * width - 1, 13),
         at(&decoder.embedding.weight, tokens - 1, width - 1),
         at(&decoder.embedding.weight, 1000, 20),
-        cross.bias.as_deref().expect("a bias")[width + 9].to_bits(),
+        cross.bias.as_deref().expect("a bias")[offset + width + 9].to_bits(),
         encoder.positions[1499 * width + 100].to_bits(),
         decoder.positions[447 * width + 2].to_bits(),
     ];

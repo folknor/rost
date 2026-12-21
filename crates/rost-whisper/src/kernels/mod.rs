@@ -29,7 +29,7 @@ mod tests;
 mod vector;
 mod window;
 
-pub(crate) use window::Window;
+pub(crate) use window::{Inputs as AudioInputs, Window};
 
 use std::num::NonZeroUsize;
 
@@ -401,46 +401,41 @@ impl Compute {
         });
     }
 
-    /// Writes the products of `input` with `layer` into caches, after normalizing it if there is a
-    /// `norm`. The end of each product is a key and its value, and the rest goes to `queries`, which
-    /// can be empty.
-    ///
-    /// `input` is `[rows][state]`, and `parts` has room for exactly these rows.
+    /// Normalizes and projects decoder self-attention rows into queries
+    /// and the corresponding cache parts.
     pub(crate) fn project(
         &self,
-        norm: Option<&LayerNorm>,
+        norm: &LayerNorm,
         layer: &Linear,
         input: Rows<'_>,
         queries: &mut [f32],
         parts: Vec<Part<'_>>,
     ) {
-        /// Rows whose products are together before they go to the caches.
-        const MOST: usize = 32;
-
         struct Batch<'a> {
             first: usize,
             queries: &'a mut [f32],
             parts: Vec<Part<'a>>,
         }
 
-        let (wide, count) = (layer.weight.rows(), input.count());
-        assert!(queries.len().is_multiple_of(count));
-        let front = queries.len() / count;
+        let (wide, count, state) = (layer.weight.rows(), input.count(), input.width());
+        assert_eq!(wide, 3 * state);
+        assert_eq!(queries.len(), count * state);
         assert_eq!(parts.iter().map(Part::count).sum::<usize>(), count);
 
-        // As in `for_blocks`. A part is one chunk of a cache, so nobody else writes there.
-        let spread = parts.len() >= 2 * self.threads() && count >= 4 * parts.len();
-        let most = if spread { 0 } else { MOST };
+        // Form whole batches before choosing how to divide the work.
+        // Switching to row parallelism must not turn every 16-position
+        // chunk into another pass over the entire weight matrix.
         let mut batches: Vec<(usize, Vec<Part<'_>>)> = Vec::new();
         for part in parts {
             match batches.last_mut() {
-                Some((rows, parts)) if *rows + part.count() <= most => {
+                Some((rows, parts)) if *rows + part.count() <= LINEAR_BLOCK => {
                     *rows += part.count();
                     parts.push(part);
                 }
                 _ => batches.push((part.count(), vec![part])),
             }
         }
+        let spread = batches.len() >= self.threads();
         let mut done = 0;
         let mut rest = queries;
         let mut batches: Vec<Batch<'_>> = batches
@@ -450,7 +445,7 @@ impl Compute {
                 done += rows;
                 Batch {
                     first,
-                    queries: rest.split_off_mut(..rows * front).expect("enough"),
+                    queries: rest.split_off_mut(..rows * state).expect("enough"),
                     parts,
                 }
             })
@@ -461,16 +456,17 @@ impl Compute {
             let count = parts.iter().map(Part::count).sum();
             let input = input.slice(batch.first, count);
             buffer::with_floats(count * wide, |products| {
-                self.normalized(norm, input, |input| {
-                    self.product(layer, input, products, Epilogue::Store);
-                });
-                if front > 0 {
-                    let rows = products.chunks_exact(wide);
-                    for (to, from) in batch.queries.chunks_exact_mut(front).zip(rows) {
-                        to.copy_from_slice(&from[..front]);
+                buffer::with_floats(count * state, |normed| {
+                    for (i, row) in normed.chunks_exact_mut(state).enumerate() {
+                        self.layer_norm(norm, input.row(i), row);
                     }
+                    self.product(layer, Rows::dense(normed, state), products, Epilogue::Store);
+                });
+                let rows = products.chunks_exact(wide);
+                for (to, from) in batch.queries.chunks_exact_mut(state).zip(rows) {
+                    to.copy_from_slice(&from[..state]);
                 }
-                let keys_values = Rows::dense(products, wide).columns(front, wide - front);
+                let keys_values = Rows::dense(products, wide).columns(state, 2 * state);
                 let mut first = 0;
                 for part in parts {
                     let count = part.count();
@@ -485,20 +481,6 @@ impl Compute {
         } else {
             batches.iter_mut().for_each(work);
         }
-    }
-
-    /// Calls `task` with `input`, normalized if there is a `norm`.
-    fn normalized(&self, norm: Option<&LayerNorm>, input: Rows<'_>, task: impl FnOnce(Rows<'_>)) {
-        let Some(norm) = norm else {
-            return task(input);
-        };
-        let state = input.width();
-        buffer::with_floats(input.count() * state, |normed| {
-            for (i, normed) in normed.chunks_exact_mut(state).enumerate() {
-                self.layer_norm(norm, input.row(i), normed);
-            }
-            task(Rows::dense(normed, state));
-        });
     }
 }
 

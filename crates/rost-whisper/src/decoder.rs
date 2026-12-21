@@ -4,20 +4,20 @@ mod activations;
 
 use crate::beams::BeamCache;
 use crate::cancel::Cancel;
-use crate::encoder::EncoderState;
+use crate::encoder::{Audio, EncoderState};
 use crate::error::Result;
-use crate::kernels::{Compute, Epilogue, Format, KeyValues, Rows};
+use crate::kernels::{Compute, Epilogue, Format, Rows};
 use crate::model::DecoderWeights;
 use crate::token_model::TokenModel;
 use activations::Activations;
 
 /// What a decoder computes in, kept from one transcription to the next so that it is allocated,
-/// and its pages touched, only once. It holds no window: a [`Decoder`] made with it projects the
-/// audio of its window again before any text can be decoded.
+/// and its pages touched, only once. The encoder writes fresh audio caches into this storage
+/// before the decoder can read its first token.
 #[derive(Debug, Default)]
 pub struct Storage {
     /// The keys and values of the audio, per layer, with room for the model's whole audio context.
-    cross: Vec<KeyValues>,
+    cross: Audio,
     /// The keys and values of the text.
     text: Option<BeamCache>,
     activations: Activations,
@@ -87,43 +87,15 @@ impl<'a> Decoder<'a> {
     ///
     /// `audio` is as for [`Self::new`].
     pub fn next_window(mut self, audio: &EncoderState, cancel: Cancel<'_>) -> Result<Self> {
-        let state = self.weights.norm.gain.len();
-        let positions = audio.positions;
-        assert!(positions > 0, "no encoded window");
-        assert_eq!(audio.output.len(), positions * state);
         self.scored = 0;
-        // This opens a step for a prompt, and until that is done there is nothing to continue.
         self.text().reset();
-
-        let (isa, heads, layers) = (
-            self.compute.isa(),
-            self.weights.heads,
-            self.weights.layers.len(),
-        );
-        let (format, context) = (self.audio_cache, audio.context());
-        let fits = |c: &KeyValues| {
-            c.isa() == isa
-                && c.heads() == heads
-                && c.state() == state
-                && c.format() == format
-                && c.capacity() >= context
-        };
-        let cross = &mut self.storage.cross;
-        if cross.len() != layers || !cross.iter().all(fits) {
-            // Reserved for the whole audio context, so a later window never needs more.
-            cross.clear();
-            cross.resize_with(layers, || {
-                KeyValues::with_format(isa, heads, state, context, format)
-            });
-        }
-        let audio = Rows::dense(&audio.output, state);
-        for (layer, cross) in self.weights.layers.iter().zip(&mut self.storage.cross) {
-            cancel.check()?;
-            let weights = &layer.cross_attention.key_value;
-            let parts = cross.parts(0, positions).collect();
-            self.compute.project(None, weights, audio, &mut [], parts);
-            cross.finish(positions);
-        }
+        audio.finish(
+            self.compute,
+            self.weights,
+            self.audio_cache,
+            &mut self.storage.cross,
+            cancel,
+        )?;
         Ok(self)
     }
 
@@ -175,7 +147,7 @@ impl<'a> Decoder<'a> {
                 *x += position;
             }
         }
-        for (i, (layer, cross)) in weights.layers.iter().zip(&*cross).enumerate() {
+        for (i, (layer, cross)) in weights.layers.iter().zip(&cross.layers).enumerate() {
             cancel.check()?;
             let (tail, seen) = text.layer(i);
             activations.self_attention(
@@ -284,7 +256,7 @@ mod tests {
     fn audio(positions: usize, seed: u32) -> EncoderState {
         let mut state = EncoderState::default();
         state.positions = positions;
-        state.output = reference::noise(positions * STATE, seed);
+        state.rows = reference::noise(positions * STATE, seed);
         state
     }
 
@@ -377,7 +349,7 @@ mod tests {
             let tiny = Tiny::new(compute.isa(), format);
             for positions in [AUDIO_CONTEXT, 5, 1] {
                 let audio = audio(positions, 21);
-                let (rows, _) = audio.output.as_chunks::<STATE>();
+                let (rows, _) = audio.rows.as_chunks::<STATE>();
                 let mut t = Checked {
                     decoder: decoder(&tiny, &compute, &audio),
                     tiny: &tiny,
@@ -520,7 +492,7 @@ mod tests {
                 let stop = || true;
                 assert!(used.step(&[0, 0], &[6, 7], Cancel::when(&stop)).is_err());
             }
-            // A window that was cancelled after some of its layers.
+            // A window cancelled at the end of the stacked product.
             let long = audio(AUDIO_CONTEXT, 32);
             let asked = Cell::new(0);
             let stop = || asked.replace(asked.get() + 1) == 1;

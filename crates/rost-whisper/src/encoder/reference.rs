@@ -8,8 +8,8 @@ use crate::kernels::{
 };
 use crate::mel::Mel;
 use crate::model::{
-    CrossAttention, DecoderLayer, DecoderWeights, EncoderLayer, EncoderWeights, FeedForward,
-    SelfAttention,
+    AudioProjection, CrossAttention, DecoderLayer, DecoderWeights, EncoderLayer, EncoderWeights,
+    FeedForward, SelfAttention,
 };
 
 pub const BINS: usize = 32;
@@ -187,7 +187,6 @@ impl Attention {
     fn packed_cross(&self, isa: Isa, format: Format) -> CrossAttention {
         CrossAttention {
             query: Plain::pack(isa, format, &[&self.query]),
-            key_value: Plain::pack(isa, format, &[&self.key, &self.value]),
             out: Plain::pack(isa, format, &[&self.out]),
         }
     }
@@ -292,9 +291,16 @@ impl Tiny {
                     feed_forward: hidden.packed(isa, format),
                 })
                 .collect(),
-            norm: layer_norm(random),
         };
+        let parts: Vec<_> = text_layers
+            .iter()
+            .flat_map(|(_, cross, _)| [&cross.key, &cross.value])
+            .collect();
         let decoder = DecoderWeights {
+            audio: AudioProjection {
+                norm: layer_norm(random),
+                stacks: vec![Plain::pack(isa, format, &parts)],
+            },
             heads: TEXT_HEADS,
             embedding: Plain::pack(isa, format, &[&embedding]),
             positions: random.numbers(TEXT_CONTEXT * STATE, 0.5, 0.0),
@@ -341,7 +347,7 @@ impl Tiny {
             attention.run(AUDIO_HEADS, &mut x, None, false);
             hidden.run(&mut x);
         }
-        normalize(&self.encoder.norm, &x)
+        x
     }
 
     /// What the decoder should give after each token of `text`.
@@ -356,9 +362,10 @@ impl Tiny {
                 x
             })
             .collect();
+        let audio = normalize(&self.decoder.audio.norm, audio);
         for (attention, cross, hidden) in &self.text_layers {
             attention.run(TEXT_HEADS, &mut x, None, true);
-            cross.run(TEXT_HEADS, &mut x, Some(audio), false);
+            cross.run(TEXT_HEADS, &mut x, Some(&audio), false);
             hidden.run(&mut x);
         }
         self.embedding.each(&normalize(&self.decoder.norm, &x))

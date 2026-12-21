@@ -19,8 +19,8 @@ use crate::engine::WeightFormat;
 use crate::error::{Error, Result};
 use crate::kernels::{Isa, LayerNorm, Linear, Matrix, Q5_0_BLOCK, Q5_0_BLOCK_BYTES, dequantize};
 use crate::model::{
-    CONV_KERNEL, CrossAttention, DecoderLayer, DecoderWeights, Dims, EncoderLayer, EncoderWeights,
-    FeedForward, Model, SelfAttention,
+    AudioProjection, CONV_KERNEL, CrossAttention, DecoderLayer, DecoderWeights, Dims, EncoderLayer,
+    EncoderWeights, FeedForward, Model, SelfAttention,
 };
 
 use file::{ModelFile, TensorType, floats};
@@ -106,7 +106,6 @@ impl<R: Read + Seek> Weights<'_, '_, R> {
             layers: (0..dims.audio_layers)
                 .map(|i| self.encoder_layer(&format!("encoder.blocks.{i}"), dims))
                 .collect::<Result<_>>()?,
-            norm: self.layer_norm("encoder.ln_post", state)?,
         })
     }
 
@@ -124,6 +123,7 @@ impl<R: Read + Seek> Weights<'_, '_, R> {
         let embedding = self.matrix(&["decoder.token_embedding.weight"], dims.vocab, state)?;
         Ok(DecoderWeights {
             heads: dims.text_heads,
+            audio: self.audio(dims)?,
             embedding: Linear {
                 weight: embedding,
                 bias: None,
@@ -136,6 +136,36 @@ impl<R: Read + Seek> Weights<'_, '_, R> {
         })
     }
 
+    fn audio(&mut self, dims: &Dims) -> Result<AudioProjection> {
+        let state = dims.state;
+        let mut stacks = Vec::new();
+        let names: Vec<_> = (0..dims.text_layers)
+            .map(|i| format!("decoder.blocks.{i}.cross_attn"))
+            .collect();
+        // Keep accepting files with a mix of layer formats. matrix()
+        // still checks that each key and its value belong together.
+        let kinds: Vec<_> = names
+            .iter()
+            .map(|name| self.file.quantized(&format!("{name}.key.weight")))
+            .collect();
+        let mut first = 0;
+        for group in kinds.chunk_by(|a, b| a == b) {
+            let end = first + group.len();
+            let parts = names[first..end].iter().flat_map(|name| {
+                [
+                    (format!("{name}.key"), false),
+                    (format!("{name}.value"), true),
+                ]
+            });
+            stacks.push(self.projections(parts, state)?);
+            first = end;
+        }
+        Ok(AudioProjection {
+            norm: self.layer_norm("encoder.ln_post", state)?,
+            stacks,
+        })
+    }
+
     fn decoder_layer(&mut self, name: &str, dims: &Dims) -> Result<DecoderLayer> {
         let state = dims.state;
         let cross = format!("{name}.cross_attn");
@@ -145,7 +175,6 @@ impl<R: Read + Seek> Weights<'_, '_, R> {
             cross_attention_norm: self.layer_norm(&format!("{name}.cross_attn_ln"), state)?,
             cross_attention: CrossAttention {
                 query: self.linear(&format!("{cross}.query"), state, state)?,
-                key_value: self.projections(&cross, &["key", "value"], state)?,
                 out: self.linear(&format!("{cross}.out"), state, state)?,
             },
             feed_forward_norm: self.layer_norm(&format!("{name}.mlp_ln"), state)?,
@@ -155,7 +184,10 @@ impl<R: Read + Seek> Weights<'_, '_, R> {
 
     fn self_attention(&mut self, name: &str, state: usize) -> Result<SelfAttention> {
         Ok(SelfAttention {
-            query_key_value: self.projections(name, &["query", "key", "value"], state)?,
+            query_key_value: self.projections(
+                ["query", "key", "value"].map(|part| (format!("{name}.{part}"), part != "key")),
+                state,
+            )?,
             out: self.linear(&format!("{name}.out"), state, state)?,
         })
     }
@@ -183,21 +215,23 @@ impl<R: Read + Seek> Weights<'_, '_, R> {
 
     /// The projections `parts` of an attention block, stacked. The key has no bias in the file.
     /// The layout follows wavo, see `THIRD-PARTY-NOTICES.md`.
-    fn projections(&mut self, name: &str, parts: &[&str], state: usize) -> Result<Linear> {
-        let names: Vec<String> = parts
-            .iter()
-            .map(|part| format!("{name}.{part}.weight"))
-            .collect();
-        let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        let weight = self.matrix(&names, state, state)?;
-        let mut bias = Vec::with_capacity(parts.len() * state);
-        for &part in parts {
-            if part == "key" {
-                bias.resize(bias.len() + state, 0.0);
+    fn projections(
+        &mut self,
+        parts: impl IntoIterator<Item = (String, bool)>,
+        state: usize,
+    ) -> Result<Linear> {
+        let mut names = Vec::new();
+        let mut bias = Vec::new();
+        for (name, has_bias) in parts {
+            names.push(format!("{name}.weight"));
+            if has_bias {
+                bias.extend(self.floats(&format!("{name}.bias"), &[state])?);
             } else {
-                bias.extend(self.floats(&format!("{name}.{part}.bias"), &[state])?);
+                bias.resize(bias.len() + state, 0.0);
             }
         }
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let weight = self.matrix(&names, state, state)?;
         Ok(Linear {
             weight,
             bias: Some(bias),

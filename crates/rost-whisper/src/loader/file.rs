@@ -122,6 +122,12 @@ impl<'p, R: Read + Seek> ModelFile<'p, R> {
         })
     }
 
+    pub fn quantized(&self, name: &str) -> bool {
+        self.records
+            .get(name)
+            .is_some_and(|r| r.kind == TensorType::Q5_0)
+    }
+
     /// Reads the tensor `name`, which must have these extents, the length of a row first. Each can
     /// be taken once.
     pub fn take(&mut self, name: &str, extents: &[usize]) -> Result<(TensorType, Vec<u8>)> {

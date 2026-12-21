@@ -6,23 +6,21 @@ pub(crate) mod reference;
 use crate::FRAMES_PER_POSITION;
 use crate::cancel::Cancel;
 use crate::error::Result;
-use crate::kernels::{Compute, KeyValues, Rows, Window};
+use crate::kernels::{AudioInputs, Compute, Format, KeyValues, Rows, Window};
 use crate::mel::Mel;
-use crate::model::{CONV_KERNEL, EncoderWeights};
+use crate::model::{CONV_KERNEL, DecoderWeights, EncoderWeights};
 
 /// The encoded window, and buffers to reuse for the next one.
 #[derive(Debug, Default)]
 pub struct EncoderState {
     /// Positions that were encoded, which can be fewer than the model's full audio context.
     pub positions: usize,
-    /// `[positions][state]`
-    pub output: Vec<f32>,
     /// The mel frames, with a row of zeros at both ends.
     frames: Vec<f32>,
     /// What the first convolution makes of them, also between rows of zeros.
     convolved: Vec<f32>,
     /// Residual stream, one row per audio position.
-    rows: Vec<f32>,
+    pub(crate) rows: Vec<f32>,
     window: Window,
     /// The keys and values of one layer at a time, with room for the model's whole audio context.
     keys_values: Option<KeyValues>,
@@ -30,7 +28,50 @@ pub struct EncoderState {
     context: usize,
 }
 
+/// Reusable destinations for the encoder. The caller selects the format
+/// when it takes a window, so the encoder finishes directly into the
+/// caches the decoder will read, even on the first call.
+#[derive(Debug, Default)]
+pub(crate) struct Audio {
+    inputs: AudioInputs,
+    pub layers: Vec<KeyValues>,
+}
+
 impl EncoderState {
+    pub(crate) fn finish(
+        &self,
+        compute: &Compute,
+        weights: &DecoderWeights,
+        format: Format,
+        audio: &mut Audio,
+        cancel: Cancel<'_>,
+    ) -> Result<()> {
+        cancel.check()?;
+        let (isa, heads, layers) = (compute.isa(), weights.heads, weights.layers.len());
+        let state = weights.norm.gain.len();
+        let context = self.context();
+        assert!(self.positions > 0, "no encoded window");
+        assert_eq!(self.rows.len(), self.positions * state);
+        assert_eq!(weights.audio.norm.gain.len(), state);
+        let fits = |c: &KeyValues| {
+            c.isa() == isa
+                && c.heads() == heads
+                && c.state() == state
+                && c.format() == format
+                && c.capacity() >= context
+        };
+        if audio.layers.len() != layers || !audio.layers.iter().all(fits) {
+            audio.layers.clear();
+            audio.layers.resize_with(layers, || {
+                KeyValues::with_format(isa, heads, state, context, format)
+            });
+        }
+        audio
+            .inputs
+            .audio(compute, &weights.audio, &self.rows, &mut audio.layers);
+        cancel.check()
+    }
+
     /// The most positions a window of this model can have, as far as this state knows: at least
     /// those of its window.
     pub fn context(&self) -> usize {
@@ -38,7 +79,8 @@ impl EncoderState {
     }
 }
 
-/// Encodes `positions` positions of `mel`, starting at mel frame `first_frame`, into `state`.
+/// Runs the encoder layers for `positions` positions of `mel`, starting at mel frame `first_frame`, into `state`.
+/// The final norm and stacked projection run when the decoder takes this window.
 ///
 /// Each of the two convolutions sees one row of zeros before and after its input. For the first
 /// that input is the `2 * positions` frames of [`Mel::copy_window`], for the second the first's
@@ -58,7 +100,7 @@ pub fn encode(
     cancel: Cancel<'_>,
 ) -> Result<()> {
     state.positions = 0;
-    let width = weights.norm.gain.len();
+    let width = weights.conv2.weight.rows();
     let bins = mel.bins();
     let most = weights.positions.len() / width;
     assert!(
@@ -113,8 +155,6 @@ pub fn encode(
             .feed_forward(compute, &layer.feed_forward_norm, &layer.feed_forward, rows);
     }
 
-    state.output.resize(positions * width, 0.0);
-    compute.layer_norm(&weights.norm, rows, &mut state.output);
     state.positions = positions;
     Ok(())
 }
@@ -162,7 +202,7 @@ mod tests {
         )
         .expect("not cancelled");
         assert_eq!(state.positions, positions);
-        assert_eq!(state.output.len(), positions * STATE);
+        assert_eq!(state.rows.len(), positions * STATE);
     }
 
     #[test]
@@ -176,7 +216,7 @@ mod tests {
             for (first, positions) in windows {
                 encoded(&tiny, &compute, first, positions, &mut state);
                 let expected = tiny.encode(&mel(), first, positions);
-                reference::assert_close(&state.output, &expected, tolerance);
+                reference::assert_close(&state.rows, &expected, tolerance);
             }
         }
     }
@@ -194,7 +234,7 @@ mod tests {
                     9,
                     &mut state,
                 );
-                reference::bits(&state.output)
+                reference::bits(&state.rows)
             };
             assert_eq!(run(1), run(5));
         }
@@ -206,7 +246,7 @@ mod tests {
         let tiny = Tiny::new(compute.isa(), Format::F32);
         let mut state = EncoderState::default();
         encoded(&tiny, &compute, 0, 6, &mut state);
-        let expected = reference::bits(&state.output);
+        let expected = reference::bits(&state.rows);
         let mut stops = 0;
         loop {
             let asked = Cell::new(0);
@@ -219,7 +259,7 @@ mod tests {
             assert!(matches!(result, Err(Error::Cancelled)));
             assert_eq!(state.positions, 0);
             encoded(&tiny, &compute, 0, 6, &mut state);
-            assert_eq!(reference::bits(&state.output), expected);
+            assert_eq!(reference::bits(&state.rows), expected);
             stops += 1;
         }
         assert!(stops >= tiny.encoder.layers.len());

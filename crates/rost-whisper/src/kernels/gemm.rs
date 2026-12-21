@@ -7,7 +7,7 @@ use super::buffer::{self, LINE, Line};
 use super::matrix::{GROUP, Packed, Weights};
 use super::products::InputBlock;
 use super::q5_0::BLOCK;
-use super::{Compute, Epilogue, Isa, Linear, Rows, scalar, vector};
+use super::{Compute, Epilogue, Isa, KeyValues, Linear, Rows, scalar, vector};
 
 /// One strip is a whole quantization block. No two tasks can own part of the
 /// same block, even when expand and contract use different weight formats.
@@ -86,6 +86,71 @@ impl<'a> Gemm<'a> {
                     vector::finish(self.compute.isa(), sums, bias, op, tile.row(i));
                 });
             });
+    }
+
+    /// One stacked product. Each task owns one head of one layer,
+    /// both K and V, for the whole window. The only f32 intermediate
+    /// is a strip of sums, even when the caches are bf16.
+    pub(super) fn audio(&self, caches: &mut [KeyValues]) {
+        let state = self.layer.weight.cols();
+        let width = caches[0].width();
+        let heads = caches[0].heads();
+        assert_eq!(self.layer.weight.rows(), caches.len() * 2 * state);
+        if self.compute.isa().level() == super::Level::Scalar || !width.is_multiple_of(STRIP) {
+            return self.audio_rows(caches);
+        }
+        let mut destinations: Vec<_> = caches
+            .iter_mut()
+            .flat_map(|cache| cache.audio_heads(self.count))
+            .collect();
+        self.compute
+            .pool()
+            .for_each_chunk(&mut destinations, 1, &|i, dst| {
+                let first = i / heads * 2 * state + i % heads * width;
+                for offset in [0, state] {
+                    for col in (0..width).step_by(STRIP) {
+                        self.strip(first + offset + col, |pos, sums, bias| {
+                            let mut row = [0.0; STRIP];
+                            vector::finish(
+                                self.compute.isa(),
+                                sums,
+                                bias,
+                                Epilogue::Store,
+                                &mut row,
+                            );
+                            dst[0].write(pos, col, offset == 0, &row);
+                        });
+                    }
+                }
+            });
+        drop(destinations);
+        for cache in caches {
+            cache.finish(self.count);
+        }
+    }
+
+    /// Plain scalar rows, or a head that shares a strip with another
+    /// head. Bound the intermediate to one cache chunk per layer.
+    fn audio_rows(&self, caches: &mut [KeyValues]) {
+        let width = self.layer.weight.rows();
+        let pair = 2 * self.layer.weight.cols();
+        for first in (0..self.count).step_by(LINE) {
+            let count = LINE.min(self.count - first);
+            let input = match self.input {
+                Input::Floats(rows) => Input::Floats(rows.slice(first, count)),
+                Input::Blocks(blocks) => {
+                    let stride = self.layer.weight.cols() / BLOCK;
+                    Input::Blocks(&blocks[first * stride..][..count * stride])
+                }
+            };
+            buffer::with_floats(count * width, |out| {
+                Self::new(self.compute, self.layer, input).write(out, Epilogue::Store);
+                let rows = Rows::dense(out, width);
+                for (layer, cache) in caches.iter_mut().enumerate() {
+                    cache.store(first, rows.columns(layer * pair, pair));
+                }
+            });
+        }
     }
 
     pub(super) fn gelu_blocks(&self, out: &mut [InputBlock]) {

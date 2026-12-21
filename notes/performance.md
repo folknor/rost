@@ -18,67 +18,6 @@ with live text. The hunters' numbers are worked out from the code, not measured.
    and they are never deduplicated through git history. Carry the context
    inline instead.
 
-## PERF-002 - Encoder attention re-reads all heads' keys and values per query block: head-major flash attention
-
-Reported by the kernels hunter as a high-conviction rewrite and by the encoder hunter as a medium-value
-change. They read the payoff differently.
-
-**Bottleneck.** `Inputs::attend` handles up to 24 queries together, each batch walking all heads and reading
-each head's whole K and V. Per layer that is P / 24, about 63 passes over the audio K/V (12 MB for medium at
-1500 positions: about 770 MB per layer, about 18 GB per 30 s window for medium, by the kernels hunter). Six
-threads on six blocks touch all heads at once, so the working set is the whole K/V and it falls out of L3.
-Scores go through a `count x seen` f32 scratch (24 x 1500 x 4 = 144 KB, L2 only), then a three-pass softmax,
-then the weighted sum. The out projection already runs separately, so attention can change its traversal
-without changing how the weights are read.
-
-**Redesign.** Tasks are (head, query block), ordered head-major, so concurrent threads share one or two
-heads' K/V (768 KB f32 per head). Flash-style tiles: 24 to 48 queries (the encoder hunter: 48 to 96) times
-64 to 256 positions, online max and sum, scores never leaving L1, value sums in registers. Tile boundaries
-are a function of position only, so the result is thread-independent. Output written per head as quantized
-blocks for the out projection's GEMM. The QKV epilogue could write keys
-already transposed: `Part::write` is a scalar strided scatter of `P x 2d` values per layer today.
-
-**Payoff, as each hunter read it.** Kernels: K/V traffic drops about 60x, attention goes from memory-bound to
-compute-bound on the Xeon. Encoder: attention is 7 % of a layer at P 350 and 25 % at P 1500, so 1.3x to 1.6x
-on attention is about 8 % at full context and 2 % on short dictations. Full context is not rare: `src/stt.rs`
-re-transcribes at `AudioContext::Full` when text is impossibly long, clips over 28 s get full windows, and
-`rost-bench` uses fixed contexts.
-
-**Risks.** Online softmax changes rounding against today; it stays deterministic with a fixed chunk order.
-Needs a scalar reference doing the same, or a tolerance test against today's scalar kernel.
-
-## PERF-003 - The cross-attention keys and values are projected per decoder layer in decoder-sized calls
-
-Reported by the encoder hunter (high conviction, cross-scope), with the decoder and kernels hunters
-describing the same seam from their sides.
-
-**Bottleneck.** `encode` ends with a layer norm into `EncoderState.output` (P x d f32). `Decoder::next_window`
-then calls `project(None, key_value, ...)` once per decoder layer, 12 to 32 times. Each call quantizes the
-same audio again for q5_0, and with `spread` true it makes one batch per 16-position cache chunk, each
-streaming the layer's 2d x d weights: about 94 passes over the key-value matrix per layer for medium at full
-context (the decoder hunter), about 75 G multiply-adds for medium per window and per live job. It is about
-15 % on top of the encoder's flops on small (the encoder hunter: 28 MFLOP per position, 10 GFLOP at P 350),
-encoder-shaped work done in decoder-shaped calls through a seam that exists because the stages are separate
-types.
-
-`project`'s spread rule also has a cliff: `parts.len() >= 2 * threads` flips the QKV product between "every
-16-row chunk is a batch, threads take batches" and "32-row batches in sequence, threads take weight rows".
-On 6 threads the flip is at P = 192, on 12 at P = 384, which lands in the dictation range on the 5900X. The
-kernels hunter: merge parts up to 48 rows when spreading, a trivial fix to do before any rewrite.
-
-**Redesign.** Stack the cross key and value matrices of all decoder layers into one `[layers * 2d][d]`
-matrix at load (18432 x 768 on small). After the encoder's last layer, run the final norm into the GEMM's
-input format once, then one weight-stationary GEMM whose epilogue scatters each tile into the right layer's
-`KeyValues` chunks, in the decoder's final format (f32, bf16 or int8, the attention chunk layout).
-`EncoderState.output` disappears as a product: the encoder's result is the per-layer audio caches. The
-decoder receives its `cross` caches instead of projecting them; `Decoder::next_window(audio)` becomes "take
-these caches", and the projection loop of `with_audio_cache` moves to the encoder. Fallbacks already reuse
-the caches.
-
-**Payoff.** The encoder hunter: a third to a half of that 15 %, about 5 to 7 % end to end on a short
-dictation, and retries and live re-runs pay one fused pass. **Risk** low; the test
-`the_next_window_leaves_nothing_of_the_last` and the reference comparison carry over.
-
 ## PERF-006 - Width-1 decodes run alone at the worst efficiency: decode a batch of independent streams
 
 Reported by the decoder hunter as the big rewrite that unlocks the next wins, and by the whole-pass hunter as

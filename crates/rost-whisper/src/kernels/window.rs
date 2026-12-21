@@ -6,14 +6,12 @@ use super::buffer::{self, Buffer};
 use super::gemm::{Gemm, Input, takes_blocks};
 use super::products::InputBlock;
 use super::q5_0::BLOCK;
-use super::{
-    ATTENTION_BLOCK, Compute, Epilogue, KeyValues, LayerNorm, Linear, Rows, Run, Seen, vector,
-};
+use super::{Compute, Epilogue, KeyValues, LayerNorm, Level, Linear, Rows, Run, Seen, vector};
 use crate::model::{FeedForward, SelfAttention};
 
 /// Storage for one product's inputs, reused across layers and windows.
 #[derive(Debug, Default)]
-struct Inputs {
+pub(crate) struct Inputs {
     floats: Buffer,
     blocks: Vec<InputBlock>,
 }
@@ -63,10 +61,52 @@ impl Inputs {
         }
     }
 
-    /// Finish a block of queries locally before passing it to the projection.
-    /// Each normal 64-wide head gives two blocks. Doing whole rows here also
-    /// covers models whose heads end in the middle of a block.
-    fn attend(
+    /// The final norm feeds all decoder layers. Keep both representations
+    /// only if the file mixes float and quantized cross-attention weights.
+    pub(crate) fn audio(
+        &mut self,
+        compute: &Compute,
+        projection: &crate::model::AudioProjection,
+        rows: &[f32],
+        mut caches: &mut [KeyValues],
+    ) {
+        let state = projection.norm.gain.len();
+        let stacks = &projection.stacks;
+        let blocks = stacks.iter().any(takes_blocks);
+        if blocks && stacks.iter().all(takes_blocks) {
+            self.normalize(compute, &projection.norm, rows, &stacks[0]);
+        } else {
+            compute.layer_norm(&projection.norm, rows, self.floats(rows.len()));
+            if blocks {
+                self.quantize(compute, rows.len());
+            }
+        }
+        for stack in stacks {
+            let layers = stack.weight.rows() / (2 * state);
+            let (group, rest) = caches.split_at_mut(layers);
+            caches = rest;
+            let input = if takes_blocks(stack) {
+                Input::Blocks(&self.blocks[..rows.len() / BLOCK])
+            } else {
+                Input::Floats(Rows::dense(&self.floats[..rows.len()], state))
+            };
+            Gemm::new(compute, stack, input).audio(group);
+        }
+        assert!(caches.is_empty());
+    }
+
+    fn quantize(&mut self, compute: &Compute, len: usize) {
+        self.blocks(len);
+        vector::quantize(
+            compute.isa(),
+            &self.floats[..len],
+            &mut self.blocks[..len / BLOCK],
+        );
+    }
+
+    /// A task owns a head of a block of queries. Give out every block
+    /// of one head before starting the next, so workers reuse its K/V.
+    pub(super) fn attend(
         &mut self,
         compute: &Compute,
         queries: Rows<'_>,
@@ -75,33 +115,85 @@ impl Inputs {
     ) -> Input<'_> {
         let state = queries.width();
         assert_eq!(state, next.weight.cols());
-        let run = |queries| Run {
-            source,
-            queries,
-            seen: Seen::First(source.len()),
-        };
+        assert_eq!(state, source.state());
+        assert_eq!(compute.isa(), source.isa());
         let len = queries.count() * state;
-        if takes_blocks(next) {
-            compute.check_runs(queries, &[run(queries.count())]);
+        let width = source.width();
+        if takes_blocks(next) && width.is_multiple_of(BLOCK) {
             let out = self.blocks(len);
-            let stride = state / BLOCK;
-            compute
-                .pool()
-                .for_each_chunk(out, ATTENTION_BLOCK * stride, &|i, blocks| {
-                    let count = blocks.len() / stride;
-                    let queries = queries.slice(i * ATTENTION_BLOCK, count);
-                    buffer::with_floats(count * state, |found| {
-                        compute.attend(queries, &[run(count)], found);
-                        vector::quantize(compute.isa(), found, blocks);
-                    });
-                });
-            Input::Blocks(out)
+            heads(compute, queries, source, out, width / BLOCK, |row, dst| {
+                vector::quantize(compute.isa(), row, dst);
+            });
+            return Input::Blocks(out);
+        }
+        self.floats.grow(len);
+        let out = &mut self.floats[..len];
+        if compute.isa().level() == Level::Scalar {
+            let run = Run {
+                source,
+                queries: queries.count(),
+                seen: Seen::First(source.len()),
+            };
+            compute.attention(queries, &[run], out);
         } else {
-            let out = self.floats(len);
-            compute.attention(queries, &[run(queries.count())], out);
-            Input::Floats(Rows::dense(out, state))
+            heads(compute, queries, source, out, width, |row, dst| {
+                dst.copy_from_slice(row);
+            });
+        }
+        if takes_blocks(next) {
+            // A quantization block can span several unusually narrow heads.
+            self.quantize(compute, len);
+            Input::Blocks(&self.blocks[..len / BLOCK])
+        } else {
+            Input::Floats(Rows::dense(&self.floats[..len], state))
         }
     }
+}
+
+#[inline(always)]
+fn heads<T: Send>(
+    compute: &Compute,
+    queries: Rows<'_>,
+    source: &KeyValues,
+    out: &mut [T],
+    per_head: usize,
+    emit: impl Fn(&[f32], &mut [T]) + Sync,
+) {
+    use vector::flash::{QUERIES, flash};
+    let count = queries.count();
+    let width = source.width();
+    let padded = count.next_multiple_of(QUERIES);
+    // Transpose just the row references. Each task can then write directly
+    // to its disjoint columns in the row-major input of the next GEMM.
+    let mut rows: Vec<&mut [T]> = Vec::new();
+    rows.resize_with(source.heads() * padded, || &mut []);
+    for (i, row) in out.chunks_exact_mut(per_head * source.heads()).enumerate() {
+        for (h, dst) in row.chunks_exact_mut(per_head).enumerate() {
+            rows[h * padded + i] = dst;
+        }
+    }
+    compute
+        .pool()
+        .for_each_chunk(&mut rows, QUERIES, &|task, out| {
+            let head = task * QUERIES / padded;
+            let first = task * QUERIES % padded;
+            let n = QUERIES.min(count - first);
+            let q = queries.slice(first, n).columns(head * width, width);
+            buffer::with_floats(n * source.padded_width() + width, |scratch| {
+                let (sums, row) = scratch.split_at_mut(n * source.padded_width());
+                let sums = sums.as_chunks_mut().0;
+                flash(compute.isa(), q, source, head, sums);
+                for (i, dst) in out[..n].iter_mut().enumerate() {
+                    for (to, from) in row
+                        .chunks_mut(buffer::LINE)
+                        .zip(sums[i..].iter().step_by(n))
+                    {
+                        to.copy_from_slice(&from[..to.len()]);
+                    }
+                    emit(row, dst);
+                }
+            });
+        });
 }
 
 /// A layer needs two inputs at once. The wider one holds QKV first, then

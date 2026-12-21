@@ -613,7 +613,7 @@ fn projection_and_attention_are_their_steps_one_by_one() {
         let mut queries = vec![0.0; count * STATE];
         let parts = joined.parts(3, count).collect();
         let input = Rows::dense(&before, STATE);
-        compute.project(Some(&norm()), &wide, input, &mut queries, parts);
+        compute.project(&norm(), &wide, input, &mut queries, parts);
         joined.finish(3 + count);
         let mut got = before;
         let queries = Rows::dense(&queries, STATE);
@@ -641,7 +641,7 @@ fn projections_go_to_the_right_text_and_leave_old_positions() {
                 });
                 let mut queries = vec![0.0; 5 * each * STATE];
                 let parts = caches.iter_mut().flat_map(|c| c.parts(17, each)).collect();
-                compute.project(Some(&norm()), &layer, input, &mut queries, parts);
+                compute.project(&norm(), &layer, input, &mut queries, parts);
                 let look = |cache: &KeyValues| {
                     let run = Run {
                         source: cache,
@@ -757,9 +757,10 @@ fn window_products_match_row_blocks_bit_for_bit() {
 }
 
 /// Adjacent matrices can have different weight formats. Include heads
-/// narrower than a quantization block.
+/// narrower than a quantization block. With one tile even the softmax
+/// rounds as in the decoder. Longer windows are checked separately.
 #[test]
-fn window_layers_match_the_decoder_operations_bit_for_bit() {
+fn single_tile_window_layers_match_the_decoder_operations_bit_for_bit() {
     use crate::model::{FeedForward, SelfAttention};
 
     for isa in Isa::all() {
@@ -778,14 +779,14 @@ fn window_layers_match_the_decoder_operations_bit_for_bit() {
                 };
                 for heads in [1, 4] {
                     let mut cache = KeyValues::new(isa, heads, STATE, 101);
-                    for count in [101, 1, 17] {
+                    for count in [63, 1, 17] {
                         let before = noise(count * STATE, 33);
                         let mut expected = before.clone();
                         let mut queries = vec![0.0; before.len()];
                         let mut old = KeyValues::new(isa, heads, STATE, count);
                         let parts = old.parts(0, count).collect();
                         serial.project(
-                            Some(&norm()),
+                            &norm(),
                             &attention.query_key_value,
                             Rows::dense(&before, STATE),
                             &mut queries,
@@ -814,6 +815,127 @@ fn window_layers_match_the_decoder_operations_bit_for_bit() {
                         serial.feed_forward(&norm(), &ff.expand, &ff.contract, &mut expected);
                         window.feed_forward(&parallel, &norm(), &ff, &mut got);
                         assert_eq!(bits(&got), bits(&expected));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn multiple_tiles_give_identical_projected_rows_across_threads() {
+    use crate::model::SelfAttention;
+    for isa in vectors() {
+        let serial = compute(isa, 1);
+        let parallel = compute(isa, 5);
+        for make in LAYERS {
+            let attention = SelfAttention {
+                query_key_value: make(isa, 3 * STATE, STATE),
+                out: make(isa, STATE, STATE),
+            };
+            for heads in [1, 4] {
+                let run = |compute| {
+                    let mut cache = KeyValues::new(isa, heads, STATE, 273);
+                    let mut window = Window::default();
+                    let mut result = Vec::new();
+                    for count in [273, 101] {
+                        let mut rows = noise(count * STATE, 33);
+                        window.self_attention(compute, &norm(), &attention, &mut rows, &mut cache);
+                        result.extend(bits(&rows));
+                    }
+                    result
+                };
+                assert_eq!(run(&serial), run(&parallel));
+            }
+        }
+    }
+}
+
+#[test]
+fn flash_matches_scalar_across_tiles_and_is_thread_independent() {
+    let count = 53;
+    for (heads, width) in [(2, 64), (3, 17)] {
+        let state = heads * width;
+        let q = noise(count * state, 41);
+        let queries = Rows::dense(&q, state);
+        for len in [64, 65, 128, 129, 256, 1500] {
+            let kv = noise(len * 2 * state, 42);
+            let run = |isa, threads| {
+                let compute = compute(isa, threads);
+                let mut source = KeyValues::new(isa, heads, state, 1504);
+                source.store(0, Rows::dense(&vec![f32::NAN; 1504 * 2 * state], 2 * state));
+                source.store(0, Rows::dense(&kv, 2 * state));
+                let mut inputs = AudioInputs::default();
+                let next = floats(isa, state, state);
+                let gemm::Input::Floats(rows) = inputs.attend(&compute, queries, &source, &next)
+                else {
+                    panic!("float projection")
+                };
+                rows.data.to_vec()
+            };
+            let expected = run(reference(), 1);
+            for isa in vectors() {
+                let got = run(isa, 1);
+                assert_close(&got, &expected, 2e-6);
+                assert_eq!(bits(&got), bits(&run(isa, 5)));
+            }
+        }
+    }
+}
+
+#[test]
+fn stacked_audio_matches_independent_products_bit_for_bit() {
+    use crate::model::AudioProjection;
+    let count = 51;
+    let rows = noise(count * STATE, 43);
+    for isa in Isa::all() {
+        let serial = compute(isa, 1);
+        let parallel = compute(isa, 5);
+        let mut normalized = vec![0.0; rows.len()];
+        serial.layer_norm(&norm(), &rows, &mut normalized);
+        let input = Rows::dense(&normalized, STATE);
+        for mixed in [false, true] {
+            let mut stacks = vec![quantized(isa, 4 * STATE, STATE)];
+            if mixed {
+                stacks.push(floats(isa, 2 * STATE, STATE));
+            }
+            let projection = AudioProjection {
+                norm: norm(),
+                stacks,
+            };
+            for format in [Format::F32, Format::Bf16] {
+                for heads in [1, 2, 4] {
+                    let cache = || KeyValues::with_format(isa, heads, STATE, count, format);
+                    let mut expected = Vec::new();
+                    for stack in &projection.stacks {
+                        let width = stack.weight.rows();
+                        let mut out = vec![0.0; count * width];
+                        serial.linear(stack, input, &mut out, Epilogue::Store);
+                        for offset in (0..width).step_by(2 * STATE) {
+                            let mut layer = cache();
+                            layer.store(0, Rows::dense(&out, width).columns(offset, 2 * STATE));
+                            expected.push(layer);
+                        }
+                    }
+                    let mut got: Vec<_> = expected.iter().map(|_| cache()).collect();
+                    let mut inputs = AudioInputs::default();
+                    for compute in [&serial, &parallel] {
+                        inputs.audio(compute, &projection, &rows, &mut got);
+                        for (actual, reference) in got.iter().zip(&expected) {
+                            assert_eq!(actual.len(), count);
+                            let read = |source: &KeyValues| -> Vec<_> {
+                                match source.lines() {
+                                    key_values::Lines::Floats(lines) => lines
+                                        .iter()
+                                        .flat_map(|line| line.0.map(f32::to_bits))
+                                        .collect(),
+                                    key_values::Lines::Halves(lines) => {
+                                        lines.iter().flat_map(|line| line.0).collect()
+                                    }
+                                }
+                            };
+                            assert_eq!(read(actual), read(reference));
+                        }
                     }
                 }
             }

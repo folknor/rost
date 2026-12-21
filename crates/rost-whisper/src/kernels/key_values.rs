@@ -277,6 +277,37 @@ impl KeyValues {
         })
     }
 
+    /// A stacked product owns each head across all positions. Split
+    /// the prepared chunks once, before the pool takes the heads.
+    pub(super) fn audio_heads(&mut self, count: usize) -> Vec<AudioHead<'_>> {
+        let shape = self.shape;
+        assert_eq!(shape.lanes, LINE);
+        let mut heads: Vec<_> = (0..shape.heads)
+            .map(|_| AudioHead {
+                width: shape.width,
+                chunks: Vec::with_capacity(count.div_ceil(LINE)),
+            })
+            .collect();
+        for part in self.parts(0, count) {
+            match part.data {
+                PartData::Floats(data) => {
+                    for (head, chunk) in heads.iter_mut().zip(data.chunks_exact_mut(shape.part())) {
+                        head.chunks.push(PartData::Floats(chunk));
+                    }
+                }
+                PartData::Halves(data) => {
+                    for (head, chunk) in heads
+                        .iter_mut()
+                        .zip(data.chunks_exact_mut(shape.part_lines()))
+                    {
+                        head.chunks.push(PartData::Halves(chunk));
+                    }
+                }
+            }
+        }
+        heads
+    }
+
     /// Says that the first `len` positions are written.
     pub(crate) fn finish(&mut self, len: usize) {
         assert!(
@@ -435,6 +466,44 @@ pub(crate) struct Part<'a> {
 enum PartData<'a> {
     Floats(&'a mut [f32]),
     Halves(&'a mut [Half]),
+}
+
+pub(super) struct AudioHead<'a> {
+    width: usize,
+    chunks: Vec<PartData<'a>>,
+}
+
+impl AudioHead<'_> {
+    /// A strip of key or value columns for one position. Heads here
+    /// consist of whole strips, so the value rows have no padding.
+    #[inline(always)]
+    pub(super) fn write(&mut self, position: usize, col: usize, key: bool, row: &[f32]) {
+        let lane = position % LINE;
+        match &mut self.chunks[position / LINE] {
+            PartData::Floats(data) => {
+                if key {
+                    for (i, &x) in row.iter().enumerate() {
+                        data[(col + i) * LINE + lane] = x;
+                    }
+                } else {
+                    let at = (LINE + lane) * self.width + col;
+                    data[at..][..row.len()].copy_from_slice(row);
+                }
+            }
+            PartData::Halves(data) => {
+                if key {
+                    for (i, &x) in row.iter().enumerate() {
+                        data[col + i].set(lane, to_half(x));
+                    }
+                } else {
+                    let at = ((LINE + lane) * self.width + col) / LINE;
+                    for (i, &x) in row.iter().enumerate() {
+                        data[at + i / LINE].set(i % LINE, to_half(x));
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl Part<'_> {

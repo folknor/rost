@@ -87,7 +87,6 @@ pub struct EncoderWeights {
     /// `[audio_context][state]`
     pub positions: Vec<f32>,
     pub layers: Vec<EncoderLayer>,
-    pub norm: LayerNorm,
 }
 
 pub struct EncoderLayer {
@@ -97,7 +96,19 @@ pub struct EncoderLayer {
     pub feed_forward: FeedForward,
 }
 
+/// The final encoder operation. The cache format and destination are
+/// supplied when a decoder takes a window. The projection weights obey
+/// the decoder weight option, as do the other cross-attention weights.
+pub struct AudioProjection {
+    pub norm: LayerNorm,
+    /// Normally one matrix `[layers * 2 * state][state]`, K then V per
+    /// layer, with zero key biases. A change of tensor format between
+    /// layers starts a new stack.
+    pub stacks: Vec<Linear>,
+}
+
 pub struct DecoderWeights {
+    pub audio: AudioProjection,
     pub heads: usize,
     /// `[vocab][state]`, without bias. Reading a row embeds a token; the product with a row of
     /// activations gives the logits.
@@ -131,9 +142,6 @@ pub struct SelfAttention {
 pub struct CrossAttention {
     /// `[state][state]`, applied to the text.
     pub query: Linear,
-    /// `[2 * state][state]`, applied to the audio once per window: the rows of the key and value
-    /// matrices, with zero bias for the keys.
-    pub key_value: Linear,
     /// `[state][state]`
     pub out: Linear,
 }
