@@ -1,70 +1,76 @@
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use roest::live::filter::{self, Cleaner, Note};
-use roest::live::policy;
-use roest_whisper::{
-    Cancel, Engine, EngineOptions, PreparedOptions, SAMPLE_RATE, TranscribeOptions,
-};
+use roest::live::filter::Note;
+use roest::live::{Decoders, Dictation, Settings, Source, Update, policy};
+use roest_whisper::{Cancel, Engine, EngineOptions, SAMPLE_RATE, TranscribeOptions};
 use tracing::{debug, info, warn};
 
 use crate::config::SttConfig;
 
-/// Speech-to-text with the engine in `roest-whisper`, and the filters in `roest::live::filter`.
-pub struct Transcriber {
-    engine: Engine,
-    options: PreparedOptions,
-    cleaner: Cleaner,
+/// Where a piece of a dictation could not be transcribed, so that the gap is
+/// visible in the text.
+pub const GAP_MARK: &str = "[...]";
+
+/// Load a GGML whisper model, prepare the finals and, with `previews`, the
+/// previews, and try them on a second of silence.
+///
+/// That runs the same code with the same settings as a short dictation. If
+/// it fails, the command does not start, and the first dictation does not wait
+/// for anything that is only set up once.
+pub fn decoders(config: &SttConfig, previews: bool) -> Result<Arc<Decoders>> {
+    let options = options(config)?;
+    let model_path = &config.model_path;
+    info!("Loading whisper model from {model_path}");
+    let engine = Engine::load(Path::new(model_path), &EngineOptions::default())
+        .context("Failed to load whisper model")?;
+    info!(compute = %engine.compute(), "Whisper compute");
+    let decoders =
+        Decoders::new(engine, options, previews).context("Cannot prepare whisper options")?;
+
+    info!("Warming up whisper model with 1s of silence");
+    // One decode, without the retry, as a short dictation's first decode.
+    let report = decoders
+        .engine()
+        .transcribe(
+            &[0.0; SAMPLE_RATE],
+            decoders.final_options(),
+            Cancel::never(),
+        )
+        .context("The whisper model does not work")?;
+    for window in &report.windows {
+        log(Note::Window(window));
+    }
+    info!("Whisper model ready");
+    Ok(Arc::new(decoders))
 }
 
-impl Transcriber {
-    /// Load a GGML whisper model and try it on a second of silence.
-    ///
-    /// That runs the same code with the same settings as a short dictation. If
-    /// it fails, røst does not start, and the first dictation does not wait for
-    /// anything that is only set up once.
-    pub fn new(config: &SttConfig) -> Result<Self> {
-        let options = options(config)?;
-        let model_path = &config.model_path;
-        info!("Loading whisper model from {model_path}");
-        let engine = Engine::load(Path::new(model_path), &EngineOptions::default())
-            .context("Failed to load whisper model")?;
-        info!(compute = %engine.compute(), "Whisper compute");
-        let cleaner =
-            Cleaner::new(&engine, &options).context("Cannot prepare full-context whisper retry")?;
-        let options = engine
-            .prepare_options(options)
-            .context("Cannot prepare whisper options")?;
-        let transcriber = Self {
-            engine,
-            options,
-            cleaner,
-        };
-
-        info!("Warming up whisper model with 1s of silence");
-        // One decode, without the retry, as a short dictation's first decode.
-        let report = transcriber
-            .engine
-            .transcribe(&[0.0; SAMPLE_RATE], &transcriber.options, Cancel::never())
-            .context("The whisper model does not work")?;
-        for window in &report.windows {
-            log(Note::Window(window));
-        }
-        filter::join_and_filter(&report.transcript.segments, &mut log);
-        info!("Whisper model ready");
-        Ok(transcriber)
+/// The driver's settings for a program that logs what the cleaner did.
+pub fn settings(shutdown: Arc<std::sync::atomic::AtomicBool>) -> Settings {
+    Settings {
+        shutdown,
+        diagnostics: None,
+        notes: log,
     }
+}
 
-    /// Transcribe 16kHz mono f32 audio samples to text, cleaned by [`Cleaner`]:
-    /// without hallucinations and repetition loops, and decoded again with the
-    /// full context if there is more text than fits in the audio.
-    ///
-    /// Fails with `Error::Cancelled` if `cancel` stops it. It can also succeed
-    /// just after the caller has changed its mind.
-    pub fn transcribe(&self, audio: &[f32], cancel: Cancel<'_>) -> roest_whisper::Result<String> {
-        self.cleaner
-            .transcribe(&self.engine, audio, &self.options, cancel, &mut log)
+/// Run all of `samples` through `source`, as røst would hear them, and hand
+/// each update to `each` until every dictation in it has ended.
+pub fn run_file(
+    source: Source,
+    decoders: Arc<Decoders>,
+    samples: &[f32],
+    mut each: impl FnMut(Update),
+) {
+    let (mut dictation, updates) = Dictation::start(source, decoders, settings(Arc::default()));
+    // Updates are never refused while the file is fed, so read them after.
+    dictation.feed(samples);
+    dictation.end_of_input();
+    for update in &updates {
+        each(update);
     }
+    dictation.join();
 }
 
 /// The log lines of the filters.

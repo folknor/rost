@@ -1,6 +1,6 @@
 use crate::listen::{Heard, Observation, Role, WakeWords};
 use crate::segmentation::{AudioPiece, Boundary, Recording, Sealed};
-use crate::vad::{End, EndpointOptions, FRAME_SAMPLES, FrameBuffer, Stream};
+use crate::vad::{End, EndpointOptions, FRAME_SAMPLES, FrameBuffer, Stream, Threshold};
 
 /// What happened in the audio.
 pub enum Event {
@@ -57,12 +57,20 @@ type Observer = Box<dyn FnMut(u64, Observation<'_>) + Send>;
 pub(crate) type Script = Box<dyn FnMut(&[f32; FRAME_SAMPLES]) -> (Heard, Option<f32>) + Send>;
 
 /// What hears the words and the speech. Outside tests there is one kind.
-// One per listener, so the size of the scripted kind does not matter.
-#[cfg_attr(all(test, feature = "live"), allow(clippy::large_enum_variant))]
+// One per listener, so the sizes of the kinds do not matter.
+#[allow(clippy::large_enum_variant)]
 enum Ears {
     Models {
         wake_words: WakeWords,
         vad: Stream,
+    },
+    /// No words: the whole input is one recording, from its first sample to
+    /// [`Listener::end_of_input`], with no endpoint of its own.
+    Speech {
+        vad: Stream,
+        threshold: Threshold,
+        /// The recording has begun.
+        started: bool,
     },
     /// Scores from a test, in place of the models.
     #[cfg(all(test, feature = "live"))]
@@ -80,7 +88,9 @@ enum Ears {
 /// scores, so words are also heard in the order they were said. In a frame
 /// with several, cancel wins over submit.
 pub struct Listener {
-    endpoint: EndpointOptions,
+    /// When a dictation after a wake word is over. `None` for an open-ended
+    /// listener, which has no wake word.
+    endpoint: Option<EndpointOptions>,
     ears: Ears,
     dictation_id: u64,
     /// Audio waiting to become a whole frame.
@@ -95,17 +105,31 @@ impl Listener {
     /// `endpoint` decides when a dictation is over, and its threshold where it
     /// can be cut. The VAD starts afresh at each wake word.
     pub fn new(wake_words: WakeWords, vad: Stream, endpoint: EndpointOptions) -> Self {
-        Self::with_ears(Ears::Models { wake_words, vad }, endpoint)
+        Self::with_ears(Ears::Models { wake_words, vad }, Some(endpoint))
+    }
+
+    /// A listener for a recording that is all one dictation, such as a file:
+    /// it starts at the first sample and ends only at
+    /// [`Self::end_of_input`]. Pieces are cut as in a dictation.
+    pub fn open_ended(vad: Stream, threshold: Threshold) -> Self {
+        Self::with_ears(
+            Ears::Speech {
+                vad,
+                threshold,
+                started: false,
+            },
+            None,
+        )
     }
 
     /// A listener whose words and scores come from `script`, which hears
     /// a submit word.
     #[cfg(all(test, feature = "live"))]
     pub(crate) fn scripted(script: Script, endpoint: EndpointOptions) -> Self {
-        Self::with_ears(Ears::Scripted { script, next: None }, endpoint)
+        Self::with_ears(Ears::Scripted { script, next: None }, Some(endpoint))
     }
 
-    fn with_ears(ears: Ears, endpoint: EndpointOptions) -> Self {
+    fn with_ears(ears: Ears, endpoint: Option<EndpointOptions>) -> Self {
         Self {
             endpoint,
             ears,
@@ -139,6 +163,21 @@ impl Listener {
     pub(crate) fn process_with<H: RecordingHook>(&mut self, mut audio: &[f32], hook: &mut H) {
         let start = self.position;
         let len = audio.len();
+        if let Ears::Speech {
+            threshold, started, ..
+        } = &mut self.ears
+            && !*started
+            && len > 0
+        {
+            *started = true;
+            self.dictation = Some(Recording::new(*threshold, None));
+            self.dictation_id += 1;
+            let dictation_id = self.dictation_id;
+            self.observe(start, Observation::RecordingStarted { dictation_id });
+            if !hook.event(Event::Started { dictation_id }) {
+                self.dictation = None;
+            }
+        }
         let mut partial = std::mem::take(&mut self.partial);
         while let Some(frame) = partial.next(&mut audio) {
             let at = start + (len - audio.len()) as u64;
@@ -164,7 +203,6 @@ impl Listener {
         reason: &'static str,
         hook: &mut H,
     ) -> Option<Event> {
-        #[cfg_attr(not(all(test, feature = "live")), allow(irrefutable_let_patterns))]
         if let Ears::Models { wake_words, .. } = &mut self.ears {
             wake_words.reset();
             // Report it now, at the loss, rather than with the next audio.
@@ -173,6 +211,27 @@ impl Listener {
         self.observe(self.position, Observation::Reset);
         let tail = std::mem::take(&mut self.partial);
         Some(lose(self.dictation.take()?, tail.tail(), reason, hook))
+    }
+
+    /// No more audio comes. An open-ended listener keeps all of its
+    /// recording, speech or not; after a wake word this is the same as
+    /// [`Self::audio_lost`]. The event is returned rather than handed to `hook`.
+    pub(crate) fn end_of_input_with<H: RecordingHook>(&mut self, hook: &mut H) -> Option<Event> {
+        let reason = "the input ended";
+        if !matches!(self.ears, Ears::Speech { .. }) {
+            return self.audio_lost_with(reason, hook);
+        }
+        let tail = std::mem::take(&mut self.partial);
+        let dictation = self.dictation.take()?;
+        Some(Event::Finished {
+            reason,
+            audio: finish(dictation, tail.tail(), false, hook),
+        })
+    }
+
+    /// Drop the recording going on, as if its caller had refused it.
+    pub(crate) fn drop_recording(&mut self) {
+        self.dictation = None;
     }
 
     /// The recording going on, if any.
@@ -191,6 +250,7 @@ impl Listener {
     pub(crate) fn has_submit_word(&self) -> bool {
         match &self.ears {
             Ears::Models { wake_words, .. } => wake_words.word(Role::Submit).is_some(),
+            Ears::Speech { .. } => false,
             #[cfg(all(test, feature = "live"))]
             Ears::Scripted { .. } => true,
         }
@@ -218,6 +278,7 @@ impl Listener {
                     }
                 })
             }
+            Ears::Speech { .. } => Heard::default(),
             #[cfg(all(test, feature = "live"))]
             Ears::Scripted { script, next } => {
                 let (heard, probability) = script(frame);
@@ -229,17 +290,11 @@ impl Listener {
         // The wake word itself does nothing during a dictation: one false
         // alarm would otherwise cost everything said so far.
         let Some(dictation) = self.dictation.take() else {
-            if !heard.wake {
-                return None;
-            }
-            #[cfg_attr(not(all(test, feature = "live")), allow(irrefutable_let_patterns))]
+            let endpoint = self.endpoint.as_ref().filter(|_| heard.wake)?;
             if let Ears::Models { vad, .. } = &mut self.ears {
                 vad.reset();
             }
-            self.dictation = Some(Recording::new(
-                self.endpoint.threshold,
-                Some(&self.endpoint),
-            ));
+            self.dictation = Some(Recording::new(endpoint.threshold, Some(endpoint)));
             self.dictation_id += 1;
             self.observe(
                 at,
@@ -254,7 +309,7 @@ impl Listener {
 
         let observer = &mut self.observer;
         let probability = match &mut self.ears {
-            Ears::Models { vad, .. } => match vad.push(frame) {
+            Ears::Models { vad, .. } | Ears::Speech { vad, .. } => match vad.push(frame) {
                 Ok(probability) => {
                     if let Some(observer) = observer {
                         observer(at, Observation::Vad { probability });

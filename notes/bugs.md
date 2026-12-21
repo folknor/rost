@@ -24,31 +24,6 @@ whose structural findings are in `notes/structural.md` and `notes/consolidations
 Each entry names the scope reports it came from, in parentheses. Unverified:
 hunters read the code and did not run it.
 
-## BUG-101 - A dictation whose every piece failed types nothing, while live-test shows `[...]`
-
-Two owners decide how piece texts and failures become the typed text.
-`roest-cli/src/pipeline.rs` `join` with its `GAP_MARK = "[...]"` joins per-piece
-texts with spaces and marks failed pieces, but returns `""` when no piece has
-non-empty text, even when pieces failed. `roest::live` `Snapshot::committed_with`
-plus `TextState::snapshot` puts a mark in every gap even when the committed text
-is empty (the library test asserts `snapshot("", &[0, 0]).committed_with("_") ==
-"_ _"`). `live_test.rs` has its own second copy of `GAP_MARK` and calls
-`committed_with`. So for a one-piece dictation whose final fails, live-test
-prints `[...]` as "the text røst types", and røst types nothing. The
-transcription path differs too: røst runs `Cleaner::transcribe` per piece audio
-through `engine.transcribe`, live-test runs `Cleaner::final_text` on a
-`live::Job` through `transcribe_mel` over the incremental `Spectrogram`, and
-nothing holds those to the same text. The pairwise test in
-`live/listener/tests.rs` (`final_ranges` vs `live_ranges`) checks only piece
-ranges, not text, gaps, failure policy or the mel path.
-
-Suggested owner: one `render(&[PieceText], mark) -> String` in `roest::live` (or
-a small `roest::dictation` module), with `PieceText = Text(String) | Failed`
-replacing `Snapshot.gaps: Vec<usize>` byte offsets, used by both the pipeline
-worker and the live listener, and one library `GAP_MARK`. Both hunters would
-rather remove the program's copy entirely by running røst on `LiveListener`
-(see STR-040). (live D1, T10; cli-app 2.1, lateral)
-
 ## BUG-102 - Enrollment aborts on one VAD frame error and discards a take that dictation would keep
 
 `roest-cli/src/enroll.rs` `record` calls `speech_probability(frame)?` inside

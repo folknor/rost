@@ -5,7 +5,7 @@
 
 use roest_whisper::{
     Cancel, Engine, Error, MAX_LETTERS_PER_SECOND, PreparedOptions, Result, SAMPLE_RATE, Segment,
-    TranscribeOptions, Transcript, TranscriptionReport, WindowReport,
+    TranscribeOptions, Transcript, TranscriptionReport, WindowReport, transcript::Work,
 };
 
 use crate::live::{Job, policy};
@@ -68,9 +68,10 @@ impl Cleaner {
         Ok(Self { full_context })
     }
 
-    /// The clean text of a final job, to give back with `apply_final`.
-    /// Either the caller or Live can stop it, as with [`Job::run`].
-    /// A preview has no final text and gives `Error::Cancelled`.
+    /// The clean text of a final job, to give back with `apply_final`, and
+    /// the work of every decode it took. Either the caller or Live can stop
+    /// it, as with [`Job::run`]. A preview has no final text and gives
+    /// `Error::Cancelled`.
     pub fn final_text(
         &self,
         job: &Job,
@@ -78,7 +79,7 @@ impl Cleaner {
         options: &PreparedOptions,
         cancel: Cancel<'_>,
         observe: &mut dyn FnMut(Note<'_>),
-    ) -> Result<String> {
+    ) -> Result<(String, Work)> {
         if job.is_preview() {
             return Err(Error::Cancelled);
         }
@@ -107,6 +108,7 @@ impl Cleaner {
             options,
             observe,
         )
+        .map(|(text, _)| text)
     }
 
     /// In a short clip whisper can repeat what was said until there is more
@@ -119,19 +121,24 @@ impl Cleaner {
         n_samples: usize,
         options: &PreparedOptions,
         observe: &mut dyn FnMut(Note<'_>),
-    ) -> Result<String> {
-        let mut text = filtered(&decode(options)?, observe);
+    ) -> Result<(String, Work)> {
+        let first = decode(options)?;
+        let mut work = first.transcript.work;
+        let mut text = filtered(&first, observe);
         if is_impossibly_long(&text, n_samples) {
             // Reserve the extra full decode for this symptom. Changing
             // context can break a loop, but can also lose real speech.
             observe(Note::TooLong);
             match decode(&self.full_context) {
-                Ok(report) => text = better_of(text, filtered(&report, observe), n_samples),
+                Ok(report) => {
+                    work += report.transcript.work;
+                    text = better_of(text, filtered(&report, observe), n_samples);
+                }
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
                 Err(e) => observe(Note::RetryFailed(&e)),
             }
         }
-        Ok(remove_repetition_loops(&text, observe))
+        Ok((remove_repetition_loops(&text, observe), work))
     }
 }
 

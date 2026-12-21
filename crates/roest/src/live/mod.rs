@@ -49,6 +49,8 @@ use std::ops::Range;
 use crate::vad::{FRAME_SAMPLES, FrameBuffer, SAMPLE_RATE, Stream, Threshold};
 use roest_whisper::{Cancel, Engine, PreparedOptions, Result, Transcript};
 
+#[cfg(feature = "listen")]
+mod dictation;
 pub mod filter;
 mod job;
 #[cfg(feature = "listen")]
@@ -63,10 +65,16 @@ pub use crate::segmentation::{AudioPiece, Boundary, MIN_PIECE_FRAMES, PIECE_FRAM
 
 const _: () = assert!(SAMPLE_RATE == roest_whisper::SAMPLE_RATE);
 const _: () = assert!(PIECE_FRAMES * FRAME_SAMPLES == policy::LONGEST_CLIP);
+#[cfg(feature = "listen")]
+pub use dictation::{
+    CONSUMER_LAG, Decoders, Diagnostic, Dictation, JobOutcome, OVERFLOW, Overflow, SHUTDOWN,
+    Settings, Source, Update, Updates,
+};
 pub use job::Job;
 #[cfg(feature = "listen")]
 pub use listener::{Finished, ListenerEvent, LiveListener};
 use text::TextState;
+pub use text::{FinalText, PieceText};
 
 /// A detector or scheduling decision, with offsets in samples from recording start.
 #[derive(Debug)]
@@ -348,7 +356,9 @@ pub fn transcribe_clean(
     cancel: Cancel<'_>,
 ) -> Result<String> {
     transcribe_with(detector, threshold, samples, cancel, |job| {
-        cleaner.final_text(job, engine, options, cancel, &mut |_| {})
+        cleaner
+            .final_text(job, engine, options, cancel, &mut |_| {})
+            .map(|(text, _)| text)
     })
 }
 

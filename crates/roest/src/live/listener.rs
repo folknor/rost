@@ -4,7 +4,7 @@ use std::ops::Range;
 use roest_whisper::Transcript;
 
 use crate::listen::{self, Listener, RecordingHook};
-use crate::live::{Job, Live, Snapshot, TextState};
+use crate::live::{FinalText, Job, Live, Snapshot, TextState};
 use crate::segmentation::{Boundary, Sealed};
 
 /// What happened in the audio, as [`listen::Event`] but with sample ranges
@@ -30,6 +30,13 @@ pub struct Finished {
     pub reason: &'static str,
     /// The recording and its text. It takes no more audio.
     pub live: Live,
+}
+
+impl Finished {
+    /// The text of each piece, once [`Snapshot::done`].
+    pub fn final_text(&self) -> FinalText {
+        self.live.text.final_text()
+    }
 }
 
 /// A [`Listener`] with the text of each dictation while it is spoken.
@@ -73,6 +80,13 @@ impl LiveListener {
         self.listener.process_with(audio, &mut driver);
     }
 
+    /// Hand out no preview jobs. The final text stays the same.
+    #[must_use]
+    pub fn without_previews(mut self) -> Self {
+        self.sessions.previews = false;
+        self
+    }
+
     /// The audio stopped, as [`Listener::audio_lost`].
     pub fn audio_lost(&mut self, reason: &'static str) -> Option<ListenerEvent> {
         let mut out = None;
@@ -84,6 +98,37 @@ impl LiveListener {
             driver.event(event);
         }
         out
+    }
+
+    /// No more audio comes, as [`Listener::end_of_input_with`].
+    pub fn end_of_input(&mut self) -> Option<ListenerEvent> {
+        let mut out = None;
+        let mut driver = Driver::new(&mut self.sessions, |event| {
+            out = Some(event);
+            true
+        });
+        if let Some(event) = self.listener.end_of_input_with(&mut driver) {
+            driver.event(event);
+        }
+        out
+    }
+
+    /// The id of the dictation going on, if any.
+    pub fn active(&self) -> Option<u64> {
+        self.sessions.active.as_ref().map(|a| a.dictation_id)
+    }
+
+    /// Drop dictation `id`, going on or finished, and revoke its jobs.
+    /// Returns whether there was one.
+    pub fn cancel(&mut self, id: u64) -> bool {
+        if self.active() == Some(id) {
+            self.sessions.active = None;
+            self.listener.drop_recording();
+            return true;
+        }
+        let before = self.sessions.finished.len();
+        self.sessions.finished.retain(|f| f.dictation_id != id);
+        self.sessions.finished.len() != before
     }
 
     /// The text of the dictation going on, if any.
@@ -145,6 +190,7 @@ struct Active {
 /// The text of every dictation not yet taken by the caller.
 struct Sessions {
     submit: bool,
+    previews: bool,
     active: Option<Active>,
     finished: VecDeque<Finished>,
 }
@@ -153,9 +199,18 @@ impl Sessions {
     fn new(submit: bool) -> Self {
         Self {
             submit,
+            previews: true,
             active: None,
             finished: VecDeque::new(),
         }
+    }
+
+    fn text(&self) -> TextState {
+        let mut text = TextState::new(self.submit);
+        if !self.previews {
+            text.without_previews();
+        }
+        text
     }
 
     fn snapshot(&self, recording: Option<&Boundary>, waiting: usize) -> Option<Snapshot> {
@@ -248,7 +303,7 @@ impl<F: FnMut(ListenerEvent) -> bool> RecordingHook for Driver<'_, F> {
             listen::Event::Started { dictation_id } => {
                 self.sessions.active = Some(Active {
                     dictation_id,
-                    text: TextState::new(self.sessions.submit),
+                    text: self.sessions.text(),
                 });
                 let accepted = (self.handle)(ListenerEvent::Started { dictation_id });
                 if !accepted {

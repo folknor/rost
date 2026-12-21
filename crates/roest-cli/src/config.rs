@@ -91,6 +91,18 @@ pub struct VadConfig {
     pub no_speech_timeout_ms: u32,
 }
 
+impl Default for VadConfig {
+    fn default() -> Self {
+        Self {
+            model_path: default_vad_model(),
+            speech_threshold: Threshold::default(),
+            silence_duration_ms: default_silence_ms(),
+            min_speech_duration_ms: default_min_speech_ms(),
+            no_speech_timeout_ms: default_no_speech_timeout_ms(),
+        }
+    }
+}
+
 impl VadConfig {
     /// VAD config tuned for enrollment: shorter silence window since we're
     /// recording isolated words. Dictation endpoint settings do not carry over.

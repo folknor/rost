@@ -5,7 +5,7 @@
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use roest_whisper::Cancel;
+use roest::live::{Dictation, Source, Update};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,7 +21,7 @@ mod embedding;
 mod enroll;
 mod listener;
 mod live_test;
-mod pipeline;
+mod output;
 mod playback;
 mod pulse;
 mod stt;
@@ -48,7 +48,6 @@ fn seconds(samples: usize) -> f32 {
 }
 
 use config::{Config, EnrollmentConfig};
-use listener::{Event, Listener};
 
 /// Diagnostic cadence in 16 kHz audio, carrying fractional frames forward.
 #[derive(Default)]
@@ -161,6 +160,8 @@ struct EnrollConfig {
 #[derive(serde::Deserialize)]
 struct TranscribeConfig {
     stt: config::SttConfig,
+    #[serde(default)]
+    vad: config::VadConfig,
 }
 
 #[derive(serde::Deserialize)]
@@ -213,7 +214,7 @@ pub fn run() -> Result<()> {
             );
         }
         Some(Command::Transcribe { path }) => {
-            return run_transcribe(&path, &parse_config::<TranscribeConfig>(&contents)?.stt);
+            return run_transcribe(&path, &parse_config(&contents)?);
         }
         Some(Command::ProbeWakeword { path }) => {
             return run_probe_wakeword(&path, &parse_config(&contents)?);
@@ -255,7 +256,7 @@ pub fn run() -> Result<()> {
     }
     info!("Audio capture started");
 
-    let mut listener = listener::new(
+    let listener = listener::new(
         &config.vad,
         &config.wake_word,
         config.submit_word.as_ref(),
@@ -265,22 +266,28 @@ pub fn run() -> Result<()> {
     let wake_sound = wake_sound(&config.audio)?;
 
     let shutdown = Arc::new(AtomicBool::new(false));
-    let transcriber = stt::Transcriber::new(&config.stt).context("Failed to initialize STT")?;
-    let mut session = Session {
-        pipeline: pipeline::Pipeline::new(transcriber, Arc::clone(&shutdown))
-            .context("Failed to create pipeline")?,
-        wake_sound,
-    };
+    // Nothing shows the text before it is typed, so no previews.
+    let decoders = stt::decoders(&config.stt, false).context("Failed to initialize STT")?;
+    let (mut dictation, updates) = Dictation::start(
+        Source::Listener(listener),
+        decoders,
+        stt::settings(Arc::clone(&shutdown)),
+    );
+    let output = output::spawn(updates, wake_sound, Arc::clone(&shutdown))?;
 
     set_ctrlc_handler(Arc::clone(&shutdown), std::thread::current())?;
 
     info!("Listening for wake word...");
     info!("Press Ctrl+C to exit");
 
-    run_main_loop(&mut audio_stream, &mut listener, &mut session, &shutdown);
+    run_main_loop(&mut audio_stream, &mut dictation, &shutdown);
 
     audio_stream.stop();
-    drop(session.wake_sound.take());
+    // Every dictation not typed yet is abandoned, and the output stops.
+    drop(dictation);
+    if output.join().is_err() {
+        warn!("The output thread panicked");
+    }
     info!("Røst v2 stopped.");
     Ok(())
 }
@@ -395,7 +402,9 @@ fn run_probe_wakeword(path: &std::path::Path, config: &config::WakeConfig) -> Re
     Ok(())
 }
 
-fn run_transcribe(path: &std::path::Path, config: &config::SttConfig) -> Result<()> {
+/// The whole file as one dictation, cut into pieces and cleaned as røst
+/// types a dictation.
+fn run_transcribe(path: &std::path::Path, config: &TranscribeConfig) -> Result<()> {
     let samples = roest::wav::read(path)?;
     info!(
         path = ?path,
@@ -403,52 +412,66 @@ fn run_transcribe(path: &std::path::Path, config: &config::SttConfig) -> Result<
         seconds = seconds(samples.len()),
         "Loaded WAV"
     );
-    let transcriber = stt::Transcriber::new(config)?;
-    let text = transcriber.transcribe(&samples, Cancel::never())?;
-    report::line(format_args!("{text}"));
+    let source = Source::Whole {
+        vad: vad::load(&config.vad)?.stream(),
+        threshold: config.vad.speech_threshold,
+    };
+    let decoders = stt::decoders(&config.stt, false)?;
+    stt::run_file(source, decoders, &samples, |update| {
+        if let Update::Done { text, .. } = update {
+            report::line(format_args!("{}", text.render(stt::GAP_MARK)));
+        }
+    });
     Ok(())
 }
 
+/// Every dictation in the file, as the microphone would have brought it.
 fn run_probe_dictation(path: &std::path::Path, config: &DictationProbeConfig) -> Result<()> {
     let samples = roest::wav::read(path)?;
-    let mut listener = listener::new(
+    let listener = listener::new(
         &config.vad,
         &config.words.wake_word,
         config.words.submit_word.as_ref(),
         config.words.cancel_word.as_ref(),
     )?;
-    let transcriber = stt::Transcriber::new(&config.stt)?;
-
-    let mut probe = pipeline::probe(&transcriber);
-    let mut report = |event: Event, at: f32| {
-        match &event {
-            Event::Started { .. } => report::line(format_args!("t={at:7.2}s wake word")),
-            Event::Piece(piece) => {
-                let how = if piece.forced {
+    let decoders = stt::decoders(&config.stt, false)?;
+    stt::run_file(
+        Source::Listener(listener),
+        decoders,
+        &samples,
+        |update| match update {
+            Update::Started { id } => report::line(format_args!("dictation {id}: wake word")),
+            Update::Cut { id, range, forced } => {
+                let how = if forced {
                     "without a pause"
                 } else {
                     "in a pause"
                 };
-                report::line(format_args!("t={at:7.2}s cut {how}"));
+                report::line(format_args!(
+                    "dictation {id}: cut {how} at {:.2}s",
+                    seconds(range.end)
+                ));
             }
-            Event::Finished { reason, .. } => {
-                report::line(format_args!("t={at:7.2}s finished: {reason}"));
+            Update::Text { .. } => {}
+            Update::Ended { id, reason } => {
+                report::line(format_args!("dictation {id}: finished: {reason}"));
             }
-            Event::Abandoned { reason } => {
-                report::line(format_args!("t={at:7.2}s abandoned: {reason}"));
+            Update::Abandoned { id, reason } => {
+                report::line(format_args!("dictation {id}: abandoned: {reason}"));
             }
-        }
-        probe(event)
-    };
-
-    let mut fed = 0usize;
-    for chunk in samples.chunks(160) {
-        fed += chunk.len();
-        listener.process(chunk, |event| report(event, seconds(fed)));
-    }
-    if let Some(event) = listener.audio_lost("the file ended") {
-        report(event, seconds(fed));
-    }
+            Update::Done { id, text, .. } => {
+                for (i, piece) in text.pieces.iter().enumerate() {
+                    report::line(format_args!("dictation {id}: piece {i}: {piece:?}"));
+                }
+                if text.has_text() {
+                    let typed = text.render(stt::GAP_MARK);
+                    report::line(format_args!("dictation {id}: typed: {typed:?}"));
+                } else {
+                    report::line(format_args!("dictation {id}: nothing to type"));
+                }
+            }
+        },
+    );
     Ok(())
 }
 
@@ -493,8 +516,7 @@ fn set_ctrlc_handler(shutdown: Arc<AtomicBool>, main_thread: Thread) -> Result<(
 
 fn run_main_loop(
     audio_stream: &mut audio::AudioStream,
-    listener: &mut Listener,
-    session: &mut Session,
+    dictation: &mut Dictation,
     shutdown: &AtomicBool,
 ) {
     receive_until_shutdown(
@@ -502,12 +524,16 @@ fn run_main_loop(
         shutdown,
         audio::AudioStream::recv,
         |audio_stream, received| match received {
-            Ok(chunk) => listener.process(&chunk, |event| session.handle(event)),
+            Ok(chunk) => {
+                if dictation.push(&chunk).is_err() {
+                    warn!(
+                        "Audio comes faster than it is handled. The dictation going on is cut short"
+                    );
+                }
+            }
             Err(e) => {
                 warn!(microphone = ?audio_stream.device_name(), error = %format_args!("{e:#}"), "Audio interrupted. Opening the microphone again");
-                if let Some(event) = listener.audio_lost("the audio was interrupted") {
-                    session.handle(event);
-                }
+                dictation.lost("the audio was interrupted");
                 reopen_until_shutdown(
                     shutdown,
                     || audio_stream.reopen(),
@@ -587,24 +613,6 @@ fn reopen_cause(error: &anyhow::Error) -> Option<ReopenCause> {
     }
     // Message-only errors provide no stable class for deduplication.
     None
-}
-
-/// Acts on what the listener hears.
-struct Session {
-    pipeline: pipeline::Pipeline,
-    wake_sound: Option<playback::AudioPlayer>,
-}
-
-impl Session {
-    /// Returns `false` if the dictation had to be given up.
-    fn handle(&mut self, event: Event) -> bool {
-        let started = matches!(event, Event::Started { .. });
-        let accepted = self.pipeline.handle(event);
-        if started && let Some(sound) = &mut self.wake_sound {
-            sound.play();
-        }
-        accepted
-    }
 }
 
 #[cfg(test)]

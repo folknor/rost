@@ -12,5 +12,9 @@ parenthesized segments shorter than 30 bytes. It joins the surviving segments,
 may retry implausibly fast text with full audio context, and removes consecutive
 word loops before returning the piece.
 
-`pipeline::join` omits empty pieces and marks failed pieces when some piece
-produced text. If every piece is empty or failed, there is nothing to type.
+A dictation's final text comes as `roest::live::FinalText`, the text of each
+piece or its failure. `FinalText::render` joins the texts with one space,
+leaving out empty ones, and puts a mark (`[...]` in `rost`) where a piece
+failed. `FinalText::has_text` is false when every piece is empty or failed, and
+then `rost` types nothing. Every consumer renders the same way, so live-test
+shows what `rost` types.

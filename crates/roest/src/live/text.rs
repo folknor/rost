@@ -25,7 +25,46 @@ pub(super) struct TextState {
     /// A possible upcoming cut or submit boundary, never published on a guess.
     candidate: Option<Piece>,
     submit: bool,
+    /// Hand out preview jobs. Without them the final text is the same: the
+    /// pieces and their speculative finals do not depend on previews.
+    previews: bool,
     pub observer: Option<fn(Event)>,
+}
+
+/// The text of one piece of a finished recording.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PieceText {
+    Text(String),
+    /// The final of the piece failed for good.
+    Failed,
+}
+
+/// The final text of a recording, piece by piece.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FinalText {
+    pub pieces: Vec<PieceText>,
+}
+
+impl FinalText {
+    /// Whether any piece has text. A recording whose every piece failed or
+    /// came back empty has nothing to type.
+    pub fn has_text(&self) -> bool {
+        self.pieces
+            .iter()
+            .any(|piece| matches!(piece, PieceText::Text(text) if !text.is_empty()))
+    }
+
+    /// The texts joined with one space, with `mark` where a piece failed.
+    pub fn render(&self, mark: &str) -> String {
+        let mut text = String::new();
+        for piece in &self.pieces {
+            match piece {
+                PieceText::Text(piece) => join(&mut text, piece),
+                PieceText::Failed => join(&mut text, mark),
+            }
+        }
+        text
+    }
 }
 
 struct Piece {
@@ -79,12 +118,32 @@ impl TextState {
             held: None,
             candidate: None,
             submit,
+            previews: true,
             observer: None,
         }
     }
 
     pub fn with_submit_word(&mut self) {
         self.submit = true;
+    }
+
+    pub fn without_previews(&mut self) {
+        self.previews = false;
+    }
+
+    /// The text of every piece, in order. Meaningful once the snapshot is
+    /// done; before that, pieces still waiting are left out.
+    pub fn final_text(&self) -> FinalText {
+        let pieces = self
+            .pieces
+            .iter()
+            .filter_map(|piece| match &piece.outcome {
+                Outcome::Wanted => None,
+                Outcome::Text(text) => Some(PieceText::Text(text.clone())),
+                Outcome::Failed => Some(PieceText::Failed),
+            })
+            .collect();
+        FinalText { pieces }
     }
 
     fn cancel_preview(&mut self) {
@@ -229,7 +288,7 @@ impl TextState {
                 ));
             }
         }
-        if boundary.ended() {
+        if boundary.ended() || !self.previews {
             return None;
         }
         self.preview.job(&mut self.inputs, boundary)

@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use roest::listen::{Observation, WakeWords};
 use tracing::{info, warn};
 
-pub use roest::listen::{Event, Listener};
+pub use roest::listen::Listener;
 
 use crate::config::{VadConfig, WakeWordConfig};
 use crate::vad::VadDiag;
@@ -13,7 +13,7 @@ use crate::wakeword::WakeDiag;
 
 /// The longest dictation, in seconds. Without a limit, a noise that the VAD
 /// takes for speech would keep røst from ever hearing the wake word again.
-pub(crate) const MAX_SECONDS: u32 = 300;
+const MAX_SECONDS: u32 = 300;
 
 /// Load the words and the VAD. Whisper can lose sentences when it gets more
 /// than its window of 30s at once, so a long dictation is cut into pieces that

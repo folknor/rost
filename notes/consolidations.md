@@ -678,17 +678,6 @@ event; the pipeline keys `Pending` on it and the flag becomes only a flag. Job
 identity in `roest::live` has the same problem (BUG-113). (cli-app 1.2, 2.2;
 live T6; wake-listen 1.5)
 
-## CON-047 - Setting up whisper from `[stt]` is assembled twice
-
-`stt::Transcriber::new` does `options(config)`, `Engine::load`, `Cleaner::new`,
-`prepare_options`, a warm-up decode and a compute log; `live_test::run` does
-`stt::options`, `Engine::load`, `Job::prepare_preview`, `Cleaner::new`,
-`prepare_options`, with no warm-up and no compute log, so live-test's first
-final is slower than røst's and its "final in Xs" is not representative. Any new
-option or prepared pass must be added in both. Owner: one `Decoders` builder (in
-`stt.rs`, or in `roest::live` if the preview belongs there), with live-test
-asking for the preview pass in addition. (cli-app 2.5, lateral)
-
 ## CON-048 - Ctrl+C is handled twice
 
 `lib::set_ctrlc_handler` sets the flag and unparks on the first press, and exits

@@ -101,7 +101,7 @@ message = "Depend on the crate instead of compiling its source as an app module"
 
 [[textlint]]
 name = "no-global-pipeline-atomics"
-paths = ["crates/roest-cli/src/lib.rs", "crates/roest-cli/src/pipeline.rs"]
+paths = ["crates/roest-cli/src/lib.rs", "crates/roest-cli/src/output.rs"]
 region = "code"
 multiline = true
 pattern = '\bstatic\s+(?:mut\s+)?\w+\s*:[^;=]*\bAtomic\w+\b'

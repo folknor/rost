@@ -45,10 +45,17 @@ mic (PulseAudio protocol, 16kHz) → [crossbeam bounded(256)] → Wake Word (roe
                                           │ silence / submit word / cancel word
                                           ▼
                                      nb-whisper STT (crates/roest-whisper)
-                                          │
+                                          │ previews while speaking, final text at the end
                                           ▼
                                      ydotool type → focused window
 ```
+
+Everything between the microphone and the output is one driver, `roest::live::Dictation`
+(`crates/roest/src/live/dictation.rs`). `rost`, `live-test`, `probe-dictation`, `transcribe` and
+any program that embeds the library all run it: they push audio and read `Update`s. Every
+dictation that starts ends once, with `Done` (the final text, and the text last shown before
+it ended) or `Abandoned`. `rost` runs it without previews, since it shows nothing before typing;
+the final text does not depend on that.
 
 ## Project Layout
 
@@ -81,9 +88,11 @@ When the wake word doesn't fire or STT looks off, work from the bottom of the pi
 
 The main loop also logs a `Wake word diag` line per configured word roughly every 3 seconds of audio at debug level (from the listener's observations, in `crates/roest-cli/src/wakeword.rs`) with `max_confidence`, `max_audio_peak`, and `classifications` for the window - quick way to see whether audio is reaching the detector and how close it's getting to threshold.
 
-`brokkr run live` (the `live-test` subcommand) listens on the microphone like røst, but shows instead of types: a green light at the wake word, the live text from `roest::live`, read from the listener's own recording, while you speak, a ring (terminal bell) when the listener decides you stopped and why, then the final text after an enter mark, and back to waiting. The live text redraws in place. `brokkr run live --quiet` hides the log below warnings. Nothing goes to `ydotool`.
+`brokkr run live` (the `live-test` subcommand) listens on the microphone like røst, on the same driver, but shows instead of types: a green light at the wake word, the live text while you speak, a ring (terminal bell) when the listener decides you stopped and why, then the final text after an enter mark (what røst would type), with the live text it replaced below it where the two differ, and back to waiting. The live text redraws in place. `brokkr run live --quiet` hides the log below warnings. Nothing goes to `ydotool`.
 
-`brokkr run -- probe-dictation recording.wav` feeds a 16 kHz mono PCM-16 WAV through the dictation pipeline. It reports wake-word detections, recording cuts and how dictations end, then prints the text that would be typed. It bypasses the microphone and `ydotool`.
+`brokkr run -- probe-dictation recording.wav` feeds a 16 kHz mono PCM-16 WAV through the same driver as røst. It reports wake-word detections, recording cuts and how dictations end, then prints each piece's text and the text that would be typed. It bypasses the microphone and `ydotool`.
+
+`brokkr run -- transcribe recording.wav` is the whole file as one dictation, with no wake word: cut into pieces and cleaned as røst types a dictation.
 
 Requires the system package `ydotool`. `crates/rost-bench`, and so `brokkr check`, also needs
 `libopenblas-dev`, cmake and libclang for whisper.cpp. Its BLAS include path is set in `.cargo/config.toml`.
@@ -91,8 +100,8 @@ Runtime requires a PulseAudio server or PipeWire with `pipewire-pulse` (`crates/
 
 ## Key Concepts
 
-- **Pipeline stages** connected by bounded crossbeam channels - never block the audio thread
-- **Cancellation** - each recording shares its own abandonment flag with its jobs. A new wake leaves finished dictations queued in order. Ctrl+C sets a separate shutdown flag shared by the main loop and worker.
+- **The driver's threads** - the audio thread only pushes into the driver's mailbox, which never blocks: audio beyond its budget is refused, and the dictation going on ends there as interrupted. One owner thread holds the state and one worker runs one transcription at a time, so a final that is ready is handed over even while no audio comes
+- **Cancellation** - a job the driver no longer wants is revoked. A new wake leaves finished dictations queued in order. Ctrl+C sets a shutdown flag shared by the main loop, the driver and the typist, which checks it last, just before typing.
 - **nb-whisper** normalizes Norwegian dialects to written standard (Bokmål)
 - **Models**: nb-whisper GGML on HuggingFace, openWakeWord ONNX, Silero VAD ONNX. `roest::vad` runs Silero itself and accepts only files whose network it knows (`KNOWN` in `crates/roest/src/vad/file.rs`)
 - **Submit/cancel words** (optional): openWakeWord detectors that end listening early or discard speech

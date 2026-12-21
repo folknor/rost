@@ -898,13 +898,6 @@ volume is preferred to a stream volume). (cli-io 3.5)
 
 ## The program's wiring
 
-### STR-057 - A pipeline job is audio plus `last: bool`, with "empty audio means nothing"
-
-`pipeline::Job { audio: Vec<f32>, last: bool }`, and the worker treats empty
-audio as no text, with `Pending::record` pushing a slot only for non-empty audio.
-`Job::{Piece(audio), Finish(Option<audio>)}` says the same without two implicit
-rules. (cli-app 1.7)
-
 ### STR-058 - `lib.rs` is dispatch plus subcommand bodies plus the main loop
 
 `run_probe_vad`, `run_probe_wakeword`, `run_transcribe`, `run_probe_dictation`,
