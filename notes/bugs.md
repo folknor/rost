@@ -35,25 +35,6 @@ hard-codes `margin: 100` whatever the caller passes. If that is intended it is
 undocumented. If not, `preview_options` should keep the caller's
 `audio_context`. (bench-tooling lateral, live 2.3)
 
-## BUG-050 - Ctrl+C during a successful microphone reopen can wait for first audio
-
-`run_main_loop` in `src/main.rs` calls `recv` before checking shutdown. If
-Ctrl+C arrives inside a successful `audio_stream.reopen()`, the loop starts
-another blocking receive with shutdown already set. Unparking the main
-thread does not complete a channel receive. A silent server can add the
-five-second first audio timeout to shutdown. Check shutdown before entering
-the next receive as well as after it. Exercise a successful reopen with
-shutdown requested before it returns and no first packet.
-
-## BUG-100 - A blank rolling preview can age visible text from newer audio
-
-In `crates/rost-live/src/preview.rs`, rolling into a new window keeps the
-previous words in `prefix`. If the new transcript is empty, `visible_end`
-still advances to the end of the new window. `Preview::shown` reports that
-end for the older, still-visible prefix. The benchmark therefore ages those
-words from audio that produced no text. Keep the end of the visible prefix
-separately from the end used to track preview coverage.
-
 ## BUG-115 - A WAV dump write failure leaves the header at zero samples
 
 When a dump write fails, `src/audio.rs` discards the buffer and removes the

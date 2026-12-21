@@ -371,13 +371,11 @@ fn run_main_loop(
     session: &mut Session,
     shutdown: &AtomicBool,
 ) {
-    loop {
-        let received = audio_stream.recv();
-        // Checked after the wait, so that a lost microphone is not reopened.
-        if shutdown.load(Ordering::SeqCst) {
-            break;
-        }
-        match received {
+    receive_until_shutdown(
+        audio_stream,
+        shutdown,
+        audio::AudioStream::recv,
+        |audio_stream, received| match received {
             Ok(chunk) => listener.process(&chunk, |event| session.handle(event)),
             Err(e) => {
                 error!("Audio interrupted: {e}. Opening the microphone again");
@@ -386,9 +384,26 @@ fn run_main_loop(
                 }
                 reopen(audio_stream, shutdown);
             }
-        }
-    }
+        },
+    );
     info!("Ctrl+C received, shutting down...");
+}
+
+/// A handler may reopen the stream. Check shutdown again before waiting for
+/// its first packet, as well as after a receive returns.
+fn receive_until_shutdown<S, T>(
+    source: &mut S,
+    shutdown: &AtomicBool,
+    mut receive: impl FnMut(&mut S) -> T,
+    mut handle: impl FnMut(&mut S, T),
+) {
+    while !shutdown.load(Ordering::SeqCst) {
+        let received = receive(source);
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        handle(source, received);
+    }
 }
 
 /// Keep trying to open the microphone until it works or røst is stopped.
@@ -450,6 +465,26 @@ impl Session {
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+
+    #[test]
+    fn shutdown_during_successful_reopen_skips_next_receive() {
+        let shutdown = AtomicBool::new(false);
+        let mut reopened = false;
+        receive_until_shutdown(
+            &mut reopened,
+            &shutdown,
+            |reopened| {
+                assert!(!*reopened, "the reopened stream has no packet");
+                Err::<(), _>("microphone disconnected")
+            },
+            |reopened, received| {
+                assert!(received.is_err());
+                shutdown.store(true, Ordering::SeqCst);
+                *reopened = true;
+            },
+        );
+        assert!(reopened);
+    }
 
     #[test]
     fn enrollment_commands_default_to_configured_models() -> Result<()> {
