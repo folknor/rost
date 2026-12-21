@@ -122,6 +122,9 @@ A named `output_device` is selected at startup. If it disappears, playback
 can resume when that sink returns. With `output_device = "default"`, each
 sound uses the server's current default.
 
+Configuration tables reject unknown keys. Sound volume and explicit word
+thresholds must be between 0 and 1 inclusive.
+
 ### Wake word
 
 ```toml
@@ -134,7 +137,9 @@ models_dir = "./models/wake_word"
 For each wake, submit or cancel classifier, a JSON file beside the ONNX file can
 set its confidence cutoff. For example, place `hey_jarvis.json` beside
 `hey_jarvis.onnx` with `{"probability_cutoff": 0.65}`. The cutoff must be between
-0 and 1. If the file or cutoff is absent, røst uses the configured threshold.
+0 and 1 inclusive. Røst warns when this cutoff differs from an explicitly
+configured threshold. If the file or cutoff is absent, røst uses the configured
+threshold, defaulting to 0.5.
 Lower confidence cutoffs trigger more readily. The ONNX classifier defines its
 input window.
 
@@ -148,6 +153,8 @@ silence_duration_ms = 2000     # a dictation ends after this much silence
 min_speech_duration_ms = 250   # anything shorter does not count as speech
 no_speech_timeout_ms = 5000    # stop listening if nobody has spoken by then
 ```
+
+VAD durations must be positive. Omitting `silence_duration_ms` uses 2000 ms.
 
 ### Submit word (optional)
 
@@ -208,6 +215,8 @@ by `detect`. Live dictation uses ONNX classifiers.
 - 5 samples is usually enough; add more if detection is unreliable
 
 ### STT
+Optional `vocabulary` entries must contain text and have no leading or trailing
+comma.
 
 ```toml
 [stt]
@@ -228,6 +237,16 @@ Two threads connected by a bounded crossbeam channel:
 The cancel word discards only the dictation being recorded. If a piece cannot fit in the queue, røst drops that recording too. Once the last piece is queued, saying the wake word again no longer takes the text back. The worker types finished dictations in order.
 
 Keep the intended window focused until typing finishes. If you switch windows while a dictation is pending, its text can land in the new window. Ctrl+C cancels pending work at the worker's next check. After the final check, `ydotool` may keep typing even after røst exits.
+
+## Model-backed tests
+
+The ignored wake-word and embedding tests use `models/wake_word` by default.
+Set `ROST_TEST_WAKE_MODEL_DIR` to use another directory. The ignored Silero
+tests use `models/vad/silero_vad.onnx` by default. Set
+`ROST_TEST_VAD_MODEL_DIR` to the directory containing that filename. Run the
+ignored tests with `brokkr test` to see skip messages for missing fixtures.
+The Silero ONNX Runtime comparison checks for the 6.2.1 export fingerprint
+before comparing against its golden data.
 
 ## v1
 

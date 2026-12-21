@@ -112,29 +112,6 @@ policy. A grep rule can ban `1500` and `3000` outside `rost-whisper`'s
 `lib.rs`. (app-pipeline 1.2; vad-onnx 1.3; live 1.2, 1.3; whisper-engine 1.2;
 bench-tooling 1.1)
 
-## VL-004 - Tests reach the downloaded models through fixed paths relative to the crate
-
-- `src/embedding.rs` tests join `CARGO_MANIFEST_DIR` with `models/wake_word`.
-- `crates/rost-wake/src/tests.rs` uses `CARGO_MANIFEST_DIR/../../models/wake_word`
-  and hard-codes the file name `hey_jarvis_v0.1.onnx`.
-  `all_installed_words_give_a_score` iterates whatever the host has installed,
-  so what it means changes from host to host.
-- `rost-vad/src/silero.rs` uses `MODEL = CARGO_MANIFEST_DIR/../../models/vad/silero_vad.onnx`.
-  `golden.txt` was made from version 6.2.1 specifically. If another accepted
-  file (6.3) sits at that path, `silero_gives_what_onnx_runtime_gave` fails at
-  1e-4, even though the file is accepted (the doc says 6.3 differs by up to
-  7e-4 at -60 dB). Nothing but prose records which file the golden data needs.
-
-Each path assumes the crate lives two levels under this workspace with `models/`
-beside it. When a crate is vendored into the second program, the ignored tests
-point at nothing and fail with a panic about "the model". The copies across
-crates cannot be shared (there is no test helper crate), and nothing keeps them
-in step. Suggested: an environment variable per model directory, defaulting to
-the workspace path, with a skip message when it is absent. The golden test
-should check the fingerprint first and say which file it needs. Enforcement:
-the tests themselves, and a text rule on the path literals. (wake 1, 11;
-vad-onnx 1.4, 2.3, 11.2; app-host 11.7)
-
 ## VL-005 - VAD tuning and option validation need a consumer API decision
 
 Decide whether to expose the attempt gap, minimum cutting pause and quiet
@@ -170,40 +147,6 @@ to `Live::new`, and bench flags or a TOML for it. `PIECE_FRAMES` and
 `MIN_PIECE_FRAMES` may stay fixed, since they define the rule røst types by. Use
 `first.saturating_sub(LEAD_IN)`, or a const assert `LEAD_IN < ROLL / FRAME_SAMPLES`.
 Enforcement: the struct, the const assert. (live 1.4, 1.7, 2.1, 2.2, 2.3)
-
-## VL-008 - Three FNV-1a fingerprints and two copies of "a known network's weights"
-
-FNV-1a with the same offset basis and prime is implemented in
-`rost-wake/src/file.rs`, `rost-vad/src/file.rs` and `rost-bench/src/digest.rs`.
-The bench spells the prime `0x0100_0000_01b3`, the others
-`0x0000_0100_0000_01b3`. The blanking policies differ:
-- rost-vad blanks raw FLOAT tensors whose name ends with one of `WEIGHTS`,
-  across all graphs (`graph.all()`), and `ends_with` also catches names such as
-  `foo_stft.forward_basis_buffer`.
-- rost-wake's `file::fixed` blanks raw FLOAT tensors with any dimension above 1,
-  in the top graph only (`graph.tensors()`).
-
-So rost-wake's doc "As in rost-vad" is already false in two ways. Both blanking
-loops compute offsets with `values.as_ptr().addr() - file.as_ptr().addr()`,
-which is correct only if the graphs were parsed from that very slice. Called
-with a copy, it underflows or indexes out of bounds. Both skip weights stored
-as `Data::Floats` (packed `float_data`), so a retrained export that stores them
-that way would get a fingerprint that includes the weights and be refused,
-contrary to the doc "With another training of the same network it stays the
-same".
-
-The check that follows is also written twice. rost-vad's `read` + `weight`
-matches by name suffix and refuses two matches, while rost-wake's `fixed` +
-`weights` uses exact `graph.tensor(name)`. The error texts differ ("{name} is
-missing" against "missing tensor {name}", "not finite" against "non-finite
-weight"). `file::fixed` reports the found hash but not the expected one.
-Suggested: `rost-onnx` records each tensor's byte range at parse time, and
-offers `Tensor::raw_range()`, a `fingerprint(file, |name, tensor| blank?)`
-helper (or `Model::fingerprint`) and a `Weights::get(name, shape)` that checks
-finiteness. rost-onnx's crate doc already says programs use it "to check that a
-file holds the network they know". Enforcement: one function, and a text rule
-banning `cbf2_9ce4` outside rost-onnx. (wake 1, 4; vad-onnx 1.5, 5.1, 7.1,
-lateral)
 
 ## VL-009 - Share cut scoring with rost-live and verify clip API usage
 
@@ -252,10 +195,10 @@ applied and abandoned; a test that a candidate-sourced final equals
 Enforcement: the single entry point. (live 4.4, 5.1, 5.2, 7.2, 10.1 to 10.4, 11,
 lateral)
 
-## VL-041 - A caller can change the range of an outstanding preview
+## VL-066 - The live module overstates its single-decode guarantee
 
-`Job::range` is public and mutable. `Preview::apply` verifies the request
-identity but takes the range back from the caller. Increasing its end beyond
-the received audio can make the next `Preview::job` index past the scores
-when checking for a pause. Expose the range read-only or keep the original
-range with the pending request.
+The module docs in `crates/rost-live/src/lib.rs` promise that a recording of
+up to 28 s is transcribed in one call over all its audio. A quiet recording
+with a detector can produce no final job, and submit-word removal can reduce
+the samples sent to the final job. Qualify the guarantee to cover the audio
+eligible for final decode.

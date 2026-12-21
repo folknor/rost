@@ -48,58 +48,12 @@ cwd-relative. Enforcement: config fields typed `PathBuf` and resolved in one
 against `"./` path literals. (app-host 1.9, 6.3, 11.1, 11.2; app-pipeline 1.5,
 6.2, 11.1; wake 1, 6, 11; vad-onnx 1.4, 11.1; live 11; bench-tooling 1.8, 11.2)
 
-## APP-002 - Environment variables have four resolution rules and are read at the moment of use
+## APP-003 - Capture timeout settings and reopen timing remain fixed
 
-- `pulse::Connection::open` treats an empty variable as unset
-  (`.filter(|v| !v.is_empty())`) and requires UTF-8 (`env::var`), so a non-UTF-8
-  `HOME` silently disappears.
-- `WavDump::from_env` uses `var_os` and treats empty as a path, so
-  `ROST_DUMP_WAV=` gives the warning `could not open ""`.
-- `RUST_LOG` goes through `EnvFilter::try_from_default_env().unwrap_or_else(..)`,
-  which silently turns an invalid value into `info`.
-- The test-only `ROST_TEST_INPUT`/`OUTPUT`/`SECONDS` use `env::var().ok()` with
-  neither rule.
-
-`PULSE_SERVER`, `PULSE_RUNTIME_PATH`, `XDG_RUNTIME_DIR`, `PULSE_COOKIE`,
-`XDG_CONFIG_HOME`, `HOME` and `/proc/self` are read again on every
-`Connection::open`, which means every reopen and every wake sound. The cookie
-files are read from disk on every wake sound too. The chosen socket is never
-logged on success. Suggested: one env helper (`var(name) -> Option<OsString>`,
-empty means unset); every variable read once at startup into a struct; a
-`pulse::Server::discover()` that resolves and validates the address and cookie
-once, logs the chosen socket, and is handed to every `Connection`. For
-`RUST_LOG`, tell "unset" apart from "invalid" and print the parse error to
-stderr, since tracing is not up yet. Enforcement: `Connection::open` takes a
-`&Server` and so cannot read the environment, and `disallowed_methods` bans
-`std::env::var`/`var_os` outside the helper module. (app-host 1.13, 2.3, 3.6,
-4.1, 6.3)
-
-## APP-003 - The host layer's timings are scattered constants with no injection point
-
-These are `REOPEN_INTERVAL` (`main.rs`); `OPEN_LIMIT`, `FIRST_AUDIO_TIMEOUT`,
-`NO_AUDIO_TIMEOUT`, `CHUNK_SAMPLES` and `CHANNEL_CHUNKS` (`audio.rs`);
-`FRAGMENT_MS`, `PREBUFFER_MS`, `MAX_FRAME` and `VERSION` (`pulse.rs`,
-`wire.rs`); and `SERVER_LIMIT` (`playback.rs`). Some are protocol facts
-(`VERSION`, `MAX_FRAME`), and some are tuning. `FIRST_AUDIO_TIMEOUT` is how long
-a Bluetooth headset takes to wake, a fact about the hardware that a user would
-want to raise. `audio::OPEN_LIMIT` and `playback::SERVER_LIMIT` (both 5 s) mean
-one thing under two names. `FIRST_AUDIO_TIMEOUT` and `pulse/tests.rs::LIMIT`
-have the same value with a different meaning.
-
-Nothing can be injected. `a_microphone_that_stops_without_a_word_is_lost` sleeps
-`NO_AUDIO_TIMEOUT / 2` and then waits out the full 2 s. A test of the
-first-audio path would wait 5 s. The 2 s reopen loop cannot be tested.
-`read_audio` reads `capture_time()` (`CLOCK_BOOTTIME`) and `Instant::now()`
-directly, so the suspend handling, which the code goes to real lengths for, has
-no test at all. `pulse::time_left`, `Connection::open` and `set_deadline` reach
-the clock too.
-
-Suggested: one `pulse::SERVER_LIMIT` owned by the client (`Connection::open`
-takes no argument, so callers cannot spell their own); `Capture` takes a
-`Timing { first, idle }` and a boot-time clock trait; a `[audio.timing]` config
-section for the tuning values. Enforcement: `disallowed_methods` on
-`Instant::now` in `audio.rs` and `pulse.rs`. A table in `reference/` that a test
-checks against the constants. (app-host 1.6, 2.1, 2.2, 6.2)
+Expose first-audio and idle timeouts through the audio configuration if users
+need to tune them for their hardware. The capture reader already accepts these
+timeouts and a boot-time clock internally. The daemon reopen interval is still
+a fixed two seconds and has no injection point for testing retries.
 
 ## APP-004 - The dictation's tunables have no index, and several cannot be injected
 
@@ -195,43 +149,17 @@ derived from it and the rate; a `SampleFormat` with `bytes()`. Enforcement: a
 test that runs the listener at both chunk sizes and compares the events; beyond
 that, review. (app-host 1.4, 1.5, 10.2)
 
-## APP-009 - Config values are accepted unchecked, and unknown keys are ignored
+## APP-009 - Subcommands require unrelated config, and enrollment has separate settings
 
-- `sound_volume` accepts negative values, NaN and values above 1.0, which are
-  multiplied into the samples. Above 1.0 it clips on the float stream, or not,
-  depending on the server.
-- `wake_word.threshold` accepts any `f32`, so NaN, 5.0 or -1 give a word that
-  never or always fires. So does `detect --threshold`.
-- `silence_duration_ms` and the other durations accept zero.
-- `[stt] vocabulary` is trimmed silently, so an entry with a stray comma comes
-  out as "a,, b.".
-- No config struct has `#[serde(deny_unknown_fields)]`, so a typo such as
-  `silence_ms = 1500` is accepted and the default is used. The code default for
-  `silence_duration_ms` is 3000, while `config.toml` says 2000. Two values exist,
-  and the shipped file is the only thing keeping users on 2000.
-- No test parses `config.toml`.
-- `ClassifierManifest` and `EnrollmentData` ignore unknown keys as well.
-  `deny_unknown_fields` is wrong for the openWakeWord manifest, which has other
-  keys, but right for `EnrollmentData`.
-- The DTW range `0..=2` is spelled in `from_arrays` (`.min(2.0)`), in `parse`,
-  and in the `dtw.rs` docs.
-- `VadConfig::for_enrollment` hard-codes 600/200 ms in code and copies
-  `model_path` from the real config, so it is a second VAD config that nobody
-  can set.
-- The error for a missing config restates the schema ("Required sections:
-  [audio], [wake_word], [vad], [stt]") and points at the README rather than at
-  `config.toml`.
-- `load_config()` runs before dispatch, so `transcribe` fails without
-  `[wake_word]`, and `enroll` fails without `[stt].model_path`. The refusal
-  names the wrong thing.
-
-The precedent for doing this right is in the code already: `Threshold` has a
-validating `Deserialize`, and `beam_size` is `NonZeroU8`. Suggested: newtypes
-with validating `Deserialize` (a `Probability`, mirroring or reusing rost-vad's
-`Threshold`, and a `CosineDistance`); `deny_unknown_fields` where it applies; a
-test that parses the shipped `config.toml`; and configuration needs declared per
-subcommand. Enforcement: the types, the serde attribute and the test.
-(app-host 1.11, 2.4, 2.5, 2.6, 4.7; app-pipeline 2.5; wake 1, 5)
+- `src/main.rs` loads all config sections before dispatch. For example,
+  `transcribe` requires `[wake_word]` and `enroll` requires `[stt].model_path`.
+  The missing-file message lists the sections and points to the README.
+- `detect --threshold` still accepts an unchecked DTW distance. In
+  `src/enroll.rs`, `EnrollmentData` ignores unknown keys and the maximum DTW
+  distance is repeated in construction and parsing.
+- `VadConfig::for_enrollment` uses fixed 600/200 ms durations and takes only
+  the model path from the configured VAD settings. Decide which enrollment
+  settings should be configurable before exposing them.
 
 ## APP-010 - Subcommand results and diagnostics share stdout and tracing with no rule
 
@@ -385,12 +313,6 @@ sound; keep the `JoinHandle`, check `is_finished()` when a send fails, and
 report or respawn. Enforcement: a test once the worker can be tested (APP-008).
 (app-pipeline 3.4, 4.1)
 
-## APP-016 - Playback shutdown leaves its sound thread detached
-
-Capture shutdown closes its cloned socket and joins the reader. Playback
-drops its join handle, so the sound thread can still hold a sound server
-connection during shutdown.
-
 ## APP-017 - Wake detection resets on error three ways, and debounces two ways
 
 "Reset on error so no window spans the gap" is implemented in
@@ -407,30 +329,17 @@ and `window.clear()`, so there are two debounce policies. Suggested:
 generation counter on embeddings; one debounce abstraction if enrollments are
 ever wired in (APP-020). Enforcement: structural. (wake 5, 7)
 
-## APP-018 - Three ways to wait for a deadline, and ydotool's assumptions taken as facts
+## APP-018 - Verify the ydotool CLI and typing budget
 
-`ydotool::run` polls `try_wait` every 10 ms against an `Instant` deadline, while
-`pulse.rs` and `audio.rs` implement their own deadlines. `pidfd` with `poll(2)`,
-or `wait_timeout`, would avoid both the polling and the 10 ms of latency.
-`abandon` spawns one reaper thread per timed-out ydotool, so if `ydotoold` hangs
-for good and `kill` cannot reap (D-state), every dictation leaks a thread and a
-zombie. `LIMIT_PER_BYTE` comes from "ydotool 1.0.4 holds a key for 20ms and
-then waits for 20ms". Other versions or `--key-delay` settings make the limit
-wrong. A slower one gets killed mid-text, and the user sees part of a dictation
-plus an error. The version is not detected. The limit is per byte while ydotool
-types per character, which errs generously for æøå. `Command::new("ydotool")`
-with `["type", "--file", "-"]` is fixed. On a host with ydotool outside `PATH`,
-or a 0.x CLI, it fails with "is it installed", and the tests reach the private
-`run` with `sh`, so `type_text` as a whole (its limit and the early return for
-empty text) is never exercised. `libc::memfd_create` is `unsafe` FFI for
-something `rustix::fs::memfd_create` or a file in `$XDG_RUNTIME_DIR` does
-safely, and on a kernel without memfd it fails per dictation, not at startup.
-See also F140 in `notes/findings.md`: from the upstream source, ydotool may not
-type Norwegian letters at all. Suggested: an `Output` trait or a `TypeCommand`
-from config (`[output] program = ...`) handed to `Pipeline`, which also gives
-the worker a test seam; detect the version once at startup or pass
-`--key-delay` explicitly so the assumption becomes a fact; one reaper; check
-memfd at startup. Enforcement: tests. (app-pipeline 2.3, 5.2, 8.4, 11.2, 11.3)
+The output worker polls child status against a deadline every 10 ms. A
+child-exit notification could remove that polling. The byte-based budget
+is calibrated for ydotool 1.0.4 defaults. Confirm supported versions and
+choose whether to pass timing explicitly or detect it at startup. Verify
+that `ydotool type --file -` works with the required keyboard layouts and
+Norwegian letters. The test suite exercises stdin and deadlines with shell
+commands. It does not exercise the installed ydotool CLI. The memfd
+capability is checked when typing begins. Consider startup validation if
+unsupported kernels are in scope. Audio deadlines live in W7 paths.
 
 ## APP-020 - Custom word enrollment does not reach the product
 
@@ -487,55 +396,28 @@ this code. Enforcement: once it is wired in, a test that loads a config naming
 an enrollment and drives `Listener`. Until then, nothing. (wake "the big one",
 1, 4, 5, 6, 10; app-pipeline 8.3, 10.3)
 
-## APP-021 - Dictated text, voice data and the dump reach logs and disk unprotected
+## APP-021 - Protect voice data outside the live transcription logger
 
-- `pipeline::transcribe` logs `info!("Transcribed: {text:?}")` at the default
-  filter, and `Transcriber::transcribe` logs the same text at debug, so there
-  are two lines for one event. Under systemd, or `brokkr run` with its output
-  kept, everything the user says ends up in the journal, including passwords
-  dictated into a field and private messages. `debug!("Filtered hallucination:
-  ...")` logs text too.
-- `run_transcribe` logs the transcription at info as well as printing it.
-- The `ROST_DUMP_WAV` file is created with default permissions (`File::create`
-  under the umask) and records everything the microphone hears, including
-  outside dictations. It grows by about 115 MB an hour, and its header saturates
-  at `u32::MAX` samples (about 74 hours), after which it lies.
-- Enrollment files are voice embeddings of the user, which are close to
-  biometric data, written in plaintext relative to the working directory
-  (APP-001).
-- `PULSE_SERVER` values are echoed in an error and may contain a hostname
-  (minor). The cookie is never logged, which is good.
-- In the bench, `main.rs` states that a recording's text must not reach stdout
-  or stderr, which brokkr keeps. That holds for the `--json` paths. But `score`
-  prints every answer and transcript, `live` without `--json` prints both texts
-  on a mismatch and every update with `--show-text`, and `transcribe --show-text`
-  prints the text. These are deliberate for humans outside brokkr, but nothing
-  structural stops a bench script from passing `show_text`. The Lua allowlists
-  are a good structural defence, and this is the remaining hole. It matters for
-  the user's own `dump.wav`, which `transcribe --recording` still accepts.
+- `src/main.rs` logs the transcript from the explicit `transcribe` command
+  as well as printing it to stdout. Drop the log copy.
+- `ROST_DUMP_WAV` records outside dictations and uses default file permissions
+  under the umask. Create dumps privately, including when replacing files.
+- Enrollment files contain voice embeddings and are written in plaintext
+  relative to the working directory. Create them privately in an owned location.
+- An invalid `PULSE_SERVER` setting can echo a hostname in the error.
+- Bench text output is intentional for manual use. Prevent bench scripts from
+  selecting text-printing modes and test the Lua argv contract.
 
-Suggested: info logs only the length and timing, and text goes to debug or
-behind an explicit `log_text = true`; one line per event; dump and enrollment
-files created `0600` in owned locations; the bench's text-printing modes split
-into separate subcommands. Enforcement: a test with a captured subscriber at
-info asserting no line contains the transcribed text, and a Lua test asserting
-`--show-text` never appears in any bench's argv. (app-host 8.3, 9.1, 9.2, 9.3;
-app-pipeline 3.2, 9.1; whisper-engine 9.1; wake 9; bench-tooling 3.1, 9)
+## APP-025 - Wake sound and embedding conversion comments need updating
 
-## APP-025 - Wake sound configuration and PCM conversion comments are stale
+The Rust doc comment on `AudioConfig::wake_sound` still describes only a WAV
+path. At `EmbeddingExtractor::extract`, explain the conversion of normalized
+float audio to openWakeWord PCM-16 units and why earlier server conversion
+from s16 needs no special handling.
 
-`AudioConfig::wake_sound` describes a WAV path, while playback accepts
-multiple formats. At the pulse recording protocol site, document why
-`values.index()?` is consumed and discarded. At `EmbeddingExtractor::extract`,
-explain the conversion to openWakeWord PCM-16 units and why prior server
-conversion from s16 does not require special handling.
+## APP-051 - Decide whether finished dictations can be withdrawn
 
-## APP-051 - Pending dictations can outlast the intended window focus
-
-`src/pipeline.rs` bounds the queue by piece count. There is no bound on
-the age of text passed to `ydotool`. A user who finishes a long dictation,
-switches windows and wakes røst again can get the earlier text in the new
-window. The cancel word applies only while recording, so there is no way to
-withdraw a particular finished dictation. Decide how to signal outstanding
-text and whether the user should be able to withdraw it before dispatch.
-Test any policy with a delayed worker and two successive dictations.
+Finished dictations are queued in FIFO order and the app logs when one is
+queued for typing. Window focus can change before or during typing. Decide
+whether the user should be able to withdraw a finished dictation and how to
+identify it. Exercise any new policy with two dictations and a delayed worker.
