@@ -283,6 +283,10 @@ words = { text = "Anna, Bjørn, Kari, Ola, Ingrid, Lars, Sigrid, Magnus, Astrid,
 [data.kernels]
 expand-q5_0 = { count = 2500 }
 expand-f32 = { count = 1300 }
+# These time the input copy, norm and both encoder products. The expand cases
+# above time only the first product through the decoder's driver.
+feed-forward-encoder-q5_0 = { count = 1500 }
+feed-forward-encoder-f32 = { count = 650 }
 logits-q5_0 = { count = 40000 }
 logits-f32 = { count = 16000 }
 logits-one-q5_0 = { count = 100000 }

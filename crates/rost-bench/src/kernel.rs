@@ -14,6 +14,8 @@ use roest_whisper::kernels::{
     CacheFormat, CacheShape, Compute, Epilogue, Isa, LayerNorm, Level, Linear, Matrix, Q5_0_BLOCK,
     Q5_0_BLOCK_BYTES, Qkv, Rows, Run, TextCache,
 };
+use roest_whisper::layers::EncoderScratch;
+use roest_whisper::model::FeedForward;
 
 use crate::digest::digest;
 use crate::report::{self, micros};
@@ -72,6 +74,12 @@ enum Kernel {
     ExpandQ5_0,
     #[value(name = "expand-f32")]
     ExpandF32,
+    /// Full encoder window, including the input copy, norm and both q5_0 products
+    #[value(name = "feed-forward-encoder-q5_0")]
+    FeedForwardEncoderQ5_0,
+    /// The same block with both products in f32
+    #[value(name = "feed-forward-encoder-f32")]
+    FeedForwardEncoderF32,
     /// Scores for every token, for all beams
     #[value(name = "logits-q5_0")]
     LogitsQ5_0,
@@ -176,23 +184,27 @@ fn measure(kernel: Kernel, count: u32, compute: &Compute) -> Result<Timed> {
         |dims, beams, format| attention_audio_layers(compute, count, dims, beams, format);
     Ok(match kernel {
         Kernel::ExpandQ5_0 => {
-            let weight = q5_0(compute, HIDDEN, STATE)?;
+            let weight = q5_0(compute, HIDDEN, STATE, 1)?;
             linear(compute, count, weight, AUDIO, Epilogue::Gelu)
         }
         Kernel::ExpandF32 => {
-            let weight = compute.matrix_f32(HIDDEN, STATE, &noise(HIDDEN * STATE, 1))?;
+            let weight = floats(compute, HIDDEN, STATE, 1)?;
             linear(compute, count, weight, AUDIO, Epilogue::Gelu)
         }
+        Kernel::FeedForwardEncoderQ5_0 => feed_forward_encoder(compute, count, AUDIO, STATE, q5_0)?,
+        Kernel::FeedForwardEncoderF32 => {
+            feed_forward_encoder(compute, count, AUDIO, STATE, floats)?
+        }
         Kernel::LogitsQ5_0 => {
-            let weight = q5_0(compute, VOCAB, STATE)?;
+            let weight = q5_0(compute, VOCAB, STATE, 1)?;
             linear(compute, count, weight, BEAMS, Epilogue::Store)
         }
         Kernel::LogitsOneQ5_0 => {
-            let weight = q5_0(compute, VOCAB, STATE)?;
+            let weight = q5_0(compute, VOCAB, STATE, 1)?;
             linear(compute, count, weight, 1, Epilogue::Store)
         }
         Kernel::LogitsF32 => {
-            let weight = compute.matrix_f32(VOCAB, STATE, &noise(VOCAB * STATE, 1))?;
+            let weight = floats(compute, VOCAB, STATE, 1)?;
             linear(compute, count, weight, BEAMS, Epilogue::Store)
         }
         Kernel::AttentionEncoder => attention_audio(compute, count, AUDIO),
@@ -270,6 +282,39 @@ fn linear(compute: &Compute, count: u32, weight: Matrix, rows: usize, epilogue: 
     repeat(count, rows * layer.weight.rows(), |out| {
         compute.linear(&layer, black_box(input), out, epilogue);
     })
+}
+
+fn feed_forward_encoder(
+    compute: &Compute,
+    count: u32,
+    positions: usize,
+    state: usize,
+    weight: fn(&Compute, usize, usize, u32) -> Result<Matrix>,
+) -> Result<Timed> {
+    let norm = LayerNorm {
+        gain: noise(state, 1),
+        bias: noise(state, 2),
+    };
+    let hidden = 4 * state;
+    let layer = FeedForward {
+        expand: Linear {
+            weight: weight(compute, hidden, state, 3)?,
+            bias: Some(noise(hidden, 4)),
+        },
+        // The contract weights decide whether GELU can write quantized blocks directly.
+        contract: Linear {
+            weight: weight(compute, state, hidden, 5)?,
+            bias: Some(noise(state, 6)),
+        },
+    };
+    let input = noise(positions * state, 7);
+    let mut scratch = EncoderScratch::default();
+    // The first call sizes both scratch buffers. Keep that outside the clock.
+    scratch.feed_forward(compute, &norm, &layer, &mut input.clone());
+    Ok(repeat(count, input.len(), |out| {
+        out.copy_from_slice(black_box(&input));
+        scratch.feed_forward(compute, &norm, &layer, out);
+    }))
 }
 
 fn attention(compute: &Compute, count: u32, runs: &[Run<'_>]) -> Timed {
@@ -380,13 +425,17 @@ fn scores() -> Vec<f32> {
 }
 
 /// Random weights from -1 to 1.
-fn q5_0(compute: &Compute, rows: usize, cols: usize) -> Result<Matrix> {
+fn floats(compute: &Compute, rows: usize, cols: usize, seed: u32) -> Result<Matrix> {
+    Ok(compute.matrix_f32(rows, cols, &noise(rows * cols, seed))?)
+}
+
+fn q5_0(compute: &Compute, rows: usize, cols: usize, seed: u32) -> Result<Matrix> {
     ensure!(
         cols.is_multiple_of(Q5_0_BLOCK),
         "q5_0 columns must fill whole blocks"
     );
     let size = rows * (cols / Q5_0_BLOCK) * Q5_0_BLOCK_BYTES;
-    let mut bytes: Vec<u8> = random(1).flat_map(u32::to_le_bytes).take(size).collect();
+    let mut bytes: Vec<u8> = random(seed).flat_map(u32::to_le_bytes).take(size).collect();
     for block in bytes.as_chunks_mut::<Q5_0_BLOCK_BYTES>().0 {
         // The scale, 1/16 in IEEE binary16.
         block[..2].copy_from_slice(&0x2c00u16.to_le_bytes());
@@ -480,6 +529,25 @@ mod tests {
         let compute = Compute::new(Isa::detect(), threads.into()).expect("threads start");
         assert_eq!(Kernel::LayerNorm.team(&compute), 3);
         assert_eq!(Kernel::Gelu.team(&compute), 1);
+    }
+
+    #[test]
+    fn encoder_feed_forward_restarts_from_the_same_window() {
+        for weight in [floats, q5_0] {
+            let [one, three] = [1, 3].map(|count| {
+                let threads = NonZeroU16::new(count).expect("not zero");
+                let compute = Compute::new(Isa::detect(), threads.into()).expect("threads start");
+                feed_forward_encoder(&compute, count.into(), 65, 96, weight)
+                    .expect("it runs")
+                    .out
+            });
+            assert_eq!(one.len(), 65 * 96);
+            assert!(one.iter().any(|&x| x.abs() > 0.0));
+            for (a, b) in one.iter().zip(three) {
+                assert!(a.is_finite());
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
     }
 
     #[test]

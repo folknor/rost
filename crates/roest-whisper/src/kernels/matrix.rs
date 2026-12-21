@@ -253,6 +253,14 @@ impl Matrix {
         self.cols
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_quantized(&self) -> bool {
+        match self.weights {
+            Weights::Rows(Plain::Q5_0(_)) | Weights::Panels(Panels::Q5_0(_)) => true,
+            Weights::Rows(Plain::F32(_)) | Weights::Panels(Panels::F32(_)) => false,
+        }
+    }
+
     /// Writes row `row` to `out` as floats, whatever the layout.
     /// Token embeddings also serve as output projection weights, so this reads
     /// the existing product layout without storing a second matrix.
@@ -437,6 +445,7 @@ mod tests {
                 let weights: Vec<f32> = (0..rows * 5u8).map(f32::from).collect();
                 let rows = usize::from(rows);
                 let matrix = compute.matrix_f32(rows, 5, &weights).expect("right size");
+                assert!(!matrix.is_quantized());
                 for (i, expected) in weights.as_chunks::<5>().0.iter().enumerate() {
                     let mut row = [0.5; 5];
                     matrix.read_row(i, &mut row);
@@ -449,6 +458,7 @@ mod tests {
                 let mut weights = vec![0.0; rows * 64];
                 q5_0::dequantize(&bytes, &mut weights);
                 let matrix = compute.matrix_q5_0(rows, 64, &bytes).expect("right size");
+                assert!(matrix.is_quantized());
                 for (i, expected) in weights.as_chunks::<64>().0.iter().enumerate() {
                     let mut row = [0.5; 64];
                     matrix.read_row(i, &mut row);

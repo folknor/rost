@@ -33,7 +33,7 @@ pub(crate) fn audio(
 /// A layer needs two inputs at once. The wider one holds QKV first, then
 /// the hidden activations. The residual stream stays in f32 throughout.
 #[derive(Debug, Default)]
-pub(crate) struct EncoderScratch {
+pub struct EncoderScratch {
     narrow: Inputs,
     wide: Inputs,
 }
@@ -62,7 +62,10 @@ impl EncoderScratch {
             .write(rows, Epilogue::Add);
     }
 
-    pub(crate) fn feed_forward(
+    /// Normalize the window, expand with GELU, then add the contracted
+    /// activations back to `rows`. Each row has `norm.gain.len()` values.
+    /// Scratch grows on demand and can be reused across layers and windows.
+    pub fn feed_forward(
         &mut self,
         compute: &Compute,
         norm: &LayerNorm,

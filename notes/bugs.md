@@ -59,32 +59,3 @@ reaped yet", for a state that never clears. Suggested: a typed
 `run_probe_wakeword` discards `WakeFaults` (its comment: "The probe never logged
 the failure totals of a window"), so a probe run hides classifier and front-end
 failures that the live main loop reports. (cli-app lateral)
-
-## BUG-188 - No kernel benchmark runs the encoder's feed-forward block
-
-The encoder's product driver, `kernels/gemm/encoder.rs`, can quantize GELU
-output directly for the next matrix. `expand-f32` and `expand-q5_0` run the
-decoder's driver, so a regression in the encoder's shows in neither. It cannot
-be benchmarked from outside: `EncoderScratch::feed_forward` in
-`layers/encoder.rs` is the operation to time, and it is `pub(crate)`.
-
-Expose `EncoderScratch` and that method. Its fields, `Inputs`, `Gemm` and
-`Consumer` stay private. Then add `feed-forward-encoder-f32` and
-`feed-forward-encoder-q5_0` to `rost-bench/src/kernel.rs` and to
-`[data.kernels]`, and leave the two expand cases as they are.
-
-- The block adds to its input, so copy the same input back before every
-  repeat, within the time as for `gelu`. Otherwise the digest depends on the
-  number of repeats, and so on the threads.
-- Make the scratch before the clock starts.
-- In the q5_0 case both matrices are q5_0. The second one decides whether GELU
-  writes blocks directly.
-- The names say feed-forward since the time covers the norm and both products.
-  It does not compare with that of the expand cases.
-
-## BUG-189 - Mel test noise claims to use the PCM reference scale
-
-`roest-whisper/src/mel/tests.rs::noise` calls 32768 the reference PCM
-scale. It generates synthetic noise in [-1, 1) while the WAV reader
-divides by 32767. Describe the synthetic range and keep the test inputs
-unchanged. (whisper-kernels lateral)

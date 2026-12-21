@@ -280,10 +280,6 @@ fn rows(matrix: &Matrix) -> Vec<f32> {
     out
 }
 
-fn is_quantized(matrix: &Matrix) -> bool {
-    format!("{matrix:?}").contains("Q5_0")
-}
-
 #[track_caller]
 fn assert_same(found: &[f32], expected: &[f32]) {
     assert!(
@@ -405,7 +401,7 @@ fn every_tensor_goes_to_its_place() {
                 &model.encoder.layers[0].attention.query_key_value,
                 &model.decoder.audio.stacks[0],
             ] {
-                assert_eq!(is_quantized(&part.weight), quantized);
+                assert_eq!(part.weight.is_quantized(), quantized);
             }
             assert_eq!((model.encoder.heads, model.decoder.heads), (2, 4));
             assert_same(model.mel_filters.weights(), &sample.filters());
@@ -501,8 +497,9 @@ fn each_side_has_its_own_weight_format() {
     let model = read(Cursor::new(bytes), path, &compute(), F32, AsStored).expect("a good file");
     let encoder = &model.encoder.layers[0].feed_forward.expand.weight;
     let decoder = &model.decoder.layers[0].feed_forward.expand.weight;
-    assert!(!is_quantized(encoder) && is_quantized(decoder));
-    assert!(is_quantized(&model.decoder.audio.stacks[0].weight));
+    assert!(!encoder.is_quantized());
+    assert!(decoder.is_quantized());
+    assert!(model.decoder.audio.stacks[0].weight.is_quantized());
 }
 
 #[test]
@@ -726,7 +723,8 @@ fn check_norwegian_model(
         decoder.positions[447 * width + 2].to_bits(),
     ];
     assert_eq!(found, expected);
-    assert!(is_quantized(&last.weight) && is_quantized(&decoder.embedding.weight));
+    assert!(last.weight.is_quantized());
+    assert!(decoder.embedding.weight.is_quantized());
 }
 
 #[test]
