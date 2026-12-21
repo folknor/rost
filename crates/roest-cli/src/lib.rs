@@ -6,7 +6,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use roest::live::{Dictation, Source, Update};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::Thread;
@@ -15,10 +15,7 @@ use tracing::{debug, info, warn};
 
 mod audio;
 mod config;
-mod detect;
-mod dtw;
 mod embedding;
-mod enroll;
 mod listener;
 mod live_test;
 mod output;
@@ -47,7 +44,7 @@ fn seconds(samples: usize) -> f32 {
     samples as f32 / SAMPLE_RATE as f32
 }
 
-use config::{Config, EnrollmentConfig};
+use config::Config;
 
 /// Diagnostic cadence in 16 kHz audio, carrying fractional frames forward.
 #[derive(Default)]
@@ -82,18 +79,6 @@ struct Cli {
 enum Command {
     /// List microphones and speakers
     Devices,
-    /// Record samples and enroll a custom wake/submit/cancel word
-    Enroll {
-        /// Name for this word (e.g. "wake", "submit", "cancel")
-        #[arg(short, long)]
-        name: String,
-        /// Number of samples to record
-        #[arg(short, long, default_value_t = 5)]
-        samples: usize,
-        /// Override wake_word.models_dir for the mel and embedding ONNX files
-        #[arg(long)]
-        models_dir: Option<PathBuf>,
-    },
     /// Transcribe a 16kHz mono PCM-16 WAV file through whisper (debugging)
     Transcribe {
         /// Path to the WAV file (e.g. dump.wav from ROST_DUMP_WAV)
@@ -111,21 +96,6 @@ enum Command {
         /// Hide the log below warnings, so only the dictations show. RUST_LOG still wins
         #[arg(short, long)]
         quiet: bool,
-    },
-    /// Listen and detect a previously enrolled word in real time
-    Detect {
-        /// Name of the enrolled word to detect
-        #[arg(short, long)]
-        name: String,
-        /// Override the saved DTW distance cutoff (higher accepts more matches)
-        #[arg(short, long, value_parser = detect::parse_threshold)]
-        threshold: Option<f32>,
-        /// Override wake_word.models_dir for the mel and embedding ONNX files
-        #[arg(long)]
-        models_dir: Option<PathBuf>,
-        /// Print continuous distance values
-        #[arg(short, long)]
-        verbose: bool,
     },
 }
 
@@ -148,13 +118,6 @@ fn init_tracing(default: &str) {
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .init();
-}
-
-#[derive(serde::Deserialize)]
-struct EnrollConfig {
-    #[serde(flatten)]
-    enrollment: EnrollmentConfig,
-    vad: Option<config::EnrollmentVadConfig>,
 }
 
 #[derive(serde::Deserialize)]
@@ -196,23 +159,6 @@ pub fn run() -> Result<()> {
     let contents = read_config()?;
 
     match cli.command {
-        Some(Command::Enroll {
-            name,
-            samples,
-            models_dir,
-        }) => {
-            let config: EnrollConfig = parse_config(&contents)?;
-            let model_path = config
-                .vad
-                .map_or_else(config::default_vad_model, |vad| vad.model_path);
-            return enroll::run(
-                &name,
-                samples,
-                wake_models_dir(models_dir.as_deref(), &config.enrollment),
-                &model_path,
-                &config.enrollment.audio,
-            );
-        }
         Some(Command::Transcribe { path }) => {
             return run_transcribe(&path, &parse_config(&contents)?);
         }
@@ -227,21 +173,6 @@ pub fn run() -> Result<()> {
         }
         Some(Command::LiveTest { .. }) => {
             return live_test::run(&parse_config(&contents)?);
-        }
-        Some(Command::Detect {
-            name,
-            threshold,
-            models_dir,
-            verbose,
-        }) => {
-            let config: EnrollmentConfig = parse_config(&contents)?;
-            return detect::run(
-                &name,
-                threshold,
-                wake_models_dir(models_dir.as_deref(), &config),
-                &config.audio,
-                verbose,
-            );
         }
         Some(Command::Devices) | None => {}
     }
@@ -479,16 +410,6 @@ fn run_probe_dictation(path: &std::path::Path, config: &DictationProbeConfig) ->
     Ok(())
 }
 
-fn wake_models_dir<'a>(override_dir: Option<&'a Path>, config: &'a EnrollmentConfig) -> &'a Path {
-    override_dir.unwrap_or_else(|| {
-        config
-            .wake_word
-            .as_ref()
-            .map_or(config::DEFAULT_MODELS_DIR, |word| word.models_dir.as_str())
-            .as_ref()
-    })
-}
-
 fn read_config() -> Result<String> {
     match std::fs::read_to_string("config.toml") {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => anyhow::bail!(
@@ -640,36 +561,9 @@ mod cli_tests {
     #[test]
     fn subcommands_accept_only_their_config_sections() -> Result<()> {
         parse_config::<TranscribeConfig>("[stt]\nmodel_path = 'model'")?;
-        let enrollment = parse_config::<EnrollConfig>("[audio]")?;
-        assert!(enrollment.vad.is_none());
-        assert_eq!(
-            wake_models_dir(None, &enrollment.enrollment),
-            Path::new(config::DEFAULT_MODELS_DIR),
-        );
         parse_config::<DictationProbeConfig>(
             "[stt]\nmodel_path = 'model'\n[vad]\n[wake_word]\nmodel = 'wake'",
         )?;
-        Ok(())
-    }
-
-    #[test]
-    fn enrollment_commands_default_to_configured_models() -> Result<()> {
-        let config: EnrollmentConfig = toml::from_str(include_str!("../../../config.toml"))?;
-        for command in ["enroll", "detect"] {
-            let cli = Cli::try_parse_from(["rost", command, "--name", "wake"])?;
-            let models_dir = match cli.command {
-                Some(Command::Enroll { models_dir, .. } | Command::Detect { models_dir, .. }) => {
-                    models_dir
-                }
-                _ => anyhow::bail!("expected an enrollment command"),
-            };
-            assert_eq!(
-                wake_models_dir(models_dir.as_deref(), &config),
-                Path::new(&config.wake_word.as_ref().expect("wake config").models_dir)
-            );
-            let override_dir = Path::new("alternate-models");
-            assert_eq!(wake_models_dir(Some(override_dir), &config), override_dir);
-        }
         Ok(())
     }
 }

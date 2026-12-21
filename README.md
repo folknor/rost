@@ -95,8 +95,7 @@ and the extra verifier in Hey Jarvis. Check each model's license separately.
 
 All configuration is in `config.toml`. Run with `cargo run` from the project directory.
 Subcommands read the sections they use. For example, `transcribe` only needs
-`[stt]`, and `enroll` needs `[audio]` and uses model path defaults when
-`[wake_word]` or `[vad]` is absent. Enrollment uses its own fixed VAD timings.
+`[stt]`. It uses the default VAD settings when `[vad]` is absent.
 
 ### Audio devices
 
@@ -182,46 +181,6 @@ model = "never_mind"
 threshold = 0.5
 models_dir = "./models/wake_word"
 ```
-
-### Custom word enrollment
-
-Enrollment files before format version 5 must be recorded again. Detection
-requires the same mel and embedding ONNX files used for enrollment. Copies
-of the original files work from any directory.
-
-Instead of training an openWakeWord classifier (requires Python + PyTorch), you can enroll custom words by recording a few samples. This uses DTW on the same neural embeddings the wake word detector already extracts - no training needed.
-
-**Enroll a word** (records 5 samples by default):
-
-```bash
-brokkr run -- enroll --name submit --samples 5
-```
-
-Press Enter, then say the word. VAD detects when you stop speaking. At least two
-usable takes are required. Røst measures each take's distance to its closest
-other take, adds 0.05 to the highest distance and caps the cutoff at 2. The
-embeddings, cutoff and model fingerprints are saved in a private directory at
-`$XDG_DATA_HOME/rost/enrollments/submit.json`, defaulting to
-`~/.local/share/rost/enrollments/submit.json`. Enrollment prompts and
-progress go to stderr. The final saved enrollment report goes to stdout.
-
-**Test detection** in real time:
-
-```bash
-brokkr run -- detect --name submit --verbose
-```
-
-Detection uses the saved cutoff. Use `--verbose` to compare DTW distances for
-fresh takes and unrelated speech on stderr. Detections go to stdout. Use
-`--threshold` to override the cutoff for that run with a finite value from 0
-to 2. Higher DTW cutoffs accept more matches. Enrolled templates are used
-by `detect`. Live dictation uses ONNX classifiers.
-
-**Tips:**
-- Record in the same environment you'll use (same mic, same room)
-- Speak naturally - vary your pace slightly across samples
-- Start with `--verbose` to observe distance values
-- 5 samples is usually enough; add more if detection is unreliable
 
 ### STT
 Optional `vocabulary` entries must contain text and have no leading or trailing

@@ -1,16 +1,8 @@
 use anyhow::{Context, Result};
-use roest::vad::{FRAME_SAMPLES, Silero, Stream};
+use roest::vad::{FRAME_SAMPLES, Silero};
 use tracing::info;
 
 use crate::config::VadConfig;
-
-/// Voice activity detection on live audio, with some statistics in the log.
-///
-/// What the probabilities mean for a recording is up to `Endpointer`.
-pub struct SileroVad {
-    stream: Stream,
-    diag: VadDiag,
-}
 
 /// The `VAD diag` line: statistics of the frames scored in each window.
 pub struct VadDiag {
@@ -65,30 +57,6 @@ pub fn load(config: &VadConfig) -> Result<Silero> {
     let file_fingerprint = roest::fnv1a(bytes);
     info!(file_fingerprint = %format_args!("{file_fingerprint:016x}"), "Silero VAD loaded");
     Ok(silero)
-}
-
-impl SileroVad {
-    pub fn new(config: &VadConfig) -> Result<Self> {
-        Ok(Self {
-            stream: load(config)?.stream(),
-            diag: VadDiag::default(),
-        })
-    }
-
-    /// Returns the probability (0.0-1.0) that the next frame is speech.
-    ///
-    /// Error recovery follows the contract of [`Stream::push`].
-    pub fn process(&mut self, frame: &[f32; FRAME_SAMPLES]) -> roest::vad::Result<f32> {
-        let result = self.stream.push(frame);
-        self.diag.frame(result.as_ref().ok().copied());
-        result
-    }
-
-    /// Forget all earlier audio.
-    pub fn reset(&mut self) {
-        self.stream.reset();
-        self.diag = VadDiag::default();
-    }
 }
 
 /// Run a few synthetic frames (silence, sine, noise) for sanity checking.

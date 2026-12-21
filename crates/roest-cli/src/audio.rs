@@ -200,10 +200,8 @@ pub fn choose_device(
 
 /// Captures from the microphone and provides 16kHz mono f32 chunks.
 ///
-/// All that `recv` returns between two errors, or calls to `reopen` and
-/// `drain`, is one piece of audio without gaps, as far as the sound server lets
-/// us know. Anything that breaks it is an error, so nobody who listens takes
-/// audio from both sides of a gap for consecutive.
+/// Between errors or calls to `reopen`, `recv` delivers contiguous audio.
+/// An interruption is reported before any audio from after the gap.
 pub struct AudioStream<'a> {
     config: &'a AudioConfig,
     /// Why there is none, when the last attempt to open the microphone failed.
@@ -218,8 +216,6 @@ pub struct AudioStream<'a> {
 impl<'a> AudioStream<'a> {
     /// Open the configured microphone once and report startup failures to the caller.
     /// After capture starts, callers decide how to recover from interruptions.
-    /// Interactive enrollment drains old audio, detection reports the gap, and
-    /// the daemon retries after notifying the listener.
     pub fn start(config: &'a AudioConfig) -> Result<Self, OpenError> {
         let mut stream = Self {
             config,
@@ -272,17 +268,6 @@ impl<'a> AudioStream<'a> {
                 self.capture = Err(AudioError::Open(e.clone()));
                 Err(e)
             }
-        }
-    }
-
-    /// Start over with audio recorded from now on.
-    ///
-    /// For use after a wait in which nobody called `recv`: what was captured
-    /// meanwhile is old, and some of it may be lost. If the microphone cannot
-    /// be opened again, the next `recv` says why.
-    pub fn drain(&mut self) {
-        if let Err(e) = self.reopen() {
-            warn!("Cannot open the microphone: {e:#}");
         }
     }
 

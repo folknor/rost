@@ -13,7 +13,7 @@
    and they are never deduplicated through git history. Carry the context
    inline instead.
 
-Filed from the hygiene hunt. This file covers `src/`: the audio host layer, config, the pipeline, wake words and enrollment. The other areas are in `notes/hygiene-app.md`, `notes/hygiene-whisper.md`, `notes/hygiene-vad-live.md` and `notes/hygiene-bench.md`, and the defects in `notes/bugs.md`. Each entry names the scope reports it came from, in parentheses. Unverified: hunters read the code and did not run it.
+Filed from the hygiene hunt. This file covers `src/`: the audio host layer, config, the pipeline, wake words. The other areas are in `notes/hygiene-app.md`, `notes/hygiene-whisper.md`, `notes/hygiene-vad-live.md` and `notes/hygiene-bench.md`, and the defects in `notes/bugs.md`. Each entry names the scope reports it came from, in parentheses. Unverified: hunters read the code and did not run it.
 
 ## APP-001 - The install layout is the working directory
 
@@ -22,9 +22,6 @@ Filed from the hygiene hunt. This file covers `src/`: the audio host layer, conf
   `./models/vad/silero_vad.onnx`, the `[stt]` model path, and in `rost-bench`
   the `live --silero` default `models/vad/silero_vad.onnx` and the `score`
   example in `bench.toml`.
-- `enrollments/` is used relative to the working directory, and
-  `Path::new("enrollments").join(format!("{name}.json"))` is spelled in both
-  `enroll::run` and `detect::run`.
 - A relative `wake_sound` resolves against the working directory too.
 
 Relative paths inside `config.toml` resolve against the working directory, not
@@ -32,16 +29,11 @@ the config file's directory, so even a `--config` flag would not be enough.
 `brokkr.toml` has `install = ["rost"]`. Started from a desktop launcher, a
 systemd unit or `$PATH`, røst refuses to start ("config.toml not found in the
 current directory"). Even with a config, the VAD refusal tells the user to
-re-download a file they already have (see BUG-015). `enroll` writes user data
-(voice embeddings, see APP-007) into whatever directory it was started in. When
-run through `brokkr run`, that is a gitignored folder in the source checkout.
+re-download a file they already have (see BUG-015).
 
 Suggested: `--config`, defaulting to `$XDG_CONFIG_HOME/rost/config.toml` and
 then `./config.toml`. Resolve relative paths against the config file's parent
-once at load, store them as `PathBuf`, and log the absolute paths. Enrollments
-go to `$XDG_DATA_HOME/rost/enrollments` or a config key, with one
-`enroll::path_for(name)`. Better still, `EnrollmentData::load`/`save` take a
-name, not a path. Models go to a config-given absolute path or
+once at load, store them as `PathBuf`, and log the absolute paths. Models go to a config-given absolute path or
 `$XDG_DATA_HOME/rost/models`. In the bench, make the flag required rather than
 cwd-relative. Enforcement: config fields typed `PathBuf` and resolved in one
 `Config::load`, a test that runs with another working directory, and a text rule
@@ -115,84 +107,6 @@ Norwegian letters. The test suite exercises stdin and deadlines with shell
 commands. It does not exercise the installed ydotool CLI. The memfd
 capability is checked when typing begins. Consider startup validation if
 unsupported kernels are in scope. Audio deadlines live in W7 paths.
-
-## APP-020 - Custom word enrollment does not reach the product
-
-`EnrollmentData`, `dtw` and `detect::run` are used only by the `enroll` and
-`detect` subcommands. `WakeWords`, the live path through `listener.rs`, loads
-only openWakeWord ONNX classifiers through `WakeWordConfig.model`. Nothing in
-`Config` can name an enrollment, and `listener.rs` never sees a DTW distance.
-AGENTS.md lists "Custom word enrollment" as a key concept, and the `Enroll` help
-says "enroll a custom wake/submit/cancel word", but an enrolled word can never
-wake, submit or cancel anything. So the format versioning
-(`ENROLLMENT_FORMAT_VERSION`, with four versions of history), the threshold
-calibration and the atomic save all serve a side tool. The pipeline hunter
-reached the same question from its side. Around it:
-- `ENROLLMENT_FORMAT_VERSION` must be bumped when `EmbeddingExtractor` output
-  changes, and a comment in `enroll.rs` and AGENTS.md are the only keepers. The
-  golden test `wake_word_matches_onnx_runtime` is `#[ignore]` and compares with
-  ONNX Runtime at a tolerance of 1e-3, so it would not catch a change that
-  silently invalidates saved enrollments.
-- `default_format_version` and `Header` exist only to give a friendlier refusal
-  for version-1 files, which predate rost-wake and must be re-recorded anyway.
-  That is a compatibility path for files nobody can still use.
-- `EnrollmentData.name` is written and read but unused after loading (detect
-  prints the CLI name), so a file renamed on disk keeps a stale inner name.
-- `to_arrays` uses `copy_from_slice(&emb[..EMBEDDING_DIM])` and is safe only
-  because `parse` checked the lengths, while `EnrollmentData` has public fields
-  that let a caller build one that panics. The comment gives the reason
-  ("arrays > 32 aren't auto-supported"), and that is also why the invariant is
-  not structural.
-- `from_arrays` is documented as "Convert" but also calibrates the threshold,
-  and can fail for reasons a conversion does not suggest.
-- `EnrollmentData::save` writes atomically (`.tmp` plus rename) without fsyncing
-  the file or the directory. So "a crash mid-write can't corrupt" holds for a
-  process crash, not for a power loss.
-- `enroll::run` reads `std::io::stdin()` and writes stdout directly, which makes
-  it untestable.
-- The `dtw.rs` comment says normalisation matters because "detect.rs relies [on
-  it] when sweeping query window sizes", which is its only reason.
-- `detect.rs` shifts its window with `Vec::remove(0)`, O(n) per embedding.
-- `rost-wake` has no `[[dependency_rule]]` in `brokkr.toml`, while every sibling
-  library crate does. It depends on `anyhow` and `rost-onnx`. If it is meant to
-  be shared like the others (AGENTS.md does not say), the rule is missing, and if
-  not, nothing says so.
-
-Decide: either wire enrollments in as a second detector kind behind `WakeWords`
-(a `Detector` trait or enum with the same rising-edge semantics, configured
-from `Config`), or treat `enroll`/`detect`/`dtw` as an experiment and move or
-delete them. As it stands, it is code that carries no load, plus a doc claim
-that is not true. If it stays: store the extractor files' fingerprints in the
-enrollment and refuse a mismatch; add a test that fails when extractor output
-changes without the version moving; parse into `Vec<Vec<Embedding>>` directly;
-hand `enroll` a prompt or reader/writer; use a `VecDeque` for the window; add
-the dependency rule. See BUG-002 through BUG-006 and BUG-023 for the defects in
-this code. Enforcement: once it is wired in, a test that loads a config naming
-an enrollment and drives `Listener`. Until then, nothing. (wake "the big one",
-1, 4, 5, 6, 10; app-pipeline 8.3, 10.3)
-
-The design hunt (cli-app 3.1, 1.8, lateral; wake-listen 1.8, 1.9, 2.11) reached
-the same decision. If custom words are a product feature: move `dtw`, `Matcher`,
-calibration and `EnrollmentData` (the format, not the file location) into
-`roest::listen` or a `roest::custom` feature, make a DTW word a `Word` kind that
-`WakeWords` scores alongside classifiers (it already gets the same embeddings),
-and let config name `enrollment = "submit"`; `detect.rs`'s loop becomes
-`WakeWords` plus an observer, and `REFRACTORY_EMBEDDINGS` gives way to the
-classifiers' rise-across-threshold rule, since today detect has its own second
-definition of "a word was heard" (below threshold and cooldown zero). If not,
-drop the "wake/submit/cancel" wording; the CLI keeps only path resolution, the
-prompt loop and printing. On the format: `samples: Vec<Vec<Vec<f32>>>` "for serde
-compatibility" with widths re-checked at load and copied again in `to_arrays`
-would be a serde adapter for `[f32; 96]` on `Embedding`, in memory
-`Vec<Vec<Embedding>>`; `name` is a `String` where the caller holds a `WordName`;
-`roest_cli::enroll::ModelIdentity` is a field-for-field serde mirror of
-`roest::listen::ModelIdentity` joined by a `From` in `detect.rs`, which an
-optional `serde` feature on `roest` removes; and rather than a comment saying to
-bump `ENROLLMENT_FORMAT_VERSION`, a `wake::FRONT_END_VERSION` that `roest`
-bumps, saved with each enrollment, moves the duty to the crate that can know
-it. `from_arrays` clamps the threshold to `MAX_DISTANCE`, but a threshold at the
-cap accepts everything: refuse a calibration whose worst held-out distance is
-already near 2. The distance type is CON-013, the VAD divergence BUG-102.
 
 ## APP-051 - Decide whether finished dictations can be withdrawn
 

@@ -10,9 +10,7 @@ description = "Voice-to-keystrokes dictation for Norwegian: a wake word, speech 
 readme = "README.md"
 keywords = ["dictation", "speech-to-text", "whisper", "norwegian", "wake-word"]
 categories = ["command-line-utilities", "multimedia::audio", "accessibility"]
-# An allowlist, so a new file stays out of the published crate unless it is named here. The test
-# fixtures stay out: the unit tests also read the repository's config.toml, so they run only from
-# the repository.
+# An allowlist of files shipped in the published crate.
 include = [
     "/src/**/*.rs",
     "/Cargo.toml",

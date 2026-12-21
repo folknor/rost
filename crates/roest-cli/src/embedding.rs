@@ -3,7 +3,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use tracing::info;
 
-pub use roest::listen::{EMBEDDING_DIM, Embedding, EmbeddingExtractor};
+pub use roest::listen::EmbeddingExtractor;
 
 /// Load the mel and embedding models from the wake word directory.
 pub fn load(models_dir: &Path) -> Result<EmbeddingExtractor> {

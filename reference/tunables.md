@@ -10,5 +10,4 @@ The program's sources are in `crates/roest-cli/src/`, written `cli/` below.
 | Driver backlog and output | `crates/roest/src/live/dictation.rs` sets how much audio may wait for the driver before it is refused (`AUDIO_BUDGET`) and how many bytes of text updates may wait for the consumer before a dictation is abandoned (`UPDATE_BUDGET`). `cli/stt.rs` sets the gap marker for failed pieces. |
 | Typing timeouts | `cli/ydotool.rs` sets `BASE_LIMIT`, `LIMIT_PER_BYTE` and `POLL_INTERVAL`. |
 | Wake classifier | The `[wake_word]` table sets the model and fallback threshold. The classifier sidecar can supply its own cutoff. The wake probe print threshold is in `cli/lib.rs`. |
-| Enrollment and custom wake detection | `cli/enroll.rs` sets capture duration, attempts and threshold headroom. `VadConfig::for_enrollment` sets enrollment-specific endpoint defaults. `cli/dtw.rs` sets the distance cap and template length slack. `cli/detect.rs` sets the refractory period and verbose print cadence. |
 | Wake model input | `crates/roest/src/wake/embedding.rs` sets the openWakeWord mel normalization and initial frames to skip. These values follow the model's input convention. |
