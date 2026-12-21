@@ -112,7 +112,10 @@ impl<'a> Listener<'a> {
             }
             self.vad.reset();
             self.vad_failures = 0;
-            self.dictation = Some(Dictation::new(self.config, crate::dictation::MAX_SECONDS));
+            self.dictation = Some(crate::dictation::new(
+                self.config,
+                crate::dictation::MAX_SECONDS,
+            ));
             self.dictation_id += 1;
             return Some(Event::Started {
                 dictation_id: self.dictation_id,
@@ -164,7 +167,7 @@ impl<'a> Listener<'a> {
                     });
                 }
                 None => {
-                    let piece = dictation.cut();
+                    let piece = dictation.take_piece();
                     if piece.as_ref().is_some_and(|piece| piece.forced) {
                         warn!("No pause to cut the dictation in, so a word may be damaged");
                     }

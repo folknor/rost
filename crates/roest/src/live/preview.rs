@@ -2,9 +2,9 @@ use std::ops::Range;
 
 use crate::vad::{FRAME_SAMPLES, SAMPLE_RATE, cut_point};
 
-use crate::live::boundary::Boundary;
 use crate::live::job::{Inputs, Job, Pending};
 use crate::live::join;
+use crate::segmentation::Boundary;
 
 // Refresh the tail, usually rolling over at a pause between 6 and 8 s.
 // If the worker falls behind, cover the backlog in order, at most 10 s

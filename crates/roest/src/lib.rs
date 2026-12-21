@@ -27,6 +27,10 @@ pub use onnx::fnv1a;
 
 #[cfg(feature = "live")]
 pub mod live;
+// The live text reads more of a recording than the listener does.
+#[cfg(feature = "vad")]
+#[cfg_attr(not(feature = "live"), allow(dead_code))]
+pub mod segmentation;
 #[cfg(feature = "vad")]
 pub mod vad;
 #[cfg(feature = "wake")]

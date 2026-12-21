@@ -41,15 +41,17 @@ use std::ops::Range;
 use crate::vad::{FRAME_SAMPLES, FrameBuffer, SAMPLE_RATE, Stream, Threshold};
 use roest_whisper::{Cancel, Engine, PreparedOptions, Result, Transcript};
 
-mod boundary;
 mod job;
 pub mod policy;
 mod preview;
 #[cfg(test)]
 mod tests;
 
-use boundary::Sealed;
-pub use boundary::{AudioPiece, Boundary, MIN_PIECE_FRAMES, PIECE_FRAMES};
+use crate::segmentation::Sealed;
+pub use crate::segmentation::{AudioPiece, Boundary, MIN_PIECE_FRAMES, PIECE_FRAMES};
+
+const _: () = assert!(SAMPLE_RATE == roest_whisper::SAMPLE_RATE);
+const _: () = assert!(PIECE_FRAMES * FRAME_SAMPLES == policy::LONGEST_CLIP);
 pub use job::Job;
 use job::Pending;
 use preview::Preview;
