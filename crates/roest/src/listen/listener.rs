@@ -22,7 +22,9 @@ pub enum Event {
 /// them. This module does not know what reads it.
 pub(crate) trait RecordingHook {
     /// Keep the audio of cut pieces in the recording, so that its ranges
-    /// count from the start of the recording.
+    /// count from the start of the recording. The hook then reads the audio
+    /// from the recording it is given, and the `Piece` and `Finished` events
+    /// handed to it carry no audio.
     const RETAIN: bool;
 
     /// The recording goes on after a frame. `cut` is the piece cut on it.
@@ -323,9 +325,8 @@ pub(crate) fn record<H: RecordingHook>(
             None => {
                 let piece = if H::RETAIN {
                     let cut = dictation.cut();
-                    let audio = dictation.boundary().audio();
                     let piece = cut.as_ref().filter(|cut| !cut.quiet).map(|cut| AudioPiece {
-                        audio: audio[cut.range.clone()].to_vec(),
+                        audio: Vec::new(),
                         forced: cut.forced,
                     });
                     hook.continued(dictation.boundary(), cut);
@@ -372,11 +373,6 @@ fn finish<H: RecordingHook>(
     }
     let mut boundary = dictation.into_boundary();
     let rest = boundary.finish(tail);
-    let audio = if rest.quiet {
-        Vec::new()
-    } else {
-        boundary.audio()[rest.range.clone()].to_vec()
-    };
     hook.finished(boundary, rest, word_removed);
-    audio
+    Vec::new()
 }
