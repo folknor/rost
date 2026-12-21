@@ -63,12 +63,3 @@ so the feature split is the real answer; at the least, document the override in
 AGENTS.md next to "Its BLAS include path is set in `.cargo/config.toml`".
 Enforcement: the feature split is structural, and a brokkr check could verify
 the configured path exists before building. (bench-tooling 11.1)
-
-## BEN-138 - Live contract fixtures pin the window replay count
-
-`brokkr.d/bench_tests/live.lua` asserts `--passes 2` and builds two-replay
-reports for the default window recording. Changing only that recording's
-`passes.live` in `brokkr.d/bench.toml` would break the fixtures. Several cases
-also inspect the second replay to check replay-specific fields. If revisiting
-this coupling, preserve those multi-replay assertions while deciding how to
-keep calibration changes independent of the fixtures.

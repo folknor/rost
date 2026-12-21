@@ -8,6 +8,10 @@ local function replay()
     }
 end
 
+-- The live and live-clock fixtures pin the window replay count from bench.toml.
+-- Brokkr requires static responses before exposing argv. Probing for the count
+-- would derive the expected argv from the script under test. When recalibrating,
+-- update the fixtures and preserve the assertions that inspect the second replay.
 local function report(passes)
     local list = {}
     for i = 1, passes do list[i] = replay() end
