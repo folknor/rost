@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use crate::tensor::Tensor;
 use crate::wire::Fields;
-use crate::{Result, error};
+use crate::{Data, Result, error, fnv1a};
 
 /// How deep graphs may be nested. Real files have a handful of levels.
 const MAX_DEPTH: usize = 32;
@@ -10,6 +10,7 @@ const MAX_DEPTH: usize = 32;
 /// A whole file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Model<'a> {
+    file: &'a [u8],
     /// The versions of the operator sets that the nodes use.
     /// Declared operator sets for consumers that interpret the graph.
     pub opsets: Vec<Opset<'a>>,
@@ -88,9 +89,47 @@ impl<'a> Model<'a> {
             }
         }
         match graph {
-            Some(graph) => Ok(Self { opsets, graph }),
+            Some(graph) => Ok(Self {
+                file,
+                opsets,
+                graph,
+            }),
             None => error("this is not an ONNX file, or it has no graph"),
         }
+    }
+}
+
+impl Model<'_> {
+    /// Hashes the original file with the selected raw tensor payloads zeroed in place.
+    /// Packed and unpacked float lists and all protobuf framing remain in the hash.
+    pub fn fingerprint(
+        &self,
+        nested: bool,
+        mut blank: impl FnMut(&str, &Tensor<'_>) -> bool,
+    ) -> Result<u64> {
+        let graphs = if nested {
+            self.graph.all()
+        } else {
+            vec![&self.graph]
+        };
+        let mut bytes = self.file.to_vec();
+        for (name, tensor) in graphs.into_iter().flat_map(Graph::tensors) {
+            if let Data::Raw(raw) = tensor.data
+                && blank(name, tensor)
+                && !raw.is_empty()
+            {
+                let range = raw
+                    .as_ptr()
+                    .addr()
+                    .checked_sub(self.file.as_ptr().addr())
+                    .and_then(|start| start.checked_add(raw.len()).map(|end| start..end));
+                let Some(payload) = range.and_then(|range| bytes.get_mut(range)) else {
+                    return error(format!("tensor {name} is outside the model file"));
+                };
+                payload.fill(0);
+            }
+        }
+        Ok(fnv1a(bytes))
     }
 }
 
@@ -326,6 +365,25 @@ mod tests {
             let tensor = graph.tensor("weight").expect("a constant");
             assert_eq!(tensor.ints(), Ok(vec![2]));
         }
+    }
+
+    #[test]
+    fn fingerprint_uses_the_original_file() {
+        let file = field(7, &field(5, &[0x10, 1, 0x4a, 4, 1, 2, 3, 4]));
+        let mut model = Model::read(&file).expect("a model");
+        let mut blank = file.clone();
+        let len = blank.len();
+        blank[len - 4..].fill(0);
+
+        assert_eq!(model.fingerprint(false, |_, _| true), Ok(fnv1a(blank)));
+        assert_eq!(
+            model.fingerprint(false, |_, _| false),
+            Ok(fnv1a(file.iter().copied()))
+        );
+
+        let other = file.clone();
+        model.graph = Model::read(&other).expect("a model").graph;
+        assert!(model.fingerprint(false, |_, _| true).is_err());
     }
 
     #[test]

@@ -88,6 +88,22 @@ impl<'a> Tensor<'a> {
         })
     }
 
+    /// Reads a weight with the expected shape and rejects non-finite values.
+    pub fn finite_floats(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
+        if self.shape != shape {
+            return error(format!(
+                "{name} has shape {:?}, expected {shape:?}",
+                self.shape
+            ));
+        }
+        let values = self.floats()?;
+        if values.iter().all(|value| value.is_finite()) {
+            Ok(values)
+        } else {
+            error(format!("{name} has values that are not finite"))
+        }
+    }
+
     /// The elements of a tensor of 64-bit integers, in row-major order.
     pub fn ints(&self) -> Result<Vec<i64>> {
         self.elements(data_type::INT64, i64::from_le_bytes, |data| match data {

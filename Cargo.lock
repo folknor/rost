@@ -592,6 +592,7 @@ dependencies = [
  "anyhow",
  "clap",
  "rost-live",
+ "rost-onnx",
  "rost-vad",
  "rost-wav",
  "rost-whisper",

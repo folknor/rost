@@ -13,6 +13,7 @@ workspace = true
 anyhow = "1"
 clap = { version = "4.6.1", features = ["derive"] }
 rost-live = { path = "../rost-live" }
+rost-onnx = { path = "../rost-onnx" }
 rost-vad = { path = "../rost-vad" }
 rost-wav = { path = "../rost-wav" }
 rost-whisper = { path = "../rost-whisper" }

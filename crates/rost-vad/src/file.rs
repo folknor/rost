@@ -1,6 +1,6 @@
 //! Gets the network out of an ONNX file.
 
-use rost_onnx::{Data, Graph, Model, Tensor, data_type};
+use rost_onnx::{Graph, Model, Tensor, data_type};
 
 use crate::network::{BASIS, Network};
 use crate::{Error, Result};
@@ -40,8 +40,7 @@ pub(super) const KNOWN: [(u64, &str); 4] = [
 /// Reads a network whose file has one of the fingerprints in `known`.
 pub fn read(file: &[u8], known: &[(u64, &str)]) -> Result<Network> {
     let model = Model::read(file).map_err(|e| Error::Model(e.to_string()))?;
-    let graphs = model.graph.all();
-    let found = fingerprint(file, &graphs);
+    let found = fingerprint(&model).map_err(|e| Error::Model(e.to_string()))?;
     if !known.iter().any(|&(fingerprint, _)| fingerprint == found) {
         let versions = known
             .iter()
@@ -53,28 +52,18 @@ pub fn read(file: &[u8], known: &[(u64, &str)]) -> Result<Network> {
         )));
     }
 
-    let graph = graphs
+    let graph = model
+        .graph
+        .all()
         .into_iter()
         .find(|graph| weight(graph, BASIS.0).is_ok_and(|basis| basis.shape == BASIS.1));
     let Some(graph) = graph else {
         return Err(Error::Model("it has no network for 16 kHz audio".into()));
     };
     Network::load(|name, shape| {
-        let tensor = weight(graph, name)?;
-        if tensor.shape != shape {
-            return Err(Error::Model(format!(
-                "{name} has the shape {:?}, not {shape:?}",
-                tensor.shape
-            )));
-        }
-        let values = tensor.floats().map_err(|e| Error::Model(e.to_string()))?;
-        if values.iter().copied().all(f32::is_finite) {
-            Ok(values)
-        } else {
-            Err(Error::Model(format!(
-                "{name} has values that are not finite"
-            )))
-        }
+        weight(graph, name)?
+            .finite_floats(name, shape)
+            .map_err(|e| Error::Model(e.to_string()))
     })
 }
 
@@ -90,31 +79,11 @@ fn weight<'g, 'a>(graph: &'g Graph<'a>, name: &str) -> Result<&'g Tensor<'a>> {
     }
 }
 
-/// A number for everything in a file but the values of its weights.
-///
-/// The names and shapes of the weights say nothing about how they are used. So everything else in the
-/// file has to be what it is in a file that has been tried: the operators, how they are connected,
-/// their settings, and which network is for which sample rate. With another training of the same
-/// network it stays the same.
-///
-/// The weights are taken to be zeros and not left out, so it also says where they are. A file with
-/// another fingerprint may work just as well, but nobody has checked. It guards against mistakes, not
-/// against files made to deceive.
-fn fingerprint(file: &[u8], graphs: &[&Graph<'_>]) -> u64 {
-    let mut blank = file.to_vec();
-    for (name, tensor) in graphs.iter().flat_map(|graph| graph.tensors()) {
-        let is_weight = WEIGHTS.iter().any(|weight| name.ends_with(weight));
-        if let Data::Raw(values) = tensor.data
-            && is_weight
-            && tensor.data_type == data_type::FLOAT
-        {
-            let start = values.as_ptr().addr() - file.as_ptr().addr();
-            blank[start..start + values.len()].fill(0);
-        }
-    }
-    // FNV-1a.
-    blank.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+/// Keep the entire export, including both sample-rate branches and their framing,
+/// except for raw FLOAT payloads selected by the known weight names.
+fn fingerprint(model: &Model<'_>) -> rost_onnx::Result<u64> {
+    model.fingerprint(true, |name, tensor| {
+        tensor.data_type == data_type::FLOAT && WEIGHTS.iter().any(|weight| name.ends_with(weight))
     })
 }
 
@@ -191,7 +160,7 @@ mod tests {
     const BRANCHES: [&str; 2] = ["else_branch", "then_branch"];
 
     fn fingerprint_of(file: &[u8]) -> u64 {
-        fingerprint(file, &Model::read(file).expect("a model").graph.all())
+        fingerprint(&Model::read(file).expect("a model")).expect("a fingerprint")
     }
 
     #[test]
