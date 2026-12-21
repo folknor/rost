@@ -11,9 +11,8 @@ impl Live {
     /// Adds a frame with the probability given, and samples that hold its number.
     fn push_frames(&mut self, probabilities: &[Option<f32>]) {
         for &p in probabilities {
-            let number = (self.audio.len() / FRAME_SAMPLES) as f32;
-            self.audio.extend([number; FRAME_SAMPLES]);
-            self.judged(p);
+            let number = (self.boundary.audio().len() / FRAME_SAMPLES) as f32;
+            self.judged(&[number; FRAME_SAMPLES], p);
         }
     }
 }
@@ -88,7 +87,7 @@ fn audio_after_the_last_transcription_is_transcribed_at_the_end() {
     live.push_frames(&[SPEECH; 20]);
     run_all(&mut live);
     live.push_frames(&[QUIET; 3]);
-    live.audio.extend([0.5; 100]);
+    live.push(&[0.5; 100]);
     live.end();
     // Shown until the final text comes.
     assert_eq!(live.snapshot().tentative, "0-20");
@@ -319,9 +318,57 @@ fn audio_pushed_in_any_parts_is_divided_the_same() {
     for part in samples.chunks(333) {
         parts.push(part);
     }
-    assert_eq!(whole.audio, parts.audio);
-    assert_eq!(whole.boundary.probabilities.len(), 10);
-    assert_eq!(parts.boundary.probabilities.len(), 10);
+    for mut live in [whole, parts] {
+        assert_eq!(live.boundary.frames(), 10);
+        assert_eq!(live.snapshot().received, samples.len());
+        live.end();
+        assert_eq!(live.job().expect("whole recording").samples(), samples);
+    }
+}
+
+#[test]
+fn a_partial_frame_does_not_trigger_a_cut_or_disappear_on_a_submit_miss() {
+    let mut live = live();
+    live.push_frames(&vec![SPEECH; PIECE_FRAMES]);
+    live.push(&[0.25; FRAME_SAMPLES - 1]);
+    assert_eq!(live.pieces().count(), 0);
+    assert!(!live.end_before_submit());
+    let len = (PIECE_FRAMES + 1) * FRAME_SAMPLES - 1;
+    assert_eq!(live.snapshot().received, len);
+    assert_eq!(live.job().expect("including tail").range, 0..len);
+}
+
+#[test]
+fn retained_and_drained_pieces_match_through_cuts_and_submit() {
+    let mut scores = vec![SPEECH; PIECE_FRAMES * 2];
+    scores[400..420].fill(QUIET);
+    scores[1050..1070].fill(QUIET);
+    scores[1100] = None;
+    scores[1720..1730].fill(QUIET);
+
+    let mut drained = Boundary::new(Threshold::default());
+    let mut expected = Vec::new();
+    for (i, &score) in scores.iter().enumerate() {
+        drained.push_frame(&[i as f32; FRAME_SAMPLES], score);
+        if let Some(piece) = drained.take_piece() {
+            expected.push(piece.audio);
+        }
+    }
+    assert_eq!(expected.len(), 2);
+    assert!(drained.remove_last_word());
+    expected.push(drained.into_audio(&[]));
+
+    let mut live = live();
+    live.push_frames(&scores);
+    live.push(&[0.25; 7]);
+    assert!(live.end_before_submit());
+    assert_eq!(live.snapshot().received, 1730 * FRAME_SAMPLES);
+    for audio in expected {
+        let job = live.job().expect("retained piece");
+        assert_eq!(job.samples(), audio);
+        live.apply(&job, &said(&job.range));
+    }
+    assert!(live.snapshot().done);
 }
 
 #[test]

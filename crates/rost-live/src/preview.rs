@@ -30,10 +30,11 @@ pub(super) struct Preview {
 impl Preview {
     /// A cut can leave more than one preview window after it. Keep the
     /// earlier display until all the speech it covered has a replacement.
-    pub fn missing(&self, open: usize, through: usize, boundary: &Boundary) -> bool {
+    pub fn missing(&self, through: usize, boundary: &Boundary) -> bool {
+        let open = boundary.open();
         let start = self.visible_end.max(open);
         start < through
-            && boundary.probabilities
+            && boundary.probabilities()
                 [(start - open) / FRAME_SAMPLES..(through - open) / FRAME_SAMPLES]
                 .iter()
                 .any(|&p| boundary.is_speech(p))
@@ -78,15 +79,10 @@ impl Preview {
         }
     }
 
-    pub fn job(
-        &mut self,
-        open: usize,
-        audio: &[f32],
-        inputs: &mut Inputs,
-        boundary: &Boundary,
-    ) -> Option<Job> {
-        let frames = &boundary.probabilities;
-        let arrived = open + frames.len() * FRAME_SAMPLES;
+    pub fn job(&mut self, inputs: &mut Inputs, boundary: &Boundary) -> Option<Job> {
+        let open = boundary.open();
+        let frames = boundary.probabilities();
+        let arrived = boundary.audio().len();
         if self.pending.is_some() || self.range.end == arrived {
             return None;
         }
@@ -112,7 +108,7 @@ impl Preview {
         let mut end = arrived;
         if end - start > LIMIT {
             let window = &frames[from..from + LIMIT / FRAME_SAMPLES];
-            let cut = cut_point(window, boundary.threshold, ROLL / FRAME_SAMPLES);
+            let cut = cut_point(window, boundary.threshold(), ROLL / FRAME_SAMPLES);
             end = open + (from + cut.at) * FRAME_SAMPLES;
         }
         // Below this the engine has too little audio to give text.
@@ -124,7 +120,7 @@ impl Preview {
         } else {
             &mut inputs.tail
         };
-        let mut job = Job::request(&mut self.pending, input, audio, start..end, true);
+        let mut job = Job::request(&mut self.pending, input, boundary.audio(), start..end, true);
         // Only verify the last accepted preview of this same window.
         // Rolling the display never supplies a prefix for a new window.
         if start == self.range.start {

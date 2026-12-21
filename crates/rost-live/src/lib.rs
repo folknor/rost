@@ -4,6 +4,7 @@
 //! audio so far, which the caller runs on [`rost_whisper::Engine`] on a thread of its own, without
 //! holding `Live`, and hands back with [`Live::apply`]. [`Live::snapshot`] gives the text so far in
 //! two parts: words that will not change any more, and words that still may.
+//! Callers with their own detector can use [`Boundary`] for just the audio pieces.
 //!
 //! What the final text is:
 //!
@@ -43,8 +44,8 @@ mod preview;
 #[cfg(test)]
 mod tests;
 
-use boundary::Boundary;
-pub use boundary::{MIN_PIECE_FRAMES, PIECE_FRAMES};
+use boundary::Sealed;
+pub use boundary::{AudioPiece, Boundary, MIN_PIECE_FRAMES, PIECE_FRAMES};
 pub use job::Job;
 use job::Pending;
 use preview::Preview;
@@ -53,10 +54,9 @@ use preview::Preview;
 pub struct Live {
     detector: Option<Stream>,
     boundary: Boundary,
-    audio: Vec<f32>,
+    /// Samples waiting for a complete detector frame.
+    partial: Vec<f32>,
     inputs: job::Inputs,
-    /// Start of the growing piece in samples.
-    open: usize,
     pieces: Vec<Piece>,
     preview: Preview,
     /// Leave the last visible text on screen while replacing it at a cut.
@@ -64,7 +64,6 @@ pub struct Live {
     /// A possible upcoming cut or submit boundary, never published on a guess.
     candidate: Option<Piece>,
     submit: bool,
-    ended: bool,
 }
 
 struct Piece {
@@ -96,7 +95,7 @@ pub struct Snapshot {
     pub tentative: String,
     /// The samples, from the start of the recording, that `tentative` was transcribed from.
     pub tentative_range: Option<Range<usize>>,
-    /// Samples received.
+    /// Samples received, excluding any submit word removed at the end.
     pub received: usize,
     /// The recording has ended and every piece has its text, so `committed` is the final text.
     pub done: bool,
@@ -109,15 +108,13 @@ impl Live {
         Self {
             detector,
             boundary: Boundary::new(threshold),
-            audio: Vec::new(),
+            partial: Vec::new(),
             inputs: job::Inputs::default(),
-            open: 0,
             pieces: Vec::new(),
             preview: Preview::default(),
             held: None,
             candidate: None,
             submit: false,
-            ended: false,
         }
     }
 
@@ -129,35 +126,53 @@ impl Live {
         self
     }
 
-    /// Adds audio. Cuts off a piece when the growing one is full and more audio comes, so that a
-    /// recording that ends at exactly 28 s is still one piece.
-    pub fn push(&mut self, samples: &[f32]) {
-        assert!(samples.is_empty() || !self.ended, "audio after the end");
-        for &sample in samples {
-            self.audio.push(sample);
-            if self.audio.len() - self.open
-                == (self.boundary.probabilities.len() + 1) * FRAME_SAMPLES
-            {
-                self.frame_done();
+    /// Adds audio. A full piece stays open until the next whole frame,
+    /// so a recording ending at exactly 28 s is still one piece.
+    pub fn push(&mut self, mut samples: &[f32]) {
+        assert!(
+            samples.is_empty() || !self.boundary.ended(),
+            "audio after the end"
+        );
+        if !self.partial.is_empty() {
+            let need = FRAME_SAMPLES - self.partial.len();
+            if samples.len() < need {
+                self.partial.extend_from_slice(samples);
+                return;
             }
+            let mut partial = std::mem::take(&mut self.partial);
+            partial.extend_from_slice(&samples[..need]);
+            self.frame(partial.as_slice().try_into().expect("a whole frame"));
+            partial.clear();
+            self.partial = partial;
+            samples = &samples[need..];
         }
+        let (frames, rest) = samples.as_chunks::<FRAME_SAMPLES>();
+        for frame in frames {
+            self.frame(frame);
+        }
+        self.partial.extend_from_slice(rest);
     }
 
-    /// The last whole frame has arrived.
-    fn frame_done(&mut self) {
-        let end = self.audio.len();
-        let frame: &[f32; FRAME_SAMPLES] = self.audio[end - FRAME_SAMPLES..]
-            .try_into()
-            .expect("a whole frame");
+    fn frame(&mut self, frame: &[f32; FRAME_SAMPLES]) {
         let probability = self.detector.as_mut().and_then(|d| d.push(frame).ok());
-        self.judged(probability);
+        self.judged(frame, probability);
     }
 
-    fn judged(&mut self, probability: Option<f32>) {
-        if self.boundary.probabilities.len() == PIECE_FRAMES {
-            self.cut();
+    // A forced boundary can split a word. The final contract calls for
+    // independent non-overlapping pieces even when a whole long decode
+    // would choose other words. On npsc-long at beam 5, small had 16
+    // word errors either way and medium had 15 whole, 17 in pieces.
+    // One clip cannot justify changing the cut or stitching the texts.
+    fn judged(&mut self, frame: &[f32; FRAME_SAMPLES], probability: Option<f32>) {
+        if let Some(piece) = self.boundary.cut() {
+            self.held = self
+                .preview
+                .shown(piece.range.start)
+                .filter(|(r, _)| r.end > piece.range.end);
+            self.preview = Preview::default();
+            self.seal(piece);
         }
-        self.boundary.probabilities.push(probability);
+        self.boundary.push_frame(frame, probability);
         self.prepare();
     }
 
@@ -166,7 +181,8 @@ impl Live {
     /// tail would change the transcription. Near 28 s, get a head start on the
     /// likely cut. A longer pause can still move it.
     fn prepare(&mut self) {
-        let frames = &self.boundary.probabilities;
+        let frames = self.boundary.probabilities();
+        let open = self.boundary.open();
         let submit = if self.submit {
             self.boundary.last_word_start()
         } else {
@@ -185,7 +201,7 @@ impl Live {
         });
         let range = at
             .filter(|&at| frames[..at].iter().any(|&p| !self.boundary.is_quiet(p)))
-            .map(|at| self.open..self.open + at * FRAME_SAMPLES);
+            .map(|at| open..open + at * FRAME_SAMPLES);
         if self.candidate.as_ref().map(|p| &p.range) != range.as_ref() {
             self.candidate = range.map(Piece::new);
             if self.candidate.is_some() {
@@ -194,8 +210,7 @@ impl Live {
         }
     }
 
-    fn seal(&mut self, end: usize, quiet: bool) {
-        let range = self.open..end;
+    fn seal(&mut self, Sealed { range, quiet, .. }: Sealed) {
         let candidate = self.candidate.take();
         if !quiet {
             // Transfer an in-flight request too. Dropping a different
@@ -205,52 +220,39 @@ impl Live {
                 .unwrap_or_else(|| Piece::new(range));
             self.pieces.push(piece);
         }
-        self.open = end;
-    }
-
-    fn cut(&mut self) {
-        // A forced boundary can split a word. The final contract calls for
-        // independent non-overlapping pieces even when a whole long decode
-        // would choose other words. On npsc-long at beam 5, small had 16
-        // word errors either way and medium had 15 whole, 17 in pieces.
-        // One clip cannot justify changing the cut or stitching the texts.
-        let (cut, quiet) = self.boundary.cut();
-        let end = self.open + cut.at * FRAME_SAMPLES;
-        self.held = self.preview.shown(self.open).filter(|(r, _)| r.end > end);
-        self.preview = Preview::default();
-        self.seal(end, quiet);
     }
 
     /// Finish with all the samples received, including trailing silence.
     pub fn end(&mut self) {
-        if self.ended {
+        if self.boundary.ended() {
             return;
         }
-        self.ended = true;
-        let quiet = self.boundary.quiet();
-        if !quiet && let Some(shown) = self.preview.shown(self.open) {
+        let piece = self.boundary.finish(&self.partial);
+        self.partial.clear();
+        if !piece.quiet
+            && let Some(shown) = self.preview.shown(piece.range.start)
+        {
             self.held = Some(shown);
         }
         self.preview = Preview::default();
-        self.seal(self.audio.len(), quiet);
+        self.seal(piece);
     }
 
     /// End after a submit detection. Remove only a short last word clearly
     /// separated from the dictation, and report whether it was removed.
     /// As in the listener, never undo a piece cut to remove a split word.
     pub fn end_before_submit(&mut self) -> bool {
-        if self.ended {
+        if self.boundary.ended() {
             return false;
         }
-        let start = self.boundary.last_word_start();
-        if let Some(at) = start {
-            self.boundary.probabilities.truncate(at);
-            self.audio.truncate(self.open + at * FRAME_SAMPLES);
+        let removed = self.boundary.remove_last_word();
+        if removed {
+            self.partial.clear();
             self.preview = Preview::default();
             self.held = None;
         }
         self.end();
-        start.is_some()
+        removed
     }
 
     /// Cut pieces and possible finals take priority over a fresh preview.
@@ -260,17 +262,16 @@ impl Live {
                 return Some(Job::request(
                     &mut piece.pending,
                     &mut self.inputs.piece,
-                    &self.audio,
+                    self.boundary.audio(),
                     piece.range.clone(),
                     false,
                 ));
             }
         }
-        if self.ended {
+        if self.boundary.ended() {
             return None;
         }
-        self.preview
-            .job(self.open, &self.audio, &mut self.inputs, &self.boundary)
+        self.preview.job(&mut self.inputs, &self.boundary)
     }
 
     /// Accept only a result for the request still outstanding. A worker may
@@ -315,10 +316,9 @@ impl Live {
             // Publish a cut that would take words off the screen together
             // with its replacement preview. Keep what was already visible
             // meanwhile, never accepting another result across the cut.
-            if !self.ended
+            if !self.boundary.ended()
                 && self.held.as_ref().is_some_and(|(r, _)| {
-                    r.start == piece.range.start
-                        && self.preview.missing(self.open, r.end, &self.boundary)
+                    r.start == piece.range.start && self.preview.missing(r.end, &self.boundary)
                 })
             {
                 pending = Some(piece.range.start);
@@ -332,7 +332,7 @@ impl Live {
         }
         let shown = match pending {
             Some(start) => self.held.clone().filter(|(range, _)| range.start == start),
-            None => self.preview.shown(self.open),
+            None => self.preview.shown(self.boundary.open()),
         };
         let (tentative_range, tentative) = match shown {
             Some((range, text)) => (Some(range), text),
@@ -342,8 +342,8 @@ impl Live {
             committed,
             tentative,
             tentative_range,
-            received: self.audio.len(),
-            done: self.ended && pending.is_none(),
+            received: self.boundary.audio().len() + self.partial.len(),
+            done: self.boundary.ended() && pending.is_none(),
         }
     }
 

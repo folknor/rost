@@ -54,6 +54,7 @@ symphonia = { version = "0.6", default-features = false, features = [
 ] }
 
 # ML inference
+rost-live = { path = "crates/rost-live" }
 rost-vad = { path = "crates/rost-vad" }
 rost-wake = { path = "crates/rost-wake" }
 rost-whisper = { path = "crates/rost-whisper" }
@@ -78,7 +79,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ctrlc = "3"
 clap = { version = "4.6.1", features = ["derive"] }
 
-[dev-dependencies]
 tempfile = "3"
 
 # Speech-to-text does billions of operations per second of audio, which an unoptimized build turns

@@ -570,6 +570,7 @@ dependencies = [
  "crossbeam-channel",
  "ctrlc",
  "libc",
+ "rost-live",
  "rost-vad",
  "rost-wake",
  "rost-whisper",

@@ -1,26 +1,15 @@
+pub use rost_live::AudioPiece as Piece;
+use rost_live::{Boundary, PIECE_FRAMES};
 use rost_vad::{End, Endpointer, FRAME_SAMPLES};
 
 use crate::config::VadConfig;
 use crate::stt::LONGEST_CLIP;
-
-// The listener already owns the detector and gets its probabilities with
-// each frame. Share just the piece rules, without a second detector.
-#[path = "../crates/rost-live/src/boundary.rs"]
-mod boundary;
-use boundary::{Boundary, PIECE_FRAMES};
 
 const _: () = assert!(PIECE_FRAMES * FRAME_SAMPLES == LONGEST_CLIP);
 
 /// The longest dictation, in seconds. Without a limit, a noise that the VAD
 /// takes for speech would keep røst from ever hearing the wake word again.
 const MAX_SECONDS: u32 = 300;
-
-/// A piece of a dictation that is still going on.
-pub struct Piece {
-    pub audio: Vec<f32>,
-    /// There was no pause to cut in, so the cut may go through a word.
-    pub forced: bool,
-}
 
 /// The recording between the wake word and the end of the dictation.
 ///
@@ -29,7 +18,6 @@ pub struct Piece {
 pub struct Dictation {
     endpointer: Endpointer,
     boundary: Boundary,
-    audio: Vec<f32>,
 }
 
 impl Dictation {
@@ -37,15 +25,12 @@ impl Dictation {
         Self {
             endpointer: Endpointer::new(&config.endpoint(MAX_SECONDS)),
             boundary: Boundary::new(config.speech_threshold),
-            audio: Vec::new(),
         }
     }
 
     /// Add one frame. Unless that ends the dictation, call `cut` next.
-    pub fn push(&mut self, frame: &[f32], probability: Option<f32>) -> Option<End> {
-        debug_assert_eq!(frame.len(), FRAME_SAMPLES);
-        self.audio.extend_from_slice(frame);
-        self.boundary.probabilities.push(probability);
+    pub fn push(&mut self, frame: &[f32; FRAME_SAMPLES], probability: Option<f32>) -> Option<End> {
+        self.boundary.push_frame(frame, probability);
         self.endpointer.push(probability)
     }
 
@@ -57,18 +42,7 @@ impl Dictation {
     /// Cut off a piece if there is enough audio for one. Discard wholly
     /// quiet pieces just as in `finish`, while keeping the recording open.
     pub fn cut(&mut self) -> Option<Piece> {
-        if self.boundary.probabilities.len() < PIECE_FRAMES {
-            return None;
-        }
-        let (cut, quiet) = self.boundary.cut();
-        let audio = self.audio.drain(..cut.at * FRAME_SAMPLES);
-        if quiet {
-            return None;
-        }
-        Some(Piece {
-            audio: audio.collect(),
-            forced: !cut.in_pause,
-        })
+        self.boundary.take_piece()
     }
 
     /// Remove the submit word, which has just been heard, from the end.
@@ -79,24 +53,15 @@ impl Dictation {
     /// typing the word is better than losing what was dictated. The same goes
     /// for the rare word that `cut` has already divided.
     pub fn remove_last_word(&mut self) -> bool {
-        let Some(start) = self.boundary.last_word_start() else {
-            return false;
-        };
-        self.boundary.probabilities.truncate(start);
-        self.audio.truncate(start * FRAME_SAMPLES);
-        true
+        self.boundary.remove_last_word()
     }
 
     /// End the dictation. Returns the audio not yet cut off, with `tail` (less
     /// than a frame) after it, or nothing if every whole frame is quiet, since
     /// whisper tends to make up text for silence. The tail does not count: it
     /// is too short for whisper to find words in.
-    pub fn finish(mut self, tail: &[f32]) -> Vec<f32> {
-        if self.boundary.quiet() {
-            return Vec::new();
-        }
-        self.audio.extend_from_slice(tail);
-        self.audio
+    pub fn finish(self, tail: &[f32]) -> Vec<f32> {
+        self.boundary.into_audio(tail)
     }
 }
 
@@ -186,7 +151,7 @@ mod tests {
             .collect();
         feed(&mut dictation, &frames);
         let removed = dictation.remove_last_word();
-        removed.then_some(dictation.audio.len() / FRAME_SAMPLES)
+        removed.then_some(dictation.boundary.frames())
     }
 
     #[test]
@@ -250,7 +215,7 @@ mod tests {
             no_speech_timeout_ms: 90_000,
         });
         assert!(feed(&mut dictation, &[QUIET; PIECE_FRAMES * 2]).is_empty());
-        assert!(dictation.audio.len() < LONGEST_CLIP);
+        assert!(dictation.boundary.frames() < PIECE_FRAMES);
         assert!(!dictation.has_speech());
         assert!(feed(&mut dictation, &[SPEECH; 10]).is_empty());
         assert!(dictation.has_speech());
