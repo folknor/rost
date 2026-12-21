@@ -15,7 +15,8 @@
 
 Filed from the hygiene hunt (scopes app-host, app-pipeline, wake, whisper-engine,
 whisper-kernels, vad-onnx, live, bench-tooling). The hygiene findings are in
-`notes/hygiene.md`. Unverified: hunters read the code and did not run it.
+`notes/hygiene-app.md`, `notes/hygiene-whisper.md`, `notes/hygiene-vad-live.md`
+and `notes/hygiene-bench.md`. Unverified: hunters read the code and did not run it.
 
 ## BUG-001 - A new wake word discards the previous dictation before it is typed
 
@@ -31,7 +32,7 @@ a finished dictation that is still being typed, and the process may exit with
 `ydotool` running. That part is probably acceptable, but it is undocumented.
 Fix suggested: a cancel token per dictation, created on `Started` and carried
 by its jobs, so starting a new dictation does not cancel one that has finished
-(see HYG-018 in `notes/hygiene.md`). Enforce with a worker test once the worker
+(see APP-008 in `notes/hygiene-app.md`). Enforce with a worker test once the worker
 can be tested. (app-pipeline 13.1, 13.2)
 
 ## BUG-002 - `enroll` and `detect` ignore `config.wake_word.models_dir`
@@ -125,7 +126,7 @@ It returns an empty vec, and `run_probe_vad` then divides by zero for
 channels defaults to 0, and the message, "Expected mono, got 0 channels",
 misleads. It also truncates a cut-off chunk silently (`.min(bytes.len())`),
 accepts `data` before `fmt ` and accepts zero samples, all of which
-`rost-bench`'s `wav.rs` refuses (see HYG-022). Fix: track "seen fmt" and "seen
+`rost-bench`'s `wav.rs` refuses (see APP-012). Fix: track "seen fmt" and "seen
 data" explicitly. Enforce with a test. (app-host 4.5, bench-tooling 1.10)
 
 ## BUG-011 - The wake sound warns about ambiguous devices on every wake, and plays where nothing vetted
@@ -178,7 +179,7 @@ wraps with `with_context("Cannot use {model_path} ...")`, and `rost-bench`'s
 `score.rs` with `"cannot load {}"`. So an Io error reads "Cannot use X ...:
 cannot read X: ...". The hunter calls this a fact, not a prediction. The same
 refusal also points at "README.md has the download command" when the file is
-present but the working directory is wrong (see HYG-005). Fix: the path either
+present but the working directory is wrong (see APP-001). Fix: the path either
 always goes in the error or never does. (vad-onnx 4.2, 11.1)
 
 ## BUG-016 - The endpointer's silence limit is also its fault limit
