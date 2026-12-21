@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use rost_whisper::Cancel;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::Thread;
@@ -39,6 +39,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// List microphones and speakers
+    Devices,
     /// Record samples and enroll a custom wake/submit/cancel word
     Enroll {
         /// Name for this word (e.g. "wake", "submit", "cancel")
@@ -47,9 +49,9 @@ enum Command {
         /// Number of samples to record
         #[arg(short, long, default_value_t = 5)]
         samples: usize,
-        /// Path to the wake word models directory (for mel + embedding ONNX)
-        #[arg(long, default_value = "./models/wake_word")]
-        models_dir: String,
+        /// Override wake_word.models_dir for the mel and embedding ONNX files
+        #[arg(long)]
+        models_dir: Option<PathBuf>,
     },
     /// Transcribe a 16kHz mono PCM-16 WAV file through whisper (debugging)
     Transcribe {
@@ -71,9 +73,9 @@ enum Command {
         /// Override the saved DTW distance cutoff (higher accepts more matches)
         #[arg(short, long)]
         threshold: Option<f32>,
-        /// Path to the wake word models directory (for mel + embedding ONNX)
-        #[arg(long, default_value = "./models/wake_word")]
-        models_dir: String,
+        /// Override wake_word.models_dir for the mel and embedding ONNX files
+        #[arg(long)]
+        models_dir: Option<PathBuf>,
         /// Print continuous distance values
         #[arg(short, long)]
         verbose: bool,
@@ -87,6 +89,9 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
+    if matches!(cli.command, Some(Command::Devices)) {
+        return audio::list_devices();
+    }
     let config = load_config()?;
 
     match cli.command {
@@ -98,7 +103,7 @@ fn main() -> Result<()> {
             return enroll::run(
                 &name,
                 samples,
-                std::path::Path::new(&models_dir),
+                wake_models_dir(models_dir.as_deref(), &config),
                 &config.vad.model_path,
                 &config.audio,
             );
@@ -124,20 +129,21 @@ fn main() -> Result<()> {
             return detect::run(
                 &name,
                 threshold,
-                std::path::Path::new(&models_dir),
+                wake_models_dir(models_dir.as_deref(), &config),
                 &config.audio,
                 verbose,
             );
         }
-        None => {}
+        Some(Command::Devices) | None => {}
     }
 
     info!("Røst v2 starting...");
 
-    audio::list_devices()?;
-
-    let audio_stream =
+    let mut audio_stream =
         audio::AudioStream::start(&config.audio).context("Failed to start audio capture")?;
+    if let Some(path) = std::env::var_os("ROST_DUMP_WAV") {
+        audio_stream.enable_dump(std::path::Path::new(&path));
+    }
     info!("Audio capture started");
 
     let mut listener = Listener::new(&config)?;
@@ -170,7 +176,7 @@ fn main() -> Result<()> {
     info!("Listening for wake word...");
     info!("Press Ctrl+C to exit");
 
-    run_main_loop(&audio_stream, &mut listener, &mut session, &shutdown);
+    run_main_loop(&mut audio_stream, &mut listener, &mut session, &shutdown);
 
     audio_stream.stop();
     info!("Røst v2 stopped.");
@@ -180,7 +186,7 @@ fn main() -> Result<()> {
 fn run_probe_vad(path: &std::path::Path, config: &Config) -> Result<()> {
     let silero = vad::load(&config.vad)?;
     vad::synthetic_probe(&silero)?;
-    let samples = read_wav_pcm16_mono_16k(path)?;
+    let samples = rost_wav::read(path)?;
     let global_peak = samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
     let global_rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
     info!(
@@ -217,7 +223,7 @@ fn run_probe_vad(path: &std::path::Path, config: &Config) -> Result<()> {
 }
 
 fn run_probe_wakeword(path: &std::path::Path, config: &Config) -> Result<()> {
-    let samples = read_wav_pcm16_mono_16k(path)?;
+    let samples = rost_wav::read(path)?;
     info!(
         path = ?path,
         samples = samples.len(),
@@ -261,7 +267,7 @@ fn run_probe_wakeword(path: &std::path::Path, config: &Config) -> Result<()> {
 }
 
 fn run_transcribe(path: &std::path::Path, config: &Config) -> Result<()> {
-    let samples = read_wav_pcm16_mono_16k(path)?;
+    let samples = rost_wav::read(path)?;
     info!(
         path = ?path,
         samples = samples.len(),
@@ -276,7 +282,7 @@ fn run_transcribe(path: &std::path::Path, config: &Config) -> Result<()> {
 }
 
 fn run_probe_dictation(path: &std::path::Path, config: &Config) -> Result<()> {
-    let samples = read_wav_pcm16_mono_16k(path)?;
+    let samples = rost_wav::read(path)?;
     let mut listener = Listener::new(config)?;
     let transcriber = stt::Transcriber::new(&config.stt)?;
 
@@ -314,64 +320,8 @@ fn run_probe_dictation(path: &std::path::Path, config: &Config) -> Result<()> {
 }
 
 /// Read a 16kHz mono PCM-16 WAV file into f32 samples in [-1.0, 1.0].
-fn read_wav_pcm16_mono_16k(path: &std::path::Path) -> Result<Vec<f32>> {
-    let bytes = std::fs::read(path).with_context(|| format!("Failed to read {path:?}"))?;
-    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        anyhow::bail!("Not a RIFF/WAVE file: {path:?}");
-    }
-    // Walk chunks looking for fmt and data.
-    let mut pos = 12usize;
-    let mut channels: u16 = 0;
-    let mut sample_rate: u32 = 0;
-    let mut bits_per_sample: u16 = 0;
-    let mut data: &[u8] = &[];
-    while pos + 8 <= bytes.len() {
-        let id = &bytes[pos..pos + 4];
-        let size = u32::from_le_bytes([
-            bytes[pos + 4],
-            bytes[pos + 5],
-            bytes[pos + 6],
-            bytes[pos + 7],
-        ]) as usize;
-        let body_start = pos + 8;
-        let body_end = body_start.saturating_add(size).min(bytes.len());
-        let body = &bytes[body_start..body_end];
-        match id {
-            b"fmt " => {
-                if body.len() < 16 {
-                    anyhow::bail!("fmt chunk too small");
-                }
-                let audio_format = u16::from_le_bytes([body[0], body[1]]);
-                if audio_format != 1 {
-                    anyhow::bail!("Only PCM (fmt 1) supported, got {audio_format}");
-                }
-                channels = u16::from_le_bytes([body[2], body[3]]);
-                sample_rate = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
-                bits_per_sample = u16::from_le_bytes([body[14], body[15]]);
-            }
-            b"data" => {
-                data = body;
-            }
-            _ => {}
-        }
-        pos = body_start + size + (size & 1);
-    }
-    if channels != 1 {
-        anyhow::bail!("Expected mono, got {channels} channels");
-    }
-    if sample_rate != 16_000 {
-        anyhow::bail!("Expected 16kHz, got {sample_rate} Hz");
-    }
-    if bits_per_sample != 16 {
-        anyhow::bail!("Expected 16-bit PCM, got {bits_per_sample}");
-    }
-    let mut samples = Vec::with_capacity(data.len() / 2);
-    let (pairs, _rest) = data.as_chunks::<2>();
-    for pair in pairs {
-        let s = i16::from_le_bytes(*pair);
-        samples.push(f32::from(s) / f32::from(i16::MAX));
-    }
-    Ok(samples)
+fn wake_models_dir<'a>(override_dir: Option<&'a Path>, config: &'a Config) -> &'a Path {
+    override_dir.unwrap_or_else(|| config.wake_word.models_dir.as_ref())
 }
 
 fn load_config() -> Result<Config> {
@@ -392,7 +342,10 @@ fn load_config() -> Result<Config> {
 fn set_ctrlc_handler(shutdown: Arc<AtomicBool>, main_thread: Thread) -> Result<()> {
     ctrlc::set_handler(move || {
         if shutdown.swap(true, Ordering::SeqCst) {
-            std::process::exit(130);
+            const EXIT_INTERRUPTED: i32 = 130;
+            eprintln!("Second Ctrl+C received, exiting immediately. A WAV dump may be incomplete.");
+            #[allow(clippy::disallowed_methods)]
+            std::process::exit(EXIT_INTERRUPTED);
         }
         main_thread.unpark();
     })
@@ -400,7 +353,7 @@ fn set_ctrlc_handler(shutdown: Arc<AtomicBool>, main_thread: Thread) -> Result<(
 }
 
 fn run_main_loop(
-    audio_stream: &audio::AudioStream,
+    audio_stream: &mut audio::AudioStream,
     listener: &mut Listener,
     session: &mut Session,
     shutdown: &AtomicBool,
@@ -426,7 +379,7 @@ fn run_main_loop(
 }
 
 /// Keep trying to open the microphone until it works or røst is stopped.
-fn reopen(audio_stream: &audio::AudioStream, shutdown: &AtomicBool) {
+fn reopen(audio_stream: &mut audio::AudioStream, shutdown: &AtomicBool) {
     let mut last_reason = String::new();
     while !shutdown.load(Ordering::SeqCst) {
         match audio_stream.reopen() {
@@ -478,5 +431,31 @@ impl Session {
             }
         }
         self.pipeline.handle(event)
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn enrollment_commands_default_to_configured_models() -> Result<()> {
+        let config: Config = toml::from_str(include_str!("../config.toml"))?;
+        for command in ["enroll", "detect"] {
+            let cli = Cli::try_parse_from(["rost", command, "--name", "wake"])?;
+            let models_dir = match cli.command {
+                Some(Command::Enroll { models_dir, .. } | Command::Detect { models_dir, .. }) => {
+                    models_dir
+                }
+                _ => anyhow::bail!("expected an enrollment command"),
+            };
+            assert_eq!(
+                wake_models_dir(models_dir.as_deref(), &config),
+                Path::new(&config.wake_word.models_dir)
+            );
+            let override_dir = Path::new("alternate-models");
+            assert_eq!(wake_models_dir(Some(override_dir), &config), override_dir);
+        }
+        Ok(())
     }
 }

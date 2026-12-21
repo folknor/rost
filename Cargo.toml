@@ -45,9 +45,11 @@ cast_possible_truncation = "deny"
 cast_possible_wrap = "deny"
 unwrap_used = "deny"
 too_many_lines = "deny"
+disallowed_methods = "deny"
 
 [dependencies]
 # Audio
+rost-wav = { path = "crates/rost-wav" }
 socket2 = "0.6"
 symphonia = { version = "0.6", default-features = false, features = [
   "aac", "flac", "isomp4", "mp3", "ogg", "pcm", "vorbis", "wav", "id3v1", "id3v2",

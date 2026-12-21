@@ -103,7 +103,7 @@ input_device = "default"   # microphone
 output_device = "default"  # speaker (used only for the optional wake sound)
 ```
 
-Set to `"default"` to use the sound server's default, or the internal name of a device, or a **substring** of its name or description. Every microphone and speaker is logged at startup. If several match, the first is used and a warning names them all. A microphone that records what the speakers play (a "Monitor of") is never used, also not as the default.
+Set to `"default"` to use the sound server's default, or the internal name of a device, or a **substring** of its name or description. Run `brokkr run -- devices` to list microphones and speakers. If several match, the first is used and a warning names them all. A microphone that records what the speakers play (a "Monitor of") is never used, also not as the default.
 
 The sound server converts the audio to what røst needs (16 kHz mono). When the microphone is lost, or the audio is interrupted for another reason, røst types what it heard, opens the microphone again as soon as it can, and logs why.
 
@@ -111,7 +111,7 @@ The sound server converts the audio to what røst needs (16 kHz mono). When the 
 
 ```toml
 [audio]
-wake_sound = "./sounds/wake.wav"   # played when wake word is detected
+wake_sound = "/path/to/wake.wav"   # played when wake word is detected
 sound_volume = 1.0
 ```
 

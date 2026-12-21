@@ -294,28 +294,13 @@ structurally. A brokkr text rule can flag `{e}"` inside `error!`/`warn!`. A test
 with a failing input stream covers flooding. (app-host 3.3, 3.4; app-pipeline
 3.3, 4.2; wake 3; vad-onnx 3.2)
 
-## APP-012 - PCM-16 WAV reading has three implementations that already disagree
+## APP-012 - WAV writing and sample scaling are still separate
 
-- `src/main.rs` `read_wav_pcm16_mono_16k` truncates a cut-off chunk silently,
-  accepts `data` before `fmt `, accepts zero samples, and requires 44 bytes (see
-  BUG-010).
-- `rost-bench/src/wav.rs` walks chunks, refuses a cut-off chunk, requires `fmt `
-  before `data`, and refuses empty audio. Its doc says "scaled as røst scales
-  it", which is true only because the copies happen to agree.
-- symphonia, in `playback.rs`, decodes WAV for the wake sound.
-
-On the writing side, `audio.rs` `wav_header` + `WavDump::write_samples` and the
-`wav()` helper in the playback tests are further copies. Scaling disagrees: the
-writer maps `1.0` to `i16::MAX` and clamps, the readers divide by `i16::MAX` (so
-`i16::MIN` reads as -1.00003), and the kernel bench's `noise`, the
-`rost-whisper/src/mel.rs` tests and `encoder/reference.rs` scale by `32768.0`.
-The difference in truncation is a fact today: a damaged recording that røst's
-`probe-dictation` or `transcribe` accepts is refused by the bench, and the other
-way round for data before fmt. Suggested: one PCM-16 reader and writer with one
-scaling rule, in a crate both depend on (a small `wav` module beside
-`rost_whisper::SAMPLE_RATE`, or a shared util crate), or symphonia for every read
-plus one writer. Enforcement: a round-trip test on the single module, and a text
-rule on `i16::MAX)` divisions. (app-host 1.10; bench-tooling 1.10)
+The shared recording WAV module and the playback-test fixture each construct a
+PCM-16 header. The strict recording reader and dump writer use 32767 as
+full scale, while the kernel benchmark and Whisper reference inputs use
+32768. Decide which scaling contracts should be shared before changing
+numerical inputs or combining the writers.
 
 ## APP-013 - Splitting audio into VAD frames is written five times, and the probes take other paths than production
 
@@ -400,20 +385,11 @@ sound; keep the `JoinHandle`, check `is_finished()` when a send fails, and
 report or respawn. Enforcement: a test once the worker can be tested (APP-008).
 (app-pipeline 3.4, 4.1)
 
-## APP-016 - Capture recovery policy and ownership span the callers
+## APP-016 - Playback shutdown leaves its sound thread detached
 
-After startup, the main loop retries at a fixed interval, detect exits on
-the first interruption, and enroll's drain attempts one reopen and defers
-failure to the next read. Decide which callers should share a recovery
-policy before moving retry behavior into `AudioStream`; preserve the gap
-signal used by the pipeline. Changing `recv`, `reopen` and `drain` to take
-`&mut self` needs coordinated changes in main, detect and enroll. This would
-remove the `RefCell` borrow across blocking receive.
-
-Capture shutdown closes a cloned socket and relies on the reader storing
-the end reason before dropping the sender. Playback drops its join handle
-at shutdown, so the sound thread can still hold a server connection.
-(app-host 5.1, 7.1, 7.2, 7.3, 10.1; app-pipeline 4.3, 5.1)
+Capture shutdown closes its cloned socket and joins the reader. Playback
+drops its join handle, so the sound thread can still hold a sound server
+connection during shutdown.
 
 ## APP-017 - Wake detection resets on error three ways, and debounces two ways
 
@@ -546,28 +522,13 @@ info asserting no line contains the transcribed text, and a Lua test asserting
 `--show-text` never appears in any bench's argv. (app-host 8.3, 9.1, 9.2, 9.3;
 app-pipeline 3.2, 9.1; whisper-engine 9.1; wake 9; bench-tooling 3.1, 9)
 
-## APP-025 - Stale examples, stray artefacts and a startup listing in the host layer
+## APP-025 - Wake sound configuration and PCM conversion comments are stale
 
-- `config.toml` has the commented example `wake_sound = "./sounds/wake.wav"`,
-  but no `sounds/` folder exists. `AudioConfig::wake_sound`'s doc says "Path to
-  WAV file", while playback accepts six formats.
-- `dump.wav` and `server.log` sit in the repository root. `ROST_DUMP_WAV` has no
-  default location, so dumps land wherever the user pointed it, typically the
-  repo root. Check whether these are ignored. The suggested home is
-  `recordings/` (which exists) or a documented scratch directory.
-- `audio::list_devices()` runs at every daemon start on its own connection,
-  which adds a server round trip and a full list to the log. It does make the
-  devices discoverable, but there is no subcommand for it (`rost devices` would
-  be the natural home), and the startup listing could go to debug.
-- Exit code 130 is a bare literal in `set_ctrlc_handler` (a
-  `const EXIT_INTERRUPTED`; see BUG-008).
-- `values.index()?` is discarded in `record`, and the stream index and queue
-  length are ignored. That is fine as protocol skipping.
-- `EmbeddingExtractor::extract` scales f32 to the i16 range and rounds, to match
-  openWakeWord's PCM-16 input, so audio the server already converted from s16 is
-  quantised twice. That is harmless, and worth a comment.
-
-(app-host 1.12, 10.3, 10.5, 10.6, 10.7; wake other)
+`AudioConfig::wake_sound` describes a WAV path, while playback accepts
+multiple formats. At the pulse recording protocol site, document why
+`values.index()?` is consumed and discarded. At `EmbeddingExtractor::extract`,
+explain the conversion to openWakeWord PCM-16 units and why prior server
+conversion from s16 does not require special handling.
 
 ## APP-051 - Pending dictations can outlast the intended window focus
 

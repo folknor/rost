@@ -6,8 +6,8 @@ fn stream(config: &AudioConfig) -> Result<(AudioStream<'_>, FakeServer)> {
     let (connection, server) = recording()?;
     let stream = AudioStream {
         config,
-        capture: RefCell::new(Ok(Capture::read(connection)?)),
-        device: RefCell::new(None),
+        capture: Ok(Capture::read(connection)?),
+        device: None,
         dump: None,
     };
     Ok((stream, server))
@@ -17,14 +17,14 @@ fn config() -> Result<AudioConfig> {
     Ok(toml::from_str("")?)
 }
 
-fn error(stream: &AudioStream) -> String {
+fn error(stream: &mut AudioStream) -> String {
     stream
         .recv()
         .map_or_else(|e| e.to_string(), |a| format!("{} samples", a.len()))
 }
 
 /// Everything until the audio ends, and why it does.
-fn rest(stream: &AudioStream) -> (Vec<f32>, String) {
+fn rest(stream: &mut AudioStream) -> (Vec<f32>, String) {
     let mut samples = Vec::new();
     loop {
         match stream.recv() {
@@ -37,25 +37,25 @@ fn rest(stream: &AudioStream) -> (Vec<f32>, String) {
 #[test]
 fn audio_comes_whole_whatever_the_server_cuts_it_into() -> Result<()> {
     let config = config()?;
-    let (stream, mut server) = stream(&config)?;
+    let (mut stream, mut server) = stream(&config)?;
     let sent: Vec<f32> = (0..2000).map(|i| i as f32).collect();
     let bytes: Vec<u8> = sent.iter().flat_map(|s| s.to_le_bytes()).collect();
     for part in bytes.chunks(777) {
         server.send_bytes(part)?;
     }
     server.tell(Event::Killed)?;
-    let (heard, why) = rest(&stream);
+    let (heard, why) = rest(&mut stream);
     assert_eq!(heard, sent);
     assert!(why.contains("ended the recording"), "{why}");
     // And it stays that way.
-    assert_eq!(error(&stream), why);
+    assert_eq!(error(&mut stream), why);
     Ok(())
 }
 
 #[test]
 fn a_microphone_that_stops_without_a_word_is_lost() -> Result<()> {
     let config = config()?;
-    let (stream, mut server) = stream(&config)?;
+    let (mut stream, mut server) = stream(&config)?;
     server.send_audio(&[0.5; CHUNK_SAMPLES])?;
     assert_eq!(stream.recv()?, [0.5; CHUNK_SAMPLES]);
     let started = Instant::now();
@@ -63,7 +63,7 @@ fn a_microphone_that_stops_without_a_word_is_lost() -> Result<()> {
     std::thread::sleep(NO_AUDIO_TIMEOUT / 2);
     server.tell(Event::Suspended(false))?;
     server.send_bytes(&[])?;
-    let why = error(&stream);
+    let why = error(&mut stream);
     assert!(why.contains("No audio"), "{why}");
     assert!(started.elapsed() < NO_AUDIO_TIMEOUT * 3 / 2);
     Ok(())
@@ -73,7 +73,7 @@ fn a_microphone_that_stops_without_a_word_is_lost() -> Result<()> {
 #[test]
 fn audio_lost_under_load_ends_the_capture() -> Result<()> {
     let config = config()?;
-    let (stream, mut server) = stream(&config)?;
+    let (mut stream, mut server) = stream(&config)?;
     for i in 0..CHANNEL_CHUNKS + 20 {
         // Fails once the capture has ended and closed the connection.
         if server.send_audio(&[i as f32; CHUNK_SAMPLES]).is_err() {
@@ -81,14 +81,13 @@ fn audio_lost_under_load_ends_the_capture() -> Result<()> {
         }
     }
     // Until the thread has ended, so that reading does not make room first.
-    let capture = stream.capture.borrow();
+    let capture = &stream.capture;
     while let Ok(capture) = capture.as_ref()
         && capture.ended.get().is_none()
     {
         std::thread::sleep(Duration::from_millis(5));
     }
-    drop(capture);
-    let (heard, why) = rest(&stream);
+    let (heard, why) = rest(&mut stream);
     let expected: Vec<f32> = (0..CHANNEL_CHUNKS)
         .flat_map(|i| [i as f32; CHUNK_SAMPLES])
         .collect();
@@ -114,17 +113,18 @@ fn the_dump_is_a_wav_file_of_what_was_heard() -> Result<()> {
     let path = folder.path().join("dump.wav");
     let config = config()?;
     let (mut stream, mut server) = stream(&config)?;
-    stream.dump = Some(RefCell::new(WavDump::create(&path)?));
+    stream.enable_dump(&path);
     server.send_audio(&[1.0; CHUNK_SAMPLES])?;
     server.send_audio(&[-0.5; 10])?;
     server.tell(Event::Killed)?;
-    assert_eq!(rest(&stream).0.len(), CHUNK_SAMPLES + 10);
+    assert_eq!(rest(&mut stream).0.len(), CHUNK_SAMPLES + 10);
     stream.stop();
 
     let file = std::fs::read(&path)?;
     let samples = CHUNK_SAMPLES + 10;
     assert_eq!(file.len(), 44 + 2 * samples);
     assert_eq!(file[..44], wav_header(u32::try_from(samples)?, SAMPLE_RATE));
+    assert_eq!(rost_wav::parse(&file)?.len(), samples);
     assert_eq!(file[44..46], i16::MAX.to_le_bytes());
     assert_eq!(file[file.len() - 2..], (-16384i16).to_le_bytes());
     Ok(())
@@ -146,7 +146,7 @@ fn a_real_server_is_heard() -> Result<()> {
     list_devices()?;
     let seconds = env("ROST_TEST_SECONDS").map_or(Ok(3), |s| s.parse())?;
     let started = Instant::now();
-    let stream = AudioStream::start(&config)?;
+    let mut stream = AudioStream::start(&config)?;
     println!("opened in {:?}", started.elapsed());
     let mut heard = 0;
     let mut peak = 0.0f32;

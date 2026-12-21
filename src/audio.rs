@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, anyhow, bail};
 use crossbeam_channel::{Receiver, Sender, TrySendError};
-use std::cell::RefCell;
+use rost_wav::{PCM_FULL_SCALE, wav_header};
 use std::fs::File;
 use std::io::{BufWriter, Seek, Write};
 use std::net::Shutdown;
@@ -91,60 +91,65 @@ pub fn choose_device(
 pub struct AudioStream<'a> {
     config: &'a AudioConfig,
     /// Why there is none, when the last attempt to open the microphone failed.
-    capture: RefCell<Result<Capture, String>>,
+    capture: Result<Capture, String>,
     /// Internal name of the last microphone, to find the same one again.
-    device: RefCell<Option<String>>,
+    device: Option<String>,
     /// Holds what `recv` has returned. Audio from before and after a gap ends
     /// up back to back in the file.
-    dump: Option<RefCell<WavDump>>,
+    dump: Option<WavDump>,
 }
 
 impl<'a> AudioStream<'a> {
     /// Open the configured microphone once and report startup failures to the caller.
     /// After capture starts, callers decide how to recover from interruptions.
+    /// Interactive enrollment drains old audio, detection reports the gap, and
+    /// the daemon retries after notifying the listener.
     pub fn start(config: &'a AudioConfig) -> Result<Self> {
-        let stream = Self {
+        let mut stream = Self {
             config,
-            capture: RefCell::new(Err("The microphone is not open".into())),
-            device: RefCell::new(None),
-            dump: WavDump::from_env().map(RefCell::new),
+            capture: Err("The microphone is not open".into()),
+            device: None,
+            dump: None,
         };
         stream.reopen()?;
         Ok(stream)
     }
 
+    pub fn enable_dump(&mut self, path: &Path) {
+        self.dump = WavDump::open(path);
+    }
+
     /// Block until an audio chunk is available. Returns 16kHz mono f32 samples.
     ///
     /// After an error nothing more comes before `reopen`.
-    pub fn recv(&self) -> Result<Vec<f32>> {
-        let capture = self.capture.borrow();
-        let chunk = capture.as_ref().map_err(|e| anyhow!("{e}"))?.recv()?;
-        if let Some(dump) = &self.dump {
-            dump.borrow_mut().write_samples(&chunk);
+    pub fn recv(&mut self) -> Result<Vec<f32>> {
+        let chunk = self.capture.as_ref().map_err(|e| anyhow!("{e}"))?.recv()?;
+        if let Some(dump) = &mut self.dump {
+            dump.write_samples(&chunk);
         }
         Ok(chunk)
     }
 
     /// Close the microphone and open it again.
-    pub fn reopen(&self) -> Result<()> {
+    pub fn reopen(&mut self) -> Result<()> {
         // First, since a device may refuse to be opened twice.
-        drop(
-            self.capture
-                .replace(Err("The microphone is not open".into())),
-        );
-        let previous = self.device.borrow().clone();
-        let opened = Capture::start(self.config, previous.as_deref());
+        drop(std::mem::replace(
+            &mut self.capture,
+            Err("The microphone is not open".into()),
+        ));
+        let previous = self.device.as_deref();
+        let opened = Capture::start(self.config, previous);
         match opened {
             Ok((capture, device)) => {
-                if previous.as_ref() != Some(&device.name) {
+                if previous != Some(device.name.as_str()) {
                     info!("Listening to {:?} ({})", device.description, device.name);
                 }
-                self.device.replace(Some(device.name));
-                drop(self.capture.replace(Ok(capture)));
+                self.device = Some(device.name);
+                self.capture = Ok(capture);
                 Ok(())
             }
             Err(e) => {
-                drop(self.capture.replace(Err(format!("{e:#}"))));
+                self.capture = Err(format!("{e:#}"));
                 Err(e)
             }
         }
@@ -155,7 +160,7 @@ impl<'a> AudioStream<'a> {
     /// For use after a wait in which nobody called `recv`: what was captured
     /// meanwhile is old, and some of it may be lost. If the microphone cannot
     /// be opened again, the next `recv` says why.
-    pub fn drain(&self) {
+    pub fn drain(&mut self) {
         if let Err(e) = self.reopen() {
             warn!("Cannot open the microphone: {e:#}");
         }
@@ -312,10 +317,8 @@ struct WavDump {
 }
 
 impl WavDump {
-    /// The file that `ROST_DUMP_WAV` names, if it does and can be created.
-    fn from_env() -> Option<Self> {
-        let path = PathBuf::from(std::env::var_os("ROST_DUMP_WAV")?);
-        match Self::create(&path) {
+    fn open(path: &Path) -> Option<Self> {
+        match Self::create(path) {
             Ok(dump) => {
                 info!("Dumping captured audio to {path:?}");
                 Some(dump)
@@ -342,7 +345,7 @@ impl WavDump {
             return;
         };
         for &s in samples {
-            let scaled = (s.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round();
+            let scaled = (s.clamp(-1.0, 1.0) * PCM_FULL_SCALE).round();
             #[allow(clippy::cast_possible_truncation)]
             let pcm = scaled.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
             if let Err(e) = writer.write_all(&pcm.to_le_bytes()) {
@@ -381,31 +384,6 @@ impl Drop for WavDump {
             Err(e) => warn!("Failed to finish WAV dump {:?}: {e}", self.path),
         }
     }
-}
-
-fn wav_header(num_samples: u32, sample_rate: u32) -> [u8; 44] {
-    let channels: u16 = 1;
-    let bits: u16 = 16;
-    let byte_rate = sample_rate * u32::from(channels) * u32::from(bits) / 8;
-    let block_align = channels * bits / 8;
-    let data_size = num_samples.saturating_mul(u32::from(block_align));
-    let riff_size = 36u32.saturating_add(data_size);
-
-    let mut h = [0u8; 44];
-    h[0..4].copy_from_slice(b"RIFF");
-    h[4..8].copy_from_slice(&riff_size.to_le_bytes());
-    h[8..12].copy_from_slice(b"WAVE");
-    h[12..16].copy_from_slice(b"fmt ");
-    h[16..20].copy_from_slice(&16u32.to_le_bytes());
-    h[20..22].copy_from_slice(&1u16.to_le_bytes()); // PCM
-    h[22..24].copy_from_slice(&channels.to_le_bytes());
-    h[24..28].copy_from_slice(&sample_rate.to_le_bytes());
-    h[28..32].copy_from_slice(&byte_rate.to_le_bytes());
-    h[32..34].copy_from_slice(&block_align.to_le_bytes());
-    h[34..36].copy_from_slice(&bits.to_le_bytes());
-    h[36..40].copy_from_slice(b"data");
-    h[40..44].copy_from_slice(&data_size.to_le_bytes());
-    h
 }
 
 #[cfg(test)]

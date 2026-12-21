@@ -18,20 +18,14 @@ whisper-kernels, vad-onnx, live, bench-tooling). The hygiene findings are in
 `notes/hygiene-app.md`, `notes/hygiene-whisper.md`, `notes/hygiene-vad-live.md`
 and `notes/hygiene-bench.md`. Unverified: hunters read the code and did not run it.
 
-## BUG-002 - `enroll` and `detect` ignore `config.wake_word.models_dir`
+## BUG-002 - Enrollment files do not identify the models that produced them
 
-`./models/wake_word` is spelled in `config::default_models_dir` and again as the
-`--models-dir` clap default on both `Enroll` and `Detect` in `src/main.rs`.
-`enroll` and `detect` load the config, for audio and VAD, but never read
-`wake_word.models_dir`. A user who moves the models and edits `config.toml`
-gets a working daemon and failing `enroll`/`detect`. Worse, they can enroll
-against one mel/embedding pair and detect live with another, and
-`ENROLLMENT_FORMAT_VERSION` does not catch that, because it versions code, not
-files. Fix: make the flag an `Option<PathBuf>` that falls back to the config
-value. The wake hunter also suggests storing the mel and embedding fingerprints
-(already computed by `rost-wake`'s `file::fixed`) in the enrollment file and
-refusing a mismatch. Enforce with a test that `Cli` with no flag resolves to the
-config value. Reported by three scopes. (app-host 1.8, app-pipeline 1.5, wake 1)
+An enrollment can be recorded with one mel or embedding weight set and used
+with another. The format version tracks extractor code. The architecture
+checks in `rost-wake::file::fixed` deliberately blank the weights before
+hashing, so those checks cannot identify a particular weight set. Record
+identities that cover the weights and decide how to handle existing
+enrollments without those identities.
 
 ## BUG-003 - A manifest cutoff silently overrides the configured wake threshold
 
@@ -43,32 +37,6 @@ derives the `.json` path from the `.onnx` path by `with_extension("json")`, is
 not mentioned in the config docs or the README either. Fix: let the config win
 when set (`Option<f32>`), or warn when both exist and differ. Enforce with the
 `Option` type plus a test. (wake 2)
-
-## BUG-007 - `ROST_DUMP_WAV` also makes `enroll` and `detect` dump, overwriting the file
-
-`ROST_DUMP_WAV` is read inside `AudioStream::start`, so every command that opens
-the microphone, `enroll` and `detect` included, writes to (and overwrites) the
-same dump whenever the variable is set. That is probably not intended. Fix:
-read it once at daemon startup and hand the dump to the stream. (app-host 2.3)
-
-## BUG-008 - A second Ctrl+C leaves the dump WAV with a zero-length header
-
-`set_ctrlc_handler` exits with `process::exit(130)` on the second Ctrl+C. That
-skips `WavDump::drop`, so the header is never sized. AGENTS.md says the dump is
-"sized correctly on graceful Ctrl+C shutdown", which is true only of the first
-Ctrl+C. Nothing is logged on the second either. Enforce by adding
-`std::process::exit` to clippy's `disallowed_methods`, with one allowed site.
-(app-host 1.12, 3.4)
-
-## BUG-010 - `read_wav_pcm16_mono_16k` accepts a file with no data chunk
-
-It returns an empty vec, and `run_probe_vad` then divides by zero for
-`global_rms`, printing NaN. A missing `fmt ` chunk is caught only because
-channels defaults to 0, and the message, "Expected mono, got 0 channels",
-misleads. It also truncates a cut-off chunk silently (`.min(bytes.len())`),
-accepts `data` before `fmt ` and accepts zero samples, all of which
-`rost-bench`'s `wav.rs` refuses (see APP-012). Fix: track "seen fmt" and "seen
-data" explicitly. Enforce with a test. (app-host 4.5, bench-tooling 1.10)
 
 ## BUG-015 - The VAD load error names the model path twice
 
@@ -114,3 +82,11 @@ thread does not complete a channel receive. A silent server can add the
 five-second first audio timeout to shutdown. Check shutdown before entering
 the next receive as well as after it. Exercise a successful reopen with
 shutdown requested before it returns and no first packet.
+
+## BUG-085 - The PCM-16 reader ignores the RIFF container length
+
+The reader shared by the app and benchmarks walks the entire file after the
+RIFF header. It can accept a data chunk outside the declared RIFF container,
+and a file cut off after a complete data chunk can pass even when the RIFF
+size claims more bytes. Bound chunk traversal by the declared size and update
+the test fixtures that currently use a placeholder RIFF length.

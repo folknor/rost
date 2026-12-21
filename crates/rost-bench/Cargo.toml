@@ -14,6 +14,7 @@ anyhow = "1"
 clap = { version = "4.6.1", features = ["derive"] }
 rost-live = { path = "../rost-live" }
 rost-vad = { path = "../rost-vad" }
+rost-wav = { path = "../rost-wav" }
 rost-whisper = { path = "../rost-whisper" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

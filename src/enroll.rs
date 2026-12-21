@@ -198,7 +198,8 @@ pub fn run(
     let vad_config = VadConfig::for_enrollment(vad_model_path);
     let mut vad = SileroVad::new(&vad_config).context("Failed to initialize VAD")?;
 
-    let audio_stream = AudioStream::start(audio_config).context("Failed to start audio capture")?;
+    let mut audio_stream =
+        AudioStream::start(audio_config).context("Failed to start audio capture")?;
 
     let mut samples = Vec::new();
 

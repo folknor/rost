@@ -39,7 +39,8 @@ pub fn run(
     let mut extractor =
         EmbeddingExtractor::new(models_dir).context("Failed to initialize embedding extractor")?;
 
-    let audio_stream = AudioStream::start(audio_config).context("Failed to start audio capture")?;
+    let mut audio_stream =
+        AudioStream::start(audio_config).context("Failed to start audio capture")?;
 
     // Sliding window of recent embeddings
     let window_capacity = matcher.window_capacity();

@@ -573,6 +573,7 @@ dependencies = [
  "rost-live",
  "rost-vad",
  "rost-wake",
+ "rost-wav",
  "rost-whisper",
  "serde",
  "serde_json",
@@ -592,6 +593,7 @@ dependencies = [
  "clap",
  "rost-live",
  "rost-vad",
+ "rost-wav",
  "rost-whisper",
  "serde",
  "serde_json",
@@ -623,6 +625,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "rost-onnx",
+]
+
+[[package]]
+name = "rost-wav"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
 ]
 
 [[package]]
