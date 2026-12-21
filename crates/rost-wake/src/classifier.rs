@@ -38,9 +38,11 @@ impl Classifier {
 
     /// Classify one window, oldest embedding first.
     pub fn score(&mut self, input: &[f32]) -> Result<f32> {
+        let expected = self.first.inputs();
         ensure!(
-            input.len() == self.first.inputs(),
-            "incorrect classifier window length"
+            input.len() == expected,
+            "incorrect classifier window length: got {} values, expected {expected}",
+            input.len()
         );
         let score = self.first.run(input)?;
         if let Some((threshold, verifier)) = &mut self.verifier

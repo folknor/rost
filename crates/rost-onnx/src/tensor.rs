@@ -1,5 +1,5 @@
 use crate::wire::Fields;
-use crate::{Result, error};
+use crate::{Error, ErrorKind, Result, error};
 
 /// ONNX's numbers for the types of a tensor's elements that can be read here.
 pub mod data_type {
@@ -27,6 +27,8 @@ pub enum Data<'a> {
     Raw(&'a [u8]),
     Floats(Vec<f32>),
     Ints(Vec<i64>),
+    /// No values were stored. Valid for a tensor with zero elements.
+    Missing,
     /// In another file, or in a form that is not read here.
     Unsupported,
 }
@@ -40,18 +42,21 @@ impl<'a> Tensor<'a> {
         let mut unsupported = false;
         let mut fields = Fields::of(message);
         while let Some((number, field)) = fields.next()? {
-            match number {
-                1 => field.ints(&mut dims)?,
-                2 => data_type = field.int()?,
-                4 => field.floats(&mut floats)?,
-                7 => field.ints(&mut ints)?,
-                8 => name = field.text()?,
-                9 => raw = Some(field.bytes()?),
-                14 => unsupported |= field.int()? != 0,
-                // A segment, the lists of other types, and where external data is.
-                3 | 5 | 6 | 10 | 11 | 13 => unsupported = true,
-                _ => {}
-            }
+            fields.read(number, field, || {
+                match number {
+                    1 => field.ints(&mut dims)?,
+                    2 => data_type = field.int()?,
+                    4 => field.floats(&mut floats)?,
+                    7 => field.ints(&mut ints)?,
+                    8 => name = field.text()?,
+                    9 => raw = Some(field.bytes()?),
+                    14 => unsupported |= field.int()? != 0,
+                    // A segment, the lists of other types, and where external data is.
+                    3 | 5 | 6 | 10 | 11 | 13 => unsupported = true,
+                    _ => {}
+                }
+                Ok(())
+            })?;
         }
         let shape: std::result::Result<_, _> = dims.into_iter().map(usize::try_from).collect();
         let Ok(shape) = shape else {
@@ -65,10 +70,12 @@ impl<'a> Tensor<'a> {
             Data::Unsupported
         } else if let Some(raw) = raw {
             Data::Raw(raw)
-        } else if data_type == data_type::FLOAT {
+        } else if !floats.is_empty() && data_type == data_type::FLOAT {
             Data::Floats(floats)
-        } else if data_type == data_type::INT64 {
+        } else if !ints.is_empty() && data_type == data_type::INT64 {
             Data::Ints(ints)
+        } else if matches!(data_type, data_type::FLOAT | data_type::INT64) {
+            Data::Missing
         } else {
             Data::Unsupported
         };
@@ -100,7 +107,12 @@ impl<'a> Tensor<'a> {
         if values.iter().all(|value| value.is_finite()) {
             Ok(values)
         } else {
-            error(format!("{name} has values that are not finite"))
+            Err(Error {
+                message: format!("{name} has values that are not finite"),
+                kind: ErrorKind::NonFinite,
+                offset: None,
+                field_path: Vec::new(),
+            })
         }
     }
 
@@ -134,6 +146,8 @@ impl<'a> Tensor<'a> {
                     ));
                 }
             },
+            Data::Missing if shape.contains(&0) => Vec::new(),
+            Data::Missing => return error(format!("the tensor {name:?} has no data")),
             data => match listed(data) {
                 Some(values) => values.clone(),
                 None => {

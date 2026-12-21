@@ -27,7 +27,7 @@ fn connected<T: Send + 'static>(
 fn finish<T>(thread: JoinHandle<Result<T>>) -> Result<T> {
     thread
         .join()
-        .map_err(|_| anyhow!("The fake server panicked"))?
+        .map_err(|_| anyhow::anyhow!("The fake server panicked"))?
 }
 
 pub struct FakeServer {
@@ -385,4 +385,13 @@ fn the_socket_is_looked_for_in_order() -> Result<()> {
     );
     assert!(paths(&[("PULSE_SERVER", "tcp:host")]).is_err());
     Ok(())
+}
+
+#[test]
+fn an_explicit_cookie_read_error_preserves_its_path_and_cause() {
+    let path = PathBuf::from("Cargo.toml").join("cookie");
+    let error = cookie(|name| (name == "PULSE_COOKIE").then(|| path.clone().into_os_string()))
+        .expect_err("cannot open a cookie inside a regular file");
+    assert!(error.to_string().contains(&path.display().to_string()));
+    assert!(error.downcast_ref::<std::io::Error>().is_some());
 }

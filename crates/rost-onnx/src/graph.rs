@@ -78,15 +78,18 @@ impl<'a> Model<'a> {
         let mut graph = None;
         let mut fields = Fields::of(file);
         while let Some((number, field)) = fields.next()? {
-            match number {
-                7 => {
-                    if graph.replace(Graph::read(field.bytes()?, 0)?).is_some() {
-                        return error("the file has two main graphs");
+            fields.read(number, field, || {
+                match number {
+                    7 => {
+                        if graph.replace(Graph::read(field.bytes()?, 0)?).is_some() {
+                            return error("the file has two main graphs");
+                        }
                     }
+                    8 => opsets.push(Opset::read(field.bytes()?)?),
+                    _ => {}
                 }
-                8 => opsets.push(Opset::read(field.bytes()?)?),
-                _ => {}
-            }
+                Ok(())
+            })?;
         }
         match graph {
             Some(graph) => Ok(Self {
@@ -138,11 +141,14 @@ impl<'a> Opset<'a> {
         let (mut domain, mut version) = ("", 0);
         let mut fields = Fields::of(message);
         while let Some((number, field)) = fields.next()? {
-            match number {
-                1 => domain = field.text()?,
-                2 => version = field.int()?,
-                _ => {}
-            }
+            fields.read(number, field, || {
+                match number {
+                    1 => domain = field.text()?,
+                    2 => version = field.int()?,
+                    _ => {}
+                }
+                Ok(())
+            })?;
         }
         Ok(Self { domain, version })
     }
@@ -156,13 +162,16 @@ impl<'a> Graph<'a> {
         let mut graph = Self::default();
         let mut fields = Fields::of(message);
         while let Some((number, field)) = fields.next()? {
-            match number {
-                1 => graph.nodes.push(Node::read(field.bytes()?, depth)?),
-                5 => graph.initializers.push(Tensor::read(field.bytes()?)?),
-                11 => graph.inputs.push(value_name(field.bytes()?)?),
-                12 => graph.outputs.push(value_name(field.bytes()?)?),
-                _ => {}
-            }
+            fields.read(number, field, || {
+                match number {
+                    1 => graph.nodes.push(Node::read(field.bytes()?, depth)?),
+                    5 => graph.initializers.push(Tensor::read(field.bytes()?)?),
+                    11 => graph.inputs.push(value_name(field.bytes()?)?),
+                    12 => graph.outputs.push(value_name(field.bytes()?)?),
+                    _ => {}
+                }
+                Ok(())
+            })?;
         }
         let mut seen = HashSet::new();
         let computed = graph.nodes.iter().flat_map(|node| &node.outputs).copied();
@@ -209,17 +218,20 @@ impl<'a> Node<'a> {
         let mut node = Self::default();
         let mut fields = Fields::of(message);
         while let Some((number, field)) = fields.next()? {
-            match number {
-                1 => node.inputs.push(field.text()?),
-                2 => node.outputs.push(field.text()?),
-                3 => node.name = field.text()?,
-                4 => node.op = field.text()?,
-                5 => node
-                    .attributes
-                    .push(Attribute::read(field.bytes()?, depth)?),
-                7 => node.domain = field.text()?,
-                _ => {}
-            }
+            fields.read(number, field, || {
+                match number {
+                    1 => node.inputs.push(field.text()?),
+                    2 => node.outputs.push(field.text()?),
+                    3 => node.name = field.text()?,
+                    4 => node.op = field.text()?,
+                    5 => node
+                        .attributes
+                        .push(Attribute::read(field.bytes()?, depth)?),
+                    7 => node.domain = field.text()?,
+                    _ => {}
+                }
+                Ok(())
+            })?;
         }
         Ok(node)
     }
@@ -247,19 +259,22 @@ impl<'a> Attribute<'a> {
         let (mut floats, mut ints, mut strings) = (Vec::new(), Vec::new(), Vec::new());
         let mut fields = Fields::of(message);
         while let Some((number, field)) = fields.next()? {
-            match number {
-                1 => name = field.text()?,
-                2 => float = field.float()?,
-                3 => int = field.int()?,
-                4 => string = field.bytes()?,
-                5 => tensor = Some(Tensor::read(field.bytes()?)?),
-                6 => graph = Some(Graph::read(field.bytes()?, depth + 1)?),
-                7 => field.floats(&mut floats)?,
-                8 => field.ints(&mut ints)?,
-                9 => strings.push(field.bytes()?),
-                20 => kind = field.int()?,
-                _ => {}
-            }
+            fields.read(number, field, || {
+                match number {
+                    1 => name = field.text()?,
+                    2 => float = field.float()?,
+                    3 => int = field.int()?,
+                    4 => string = field.bytes()?,
+                    5 => tensor = Some(Tensor::read(field.bytes()?)?),
+                    6 => graph = Some(Graph::read(field.bytes()?, depth + 1)?),
+                    7 => field.floats(&mut floats)?,
+                    8 => field.ints(&mut ints)?,
+                    9 => strings.push(field.bytes()?),
+                    20 => kind = field.int()?,
+                    _ => {}
+                }
+                Ok(())
+            })?;
         }
         let value = match (kind, tensor, graph) {
             (1, _, _) => Value::Float(float),
@@ -282,9 +297,12 @@ fn value_name(message: &[u8]) -> Result<&str> {
     let mut name = "";
     let mut fields = Fields::of(message);
     while let Some((number, field)) = fields.next()? {
-        if number == 1 {
-            name = field.text()?;
-        }
+        fields.read(number, field, || {
+            if number == 1 {
+                name = field.text()?;
+            }
+            Ok(())
+        })?;
     }
     Ok(name)
 }
@@ -303,6 +321,14 @@ mod tests {
         bytes.push(u8::try_from(len).expect("small"));
         bytes.extend(content);
         bytes
+    }
+
+    #[test]
+    fn nested_field_error_has_file_offset_and_path() {
+        let file = field(7, &field(1, &field(4, &[0xff])));
+        let error = Model::read(&file).expect_err("invalid node operator name");
+        assert_eq!(error.offset, Some(4));
+        assert_eq!(error.field_path, [7, 1, 4]);
     }
 
     fn node(op: &str, inputs: &[&str], outputs: &[&str], attributes: &[Vec<u8>]) -> Vec<u8> {
@@ -390,7 +416,7 @@ mod tests {
     fn a_name_with_two_values_is_an_error() {
         let graph = [field(5, &two("w")), node("Relu", &["x"], &["w"], &[])].concat();
         let error = Model::read(&field(7, &graph)).expect_err("ambiguous");
-        assert!(error.0.contains("twice"), "{error}");
+        assert!(error.message.contains("twice"), "{error}");
     }
 
     #[test]

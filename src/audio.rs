@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender, TrySendError};
 use rost_wav::{MAX_MONO_SAMPLES, PCM_FULL_SCALE, wav_header};
 use std::fs::File;
@@ -14,6 +14,64 @@ use tracing::{error, info, warn};
 use crate::config::{AudioConfig, DeviceChoice};
 pub mod env;
 use crate::pulse::{self, Connection, Device, Direction};
+
+#[derive(Clone, Debug)]
+pub(crate) struct SharedError(Arc<anyhow::Error>);
+
+impl From<anyhow::Error> for SharedError {
+    fn from(error: anyhow::Error) -> Self {
+        Self(Arc::new(error))
+    }
+}
+
+impl std::fmt::Display for SharedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for SharedError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref().as_ref())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum AudioError {
+    NotOpen,
+    NotFound { wanted: String, available: String },
+    Open(SharedError),
+    Lost(SharedError),
+    TimedOut(Duration),
+    TooSlow,
+    Ended,
+}
+
+impl std::fmt::Display for AudioError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotOpen => f.write_str("The microphone is not open"),
+            Self::NotFound { wanted, available } => {
+                write!(f, "No device matches {wanted:?}. There are: {available}")
+            }
+            Self::Open(error) | Self::Lost(error) => std::fmt::Display::fmt(error, f),
+            Self::TimedOut(timeout) => write!(f, "No audio for {timeout:?}"),
+            Self::TooSlow => {
+                f.write_str("røst could not keep up with the microphone, so audio was lost")
+            }
+            Self::Ended => f.write_str("Audio capture ended"),
+        }
+    }
+}
+
+impl std::error::Error for AudioError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Open(error) | Self::Lost(error) => error.source(),
+            _ => None,
+        }
+    }
+}
 
 /// Sample rate of the entire pipeline (VAD, wake word and STT all require 16kHz).
 const SAMPLE_RATE: u32 = 16_000;
@@ -82,7 +140,11 @@ pub fn choose_device(
     };
     let Some(device) = found.first() else {
         let all: Vec<&Device> = devices.iter().filter(|d| !d.monitor).collect();
-        bail!("No device matches {wanted:?}. There are: {}", names(&all));
+        return Err(AudioError::NotFound {
+            wanted: wanted.clone(),
+            available: names(&all),
+        }
+        .into());
     };
     if found.len() > 1 && previous != Some(device.name.as_str()) {
         warn!(
@@ -102,7 +164,7 @@ pub fn choose_device(
 pub struct AudioStream<'a> {
     config: &'a AudioConfig,
     /// Why there is none, when the last attempt to open the microphone failed.
-    capture: Result<Capture, String>,
+    capture: Result<Capture, AudioError>,
     /// Internal name of the last microphone, to find the same one again.
     device: Option<String>,
     /// Holds what `recv` has returned. Audio from before and after a gap ends
@@ -118,7 +180,7 @@ impl<'a> AudioStream<'a> {
     pub fn start(config: &'a AudioConfig) -> Result<Self> {
         let mut stream = Self {
             config,
-            capture: Err("The microphone is not open".into()),
+            capture: Err(AudioError::NotOpen),
             device: None,
             dump: None,
         };
@@ -134,7 +196,7 @@ impl<'a> AudioStream<'a> {
     ///
     /// After an error nothing more comes before `reopen`.
     pub fn recv(&mut self) -> Result<Vec<f32>> {
-        let chunk = self.capture.as_ref().map_err(|e| anyhow!("{e}"))?.recv()?;
+        let chunk = self.capture.as_ref().map_err(Clone::clone)?.recv()?;
         if let Some(dump) = &mut self.dump {
             dump.write_samples(&chunk);
         }
@@ -146,7 +208,7 @@ impl<'a> AudioStream<'a> {
         // First, since a device may refuse to be opened twice.
         drop(std::mem::replace(
             &mut self.capture,
-            Err("The microphone is not open".into()),
+            Err(AudioError::NotOpen),
         ));
         let previous = self.device.as_deref();
         let opened = Capture::start(self.config, previous);
@@ -160,8 +222,9 @@ impl<'a> AudioStream<'a> {
                 Ok(())
             }
             Err(e) => {
-                self.capture = Err(format!("{e:#}"));
-                Err(e)
+                let error = AudioError::Open(e.into());
+                self.capture = Err(error.clone());
+                Err(error.into())
             }
         }
     }
@@ -192,7 +255,7 @@ impl<'a> AudioStream<'a> {
 struct Capture {
     receiver: Receiver<Vec<f32>>,
     /// Why there is no more audio. Set before the channel closes.
-    ended: Arc<OnceLock<String>>,
+    ended: Arc<OnceLock<AudioError>>,
     /// The thread's own socket. Shutting it down ends the thread.
     socket: UnixStream,
     /// `None` only while dropping.
@@ -242,7 +305,7 @@ impl Capture {
             .spawn(move || {
                 if let Err(e) = read_audio(&mut connection, &sender, timing, clock) {
                     // Nobody else sets it.
-                    reason.set(format!("{e:#}")).ok();
+                    reason.set(e).ok();
                 }
             })
             .context("Failed to spawn the audio capture thread")?;
@@ -254,12 +317,11 @@ impl Capture {
         })
     }
 
-    fn recv(&self) -> Result<Vec<f32>> {
+    fn recv(&self) -> Result<Vec<f32>, AudioError> {
         // The thread ends when the audio stops, so this does not wait forever.
-        self.receiver.recv().map_err(|_| {
-            let reason = self.ended.get().map_or("Audio capture ended", |r| r);
-            anyhow!("{reason}")
-        })
+        self.receiver
+            .recv()
+            .map_err(|_| self.ended.get().cloned().unwrap_or(AudioError::Ended))
     }
 }
 
@@ -287,25 +349,26 @@ fn read_audio(
     sender: &Sender<Vec<f32>>,
     timing: CaptureTiming,
     clock: impl Fn() -> Result<Duration>,
-) -> Result<()> {
+) -> Result<(), AudioError> {
     let mut bytes = Vec::new();
     let mut timeout = timing.first;
-    let mut capture_deadline = clock()? + timeout;
+    let lost = |error: anyhow::Error| AudioError::Lost(error.into());
+    let mut capture_deadline = clock().map_err(lost)? + timeout;
     let mut socket_deadline = Instant::now() + timeout;
     let gap = loop {
         let audio = match connection.recorded(socket_deadline) {
             Ok(Some(audio)) => audio,
-            Ok(None) => break anyhow!("No audio for {timeout:?}"),
-            Err(e) => break e,
+            Ok(None) => break AudioError::TimedOut(timeout),
+            Err(e) => break lost(e),
         };
         // Socket waits use Instant, which stops during system suspend on Linux.
         // Check the capture clock before accepting even a packet already queued.
         let now = match clock() {
             Ok(now) => now,
-            Err(e) => break e,
+            Err(e) => break lost(e),
         };
         if now > capture_deadline {
-            break anyhow!("No audio for {timeout:?}");
+            break AudioError::TimedOut(timeout);
         }
         if !audio.is_empty() {
             bytes.extend(audio);
@@ -318,7 +381,7 @@ fn read_audio(
                 Ok(()) => {}
                 Err(TrySendError::Disconnected(_)) => return Ok(()),
                 Err(TrySendError::Full(_)) => {
-                    bail!("røst could not keep up with the microphone, so audio was lost")
+                    return Err(AudioError::TooSlow);
                 }
             }
         }

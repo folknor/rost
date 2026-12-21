@@ -25,20 +25,45 @@ use std::fmt;
 
 /// Why a file cannot be used, for people to read.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Error(pub String);
+pub struct Error {
+    pub message: String,
+    pub kind: ErrorKind,
+    /// Zero-based byte offset of the field, when available.
+    pub offset: Option<usize>,
+    /// Protobuf field numbers from the outermost message to the failing field.
+    pub field_path: Vec<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorKind {
+    Invalid,
+    NonFinite,
+}
 
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)?;
+        if let Some(offset) = self.offset {
+            write!(f, " at byte {offset}")?;
+        }
+        if !self.field_path.is_empty() {
+            write!(f, " (protobuf fields {:?})", self.field_path)?;
+        }
+        Ok(())
     }
 }
 
 impl std::error::Error for Error {}
 
 fn error<T>(what: impl Into<String>) -> Result<T> {
-    Err(Error(what.into()))
+    Err(Error {
+        message: what.into(),
+        kind: ErrorKind::Invalid,
+        offset: None,
+        field_path: Vec::new(),
+    })
 }
 
 /// FNV-1a over bytes, for reproducible fingerprints.

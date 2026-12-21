@@ -61,18 +61,18 @@ pub fn speech_ranges(
 ) -> Result<Vec<Range<usize>>> {
     let expected = samples.div_ceil(FRAME_SAMPLES);
     if probabilities.len() != expected {
-        return Err(Error::Options(format!(
-            "{samples} samples need {expected} frame probabilities, got {}",
-            probabilities.len()
-        )));
+        return Err(Error::Options(crate::OptionError::FrameCount {
+            expected,
+            actual: probabilities.len(),
+            samples,
+        }));
     }
     let longest = frames(options.max_ms);
     let shortest = longest / 3;
     if shortest == 0 {
-        return Err(Error::Options(format!(
-            "ranges of at most {} ms are too short to divide speech into",
-            options.max_ms
-        )));
+        return Err(Error::Options(crate::OptionError::RangeTooShort {
+            max_ms: options.max_ms,
+        }));
     }
 
     let stretches = stretches(probabilities, options);

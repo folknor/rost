@@ -14,11 +14,17 @@ pub enum Field<'a> {
 /// Goes through the fields of a message.
 pub struct Fields<'a> {
     rest: &'a [u8],
+    len: usize,
+    start: usize,
 }
 
 impl<'a> Fields<'a> {
     pub fn of(message: &'a [u8]) -> Self {
-        Self { rest: message }
+        Self {
+            rest: message,
+            len: message.len(),
+            start: 0,
+        }
     }
 
     /// The number and value of the next field, or `None` at the end.
@@ -26,8 +32,40 @@ impl<'a> Fields<'a> {
         if self.rest.is_empty() {
             return Ok(None);
         }
-        let key = varint(&mut self.rest)?;
-        let field = match key & 7 {
+        self.start = self.len - self.rest.len();
+        let key = varint(&mut self.rest).map_err(|mut error| {
+            error.offset = Some(self.start);
+            error
+        })?;
+        let field = self.read_value(key & 7).map_err(|mut error| {
+            error.offset = Some(self.start);
+            error.field_path.push(key >> 3);
+            error
+        })?;
+        Ok(Some((key >> 3, field)))
+    }
+
+    pub fn read(
+        &self,
+        number: u64,
+        field: Field<'a>,
+        parse: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        parse().map_err(|mut error| {
+            let offset = match (error.offset, field) {
+                (Some(offset), Field::Bytes(bytes)) => {
+                    self.len - self.rest.len() - bytes.len() + offset
+                }
+                _ => self.start,
+            };
+            error.offset = Some(offset);
+            error.field_path.insert(0, number);
+            error
+        })
+    }
+
+    fn read_value(&mut self, wire_type: u64) -> Result<Field<'a>> {
+        let field = match wire_type {
             0 => Field::Varint(varint(&mut self.rest)?),
             1 => Field::Fixed64(self.array()?),
             2 => {
@@ -44,7 +82,7 @@ impl<'a> Fields<'a> {
             5 => Field::Fixed32(self.array()?),
             other => return error(format!("this is not an ONNX file (wire type {other})")),
         };
-        Ok(Some((key >> 3, field)))
+        Ok(field)
     }
 
     fn array<const N: usize>(&mut self) -> Result<[u8; N]> {

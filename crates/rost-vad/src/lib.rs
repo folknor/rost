@@ -27,7 +27,7 @@ mod threshold;
 pub use clip::{ClipOptions, speech_ranges};
 pub use cut::{Cut, cut_point};
 pub use endpoint::{End, EndpointOptions, Endpointer};
-pub use error::{Error, Result};
+pub use error::{Error, OptionError, Result};
 pub use silero::{Silero, Stream};
 pub use threshold::Threshold;
 

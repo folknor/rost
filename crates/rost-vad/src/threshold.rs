@@ -10,9 +10,7 @@ impl Threshold {
         if speech > 0.0 && speech <= 1.0 {
             Ok(Self(speech))
         } else {
-            Err(Error::Options(format!(
-                "the speech threshold is {speech}, but must be above 0 and at most 1"
-            )))
+            Err(Error::Options(crate::OptionError::Threshold(speech)))
         }
     }
 

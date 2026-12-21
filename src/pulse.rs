@@ -13,10 +13,10 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use tracing::{debug, info};
 
-use crate::audio::env;
+use crate::audio::{SharedError, env};
 
 mod wire;
 
@@ -82,9 +82,11 @@ pub fn matching<'d>(
 struct Server {
     paths: Vec<PathBuf>,
     cookie: Vec<u8>,
+    cookie_paths: Vec<PathBuf>,
 }
 
-static SERVER: LazyLock<Result<Server>> = LazyLock::new(Server::discover);
+static SERVER: LazyLock<Result<Server, SharedError>> =
+    LazyLock::new(|| Server::discover().map_err(SharedError::from));
 
 impl Server {
     fn discover() -> Result<Self> {
@@ -111,9 +113,11 @@ impl Server {
                 let id = id.trim();
                 (!id.is_empty()).then(|| id.to_owned())
             });
+        let (cookie, cookie_paths) = cookie(env)?;
         Ok(Self {
             paths: socket_paths(env, uid, machine_id.as_deref())?,
-            cookie: cookie(env),
+            cookie,
+            cookie_paths,
         })
     }
 }
@@ -139,7 +143,7 @@ impl Connection {
 
     /// Expose the socket before authentication so a worker can be interrupted.
     pub fn open_with(on_connect: impl FnOnce(&UnixStream) -> Result<()>) -> Result<Self> {
-        let server = SERVER.as_ref().map_err(|e| anyhow!("{e:#}"))?;
+        let server = SERVER.as_ref().map_err(Clone::clone)?;
         let deadline = Instant::now() + SERVER_LIMIT;
         let mut failures = Vec::new();
         for path in &server.paths {
@@ -148,7 +152,10 @@ impl Connection {
                     on_connect(&socket)?;
                     let connection = Self::handshake(socket, &server.cookie, deadline)
                         .with_context(|| {
-                            format!("The sound server at {} did not let us in", path.display())
+                            format!(
+                                "The sound server at {} did not let us in (cookie paths tried: {:?})",
+                                path.display(), server.cookie_paths
+                            )
                         })?;
                     info!(socket = %path.display(), "Connected to the sound server");
                     return Ok(connection);
@@ -502,24 +509,36 @@ pub fn take_samples(bytes: &mut Vec<u8>, count: usize) -> Vec<f32> {
 }
 
 /// The server's answer to a request it did not carry out.
+#[derive(Debug)]
+pub(crate) struct ServerRefused {
+    pub code: u32,
+}
+
+impl fmt::Display for ServerRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let meaning = match self.code {
+            1 => "access denied",
+            3 => "invalid argument",
+            5 => "no such device",
+            6 => "connection refused",
+            8 => "timeout",
+            15 => "bad state",
+            18 => "too large",
+            19 => "not supported",
+            26 => "device busy",
+            _ => "see the error codes of PulseAudio",
+        };
+        write!(f, "The sound server refused: {meaning} ({})", self.code)
+    }
+}
+
+impl std::error::Error for ServerRefused {}
+
 fn refusal(body: &[u8]) -> anyhow::Error {
-    let code = match Reader(body).u32() {
-        Ok(code) => code,
-        Err(e) => return e,
-    };
-    let meaning = match code {
-        1 => "access denied",
-        3 => "invalid argument",
-        5 => "no such device",
-        6 => "connection refused",
-        8 => "timeout",
-        15 => "bad state",
-        18 => "too large",
-        19 => "not supported",
-        26 => "device busy",
-        _ => "see the error codes of PulseAudio",
-    };
-    anyhow!("The sound server refused: {meaning} ({code})")
+    match Reader(body).u32() {
+        Ok(code) => ServerRefused { code }.into(),
+        Err(error) => error,
+    }
 }
 
 fn parse_devices(reply: &[u8], direction: Direction) -> Result<Vec<Device>> {
@@ -621,19 +640,38 @@ fn socket_paths(
 
 /// What proves to the server that we are the same user, where it does not see
 /// that by itself. Servers that do still want something of this length.
-fn cookie(env: impl Fn(&str) -> Option<OsString>) -> Vec<u8> {
+fn cookie(env: impl Fn(&str) -> Option<OsString>) -> Result<(Vec<u8>, Vec<PathBuf>)> {
+    if let Some(path) = env("PULSE_COOKIE").map(PathBuf::from) {
+        let bytes = std::fs::read(&path)
+            .with_context(|| format!("Cannot read PULSE_COOKIE at {}", path.display()))?;
+        ensure!(
+            bytes.len() == COOKIE_LENGTH,
+            "PULSE_COOKIE at {} has {} bytes, expected {COOKIE_LENGTH}",
+            path.display(),
+            bytes.len()
+        );
+        return Ok((bytes, vec![path]));
+    }
     let in_folder = |name: &str, file: &str| env(name).map(|f| PathBuf::from(f).join(file));
-    [
-        env("PULSE_COOKIE").map(PathBuf::from),
+    let mut tried = Vec::new();
+    for path in [
         in_folder("XDG_CONFIG_HOME", "pulse/cookie"),
         in_folder("HOME", ".config/pulse/cookie"),
         in_folder("HOME", ".pulse-cookie"),
     ]
     .into_iter()
     .flatten()
-    .filter_map(|path| std::fs::read(path).ok())
-    .find(|cookie| cookie.len() == COOKIE_LENGTH)
-    .unwrap_or_else(|| vec![0; COOKIE_LENGTH])
+    {
+        let bytes = std::fs::read(&path);
+        tried.push(path);
+        if let Ok(bytes) = bytes
+            && bytes.len() == COOKIE_LENGTH
+        {
+            return Ok((bytes, tried));
+        }
+    }
+    debug!(paths = ?tried, "No usable PulseAudio cookie found, using a zero cookie");
+    Ok((vec![0; COOKIE_LENGTH], tried))
 }
 
 #[cfg(test)]

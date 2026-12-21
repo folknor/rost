@@ -39,17 +39,18 @@ pub(super) const KNOWN: [(u64, &str); 4] = [
 
 /// Reads a network whose file has one of the fingerprints in `known`.
 pub fn read(file: &[u8], known: &[(u64, &str)]) -> Result<Network> {
-    let model = Model::read(file).map_err(|e| Error::Model(e.to_string()))?;
-    let found = fingerprint(&model).map_err(|e| Error::Model(e.to_string()))?;
+    let model = Model::read(file).map_err(Error::Damaged)?;
+    let found = fingerprint(&model).map_err(Error::Damaged)?;
     if !known.iter().any(|&(fingerprint, _)| fingerprint == found) {
         let versions = known
             .iter()
             .map(|&(_, label)| label)
             .collect::<Vec<_>>()
             .join(", ");
-        return Err(Error::Model(format!(
-            "this is not a Silero VAD file that is known to work. Supported versions: {versions}. The file's network has the fingerprint {found:#018x}"
-        )));
+        return Err(Error::UnknownNetwork {
+            fingerprint: found,
+            supported: versions,
+        });
     }
 
     let graph = model
@@ -63,7 +64,12 @@ pub fn read(file: &[u8], known: &[(u64, &str)]) -> Result<Network> {
     Network::load(|name, shape| {
         weight(graph, name)?
             .finite_floats(name, shape)
-            .map_err(|e| Error::Model(e.to_string()))
+            .map_err(|error| match error.kind {
+                rost_onnx::ErrorKind::NonFinite => Error::NonFiniteWeight {
+                    name: name.to_owned(),
+                },
+                rost_onnx::ErrorKind::Invalid => Error::Damaged(error),
+            })
     })
 }
 
@@ -196,14 +202,18 @@ mod tests {
         let error = read(&file, &[(fingerprint_of(&file), "test model")])
             .err()
             .expect("not finite");
-        assert!(error.to_string().contains("not finite"), "{error}");
+        assert!(matches!(error, Error::NonFiniteWeight { .. }), "{error}");
     }
 
     #[test]
     fn damaged_and_unrelated_files_are_refused() {
         let good = file("reflect", BRANCHES, 0.0);
         let known = [(fingerprint_of(&good), "test model")];
-        assert!(read(&good[..good.len() - 1], &known).is_err());
+        let error = read(&good[..good.len() - 1], &known)
+            .err()
+            .expect("damaged file");
+        assert!(matches!(error, Error::Damaged(_)), "{error}");
+        assert!(std::error::Error::source(&error).is_some());
         assert!(read(&[], &known).is_err());
         assert!(
             read(
