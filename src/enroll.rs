@@ -292,6 +292,7 @@ fn record(
                 Some(_) => return Ok(None),
             }
         }
+        partial.drain(..consumed);
     }
 }
 

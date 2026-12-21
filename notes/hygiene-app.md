@@ -137,7 +137,7 @@ and one `Display for Device`. Enforcement: the type. (app-host 1.7, 3.2, other)
   both `run_probe_wakeword` and `run_probe_dictation`. The probes feed the
   listener 160-sample calls, while live capture feeds it 512-sample calls. So
   `probe-dictation` is not "everything but the microphone", and if the listener
-  is sensitive to chunk size, the probe hides it (see also APP-013).
+  is sensitive to chunk size, the probe hides it (see APP-013 for frame assembly).
 - Bytes per sample: `BYTES_PER_SAMPLE = size_of::<f32>()` and `const BYTES: u32 = 4`
   inside `bytes_in` in `pulse.rs`, plus `size_of::<f32>()` in `audio.rs`
   `read_audio`, all depending on `wire::FLOAT32_LE`.
@@ -230,24 +230,14 @@ full scale, while the kernel benchmark and Whisper reference inputs use
 32768. Decide which scaling contracts should be shared before changing
 numerical inputs or combining the writers.
 
-## APP-013 - Splitting audio into VAD frames is written five times, and the probes take other paths than production
+## APP-013 - VAD frame assembly and tail handling are separate across callers
 
-`Silero::probabilities` pads the tail with zeros. `src/listener.rs` uses
-`as_chunks::<FRAME_SAMPLES>()` and keeps a remainder, copying `partial` on every
-call (`rest.to_vec()` after `mem::take`). `src/enroll.rs` uses
-`split_first_chunk` with `partial = rest.to_vec()` per 512-sample frame, which
-copies everything remaining on each frame. `rost-live/src/lib.rs` and
-`rost-bench/src/live.rs` use `(pushed + FRAME_SAMPLES).min(len)`. Each decides
-what to do with the remainder. `WakeWordDetector::score` is `pub` only so that
-`run_probe_wakeword` can bypass `WakeWords`. The probe therefore exercises
-another path than production: the wake word only, no submit or cancel, no
-extractor shared among three detectors, no reset on error, and 160-sample
-chunks instead of 512 (see APP-007). The `consume_hops` test supports
-AGENTS.md's claim that chunk size does not matter, but the probe should still go
-through `WakeWords` and report all three words. Make `score` private and
-let `Stream::feed(&[f32]) -> impl Iterator<Item = Result<f32>>`
-in rost-vad hold the partial frame. Enforcement:
-structural. (vad-onnx 5.2; wake 7, 8; app-pipeline 12; app-host other)
+`src/listener.rs` and `src/enroll.rs` each retain a partial frame.
+`Silero::probabilities` pads its final frame with zeros. The live crate and
+the live benchmark split input into frame-sized pushes. Review which callers
+can share streaming frame assembly while keeping the tail policies: the
+listener sends its tail into interrupted dictation, enrollment discards the
+partial VAD frame, and whole-clip classification pads.
 
 ## APP-014 - Errors are flattened to strings and lose their subject
 

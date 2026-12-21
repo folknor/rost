@@ -55,9 +55,9 @@ impl<'a> Listener<'a> {
     /// `false`, the current dictation is dropped.
     pub fn process(&mut self, audio: &[f32], mut handle: impl FnMut(Event) -> bool) {
         self.partial.extend_from_slice(audio);
-        let partial = std::mem::take(&mut self.partial);
+        let mut partial = std::mem::take(&mut self.partial);
         let (frames, rest) = partial.as_chunks::<FRAME_SAMPLES>();
-        self.partial = rest.to_vec();
+        let consumed = partial.len() - rest.len();
         for frame in frames {
             if let Some(event) = self.frame(frame)
                 && !handle(event)
@@ -65,6 +65,8 @@ impl<'a> Listener<'a> {
                 self.dictation = None;
             }
         }
+        partial.drain(..consumed);
+        self.partial = partial;
     }
 
     /// The audio stopped, and whatever comes next does not follow it. Ends the
