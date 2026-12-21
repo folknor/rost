@@ -93,9 +93,20 @@ and the extra verifier in Hey Jarvis. Check each model's license separately.
 
 ## Configuration
 
-All configuration is in `config.toml`. Run with `cargo run` from the project directory.
-Subcommands read the sections they use. For example, `transcribe` only needs
-`[stt]`. It uses the default VAD settings when `[vad]` is absent.
+Røst reads `--config FILE` when supplied. Otherwise it looks for
+`$XDG_CONFIG_HOME/rost/config.toml` (or `$HOME/.config/rost/config.toml` when
+`XDG_CONFIG_HOME` is unset or relative), then `./config.toml`. For example,
+`rost --config /path/to/config.toml live-test` works from any directory.
+
+Relative model and wake sound paths, including the default wake and VAD model
+paths, are relative to the selected config file's directory. The repository's
+`config.toml` therefore works with the repository's `models/` layout. For an
+installed config, put the models relative to that file or set absolute paths.
+
+All commands that read configuration reject unknown sections and keys.
+Subcommands require only the sections they use. For example, `transcribe` only
+requires `[stt]` and uses the default VAD settings when `[vad]` is absent.
+`devices` runs without a config file.
 
 ### Audio devices
 
@@ -107,7 +118,7 @@ output_device = "default"  # speaker (used only for the optional wake sound)
 
 Set to `"default"` to use the sound server's default, or the internal name of a device, or a **substring** of its name or description. Run `brokkr run -- devices` to list microphones and speakers. An exact internal name wins. If several devices match a substring, røst keeps the previous match if available. Otherwise it uses the first and warns with the list of matches. A microphone that records what the speakers play (a "Monitor of") is never used, also not as the default.
 
-The sound server converts the audio to what røst needs (16 kHz mono). When the microphone is lost, or the audio is interrupted for another reason, røst types what it heard, opens the microphone again as soon as it can, and logs why.
+The sound server converts the audio to what røst needs (16 kHz mono). When the microphone is lost, or the audio is interrupted for another reason, røst types what it heard, opens the microphone again as soon as it can, and logs why. `live-test` uses the same recovery loop and displays its final text.
 
 ### Wake sound (optional)
 

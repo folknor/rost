@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -22,8 +21,8 @@ pub const GAP_MARK: &str = "[...]";
 pub fn decoders(config: &SttConfig, previews: bool) -> Result<Arc<Decoders>> {
     let options = options(config)?;
     let model_path = &config.model_path;
-    info!("Loading whisper model from {model_path}");
-    let engine = Engine::load(Path::new(model_path), &EngineOptions::default())
+    info!(path = %model_path.display(), "Loading whisper model");
+    let engine = Engine::load(model_path, &EngineOptions::default())
         .context("Failed to load whisper model")?;
     info!(compute = %engine.compute(), "Whisper compute");
     let decoders = Decoders::new(Arc::new(engine), options, previews)
@@ -131,7 +130,7 @@ mod tests {
 
     fn config(language: &str, beam_size: u8) -> SttConfig {
         SttConfig {
-            model_path: String::new(),
+            model_path: Default::default(),
             language: language.into(),
             beam_size: beam_size.try_into().expect("not zero"),
             vocabulary: Vec::new(),

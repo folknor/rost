@@ -11,7 +11,8 @@ use symphonia::core::meta::MetadataOptions;
 use tracing::{debug, info};
 
 const MAX_CLIP_SECONDS: usize = 10;
-const MAX_CLIP_SAMPLES: usize = 1_920_000;
+// Bound memory even if the source advertises a very high sample rate.
+const MAX_CLIP_SAMPLES: usize = MAX_CLIP_SECONDS * 192_000;
 
 /// A sound file decoded to mono samples.
 pub struct SoundClip {
@@ -21,11 +22,11 @@ pub struct SoundClip {
 
 impl SoundClip {
     /// Load a WAV, MP3, OGG, FLAC, MP4 or AAC file into memory.
-    pub fn load(path: &str) -> Result<Self> {
+    pub fn load(path: &Path) -> Result<Self> {
         let (samples, sample_rate) =
-            decode(Path::new(path)).with_context(|| format!("Failed to decode sound: {path}"))?;
+            decode(path).with_context(|| format!("Failed to decode sound: {}", path.display()))?;
         info!(
-            path,
+            path = %path.display(),
             sample_rate,
             samples = samples.len(),
             "Loaded sound clip"
@@ -121,7 +122,7 @@ mod tests {
         let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
         let path = folder.path().join("wake.wav");
         std::fs::write(&path, wav(2, 44_100, &[16384, 0, -16384, -16384]))?;
-        let clip = SoundClip::load(&path.to_string_lossy())?;
+        let clip = SoundClip::load(&path)?;
         assert_eq!(clip.sample_rate, 44_100);
         assert_eq!(clip.samples, [0.25, -0.5]);
         Ok(())
@@ -164,8 +165,8 @@ mod tests {
         let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
         let path = folder.path().join("wake.wav");
         std::fs::write(&path, b"not a sound at all")?;
-        assert!(SoundClip::load(&path.to_string_lossy()).is_err());
-        assert!(SoundClip::load("no such file").is_err());
+        assert!(SoundClip::load(&path).is_err());
+        assert!(SoundClip::load(Path::new("no such file")).is_err());
         Ok(())
     }
 }

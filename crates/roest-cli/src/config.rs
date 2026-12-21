@@ -1,3 +1,6 @@
+use anyhow::{Context, Result};
+use std::path::{Path, PathBuf};
+
 use std::num::NonZeroU8;
 
 use roest::transcribe::policy;
@@ -5,24 +8,128 @@ use roest::vad::{EndpointOptions, Threshold};
 use serde::de::Error;
 use serde::{Deserialize, Deserializer};
 
-#[derive(Deserialize)]
-pub(crate) struct WakeConfig {
-    pub wake_word: WakeWordConfig,
-    pub submit_word: Option<WakeWordConfig>,
-    pub cancel_word: Option<WakeWordConfig>,
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    pub audio: AudioConfig,
-    pub wake_word: WakeWordConfig,
-    /// Optional submit word - detected during listening to immediately submit speech.
-    pub submit_word: Option<WakeWordConfig>,
-    /// Optional cancel word - detected during listening to discard speech and return to idle.
-    pub cancel_word: Option<WakeWordConfig>,
-    pub vad: VadConfig,
-    pub stt: SttConfig,
+    audio: Option<AudioConfig>,
+    wake_word: Option<WakeWordConfig>,
+    submit_word: Option<WakeWordConfig>,
+    cancel_word: Option<WakeWordConfig>,
+    vad: Option<VadConfig>,
+    stt: Option<SttConfig>,
+    #[serde(skip)]
+    default_vad: VadConfig,
+}
+
+pub(crate) struct WakeConfig<'a> {
+    pub wake: &'a WakeWordConfig,
+    pub submit: Option<&'a WakeWordConfig>,
+    pub cancel: Option<&'a WakeWordConfig>,
+}
+
+pub(crate) struct ListenConfig<'a> {
+    pub vad: &'a VadConfig,
+    pub words: WakeConfig<'a>,
+}
+
+impl Config {
+    pub fn load(explicit: Option<&Path>) -> Result<Self> {
+        let xdg = crate::env::var("XDG_CONFIG_HOME").map(PathBuf::from);
+        let home = crate::env::var("HOME").map(PathBuf::from);
+        let installed = xdg.filter(|path| path.is_absolute()).or_else(|| {
+            home.filter(|path| path.is_absolute())
+                .map(|path| path.join(".config"))
+        });
+        let installed = installed.map(|path| path.join("rost/config.toml"));
+        let (file, contents) = Self::read(explicit, installed.as_deref())?;
+        let mut config: Self = toml::from_str(&contents)
+            .with_context(|| format!("Failed to parse {}", file.display()))?;
+        let base = file.parent().expect("absolute config file has a parent");
+        for word in [
+            &mut config.wake_word,
+            &mut config.submit_word,
+            &mut config.cancel_word,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            word.models_dir = base.join(&word.models_dir);
+        }
+        if let Some(sound) = config
+            .audio
+            .as_mut()
+            .and_then(|audio| audio.wake_sound.as_mut())
+        {
+            *sound = base.join(&*sound);
+        }
+        if let Some(vad) = &mut config.vad {
+            vad.resolve(base);
+        }
+        if let Some(stt) = &mut config.stt {
+            stt.model_path = base.join(&stt.model_path);
+        }
+        // Keep an optional VAD section for commands that require the user to supply it.
+        config.default_vad.resolve(base);
+        tracing::debug!(path = %file.display(), "Loaded configuration");
+        Ok(config)
+    }
+
+    fn read(explicit: Option<&Path>, installed: Option<&Path>) -> Result<(PathBuf, String)> {
+        fn read_file(path: &Path) -> Result<(PathBuf, String)> {
+            let path = std::path::absolute(path)?;
+            let contents = std::fs::read_to_string(&path)
+                .with_context(|| format!("Failed to read {}", path.display()))?;
+            Ok((path, contents))
+        }
+
+        if let Some(path) = explicit {
+            return read_file(path);
+        }
+        if let Some(path) = installed {
+            match read_file(path) {
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) => {}
+                result => return result,
+            }
+        }
+        read_file(Path::new("config.toml"))
+    }
+
+    pub fn audio(&self) -> Result<&AudioConfig> {
+        self.audio.as_ref().context("Missing [audio] section")
+    }
+
+    pub fn stt(&self) -> Result<&SttConfig> {
+        self.stt.as_ref().context("Missing [stt] section")
+    }
+
+    pub fn vad(&self) -> Result<&VadConfig> {
+        self.vad.as_ref().context("Missing [vad] section")
+    }
+
+    pub fn transcribe_vad(&self) -> &VadConfig {
+        self.vad.as_ref().unwrap_or(&self.default_vad)
+    }
+
+    pub(crate) fn words(&self) -> Result<WakeConfig<'_>> {
+        Ok(WakeConfig {
+            wake: self
+                .wake_word
+                .as_ref()
+                .context("Missing [wake_word] section")?,
+            submit: self.submit_word.as_ref(),
+            cancel: self.cancel_word.as_ref(),
+        })
+    }
+
+    pub(crate) fn listen(&self) -> Result<ListenConfig<'_>> {
+        Ok(ListenConfig {
+            vad: self.vad()?,
+            words: self.words()?,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -33,7 +140,7 @@ pub struct AudioConfig {
     #[serde(default, deserialize_with = "device_choice")]
     pub output_device: DeviceChoice,
     /// Path to a WAV, MP3, Ogg, FLAC, MP4 or AAC sound played on wake word detection.
-    pub wake_sound: Option<String>,
+    pub wake_sound: Option<PathBuf>,
     /// Volume for sound effects (wake) (0.0-1.0)
     #[serde(default = "default_volume", deserialize_with = "volume")]
     pub sound_volume: f32,
@@ -44,18 +151,19 @@ pub struct AudioConfig {
 pub struct WakeWordConfig {
     pub model: String,
     /// Confidence cutoff used when the classifier has no manifest cutoff.
-    pub threshold: Option<Probability>,
+    #[serde(default, deserialize_with = "crate::wakeword::probability")]
+    pub threshold: Option<roest::Probability>,
     /// Directory holding the classifier. The shared mel and embedding models
     /// are loaded from the wake word's directory only.
     #[serde(default = "default_models_dir")]
-    pub models_dir: String,
+    pub models_dir: PathBuf,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VadConfig {
     #[serde(default = "default_vad_model")]
-    pub model_path: String,
+    pub model_path: PathBuf,
     #[serde(default, deserialize_with = "threshold")]
     pub speech_threshold: Threshold,
     #[serde(default = "default_silence_ms", deserialize_with = "positive_duration")]
@@ -86,6 +194,10 @@ impl Default for VadConfig {
 }
 
 impl VadConfig {
+    fn resolve(&mut self, base: &Path) {
+        self.model_path = base.join(&self.model_path);
+    }
+
     /// When a recording of at most `max_seconds` is over.
     pub fn endpoint(&self, max_seconds: u32) -> EndpointOptions {
         EndpointOptions {
@@ -105,7 +217,7 @@ fn threshold<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Threshold, D:
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SttConfig {
-    pub model_path: String,
+    pub model_path: PathBuf,
     /// Whisper's code for it.
     #[serde(default = "default_language")]
     pub language: String,
@@ -152,13 +264,12 @@ impl From<String> for DeviceChoice {
 fn device_choice<'de, D: Deserializer<'de>>(deserializer: D) -> Result<DeviceChoice, D::Error> {
     String::deserialize(deserializer).map(DeviceChoice::from)
 }
-const DEFAULT_MODELS_DIR: &str = "./models/wake_word";
 
-fn default_models_dir() -> String {
-    DEFAULT_MODELS_DIR.into()
+fn default_models_dir() -> PathBuf {
+    "models/wake_word".into()
 }
-fn default_vad_model() -> String {
-    "./models/vad/silero_vad.onnx".into()
+fn default_vad_model() -> PathBuf {
+    "models/vad/silero_vad.onnx".into()
 }
 fn default_silence_ms() -> u32 {
     2000
@@ -225,6 +336,60 @@ mod tests {
     #[test]
     fn shipped_config_parses() {
         toml::from_str::<Config>(include_str!("../../../config.toml")).expect("shipped config");
+    }
+
+    #[test]
+    fn explicit_config_resolves_paths_and_rejects_unknown_sections() -> Result<()> {
+        let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let file = folder.path().join("custom.toml");
+        let contents = "[audio]\nwake_sound = 'chime.wav'\n[stt]\nmodel_path = '/whisper.bin'\n\
+                        [wake_word]\nmodel = 'wake'\n[submit_word]\nmodel = 'submit'\nmodels_dir = 'words'";
+        std::fs::write(&file, contents)?;
+        let config = Config::load(Some(&file))?;
+        assert_eq!(
+            config.audio()?.wake_sound.as_deref(),
+            Some(folder.path().join("chime.wav").as_path())
+        );
+        assert_eq!(config.stt()?.model_path, Path::new("/whisper.bin"));
+        assert_eq!(
+            config.words()?.wake.models_dir,
+            folder.path().join("models/wake_word")
+        );
+        assert_eq!(
+            config
+                .words()?
+                .submit
+                .context("missing submit word")?
+                .models_dir,
+            folder.path().join("words")
+        );
+        assert!(config.vad().is_err());
+        assert_eq!(
+            config.transcribe_vad().model_path,
+            folder.path().join("models/vad/silero_vad.onnx")
+        );
+        std::fs::write(&file, format!("{contents}\n[wkae_word]\nmodel = 'typo'"))?;
+        assert!(Config::load(Some(&file)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_path_takes_priority_over_installed_config() -> Result<()> {
+        let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let installed = folder.path().join("installed.toml");
+        let explicit = folder.path().join("explicit.toml");
+        std::fs::write(&installed, "installed")?;
+        assert_eq!(
+            Config::read(None, Some(&installed))?,
+            (installed.clone(), "installed".into())
+        );
+        assert!(Config::read(Some(&explicit), Some(&installed)).is_err());
+        std::fs::write(&explicit, "explicit")?;
+        assert_eq!(
+            Config::read(Some(&explicit), Some(&installed))?,
+            (explicit, "explicit".into())
+        );
+        Ok(())
     }
 
     #[test]

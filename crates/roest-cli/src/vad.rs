@@ -49,12 +49,10 @@ impl VadDiag {
 /// Load the Silero VAD model file.
 pub fn load(config: &VadConfig) -> Result<Silero> {
     let model_path = &config.model_path;
-    info!("Loading Silero VAD model from {model_path}");
-    let bytes = std::fs::read(model_path)
-        .with_context(|| format!("Cannot read Silero VAD model {model_path}"))?;
-    let silero =
-        Silero::from_bytes(&bytes).with_context(|| format!("Cannot use {model_path} for VAD"))?;
-    let file_fingerprint = roest::fnv1a(bytes);
+    info!(path = %model_path.display(), "Loading Silero VAD model");
+    let silero = Silero::load(model_path)
+        .with_context(|| format!("Cannot use {} for VAD", model_path.display()))?;
+    let file_fingerprint = silero.file_fingerprint();
     info!(file_fingerprint = %format_args!("{file_fingerprint:016x}"), "Silero VAD loaded");
     Ok(silero)
 }

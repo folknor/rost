@@ -15,38 +15,6 @@
 
 Filed from the hygiene hunt. This file covers `src/`: the audio host layer, config, the pipeline, wake words. The other areas are in `notes/hygiene-app.md`, `notes/hygiene-whisper.md`, `notes/hygiene-vad-live.md` and `notes/hygiene-bench.md`, and the defects in `notes/bugs.md`. Each entry names the scope reports it came from, in parentheses. Unverified: hunters read the code and did not run it.
 
-## APP-001 - The install layout is the working directory
-
-- `config.toml` is read from the working directory.
-- Every model default is relative: `./models/wake_word`,
-  `./models/vad/silero_vad.onnx`, the `[stt]` model path, and in `rost-bench`
-  the `live --silero` default `models/vad/silero_vad.onnx` and the `score`
-  example in `bench.toml`.
-- A relative `wake_sound` resolves against the working directory too.
-
-Relative paths inside `config.toml` resolve against the working directory, not
-the config file's directory, so even a `--config` flag would not be enough.
-`brokkr.toml` has `install = ["rost"]`. Started from a desktop launcher, a
-systemd unit or `$PATH`, røst refuses to start ("config.toml not found in the
-current directory"). Even with a config, the VAD refusal tells the user to
-re-download a file they already have (see BUG-015).
-
-Suggested: `--config`, defaulting to `$XDG_CONFIG_HOME/rost/config.toml` and
-then `./config.toml`. Resolve relative paths against the config file's parent
-once at load, store them as `PathBuf`, and log the absolute paths. Models go to a config-given absolute path or
-`$XDG_DATA_HOME/rost/models`. In the bench, make the flag required rather than
-cwd-relative. Enforcement: config fields typed `PathBuf` and resolved in one
-`Config::load`, a test that runs with another working directory, and a text rule
-against `"./` path literals. (app-host 1.9, 6.3, 11.1, 11.2; app-pipeline 1.5,
-6.2, 11.1; wake 1, 6, 11; vad-onnx 1.4, 11.1; live 11; bench-tooling 1.8, 11.2)
-
-The design hunt (cli-app 1.5; cli-io 1.7) adds that the paths are `String` in
-`WakeWordConfig::{model, models_dir}`, `VadConfig::model_path`,
-`SttConfig::model_path` and `AudioConfig::wake_sound`, that
-`config::DEFAULT_MODELS_DIR` is a `&str` that `wake_models_dir` turns into a
-`Path` with an `.as_ref()` dance, and that `wake_sound` goes through
-`SoundClip::load(&str)` to `Path::new`: `PathBuf` from config down.
-
 ## APP-015 - Typing failures and a dead worker are told only to the journal
 
 The typist thread in `output.rs` logs `Failed to type the dictation` at error

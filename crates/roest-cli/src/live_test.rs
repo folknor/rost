@@ -9,11 +9,11 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use roest::live::{Dictation, Snapshot, Source, Update, Updates};
+use roest::live::{Dictation, DictationId, Dropped, Kept, Snapshot, Source, Update};
 
 use crate::config::Config;
 use crate::stt::GAP_MARK;
@@ -140,7 +140,7 @@ impl Display {
 #[derive(Default)]
 struct Screen {
     display: Option<Display>,
-    ended: HashMap<u64, Instant>,
+    ended: HashMap<DictationId, Instant>,
 }
 
 impl Screen {
@@ -221,15 +221,13 @@ fn join(committed: &str, tentative: &str) -> String {
 }
 
 pub fn run(config: &Config) -> Result<()> {
-    let mut audio_stream = crate::audio::AudioStream::start(config.audio.input_device.clone())
+    let listen = config.listen()?;
+    let word = &listen.words.wake.model;
+    let stt = config.stt()?;
+    let mut audio_stream = crate::audio::AudioStream::start(config.audio()?.input_device.clone())
         .context("Failed to start audio capture")?;
-    let listener = crate::listener::new(
-        &config.vad,
-        &config.wake_word,
-        config.submit_word.as_ref(),
-        config.cancel_word.as_ref(),
-    )?;
-    let decoders = crate::stt::decoders(&config.stt, true)?;
+    let listener = crate::listener::new(&listen)?;
+    let decoders = crate::stt::decoders(stt, true)?;
     let shutdown = Arc::new(AtomicBool::new(false));
     let (mut dictation, updates) = Dictation::start(
         Source::Listener(listener),
@@ -237,74 +235,25 @@ pub fn run(config: &Config) -> Result<()> {
         crate::stt::settings(Arc::clone(&shutdown)),
     );
 
-    let flag = Arc::clone(&shutdown);
-    ctrlc::set_handler(move || {
-        if flag.swap(true, Ordering::SeqCst) {
-            #[allow(clippy::disallowed_methods)]
-            std::process::exit(130);
-        }
-    })
-    .context("Failed to set Ctrl+C handler")?;
+    crate::set_ctrlc_handler(Arc::clone(&shutdown), std::thread::current())?;
 
     say(format_args!(
-        "{DIM}{OFF} waiting for the wake word ({}). Ctrl+C to quit.{RESET}",
-        config.wake_word.model
+        "{DIM}{OFF} waiting for the wake word ({word}). Ctrl+C to quit.{RESET}"
     ));
     let mut screen = Screen::default();
-    listen(
-        &mut audio_stream,
-        &shutdown,
-        &mut dictation,
-        &updates,
-        &mut screen,
-    );
-    audio_stream.stop();
-    if shutdown.load(Ordering::SeqCst) {
-        drop(dictation);
-    } else {
-        // No more audio comes, so wait for the finals still out.
-        dictation.end_of_input();
-        for update in &updates {
-            screen.handle(update);
-        }
-        dictation.join();
-    }
-    Ok(())
-}
-
-/// Show what the microphone hears until Ctrl+C or the audio stops.
-fn listen(
-    audio_stream: &mut crate::audio::AudioStream,
-    shutdown: &AtomicBool,
-    dictation: &mut Dictation,
-    updates: &Updates,
-    screen: &mut Screen,
-) {
-    while !shutdown.load(Ordering::SeqCst) {
-        match audio_stream.recv() {
-            Ok(chunk) => {
-                if dictation.push(chunk.as_slice()).is_err() {
-                    say(format_args!(
-                        "{RED}audio comes faster than it is handled{RESET}"
-                    ));
-                }
-            }
-            Err(e) => {
-                say(format_args!("{RED}audio error: {e:#}{RESET}"));
-                // End the dictation with what was said, as any other end.
-                dictation.lost("the audio stopped");
-                return;
-            }
-        }
+    crate::microphone::listen(&mut audio_stream, &mut dictation, &shutdown, || {
         while let Ok(update) = updates.try_recv() {
             screen.handle(update);
         }
-    }
+    });
+    audio_stream.stop();
+    drop(dictation);
+    Ok(())
 }
 
 /// Ring, or say why nothing is typed. The final text and its "enter" come
 /// later, when the text is all there, and listening goes on meanwhile.
-fn end(mut d: Display, ended: Result<(u64, &'static str), &'static str>) {
+fn end(mut d: Display, ended: Result<(DictationId, Kept), Dropped>) {
     d.release();
     match ended {
         Ok((dictation_id, reason)) => {
