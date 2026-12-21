@@ -1,11 +1,11 @@
 use std::path::Path;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use rost_wake::Classifier;
 use serde::Deserialize;
 use tracing::{info, warn};
 
-use crate::config::{Config, WakeWordConfig};
+use crate::config::{Config, Probability, WakeWordConfig};
 use crate::embedding::{EMBEDDING_DIM, Embedding, EmbeddingExtractor};
 
 /// Which words were newly heard in a chunk of audio.
@@ -118,28 +118,43 @@ pub struct WakeWordDetector {
     diag_last_log: std::time::Instant,
 }
 
-#[derive(Deserialize)]
+// OpenWakeWord sidecars can also contain metadata unrelated to the cutoff.
+#[derive(Default, Deserialize)]
 struct ClassifierManifest {
-    probability_cutoff: Option<f32>,
+    probability_cutoff: Option<Probability>,
 }
 
-fn classifier_threshold(classifier_path: &Path, fallback: f32) -> Result<f32> {
+fn classifier_threshold(classifier_path: &Path, configured: Option<Probability>) -> Result<f32> {
     let path = classifier_path.with_extension("json");
     let contents = match std::fs::read(&path) {
         Ok(contents) => contents,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(fallback),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ClassifierManifest::default().threshold(configured, &path));
+        }
         Err(err) => return Err(err).with_context(|| format!("Cannot read {}", path.display())),
     };
     let manifest: ClassifierManifest = serde_json::from_slice(&contents)
         .with_context(|| format!("Cannot parse {}", path.display()))?;
-    if let Some(cutoff) = manifest.probability_cutoff {
-        ensure!(
-            (0.0..=1.0).contains(&cutoff),
-            "probability_cutoff in {} must be between 0 and 1",
-            path.display()
-        );
+    Ok(manifest.threshold(configured, &path))
+}
+
+impl ClassifierManifest {
+    fn threshold(&self, configured: Option<Probability>, path: &Path) -> f32 {
+        if let Some(cutoff) = self.probability_cutoff {
+            if let Some(configured) = configured
+                && configured != cutoff
+            {
+                warn!(
+                    manifest = %path.display(),
+                    configured_threshold = configured.get(),
+                    probability_cutoff = cutoff.get(),
+                    "Manifest cutoff overrides configured word threshold"
+                );
+            }
+            return cutoff.get();
+        }
+        configured.map_or(0.5, Probability::get)
     }
-    Ok(manifest.probability_cutoff.unwrap_or(fallback))
 }
 
 impl WakeWordDetector {
@@ -244,6 +259,21 @@ impl WakeWordDetector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manifest_cutoff_overrides_only_when_present() {
+        let config: WakeWordConfig =
+            toml::from_str("model = 'word'\nthreshold = 0.7").expect("word config");
+        let manifest: ClassifierManifest =
+            serde_json::from_str(r#"{"probability_cutoff":0.65,"model_name":"word"}"#)
+                .expect("manifest");
+        let path = Path::new("word.json");
+        assert_eq!(manifest.threshold(config.threshold, path), 0.65);
+        assert_eq!(manifest.threshold(None, path), 0.65);
+        let empty = ClassifierManifest::default();
+        assert_eq!(empty.threshold(config.threshold, path), 0.7);
+        assert_eq!(empty.threshold(None, path), 0.5);
+    }
 
     #[test]
     fn edge_fires_once_per_run_above_threshold() {

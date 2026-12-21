@@ -310,10 +310,10 @@ pub fn run(args: &Args) -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
 
     let silero = match &args.live {
-        Some(path) => Some(
-            rost_vad::Silero::load(path)
-                .with_context(|| format!("cannot load {}", path.display()))?,
-        ),
+        Some(path) => Some(match rost_vad::Silero::load(path) {
+            Err(error @ rost_vad::Error::Io { .. }) => return Err(error.into()),
+            result => result.with_context(|| format!("cannot load {}", path.display()))?,
+        }),
         None => None,
     };
     let prompts = if args.prompt.is_empty() {

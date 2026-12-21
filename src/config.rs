@@ -5,6 +5,7 @@ use serde::de::Error;
 use serde::{Deserialize, Deserializer};
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     pub audio: AudioConfig,
     pub wake_word: WakeWordConfig,
@@ -17,6 +18,7 @@ pub struct Config {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AudioConfig {
     #[serde(default = "default_str")]
     pub input_device: String,
@@ -25,16 +27,16 @@ pub struct AudioConfig {
     /// Path to WAV file played on wake word detection
     pub wake_sound: Option<String>,
     /// Volume for sound effects (wake) (0.0-1.0)
-    #[serde(default = "default_volume")]
+    #[serde(default = "default_volume", deserialize_with = "volume")]
     pub sound_volume: f32,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WakeWordConfig {
     pub model: String,
     /// Confidence cutoff used when the classifier has no manifest cutoff.
-    #[serde(default = "default_wakeword_threshold")]
-    pub threshold: f32,
+    pub threshold: Option<Probability>,
     /// Directory holding the classifier. The shared mel and embedding models
     /// are loaded from the wake word's directory only.
     #[serde(default = "default_models_dir")]
@@ -42,17 +44,24 @@ pub struct WakeWordConfig {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VadConfig {
     #[serde(default = "default_vad_model")]
     pub model_path: String,
     #[serde(default, deserialize_with = "threshold")]
     pub speech_threshold: Threshold,
-    #[serde(default = "default_silence_ms")]
+    #[serde(default = "default_silence_ms", deserialize_with = "positive_duration")]
     pub silence_duration_ms: u32,
-    #[serde(default = "default_min_speech_ms")]
+    #[serde(
+        default = "default_min_speech_ms",
+        deserialize_with = "positive_duration"
+    )]
     pub min_speech_duration_ms: u32,
     /// Stop listening when no speech has begun this long after the wake word.
-    #[serde(default = "default_no_speech_timeout_ms")]
+    #[serde(
+        default = "default_no_speech_timeout_ms",
+        deserialize_with = "positive_duration"
+    )]
     pub no_speech_timeout_ms: u32,
 }
 
@@ -86,6 +95,7 @@ fn threshold<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Threshold, D:
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SttConfig {
     pub model_path: String,
     /// Whisper's code for it.
@@ -95,7 +105,7 @@ pub struct SttConfig {
     /// Texts that the search keeps at a time. 1 is greedy decoding.
     pub beam_size: NonZeroU8,
     /// Names and words whisper should expect, spelled as they should be typed.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "vocabulary")]
     pub vocabulary: Vec<String>,
 }
 
@@ -105,9 +115,6 @@ fn default_volume() -> f32 {
 fn default_str() -> String {
     "default".into()
 }
-fn default_wakeword_threshold() -> f32 {
-    0.5
-}
 fn default_models_dir() -> String {
     "./models/wake_word".into()
 }
@@ -115,7 +122,7 @@ fn default_vad_model() -> String {
     "./models/vad/silero_vad.onnx".into()
 }
 fn default_silence_ms() -> u32 {
-    3000
+    2000
 }
 fn default_min_speech_ms() -> u32 {
     250
@@ -128,4 +135,77 @@ fn default_language() -> String {
 }
 fn default_beam_size() -> NonZeroU8 {
     const { NonZeroU8::new(5).expect("not zero") }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Probability(f32);
+
+impl Probability {
+    pub fn get(self) -> f32 {
+        self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for Probability {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = f32::deserialize(deserializer)?;
+        if (0.0..=1.0).contains(&value) {
+            Ok(Self(value))
+        } else {
+            Err(D::Error::custom("expected a value between 0 and 1"))
+        }
+    }
+}
+
+fn volume<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {
+    Probability::deserialize(deserializer).map(Probability::get)
+}
+
+fn positive_duration<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    std::num::NonZeroU32::deserialize(deserializer).map(std::num::NonZeroU32::get)
+}
+
+fn vocabulary<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    let words = Vec::<String>::deserialize(deserializer)?;
+    for (index, word) in words.iter().enumerate() {
+        let word = word.trim();
+        if word.is_empty() || word.starts_with(',') || word.ends_with(',') {
+            return Err(D::Error::custom(format!(
+                "vocabulary entry {} must contain text and have no leading or trailing comma",
+                index + 1
+            )));
+        }
+    }
+    Ok(words)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shipped_config_parses() {
+        toml::from_str::<Config>(include_str!("../config.toml")).expect("shipped config");
+    }
+
+    #[test]
+    fn invalid_config_values_are_rejected() {
+        for input in [
+            "sound_volume = nan",
+            "sound_volume = -1",
+            "sound_volume = 1.1",
+        ] {
+            assert!(toml::from_str::<AudioConfig>(input).is_err());
+        }
+        for input in [
+            "silence_ms = 1500",
+            "silence_duration_ms = 0",
+            "min_speech_duration_ms = 0",
+            "no_speech_timeout_ms = 0",
+        ] {
+            assert!(toml::from_str::<VadConfig>(input).is_err());
+        }
+        assert!(toml::from_str::<WakeWordConfig>("model = 'word'\nthreshold = 5").is_err());
+        assert!(toml::from_str::<SttConfig>("model_path = 'model'\nvocabulary = ['a,']").is_err());
+    }
 }
