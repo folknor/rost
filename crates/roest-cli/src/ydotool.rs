@@ -1,8 +1,9 @@
-use anyhow::{Context, Result};
+use anyhow::Context;
+use std::fmt;
 use std::fs::File;
-use std::io::{Seek, Write};
+use std::io::{self, Seek, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
@@ -10,87 +11,159 @@ use tracing::{debug, info, warn};
 const BASE_LIMIT: Duration = Duration::from_secs(10);
 
 /// Budget per byte based on the default key timing in ydotool 1.0.4.
+/// Multibyte characters get extra time.
 /// A slower version can exceed this estimate and leave partial output.
 const LIMIT_PER_BYTE: Duration = Duration::from_millis(80);
 
 /// How often to check whether ydotool is done.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-/// Type the given text into whatever window currently has focus,
-/// by invoking `ydotool type --file -` with the text as its stdin.
-///
-/// `ydotoold` must be running and the user must have permission to
-/// access `/dev/uinput` (typically via the `input` group).
-///
-/// ydotool hangs if `ydotoold` stops reading from its socket, so it is killed
-/// if it takes far longer than the text should. The text must not be typed
-/// again after an error, since part of it may already have arrived.
-pub fn type_text(text: &str, reaper: &mut Reaper) -> Result<()> {
-    if text.is_empty() {
-        return Ok(());
+#[derive(Debug)]
+pub enum TypeError {
+    /// No child started for this text. Every other error may follow keystrokes.
+    NotTyped(anyhow::Error),
+    Wait(io::Error),
+    TimedOut(Duration),
+    Failed(ExitStatus),
+    CheckInput(io::Error),
+    Partial {
+        read: u64,
+        total: usize,
+    },
+}
+
+impl fmt::Display for TypeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotTyped(error) => write!(f, "{error:#}"),
+            Self::Wait(error) => write!(f, "Failed to wait for ydotool: {error}"),
+            Self::TimedOut(limit) => write!(
+                f,
+                "ydotool was not done after {:.0}s, giving up. ydotoold may hang, try restarting it",
+                limit.as_secs_f32()
+            ),
+            Self::Failed(status) => write!(f, "ydotool failed ({status})"),
+            Self::CheckInput(error) => write!(f, "Failed to check ydotool stdin: {error}"),
+            Self::Partial { read, total } => write!(f, "ydotool read only {read} of {total} bytes"),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Typist {
+    reaper: Option<std::thread::JoinHandle<()>>,
+    reaper_failed: bool,
+}
+
+impl Typist {
+    /// Type the given text into whatever window currently has focus,
+    /// by invoking `ydotool type --file -` with the text as its stdin.
+    ///
+    /// `ydotoold` must be running and the user must have permission to
+    /// access `/dev/uinput` (typically via the `input` group).
+    ///
+    /// ydotool hangs if `ydotoold` stops reading from its socket, so it is killed
+    /// if it takes far longer than the text should. The text must not be typed
+    /// again if the child may already have sent keystrokes.
+    pub fn type_text(&mut self, text: &str) -> Result<(), TypeError> {
+        if text.is_empty() {
+            return Ok(());
+        }
+
+        debug!(bytes = text.len(), "Typing via ydotool");
+        let mut command = Command::new("ydotool");
+        command.args(["type", "--file", "-"]);
+        self.run(command, text, time_limit(text))?;
+        info!(bytes = text.len(), "Typed transcription");
+        Ok(())
     }
 
-    debug!(bytes = text.len(), "Typing via ydotool");
-    let mut command = Command::new("ydotool");
-    command.args(["type", "--file", "-"]);
-    run(command, text, time_limit(text), reaper)?;
-    info!(bytes = text.len(), "Typed transcription");
-    Ok(())
+    /// Run a command with `input` as its stdin, for at most `limit`. What it prints
+    /// goes where røst's own log goes: ydotool explains some errors on stdout.
+    fn run(&mut self, mut command: Command, input: &str, limit: Duration) -> Result<(), TypeError> {
+        if self.reaper_failed
+            || self
+                .reaper
+                .as_ref()
+                .is_some_and(|thread| !thread.is_finished())
+        {
+            return Err(TypeError::NotTyped(anyhow::anyhow!(
+                "Previous ydotool process could not be reaped yet"
+            )));
+        }
+        let mut stdin = memory_file(input)
+            .context("Failed to prepare the text for ydotool")
+            .map_err(TypeError::NotTyped)?;
+        let mut child = command
+            .stdin(
+                stdin
+                    .try_clone()
+                    .context("Failed to share the text")
+                    .map_err(TypeError::NotTyped)?,
+            )
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .context("Failed to spawn ydotool (is it installed and is ydotoold running?)")
+            .map_err(TypeError::NotTyped)?;
+
+        let deadline = Instant::now() + limit;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {}
+                Err(e) => {
+                    self.abandon(child);
+                    return Err(TypeError::Wait(e));
+                }
+            }
+            if Instant::now() >= deadline {
+                self.abandon(child);
+                return Err(TypeError::TimedOut(limit));
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        };
+
+        if !status.success() {
+            return Err(TypeError::Failed(status));
+        }
+        // The child shares our position in the file.
+        let read = stdin.stream_position().map_err(TypeError::CheckInput)?;
+        if read < input.len() as u64 {
+            return Err(TypeError::Partial {
+                read,
+                total: input.len(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Kill a child and leave the waiting for it to a thread, since even a killed
+    /// process can take its time to go away.
+    fn abandon(&mut self, mut child: Child) {
+        if let Err(e) = child.kill() {
+            warn!("Failed to kill ydotool, so it may still type: {e}");
+        }
+        let reaper = std::thread::Builder::new()
+            .name("ydotool-reaper".into())
+            .spawn(move || {
+                if let Err(e) = child.wait() {
+                    warn!("Failed to wait for the killed ydotool: {e}");
+                }
+            });
+        match reaper {
+            Ok(thread) => self.reaper = Some(thread),
+            Err(e) => {
+                self.reaper_failed = true;
+                warn!("Failed to start a thread to wait for ydotool: {e}");
+            }
+        }
+    }
 }
 
 fn time_limit(text: &str) -> Duration {
     let per_byte = LIMIT_PER_BYTE.as_secs_f64() * text.len() as f64;
     BASE_LIMIT + Duration::from_secs_f64(per_byte)
-}
-
-/// Run a command with `input` as its stdin, for at most `limit`. What it prints
-/// goes where røst's own log goes: ydotool explains some errors on stdout.
-fn run(mut command: Command, input: &str, limit: Duration, reaper: &mut Reaper) -> Result<()> {
-    if reaper.failed
-        || reaper
-            .thread
-            .as_ref()
-            .is_some_and(|thread| !thread.is_finished())
-    {
-        anyhow::bail!("Previous ydotool process could not be reaped yet");
-    }
-    let mut stdin = memory_file(input).context("Failed to prepare the text for ydotool")?;
-    let mut child = command
-        .stdin(stdin.try_clone().context("Failed to share the text")?)
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .context("Failed to spawn ydotool (is it installed and is ydotoold running?)")?;
-
-    let deadline = Instant::now() + limit;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {}
-            Err(e) => {
-                abandon(child, reaper);
-                return Err(e).context("Failed to wait for ydotool");
-            }
-        }
-        if Instant::now() >= deadline {
-            abandon(child, reaper);
-            anyhow::bail!(
-                "ydotool was not done after {:.0}s, giving up. ydotoold may hang, try restarting it",
-                limit.as_secs_f32()
-            );
-        }
-        std::thread::sleep(POLL_INTERVAL);
-    };
-
-    if !status.success() {
-        anyhow::bail!("ydotool failed ({status})");
-    }
-    // The child shares our position in the file.
-    let read = stdin.stream_position().context("Failed to check stdin")?;
-    if read < input.len() as u64 {
-        anyhow::bail!("ydotool read only {read} of {} bytes", input.len());
-    }
-    Ok(())
 }
 
 /// A file in memory, positioned at its start. Unlike with a pipe, a child that
@@ -108,42 +181,14 @@ fn memory_file(content: &str) -> std::io::Result<File> {
     Ok(file)
 }
 
-#[derive(Default)]
-pub struct Reaper {
-    thread: Option<std::thread::JoinHandle<()>>,
-    failed: bool,
-}
-
-/// Kill a child and leave the waiting for it to a thread, since even a killed
-/// process can take its time to go away.
-fn abandon(mut child: Child, state: &mut Reaper) {
-    if let Err(e) = child.kill() {
-        warn!("Failed to kill ydotool, so it may still type: {e}");
-    }
-    let reaper = std::thread::Builder::new()
-        .name("ydotool-reaper".into())
-        .spawn(move || {
-            if let Err(e) = child.wait() {
-                warn!("Failed to wait for the killed ydotool: {e}");
-            }
-        });
-    match reaper {
-        Ok(thread) => state.thread = Some(thread),
-        Err(e) => {
-            state.failed = true;
-            warn!("Failed to start a thread to wait for ydotool: {e}");
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const LONG: Duration = Duration::from_secs(60);
 
-    fn run(command: Command, input: &str, limit: Duration) -> Result<()> {
-        super::run(command, input, limit, &mut Reaper::default())
+    fn run(command: Command, input: &str, limit: Duration) -> Result<(), TypeError> {
+        Typist::default().run(command, input, limit)
     }
 
     fn shell(script: &str) -> Command {
@@ -155,24 +200,27 @@ mod tests {
     #[test]
     fn no_command_starts_while_the_previous_child_is_being_reaped() {
         let (release, wait) = std::sync::mpsc::channel();
-        let mut reaper = Reaper {
-            thread: Some(std::thread::spawn(move || {
+        let mut typist = Typist {
+            reaper: Some(std::thread::spawn(move || {
                 wait.recv().expect("release reaper");
             })),
-            failed: false,
+            reaper_failed: false,
         };
-        assert!(type_text("", &mut reaper).is_ok());
-        let error = super::run(shell("cat >/dev/null"), "hei", LONG, &mut reaper)
+        assert!(typist.type_text("").is_ok());
+        let error = typist
+            .run(shell("cat >/dev/null"), "hei", LONG)
             .expect_err("the previous child is still being reaped");
-        assert!(error.to_string().contains("could not be reaped"));
+        assert!(matches!(error, TypeError::NotTyped(_)));
         release.send(()).expect("reaper is waiting");
-        reaper
-            .thread
+        typist
+            .reaper
             .take()
             .expect("reaper thread")
             .join()
             .expect("reaper exited");
-        super::run(shell("cat >/dev/null"), "hei", LONG, &mut reaper).expect("typing resumes");
+        typist
+            .run(shell("cat >/dev/null"), "hei", LONG)
+            .expect("typing resumes");
     }
 
     #[test]
@@ -195,7 +243,7 @@ mod tests {
         let mut command = shell("sleep 1; touch \"$0\"");
         command.arg(&survived);
         let error = run(command, "hei", Duration::from_millis(50)).expect_err("should time out");
-        assert!(error.to_string().contains("not done"), "{error}");
+        assert!(matches!(error, TypeError::TimedOut(_)), "{error}");
         assert!(!survived.exists());
         std::thread::sleep(Duration::from_secs(2));
         assert!(!survived.exists(), "it should have been killed");
@@ -204,9 +252,15 @@ mod tests {
     #[test]
     fn failing_or_leaving_text_unread_is_an_error() {
         let error = run(shell("cat >/dev/null; exit 2"), "hei", LONG).expect_err("should fail");
-        assert!(error.to_string().contains("failed"), "{error}");
+        assert!(
+            matches!(error, TypeError::Failed(status) if status.code() == Some(2)),
+            "{error}"
+        );
         let error = run(shell("exit 0"), "hei", LONG).expect_err("should be unread");
-        assert!(error.to_string().contains("0 of 3"), "{error}");
+        assert!(
+            matches!(error, TypeError::Partial { read: 0, total: 3 }),
+            "{error}"
+        );
     }
 
     #[test]

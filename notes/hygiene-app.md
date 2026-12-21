@@ -104,17 +104,6 @@ much audio was thrown away. Suggested: write lost text somewhere the user owns
 (`$XDG_STATE_HOME/rost/lost.txt`) or play an error sound; have the driver report
 a dead thread as a terminal update and refuse `push`. (app-pipeline 3.4, 4.1)
 
-The design hunt (cli-io 1.6) adds why the typist can only log: `type_text`
-returns `anyhow::Result<()>`, while its doc states the key fact ("the text must
-not be typed again after an error, since part of it may already have
-arrived") that nothing in the type carries. Three outcomes a caller could act
-on: `NotTyped` (ydotool missing, reaper busy, memfd failure: nothing reached the
-window, retrying or keeping the text is safe), `Partial { read, of }` /
-`TimedOut` / `Failed(status)` (some text may be in the window, never retry), and
-`Typed`. A `TypeError` enum lets the typist decide and the tests match
-variants instead of substrings. The object around it is STR-054, the permanent
-reaper failure BUG-107.
-
 ## APP-018 - Verify the ydotool CLI and typing budget
 
 The output worker polls child status against a deadline every 10 ms. A

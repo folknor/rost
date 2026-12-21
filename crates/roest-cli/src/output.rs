@@ -13,10 +13,13 @@ use tracing::{debug, error, info};
 
 use crate::playback::AudioPlayer;
 use crate::stt::GAP_MARK;
-use crate::ydotool;
+use crate::ydotool::{TypeError, Typist};
 
 /// Read `updates` until the driver stops. Typing runs on a thread of its own,
 /// so that a wake sound never waits for the text of an earlier dictation.
+/// Live-test drains available updates between microphone reads for previews,
+/// then drains finals at end of input. Sharing an update loop would couple
+/// those terminal redraws to the production worker lifecycle.
 pub fn spawn(
     updates: Updates,
     mut wake_sound: Option<AudioPlayer>,
@@ -71,7 +74,7 @@ pub fn spawn(
 }
 
 fn typist(texts: &Receiver<(u64, String)>, shutdown: &AtomicBool) {
-    let mut reaper = ydotool::Reaper::default();
+    let mut typist = Typist::default();
     for (id, text) in texts {
         let span = tracing::info_span!("dictation", dictation_id = id);
         let _entered = span.enter();
@@ -81,8 +84,8 @@ fn typist(texts: &Receiver<(u64, String)>, shutdown: &AtomicBool) {
             debug!("Interrupted before typing");
             continue;
         }
-        if let Err(e) = ydotool::type_text(&text, &mut reaper) {
-            error!(error = %format_args!("{e:#}"), "Failed to type the dictation");
+        if let Err(e) = typist.type_text(&text) {
+            error!(error = %e, may_have_typed = !matches!(e, TypeError::NotTyped(_)), "Failed to type the dictation");
         }
     }
 }
