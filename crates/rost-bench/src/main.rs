@@ -89,6 +89,38 @@ mod tests {
     use clap::CommandFactory;
 
     #[test]
+    fn work_report_matches_lua_allowlist() {
+        let lua = include_str!("../../../brokkr.d/bench_lib/report.lua");
+        // Read the literal list without starting Lua or running a benchmark.
+        let (_, fields) = lua
+            .split_once("local work_fields = {")
+            .expect("work_fields list in report.lua");
+        let (fields, _) = fields.split_once('}').expect("work_fields list is closed");
+        let mut allowed: Vec<_> = fields
+            .trim()
+            .split(',')
+            .map(|field| {
+                field
+                    .trim()
+                    .strip_prefix('"')
+                    .and_then(|field| field.strip_suffix('"'))
+                    .expect("expected a quoted work counter name")
+            })
+            .collect();
+        allowed.sort_unstable();
+
+        let report = super::work(rost_whisper::transcript::Work::default());
+        let mut emitted: Vec<_> = report
+            .as_object()
+            .expect("work report is a JSON object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        emitted.sort_unstable();
+        assert_eq!(emitted, allowed);
+    }
+
+    #[test]
     fn benchmark_inputs_are_required() {
         let cli = super::Cli::command();
         for bench in cli

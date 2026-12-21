@@ -1,5 +1,8 @@
 local M = {}
 
+local work_fields = { "windows", "overlap_frames", "fallbacks", "recovery_halves",
+    "computed_frames", "reused_frames" }
+
 function M.copy_required(source, target, fields)
     for _, field in ipairs(fields) do
         local value = source[field]
@@ -18,8 +21,7 @@ function M.work(counts)
     if counts == nil or counts == json.null then return nil end
     if type(counts) ~= "table" then fail("the harness reported invalid work counts") end
     local kept = {}
-    for _, field in ipairs({ "windows", "overlap_frames", "fallbacks", "recovery_halves",
-        "computed_frames", "reused_frames" }) do
+    for _, field in ipairs(work_fields) do
         local count = counts[field]
         if type(count) ~= "number" then fail("missing count for " .. field) end
         kept[field] = count
