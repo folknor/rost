@@ -1,7 +1,7 @@
 use crate::embedding::{EMBEDDING_DIM, Embedding};
 
 /// Cosine distance between two embedding vectors: 1.0 - cosine_similarity.
-/// Returns 0.0 for identical vectors, 2.0 for opposite vectors.
+/// Returns a value in [0.0, 2.0].
 fn cosine_distance(a: &[f32; EMBEDDING_DIM], b: &[f32; EMBEDDING_DIM]) -> f32 {
     let mut dot = 0.0f32;
     let mut norm_a = 0.0f32;
@@ -22,7 +22,7 @@ fn cosine_distance(a: &[f32; EMBEDDING_DIM], b: &[f32; EMBEDDING_DIM]) -> f32 {
     if !sim.is_finite() {
         return 1.0;
     }
-    1.0 - sim
+    1.0 - sim.clamp(-1.0, 1.0)
 }
 
 /// Compute the DTW distance between two sequences of embeddings.
@@ -122,6 +122,14 @@ mod tests {
         ];
         let dist = dtw_distance(&seq, &seq);
         assert!(dist < 1e-6, "Expected ~0, got {dist}");
+    }
+
+    #[test]
+    fn identical_embeddings_do_not_have_negative_distance() {
+        let mut embedding = make_embedding(0.0);
+        embedding[..2].fill(1.0);
+        // The product of the rounded norms is slightly less than the dot product.
+        assert_eq!(dtw_distance(&[embedding], &[embedding]), 0.0);
     }
 
     #[test]
