@@ -51,6 +51,10 @@ impl WakeWords {
     /// after losing the microphone. Not for changes of state, see above.
     pub fn reset(&mut self) {
         self.extractor.reset();
+        self.reset_classifiers();
+    }
+
+    fn reset_classifiers(&mut self) {
         self.wake.reset();
         for d in [&mut self.submit, &mut self.cancel].into_iter().flatten() {
             d.reset();
@@ -62,20 +66,31 @@ impl WakeWords {
     /// Inference errors are logged. They clear whatever would otherwise span
     /// the gap, and count as nothing heard.
     pub fn process(&mut self, audio: &[f32]) -> Heard {
+        self.observe_scores(audio, |_, _| {})
+    }
+
+    /// Report each classifier score with its wake, submit or cancel role.
+    pub fn observe_scores(
+        &mut self,
+        audio: &[f32],
+        mut observe: impl FnMut(&'static str, Score),
+    ) -> Heard {
         let embeddings = match self.extractor.process(audio) {
             Ok(embeddings) => embeddings,
             Err(e) => {
                 warn!("Wake word front end error: {e}");
-                self.reset();
+                self.reset_classifiers();
                 return Heard::default();
             }
         };
         let peak = audio.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
-        let hear = |d: &mut WakeWordDetector| d.process(&embeddings, peak);
+        let mut hear = |name, d: &mut WakeWordDetector| {
+            d.process(&embeddings, peak, |score| observe(name, score))
+        };
         Heard {
-            wake: hear(&mut self.wake),
-            submit: self.submit.as_mut().is_some_and(hear),
-            cancel: self.cancel.as_mut().is_some_and(hear),
+            wake: hear("wake", &mut self.wake),
+            submit: self.submit.as_mut().is_some_and(|d| hear("submit", d)),
+            cancel: self.cancel.as_mut().is_some_and(|d| hear("cancel", d)),
         }
     }
 }
@@ -103,7 +118,7 @@ impl RisingEdge {
 
 /// Stage 3 of the openWakeWord pipeline: a per-word ONNX classifier over the
 /// latest embeddings from an `EmbeddingExtractor`.
-pub struct WakeWordDetector {
+struct WakeWordDetector {
     model: String,
     classifier: Classifier,
     /// Number of consecutive embeddings the classifier expects.
@@ -158,7 +173,7 @@ impl ClassifierManifest {
 }
 
 impl WakeWordDetector {
-    pub fn new(config: &WakeWordConfig) -> Result<Self> {
+    fn new(config: &WakeWordConfig) -> Result<Self> {
         let classifier_path = Path::new(&config.models_dir).join(format!("{}.onnx", config.model));
         let file = std::fs::read(&classifier_path)
             .with_context(|| format!("Cannot read {}", classifier_path.display()))?;
@@ -190,13 +205,19 @@ impl WakeWordDetector {
 
     /// Score every new embedding. Returns `true` if the score rose across the
     /// threshold at any of them.
-    fn process(&mut self, embeddings: &[Embedding], audio_peak: f32) -> bool {
+    fn process(
+        &mut self,
+        embeddings: &[Embedding],
+        audio_peak: f32,
+        mut observe: impl FnMut(Score),
+    ) -> bool {
         self.diag_max_abs_audio = self.diag_max_abs_audio.max(audio_peak);
         let mut heard = false;
 
         for emb in embeddings {
             match self.score(emb) {
                 Ok(Some(score)) => {
+                    observe(score);
                     self.diag_classifications += 1;
                     self.diag_max_conf = self.diag_max_conf.max(score.confidence);
                     if score.rose {
@@ -210,6 +231,7 @@ impl WakeWordDetector {
                 }
                 Ok(None) => {}
                 Err(e) => {
+                    // The other classifiers still have valid embeddings.
                     warn!("Classifier error in {}: {e}", self.model);
                     self.reset();
                 }
@@ -236,7 +258,7 @@ impl WakeWordDetector {
 
     /// Add the next embedding and classify the latest window. `None` until
     /// the window is full.
-    pub fn score(&mut self, embedding: &Embedding) -> Result<Option<Score>> {
+    fn score(&mut self, embedding: &Embedding) -> Result<Option<Score>> {
         self.embedding_buffer.extend_from_slice(embedding);
         let window_len = self.classifier_window * EMBEDDING_DIM;
         let Some(excess) = self.embedding_buffer.len().checked_sub(window_len) else {

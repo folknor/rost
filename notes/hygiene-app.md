@@ -303,22 +303,6 @@ sound; keep the `JoinHandle`, check `is_finished()` when a send fails, and
 report or respawn. Enforcement: a test once the worker can be tested (APP-008).
 (app-pipeline 3.4, 4.1)
 
-## APP-017 - Wake detection resets on error three ways, and debounces two ways
-
-"Reset on error so no window spans the gap" is implemented in
-`EmbeddingExtractor::process` (resets itself), in `WakeWords::process` (resets
-everything, which resets the extractor a second time) and in
-`WakeWordDetector::process` (only that detector). `run_probe_wakeword` and
-`detect::run` instead propagate with `?`, so the same error ends the probe and
-is shrugged off live. After an extractor error, callers must drop the embeddings
-they hold. That rule lives in a doc comment on `EmbeddingExtractor::process`,
-not in the structure. A word counts as heard when `RisingEdge` sees the score
-cross the threshold live, while `detect` uses a 1500 ms wall-clock refractory
-and `window.clear()`, so there are two debounce policies. Suggested:
-`WakeWords` as the only public entry, with the probe going through it; a
-generation counter on embeddings; one debounce abstraction if enrollments are
-ever wired in (APP-020). Enforcement: structural. (wake 5, 7)
-
 ## APP-018 - Verify the ydotool CLI and typing budget
 
 The output worker polls child status against a deadline every 10 ms. A

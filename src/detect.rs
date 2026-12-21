@@ -58,6 +58,7 @@ pub fn run(
 
     loop {
         let chunk = audio_stream.recv()?;
+        // An extractor error ends this command and drops the DTW window.
         let new_embeddings = extractor.process(&chunk)?;
 
         for emb in new_embeddings {

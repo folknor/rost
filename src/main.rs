@@ -243,39 +243,42 @@ fn run_probe_wakeword(path: &std::path::Path, config: &Config) -> Result<()> {
         seconds = samples.len() as f32 / 16_000.0,
         "Loaded WAV"
     );
-    let models_dir = std::path::Path::new(&config.wake_word.models_dir);
-    let mut extractor = embedding::EmbeddingExtractor::new(models_dir)?;
-    let mut detector = wakeword::WakeWordDetector::new(&config.wake_word)?;
+    let mut words = wakeword::WakeWords::new(config)?;
+    let mut stats = [
+        ("wake", Some((0, 0, 0.0f32))),
+        ("submit", config.submit_word.as_ref().map(|_| (0, 0, 0.0))),
+        ("cancel", config.cancel_word.as_ref().map(|_| (0, 0, 0.0))),
+    ];
 
-    // Feed 10ms at a time, so that the audio fed so far is the time of each
-    // score. The detector sees the same embeddings whatever the chunk size.
+    // Use 10 ms chunks so the end of a chunk is the time of its score.
     let mut fed = 0usize;
-    let mut classifications = 0usize;
-    let mut rises = 0usize;
-    let mut max_confidence = 0.0f32;
     for chunk in samples.chunks(160) {
         fed += chunk.len();
-        for embedding in extractor.process(chunk)? {
-            let Some(score) = detector.score(&embedding)? else {
-                continue;
-            };
-            classifications += 1;
-            max_confidence = max_confidence.max(score.confidence);
-            if score.rose {
-                rises += 1;
+        words.observe_scores(chunk, |word, score| {
+            if let Some((_, Some((classifications, rises, max)))) =
+                stats.iter_mut().find(|(name, _)| *name == word)
+            {
+                *classifications += 1;
+                *rises += usize::from(score.rose);
+                *max = max.max(score.confidence);
             }
             if score.rose || score.confidence > 0.01 {
                 let t = fed as f32 / 16_000.0;
                 let mark = if score.rose { "  <- rose" } else { "" };
-                println!("  t={t:6.2}s confidence = {:.4}{mark}", score.confidence);
+                println!(
+                    "  t={t:6.2}s {word} confidence = {:.4}{mark}",
+                    score.confidence
+                );
             }
+        });
+    }
+    for (word, stats) in stats {
+        if let Some((classifications, rises, max)) = stats {
+            println!(
+                "{word}: {classifications} classifications, max confidence {max:.4}, {rises} rises"
+            );
         }
     }
-    println!("Classifications: {classifications}");
-    println!("MAX confidence: {max_confidence:.4}");
-    // Only a rise while idle wakes røst. One phrase can dip and rise again,
-    // but by then the main loop is listening.
-    println!("Rises across the threshold: {rises}");
     Ok(())
 }
 
