@@ -430,14 +430,13 @@ fn wake_models_dir<'a>(override_dir: Option<&'a Path>, config: &'a EnrollmentCon
 }
 
 fn read_config() -> Result<String> {
-    let config_path = PathBuf::from("config.toml");
-    if !config_path.exists() {
-        anyhow::bail!(
+    match std::fs::read_to_string("config.toml") {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => anyhow::bail!(
             "config.toml not found in the current directory.\n\
              Create one (see README) and rerun."
-        );
+        ),
+        result => result.context("Failed to read config.toml"),
     }
-    std::fs::read_to_string(&config_path).context("Failed to read config.toml")
 }
 
 fn parse_config<T: serde::de::DeserializeOwned>(contents: &str) -> Result<T> {
