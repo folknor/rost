@@ -50,11 +50,12 @@ impl Pipeline {
         std::thread::Builder::new()
             .name("pipeline-worker".into())
             .spawn(move || {
+                let mut reaper = ydotool::Reaper::default();
                 jobs.iter().for_each(worker(
                     shutdown,
                     |audio, cancel| transcribe(audio, &transcriber, cancel),
                     |text| {
-                        if let Err(e) = ydotool::type_text(text) {
+                        if let Err(e) = ydotool::type_text(text, &mut reaper) {
                             error!("Failed to type the dictation: {e:#}");
                         }
                     },

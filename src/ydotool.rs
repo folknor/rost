@@ -9,8 +9,8 @@ use tracing::{debug, info, warn};
 /// Time ydotool gets whatever the length of the text.
 const BASE_LIMIT: Duration = Duration::from_secs(10);
 
-/// Time it gets for each byte on top. ydotool 1.0.4 holds a key for 20ms and
-/// then waits for 20ms, and this is twice that.
+/// Budget per byte based on the default key timing in ydotool 1.0.4.
+/// A slower version can exceed this estimate and leave partial output.
 const LIMIT_PER_BYTE: Duration = Duration::from_millis(80);
 
 /// How often to check whether ydotool is done.
@@ -25,7 +25,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// ydotool hangs if `ydotoold` stops reading from its socket, so it is killed
 /// if it takes far longer than the text should. The text must not be typed
 /// again after an error, since part of it may already have arrived.
-pub fn type_text(text: &str) -> Result<()> {
+pub fn type_text(text: &str, reaper: &mut Reaper) -> Result<()> {
     if text.is_empty() {
         return Ok(());
     }
@@ -33,7 +33,7 @@ pub fn type_text(text: &str) -> Result<()> {
     debug!(bytes = text.len(), "Typing via ydotool");
     let mut command = Command::new("ydotool");
     command.args(["type", "--file", "-"]);
-    run(command, text, time_limit(text))?;
+    run(command, text, time_limit(text), reaper)?;
     info!(bytes = text.len(), "Typed transcription");
     Ok(())
 }
@@ -45,7 +45,15 @@ fn time_limit(text: &str) -> Duration {
 
 /// Run a command with `input` as its stdin, for at most `limit`. What it prints
 /// goes where røst's own log goes: ydotool explains some errors on stdout.
-fn run(mut command: Command, input: &str, limit: Duration) -> Result<()> {
+fn run(mut command: Command, input: &str, limit: Duration, reaper: &mut Reaper) -> Result<()> {
+    if reaper.failed
+        || reaper
+            .thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+    {
+        anyhow::bail!("Previous ydotool process could not be reaped yet");
+    }
     let mut stdin = memory_file(input).context("Failed to prepare the text for ydotool")?;
     let mut child = command
         .stdin(stdin.try_clone().context("Failed to share the text")?)
@@ -60,12 +68,12 @@ fn run(mut command: Command, input: &str, limit: Duration) -> Result<()> {
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(e) => {
-                abandon(child);
+                abandon(child, reaper);
                 return Err(e).context("Failed to wait for ydotool");
             }
         }
         if Instant::now() >= deadline {
-            abandon(child);
+            abandon(child, reaper);
             anyhow::bail!(
                 "ydotool was not done after {:.0}s, giving up. ydotoold may hang, try restarting it",
                 limit.as_secs_f32()
@@ -100,9 +108,15 @@ fn memory_file(content: &str) -> std::io::Result<File> {
     Ok(file)
 }
 
+#[derive(Default)]
+pub struct Reaper {
+    thread: Option<std::thread::JoinHandle<()>>,
+    failed: bool,
+}
+
 /// Kill a child and leave the waiting for it to a thread, since even a killed
 /// process can take its time to go away.
-fn abandon(mut child: Child) {
+fn abandon(mut child: Child, state: &mut Reaper) {
     if let Err(e) = child.kill() {
         warn!("Failed to kill ydotool, so it may still type: {e}");
     }
@@ -113,8 +127,12 @@ fn abandon(mut child: Child) {
                 warn!("Failed to wait for the killed ydotool: {e}");
             }
         });
-    if let Err(e) = reaper {
-        warn!("Failed to start a thread to wait for ydotool: {e}");
+    match reaper {
+        Ok(thread) => state.thread = Some(thread),
+        Err(e) => {
+            state.failed = true;
+            warn!("Failed to start a thread to wait for ydotool: {e}");
+        }
     }
 }
 
@@ -124,10 +142,37 @@ mod tests {
 
     const LONG: Duration = Duration::from_secs(60);
 
+    fn run(command: Command, input: &str, limit: Duration) -> Result<()> {
+        super::run(command, input, limit, &mut Reaper::default())
+    }
+
     fn shell(script: &str) -> Command {
         let mut command = Command::new("sh");
         command.args(["-c", script]);
         command
+    }
+
+    #[test]
+    fn no_command_starts_while_the_previous_child_is_being_reaped() {
+        let (release, wait) = std::sync::mpsc::channel();
+        let mut reaper = Reaper {
+            thread: Some(std::thread::spawn(move || {
+                wait.recv().expect("release reaper");
+            })),
+            failed: false,
+        };
+        assert!(type_text("", &mut reaper).is_ok());
+        let error = super::run(shell("cat >/dev/null"), "hei", LONG, &mut reaper)
+            .expect_err("the previous child is still being reaped");
+        assert!(error.to_string().contains("could not be reaped"));
+        release.send(()).expect("reaper is waiting");
+        reaper
+            .thread
+            .take()
+            .expect("reaper thread")
+            .join()
+            .expect("reaper exited");
+        super::run(shell("cat >/dev/null"), "hei", LONG, &mut reaper).expect("typing resumes");
     }
 
     #[test]
