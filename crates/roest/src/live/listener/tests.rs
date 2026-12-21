@@ -179,66 +179,11 @@ enum Ending {
     Lost(usize),
 }
 
-/// The listener without live text.
-struct FinalOnly;
-
-impl RecordingHook for FinalOnly {
-    const RETAIN: bool = false;
-
-    fn event(&mut self, _: listen::Event) -> bool {
-        true
-    }
-}
-
-/// The range of the audio at the end of a dictation, from where the kept
-/// audio begins.
-fn rest(kept: usize, event: listen::Event) -> Option<Range<usize>> {
-    match event {
-        listen::Event::Finished { audio, .. } => {
-            (!audio.is_empty()).then(|| kept..kept + audio.len())
-        }
-        _ => panic!("the dictation was abandoned"),
-    }
-}
-
 fn heard(i: usize, probabilities: &[Option<f32>], ending: &Ending) -> Heard {
     match ending {
         Ending::Submit if i + 1 == probabilities.len() => SUBMIT,
         _ => Heard::default(),
     }
-}
-
-/// Pieces as the listener's own caller gets them. A cut drains its piece, so
-/// the piece runs from where the kept audio began to where it begins now.
-fn final_ranges(probabilities: &[Option<f32>], ending: &Ending) -> Vec<Range<usize>> {
-    let mut ranges = Vec::new();
-    let mut kept = 0;
-    let mut recording = Some(Recording::new(Threshold::default(), Some(&endpoint())));
-    for (i, &p) in probabilities.iter().enumerate() {
-        let frame = [i as f32; FRAME_SAMPLES];
-        let heard = heard(i, probabilities, ending);
-        let going_on = recording.take().expect("going on");
-        let (next, event) = record(going_on, &frame, p, heard, &mut FinalOnly, &mut ignore);
-        match &next {
-            Some(going_on) => {
-                let now = (i + 1) * FRAME_SAMPLES - going_on.boundary().audio().len();
-                if let Some(listen::Event::Piece(piece)) = event {
-                    assert_eq!(piece.audio.len(), now - kept);
-                    ranges.push(kept..now);
-                }
-                kept = now;
-            }
-            None => ranges.extend(rest(kept, event.expect("an end"))),
-        }
-        recording = next;
-    }
-    if let Ending::Lost(tail) = *ending {
-        let tail = vec![0.0; tail];
-        let going_on = recording.take().expect("going on");
-        ranges.extend(rest(kept, lose(going_on, &tail, "lost", &mut FinalOnly)));
-    }
-    assert!(recording.is_none());
-    ranges
 }
 
 /// The pieces of the live text, and the script that made them.
@@ -270,14 +215,10 @@ fn audio_lost_right_after_a_full_piece_gives_two_pieces() {
     for tail in [0, 7] {
         let probabilities = pause_at_400(PIECE_FRAMES);
         let ending = Ending::Lost(tail);
-        let expected = final_ranges(&probabilities, &ending);
-        assert_eq!(
-            expected,
-            [
-                0..410 * FRAME_SAMPLES,
-                410 * FRAME_SAMPLES..PIECE_FRAMES * FRAME_SAMPLES + tail
-            ]
-        );
+        let expected = [
+            0..410 * FRAME_SAMPLES,
+            410 * FRAME_SAMPLES..PIECE_FRAMES * FRAME_SAMPLES + tail,
+        ];
         let (live, script) = live_ranges(&probabilities, &ending);
         assert_eq!(live, expected);
         assert_eq!(script.piece_events(), expected[..1]);
@@ -288,10 +229,8 @@ fn audio_lost_right_after_a_full_piece_gives_two_pieces() {
 fn a_submit_word_on_the_frame_that_fills_the_piece_ends_before_the_cut() {
     let mut probabilities = vec![SPEECH; PIECE_FRAMES];
     probabilities[PIECE_FRAMES - 30..PIECE_FRAMES - 20].fill(QUIET);
-    let expected = final_ranges(&probabilities, &Ending::Submit);
-    assert_eq!(expected, vec![0..(PIECE_FRAMES - 20) * FRAME_SAMPLES]);
     let (live, script) = live_ranges(&probabilities, &Ending::Submit);
-    assert_eq!(live, expected);
+    assert_eq!(live, vec![0..(PIECE_FRAMES - 20) * FRAME_SAMPLES]);
     assert!(script.piece_events().is_empty());
 }
 
@@ -299,10 +238,8 @@ fn a_submit_word_on_the_frame_that_fills_the_piece_ends_before_the_cut() {
 fn a_submit_word_on_the_frame_after_the_cut_ends_the_rest() {
     let mut probabilities = vec![SPEECH; PIECE_FRAMES + 1];
     probabilities[PIECE_FRAMES - 30..PIECE_FRAMES - 20].fill(QUIET);
-    let expected = final_ranges(&probabilities, &Ending::Submit);
     let (live, script) = live_ranges(&probabilities, &Ending::Submit);
-    assert_eq!(live, expected);
-    assert_eq!(script.piece_events(), expected[..1]);
+    assert_eq!(script.piece_events(), live[..1]);
     // The cut is in the middle of the pause. The word goes, and with it the
     // rest of the pause, which is quiet.
     assert_eq!(live, vec![0..(PIECE_FRAMES - 25) * FRAME_SAMPLES]);
@@ -583,12 +520,12 @@ fn the_live_text_commits_the_pieces_the_listener_cuts() {
     probabilities.extend([QUIET; 10]);
     probabilities.extend([SPEECH; 20]);
     for ending in [Ending::Submit, Ending::Lost(100)] {
-        let expected = final_ranges(&probabilities, &ending);
-        assert!(expected.len() >= 3);
         let (live, script) = live_ranges(&probabilities, &ending);
-        assert_eq!(live, expected);
+        assert!(live.len() >= 3);
+        // The pieces follow each other, and all but the last are the cuts.
+        assert!(live.windows(2).all(|w| w[0].end <= w[1].start));
         let cut = script.piece_events();
-        assert_eq!(cut, expected[..cut.len()]);
+        assert_eq!(cut, live[..live.len() - 1]);
     }
 }
 
@@ -670,8 +607,21 @@ fn a_listener_already_recording_is_refused() {
         submit: false,
         cancel: false,
     };
+    /// Takes every event and reads nothing.
+    struct Accept;
+
+    impl RecordingHook for Accept {
+        fn continued(&mut self, _: &Boundary, _: Option<Sealed>) {}
+
+        fn finished(&mut self, _: Boundary, _: Sealed, _: bool) {}
+
+        fn event(&mut self, _: listen::Event) -> bool {
+            true
+        }
+    }
+
     let script: Scores = Box::new(move |_| (wake, Some(0.9)));
     let mut listener = Listener::scripted(script, endpoint());
-    listener.process(&[0.0; FRAME_SAMPLES], |_| true);
+    listener.process_with(&[0.0; FRAME_SAMPLES], &mut Accept);
     let _ = LiveListener::new(listener);
 }

@@ -39,6 +39,8 @@ fn say(message: std::fmt::Arguments<'_>) {
 /// What is on screen of the dictation going on.
 struct Display {
     shown: Snapshot,
+    /// The newest text given, drawn or not.
+    latest: Snapshot,
     started: Instant,
     /// Terminal rows the live text takes up, 0 when it is not being drawn.
     rows: usize,
@@ -65,6 +67,7 @@ impl Display {
     fn new() -> Self {
         Self {
             shown: Snapshot::default(),
+            latest: Snapshot::default(),
             started: Instant::now(),
             rows: 0,
         }
@@ -74,6 +77,7 @@ impl Display {
     /// wrapped over several terminal rows.
     #[allow(clippy::print_stdout)]
     fn show(&mut self, now: Snapshot) {
+        self.latest.clone_from(&now);
         if now.committed == self.shown.committed && now.tentative == self.shown.tentative {
             return;
         }
@@ -117,9 +121,10 @@ impl Display {
         self.rows = 0;
     }
 
-    /// Draw the text again at the next show, even if it has not changed.
+    /// Draw the newest text again, below whatever was printed since.
     fn redraw(&mut self) {
         self.shown = Snapshot::default();
+        self.show(self.latest.clone());
     }
 
     /// Leave the live text on screen and move below it, before other output.
@@ -186,7 +191,6 @@ impl Screen {
                     .map_or(0.0, |when| when.elapsed().as_secs_f32());
                 if let Some(d) = &mut self.display {
                     d.release();
-                    d.redraw();
                 }
                 say(format_args!(
                     "{YELLOW}{BELL}ding{RESET} {DIM}(final in {wait:.2}s){RESET} dictation {id}\n{ENTER}  {typed}"
@@ -199,6 +203,10 @@ impl Screen {
                     }
                 }
                 say(format_args!(""));
+                // The dictation going on, if any, below the final of the earlier one.
+                if let Some(d) = &mut self.display {
+                    d.redraw();
+                }
             }
         }
     }

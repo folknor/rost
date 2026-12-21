@@ -12,7 +12,7 @@ use crate::live::policy;
 
 /// One request still wanted by Live. Its identity distinguishes even a
 /// tentative and a final for exactly the same samples.
-pub(super) struct Pending(Arc<AtomicBool>, pub Range<usize>);
+pub(super) struct Pending(Arc<AtomicBool>);
 
 impl Pending {
     pub fn matches(&self, job: &Job) -> bool {
@@ -82,7 +82,7 @@ impl Job {
         preview: bool,
     ) -> Self {
         let cancelled = Arc::new(AtomicBool::new(false));
-        *pending = Some(Pending(Arc::clone(&cancelled), range.clone()));
+        *pending = Some(Pending(Arc::clone(&cancelled)));
         Self {
             clip: input.through(audio, &range),
             len: range.len(),

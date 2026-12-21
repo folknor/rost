@@ -115,30 +115,6 @@ The main `Config` is `deny_unknown_fields`. The per-subcommand structs
 are not, so a typo in `[vad]` is rejected by `rost` and accepted by `rost
 enroll`. See CON-050 for the duplicated section shapes behind it. (cli-app 2.9)
 
-## BUG-111 - The live benches measure raw text through a different cutter than røst
-
-`rost-bench/src/live.rs` runs every job with `Job::run` and hands it back with
-`Live::apply(&job, &transcript)`, which passes the model's text "repetitions and
-all". live-test and the product run finals through `filter::Cleaner::final_text`
-and previews through `filter::preview_text`, then `apply_final` and
-`apply_preview` (since 792846c). So the final-text digest (the verdict) is of
-unfiltered text and a cleaner change never moves it; `withdrawals`,
-`words_erased`, `max_erased` and `revisions` count churn the user never sees; and
-the cleaner's `TooLong` full-context retry is never timed, so
-`final_after_end_us` and `busy_us` miss the most expensive path. `score --live
---clean` goes through `transcribe_clean`, so scoring and timing look at two
-pipelines without saying so.
-
-The replay also goes through standalone `Live`, which cuts on the next whole
-frame, while røst's `LiveListener` cuts where the listener does, so pieces and
-final text can differ from røst's on the same audio, and nothing benches the
-listener path (wake, endpoint, live text). And the human output compares the
-piece-joined replay text with one whole-recording `engine.transcribe(...).text()`,
-which differs by construction (context per window, join rule), so "differs
-from" is the normal output. Suggested: the bench owns no job loop (CON-022); until
-then, use `Cleaner` and `preview_text` as live-test does. (bench 1.1, 1.2, 1.6;
-live lateral)
-
 ## BUG-112 - The whisper.cpp comparison silently drops most of the options
 
 `transcribe.rs::whisper_cpp` maps a `TranscribeOptions` by reading `search`,

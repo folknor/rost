@@ -417,12 +417,16 @@ fn run_transcribe(path: &std::path::Path, config: &TranscribeConfig) -> Result<(
         threshold: config.vad.speech_threshold,
     };
     let decoders = stt::decoders(&config.stt, false)?;
-    stt::run_file(source, decoders, &samples, |update| {
-        if let Update::Done { text, .. } = update {
-            report::line(format_args!("{}", text.render(stt::GAP_MARK)));
-        }
+    let mut abandoned = None;
+    stt::run_file(source, decoders, &samples, |update| match update {
+        Update::Done { text, .. } => report::line(format_args!("{}", text.render(stt::GAP_MARK))),
+        Update::Abandoned { reason, .. } => abandoned = Some(reason),
+        _ => {}
     });
-    Ok(())
+    match abandoned {
+        Some(reason) => anyhow::bail!("The transcription was abandoned: {reason}"),
+        None => Ok(()),
+    }
 }
 
 /// Every dictation in the file, as the microphone would have brought it.

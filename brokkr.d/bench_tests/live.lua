@@ -5,10 +5,11 @@ local function replay()
         jobs = 77, busy_us = 28000000, updates = 75, first_update_us = 368000,
         gap_median_us = 228000, gap_max_us = 1549000, age_median_us = 227000,
         age_max_us = 1549000, final_after_end_us = 1338000, pieces = 1, withdrawals = 24,
+        cancelled = 0,
     }
 end
 
--- The live and live-clock fixtures pin the window replay count from bench.toml.
+-- The live fixtures pin the window replay count from bench.toml.
 -- Brokkr requires static responses before exposing argv. Probing for the count
 -- would derive the expected argv from the script under test. When recalibrating,
 -- update the fixtures and preserve the assertions that inspect the second replay.
@@ -55,21 +56,14 @@ test("too few replays or a missing field fail the run", function()
     assert(r.outcome == "failed" and string.find(r.reason, "no jobs", 1, true), r.reason)
 end)
 
-test("the independent clock measures cancellation", function()
+test("every replay measures cancellation", function()
     local all = report(2)
-    all.passes[1].cancelled = 0
     all.passes[2].cancelled = 1
-    local function clocked()
-        return run { bench = "live-clock", params = {}, calls = { { stdout = json.encode(all) } } }
-    end
-    local r = clocked()
+    local r = live({ stdout = json.encode(all) })
     assert(r.outcome == "completed", r.reason)
-    local argv = " " .. table.concat(r.calls[1].argv, " ") .. " "
-    assert(string.find(argv, " %-%-clocked "), argv)
-    assert(not string.find(argv, " --show-text ", 1, true), argv)
     assert(r.record.passes[2].cancelled == 1, "cancellation was lost")
     all.passes[2].cancelled = nil
-    r = clocked()
+    r = live({ stdout = json.encode(all) })
     assert(r.outcome == "failed" and string.find(r.reason, "no cancelled", 1, true), r.reason)
 end)
 

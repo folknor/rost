@@ -288,20 +288,18 @@ convention with `roest`'s loaders is CON-012. (whisper-model 1.8)
 
 ### STR-018 - A job's kind is a `bool`, and one error variant means two things
 
-`Job { preview: bool }`, and `TextState::apply`, `apply_preview`, `apply_final`,
+`Job { preview: bool }`, and `TextState::apply_preview`, `apply_final`,
 `fail_final`, `Job::run`, `Job::run_final` (a `debug_assert`),
-`Cleaner::final_text`, `live_test::worker`, `live_test::collect` (`Err(_) if
-job.is_preview() => retry`) and the bench's `report_decode` all branch on
-`is_preview()`, and the API has to define each wrong pairing ("a preview given to
-`apply_final` is released"). `Cleaner::final_text` returns `Err(Error::Cancelled)`
-for a preview, a type misuse reported as a cancellation, which
-`roest-cli/src/pipeline.rs` maps to `None` while `rost-bench/src/live.rs` treats
-it as a cancel only when `job.cancelled()`, so callers disambiguate by side
-channels. Proposal: `Live::job()` returns `enum Job { Final(FinalJob),
+`Cleaner::final_text` and the dictation driver's worker and `complete` (`Err(_)
+if job.is_preview() => retry`) all branch on `is_preview()`, and `TextState` has
+to define each wrong pairing ("a preview given to `apply_final` is released").
+`Cleaner::final_text` returns `Err(Error::Cancelled)` for a preview, a type
+misuse reported as a cancellation, and the worker answers a preview it has no
+options for the same way. Proposal: `job()` returns `enum Job { Final(FinalJob),
 Preview(PreviewJob) }`, with `PreviewJob::run(engine, &PreparedPreview)` and
 `FinalJob::run(engine, &PreparedOptions)` replacing the pair of tuples that makes
 every final caller build a preview engine too, and `final_text(&FinalJob, ..)`.
-The six ways a job comes back are VL-010. (live T1, lateral; whisper-model 1.9)
+(live T1, lateral; whisper-model 1.9)
 
 ### STR-019 - The scoring head is in the wrong module and makes a cycle
 
@@ -430,13 +428,13 @@ CON-004. The crate should own the one `Probability` (CON-013). (vad 1.2)
 `vad::End` is typed (`Silence`, `Limit`, `Fault`, `NoSpeech`), but
 `listen::listener::record` maps it to `"silence"`, `"it reached the maximum
 length"`, `"the VAD keeps failing"` and `"no speech"`, adds `"submit word"` and
-`"cancel word"`, and `Listener::audio_lost(reason: &'static str)` lets the
-caller mint more (`"the file ended"`, `"the audio was interrupted"`, `"the audio
-stopped"`, `"lost"`). `listen::Event::{Finished, Abandoned}` and
-`live::ListenerEvent::{Finished, Abandoned}` copy it through; `pipeline.rs`,
-`probe-dictation` and `live_test.rs` can only print it; tests in `pipeline.rs`
-build `Event::Abandoned { reason: "cancel word" }` and `live/listener/tests.rs`
-asserts `reason: "submit word"`, so a typo in `record()` compiles. "The VAD keeps
+`"cancel word"`, and `Dictation::lost(reason: &'static str)` lets the caller
+mint more (`"the audio was interrupted"`, `"the audio stopped"`), beside the
+library's own `"the input ended"`, `OVERFLOW`, `CONSUMER_LAG`, `SHUTDOWN` and
+`"cancelled"`. `listen::Event`, `live::ListenerEvent` and `live::Update` copy it
+through; `rost`'s output thread, `probe-dictation` and `live_test.rs` can only
+print it; `live/listener/tests.rs` asserts `reason: "submit word"`, so a typo in
+`record()` compiles. "The VAD keeps
 failing" is a `Finished` or an `Abandoned` depending on `has_speech`, which the
 text does not tell. Whether the submit word was removed reaches the hook as
 `RecordingHook::finished(.., word_removed: bool)` and the observer as
@@ -500,21 +498,17 @@ speech to text". `Boundary` exposes `audio()`, `open()`, `ended()`,
 `live/text.rs` and `live/preview.rs` can re-derive the cut stability rule, the
 audibility rules (CON-005) and their own cut windows (`preview.rs` calls
 `cut_point` on `boundary.probabilities()` with `boundary.threshold()`): state in
-`Boundary`, behaviour over three files. `Boundary` has two modes picked by
-`RecordingHook::RETAIN` (`take_piece` drains, `cut` keeps so ranges stay
-absolute), so `Sealed.range` means different things by which was called.
+`Boundary`, behaviour over three files. It now always keeps the audio, so
+ranges are absolute, and it is crate-private.
 
 Proposal: a `roest::recording` module (its own feature, needed by `listen` and
 `live`) owning `Boundary`, `Recording`, the piece constants derived from
 `LONGEST_CLIP` (CON-008), the submit-word rule and every "is this span audible /
 is this cut stable" query (`has_speech(Frame..Frame)`, `pause_before(Sample)`,
-`candidate_end()`), with ranges always absolute (a `Samples` offset from the
-recording start plus `released: Samples` for the drained prefix). If STR-039
-unifies the listener on ranges, `Recording` becomes the listener's private
-recording and `Boundary` the part `live` shares; name that split in the tree
-(`listen::recording` plus a shared `segment`) rather than gating dead code.
-`vad` then really knows nothing about pieces. (vad 3.1; wake-listen 3.5; live
-S3)
+`candidate_end()`). `Recording` is the listener's recording and `Boundary` the
+part `live` shares; name that split in the tree (`listen::recording` plus a
+shared `segment`) rather than gating dead code. `vad` then really knows nothing
+about pieces. (vad 3.1; wake-listen 3.5; live S3)
 
 ### STR-033 - `vad` is a detector and a policy sharing one namespace
 
@@ -606,102 +600,38 @@ Move it, with `HISTORY`, `consume_hops`, the PCM-16 scaling and
 `listen::WakeWords` only the role mapping and the observer protocol. Its tests
 move with it. (wake-listen 2.3, 3.1, 3.3, 3.6)
 
-### STR-039 - The listener carries `live`'s needs as a second mode in every path
+### STR-039 - The listener's state machine has no seam of its own
 
-`RecordingHook` with `const RETAIN: bool` makes `record()` and `finish()` branch
-on whether `live` is reading: with it, pieces and the final audio are empty and
-reached by ranges through `Boundary`/`Sealed`; without it, audio is moved out.
 `Ears::Scripted` is a test-only variant in the production enum
-(`#[cfg(all(test, feature = "live"))]`, with `irrefutable_let_patterns` allows
-on production paths); `recording()`, `waiting_samples()` and
-`has_submit_word()` are `pub(crate)` with `allow(dead_code)` outside `live`;
-`record` and `lose` are `pub(crate)` free functions re-exported for the live
-tests. `listen` is shaped by its one downstream user, the dependency pointing
-backwards. And the state machine has no tests in `listen`: it is exercised only
-from `live/listener/tests.rs` through `Ears::Scripted`, so building `roest`
-with `listen` and without `live` runs no listener test.
-
-Two shapes: unify (preferred by the hunter) so the listener always keeps the
-recording and cuts by range, `Event::Piece` and `Finished` carrying ranges or a
-slice valid during the callback, with no `RETAIN` and no hook trait (the copy
-saved today is one per piece, negligible next to Whisper); or split into a pure
-`ListenState::step(heard, probability) -> Transition` driven by a plain and a
-live driver, which also gives tests a seam without `Ears::Scripted`. Either way
-`Ears` goes, a trait or generic for "hears words and speech" lets tests supply a
-fake, and state-machine tests live in `listen`. STR-040 removes the
-`RETAIN = false` mode from the other side. (wake-listen 3.2, 3.6)
+(`#[cfg(all(test, feature = "live"))]`); `record` and `lose` are `pub(crate)`
+free functions re-exported for the live tests, and the listener is driven only
+through `RecordingHook`, so a `listen` build without `live` allows dead code
+across the file. And the state machine has no tests in `listen`: it is exercised
+only from `live/listener/tests.rs` through `Ears::Scripted`, so building `roest`
+with `listen` and without `live` runs no listener test. Proposal: a pure
+`ListenState::step(heard, probability) -> Transition`, or a trait for "hears
+words and speech" that lets tests supply a fake, with the state-machine tests in
+`listen`. (wake-listen 3.2, 3.6)
 
 ## Live
 
-### STR-040 - Run røst on `LiveListener`, so what is typed is what is measured
-
-There are two dictation-to-typed-text pipelines, and the one that types is not
-the one measured. `roest-cli/src/pipeline.rs` takes the listener's
-`AudioPiece`s, transcribes each with `Cleaner::transcribe(engine.transcribe(audio))`
-and joins `Vec<Option<String>>` with its own `GAP_MARK`; `roest::live`
-(`LiveListener`, `Live`, `transcribe_clean`) does the same with `TextState`,
-`Outcome`, `Snapshot::gaps`, `committed_with`, a retry budget, and
-`transcribe_mel` over its incremental `Spectrogram`. The `live` docs say "That
-is the rule røst types by" and `rost-bench score` says it scores "as røst types
-it", but røst does not run this code. They already disagree (BUG-101), and the
-audio path differs: if the incremental mel ever differs from the one-shot mel
-(reflected edge, frame grid at a piece start), `score` measures something other
-than what is typed and nothing would notice. Failure policy differs too:
-`pipeline.rs` makes one attempt and any error is a gap, while `TextState` allows
-`RETRIES = 2` interrupted retries.
-
-The big move, argued by both the live and cli-app hunters: the program has one
-listening driver (receive, reopen, shutdown; CON-049) feeding a `LiveListener`
-that runs finals only with no previews scheduled, and sinks (ydotool, terminal
-display, probe printer). `pipeline.rs` loses `Pending`, `join`, `GAP_MARK` and
-its `last`-job protocol and shrinks to typing order keyed by `DictationId`
-(CON-046) plus a worker, the listener loses the `RETAIN = false` / `FinalOnly`
-hook mode, the pairwise range test goes because only one copy is left, and
-CON-047 and BUG-101 disappear. `pipeline.rs` today also mixes the state machine,
-the worker and user-facing narration ("Listening for wake word...", "Wake word
-detected!") that belongs with the observation-to-log code in `listener.rs`.
-(live headline, D2, D3; cli-app 3.2, 3.3)
-
 ### STR-041 - Split røst's transcription policy out of `roest::live`, below `segmentation`
 
-`roest::live` is two things: the streaming-text engine (`Live`, `TextState`,
-`Preview`, `Job`, `LiveListener`) and røst's transcription policy (`filter`,
-`policy`, `transcribe`, `transcribe_clean`), which the main program imports from
-`roest::live::filter` and `roest::live::policy` without using anything live, and
-which `stt.rs` uses for whole-clip dictation, `job.rs` for previews and the
-bench for engine defaults. 4ae6620 moved the filters into `live` because it had
+`roest::live` is two things: the dictation driver and its streaming text
+(`Dictation`, `TextState`, `Preview`, `Job`, `LiveListener`) and røst's
+transcription policy (`filter`, `policy`), which the main program imports from
+`roest::live::policy` without using anything live, and which `job.rs` uses for
+previews and the bench for engine defaults and whole-clip scoring. 4ae6620 moved the filters into `live` because it had
 become the shared place. The seam is "how røst turns audio into text" (policy,
 filter, `Cleaner`, the final-decode path, piece rendering of BUG-101) against
 "how that text is shown while it grows". `policy` also sits above
 `segmentation` while defining its limit: `segmentation.rs` refers to
 `live::policy::LONGEST_CLIP` in prose because a code dependency would point the
 wrong way. Proposal: `roest::transcribe` (or `roest::policy` / `roest::stt`)
-holding policy, filter, `Cleaner`, render and whole-recording `transcribe`, with
+holding policy, filter, `Cleaner` and `FinalText`, with
 `live` depending on it; the window arithmetic (`CONTEXT_MARGIN`, `LONGEST_CLIP`,
 `fit`) moving into roest-whisper as `AudioContext` facts or into that module
 below `segmentation`, which allows CON-008's derivation. (live S1, S2; bench 4.4)
-
-### STR-042 - The two live facades mirror each other, and the crate has two observer shapes
-
-`Live` and `LiveListener` both forward `apply`, `apply_preview`, `apply_final`,
-`fail_final` and `retry` to `TextState` with duplicated docs ("See
-[`Live::apply`]"), and have drifted: `abandon` is missing from `LiveListener`.
-With VL-010's single completion entry each has one forwarding method; better,
-`TextState` becomes a public `Text` both expose, `Live` is `Recording + Text +
-detector` and `LiveListener` is `Listener + Sessions<Text>`. `Finished` is both a
-struct and an enum variant (`live::Finished` and `ListenerEvent::Finished`), and
-`Finished.live: Live` is a `Live` that can never take audio (`Live::ended` with
-`detector: None`); a `FinishedText` with no `push` or `end` says so.
-`Live::with_observer(fn(Event))` takes a bare `fn` that cannot capture, so the
-bench cannot count `JobCancelled`, while `listen` uses `Observation` callbacks:
-pick one shape across the crate (`&mut dyn FnMut` or a sink trait).
-`Event::JobCancelled` is emitted only on preview cancels and candidate discards,
-not when `Live` is dropped or an abandoned session drops its pendings, so
-observers get an incomplete picture. Tests: `live/tests.rs` (518 lines) and
-`live/listener/tests.rs` (677) both exercise `TextState` policy through different
-facades (`abandon_gives_a_final_back...` and `a_final_retried_too_often_fails` in
-the listener tests use `Live::new` directly); after the split, policy tests sit
-beside `text.rs` and facade tests only check wiring. (live S4, S5, S6, S7)
 
 ### STR-043 - A piece's request state is a bool soup, and `Sealed` has two bools
 
@@ -845,13 +775,12 @@ worth deciding deliberately. (cli-io 3.3)
 
 ### STR-054 - The typing edge should be an object behind an output trait
 
-`Reaper` is owned by the caller (`pipeline.rs` builds one in the worker closure)
+`Reaper` is owned by the caller (the typist thread in `output.rs` builds one)
 and threaded through `type_text(text, &mut reaper)`, while all its behaviour is
 in `ydotool.rs`. Make it `Typist { reaper }` with `type_text(&mut self, ..) ->
-Result<(), TypeError>` (the typed outcome of APP-015), and have the pipeline
-depend on an `Output` trait; it already takes `impl FnMut(&str)` in `worker`, and
-live-test's "shows instead of types" is a second implementation of the same
-seam. The permanent reaper failure is BUG-107. Minor: the time budget is per byte
+Result<(), TypeError>` (the typed outcome of APP-015). `output.rs` and
+`live_test.rs` both read `Update`s and act on `Done`, one typing and one
+showing: one `Output` seam over the update stream would serve both. The permanent reaper failure is BUG-107. Minor: the time budget is per byte
 while ydotool types per character, so text with "æøå" gets more budget than
 needed (the safe side); the 10 ms `try_wait` poll could be a `pidfd` plus
 `poll`. (cli-io 3.4)
@@ -934,7 +863,7 @@ load, transcribe -> Outcome }` (today both inline in `transcribe.rs`, sharing an
 the report (CON-054); the corpus (`fasit.json` loading, digests, clip
 validation, now inside `score.rs`); scoring (`Reference`, `compare`, `align`,
 pure deterministic code mixed into a file that loads models and prints); live
-replay (clocks and screen metrics; the job loop moves to the library, CON-022);
+replay (clocks and screen metrics, over the library's `Dictation`);
 and kernels (fine but for CON-056). Layout: `engine/{rost.rs, whisper_cpp.rs}`,
 `report.rs`, `corpus.rs`, `score/{align.rs, run.rs}`, `live/{clock.rs,
 screen.rs}`, `kernel.rs`, and `cli.rs` for the clap adapters now in
@@ -944,11 +873,11 @@ screen.rs}`, `kernel.rs`, and `cli.rs` for the clap adapters now in
 ### STR-062 - The bench should drive the product's types, not rebuild them
 
 The repeated theme: the bench constructs what the product constructs (options in
-CON-008, the job loop in CON-022, text joining in CON-034, error mapping in
-VL-010) and gets a slightly different answer each time. Rule worth adopting: the
-bench may choose inputs, clocks and outputs, but every transformation of audio
-to text goes through a library entry point røst itself calls; where røst has
-none (the job loop), that is the gap to fill in the library. Its tests mirror the
+CON-008, text joining in CON-034) and gets a slightly different answer each
+time. The live replay and `score --live` now run the product's `Dictation`.
+Rule worth adopting: the bench may choose inputs, clocks and outputs, but every
+transformation of audio to text goes through a library entry point røst itself
+calls. Its tests mirror the
 accident: `main.rs` string-parses Lua and `settings.rs` parses `bench.toml`,
 pairwise tests between copies (CON-035, CON-054) that miss the Lua `FIELDS`
 lists and the kernel names. Once the binary is the source of the schema and

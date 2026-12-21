@@ -4,7 +4,7 @@ use roest_whisper::Transcript;
 
 use crate::live::job::{Inputs, Job, Pending};
 use crate::live::preview::Preview;
-use crate::live::{Event, PIECE_FRAMES, Snapshot, join};
+use crate::live::{PIECE_FRAMES, Snapshot, join};
 use crate::segmentation::{Boundary, Sealed};
 use crate::vad::{FRAME_SAMPLES, SAMPLE_RATE};
 
@@ -13,9 +13,8 @@ use crate::vad::{FRAME_SAMPLES, SAMPLE_RATE};
 /// fails cannot run for ever.
 pub(super) const RETRIES: u8 = 2;
 
-/// The text of one recording, read from a [`Boundary`] that someone else
-/// feeds and cuts. Standalone [`crate::live::Live`] owns its boundary, while
-/// in listener mode the listener does.
+/// The text of one recording, read from a [`Boundary`] that the listener
+/// feeds and cuts.
 pub(super) struct TextState {
     inputs: Inputs,
     pieces: Vec<Piece>,
@@ -28,7 +27,6 @@ pub(super) struct TextState {
     /// Hand out preview jobs. Without them the final text is the same: the
     /// pieces and their speculative finals do not depend on previews.
     previews: bool,
-    pub observer: Option<fn(Event)>,
 }
 
 /// The text of one piece of a finished recording.
@@ -119,10 +117,10 @@ impl TextState {
             candidate: None,
             submit,
             previews: true,
-            observer: None,
         }
     }
 
+    #[cfg(test)]
     pub fn with_submit_word(&mut self) {
         self.submit = true;
     }
@@ -146,33 +144,9 @@ impl TextState {
         FinalText { pieces }
     }
 
+    /// Revoke the preview pending, if any.
     fn cancel_preview(&mut self) {
-        if let Some(pending) = self.preview.pending.take()
-            && let Some(observer) = self.observer
-        {
-            let range = pending.1.clone();
-            drop(pending);
-            observer(Event::JobCancelled {
-                range,
-                preview: true,
-            });
-        }
-    }
-
-    fn discard_candidate(&self, candidate: Option<Piece>) {
-        if let Some(Piece {
-            pending: Some(pending),
-            range,
-            ..
-        }) = candidate
-            && let Some(observer) = self.observer
-        {
-            drop(pending);
-            observer(Event::JobCancelled {
-                range,
-                preview: false,
-            });
-        }
+        self.preview.pending = None;
     }
 
     // A forced boundary can split a word. The final contract calls for
@@ -182,12 +156,6 @@ impl TextState {
     // One clip cannot justify changing the cut or stitching the texts.
     /// A full piece was cut off the boundary.
     pub fn cut(&mut self, piece: Sealed) {
-        if let Some(observer) = self.observer {
-            observer(Event::Cut {
-                range: piece.range.clone(),
-                forced: piece.forced,
-            });
-        }
         self.held = self
             .preview
             .shown(piece.range.start)
@@ -224,8 +192,8 @@ impl TextState {
             .filter(|&at| frames[..at].iter().any(|&p| !boundary.is_quiet(p)))
             .map(|at| open..open + at * FRAME_SAMPLES);
         if self.candidate.as_ref().map(|p| &p.range) != range.as_ref() {
-            let old = std::mem::replace(&mut self.candidate, range.map(Piece::new));
-            self.discard_candidate(old);
+            // Dropping the old candidate revokes its request.
+            self.candidate = range.map(Piece::new);
             if self.candidate.is_some() {
                 self.cancel_preview();
             }
@@ -233,14 +201,10 @@ impl TextState {
     }
 
     fn seal(&mut self, Sealed { range, quiet, .. }: Sealed) {
+        // A candidate that is not kept is dropped, which revokes its request.
         let candidate = self.candidate.take();
         if quiet {
-            self.discard_candidate(candidate);
-            if !range.is_empty()
-                && let Some(observer) = self.observer
-            {
-                observer(Event::QuietDiscarded { range });
-            }
+            // A quiet piece gets no text.
         } else if candidate.as_ref().is_some_and(|piece| piece.range == range) {
             // A request still pending keeps its speculative mark.
             self.pieces.extend(candidate.map(|mut piece| {
@@ -248,7 +212,6 @@ impl TextState {
                 piece
             }));
         } else {
-            self.discard_candidate(candidate);
             self.pieces.push(Piece::new(range));
         }
     }
@@ -319,6 +282,8 @@ impl TextState {
             .find(|piece| piece.matches(job))
     }
 
+    /// The text as the model wrote it, for tests of the text's rules.
+    #[cfg(test)]
     pub fn apply(&mut self, job: &Job, transcript: &Transcript) {
         if job.is_preview() {
             self.preview.apply(job, transcript, transcript.text());
@@ -442,6 +407,7 @@ impl TextState {
         }
     }
 
+    #[cfg(test)]
     pub fn pieces(&self) -> impl Iterator<Item = Range<usize>> + '_ {
         self.pieces.iter().map(|p| p.range.clone())
     }

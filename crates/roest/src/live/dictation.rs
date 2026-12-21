@@ -49,9 +49,12 @@ pub const OVERFLOW: &str = "audio came faster than it was handled";
 /// Why a dictation was abandoned at shutdown.
 pub const SHUTDOWN: &str = "shutting down";
 
+/// Why a dictation was abandoned when the transcription thread panicked.
+pub const WORKER_DIED: &str = "the transcription thread panicked";
+
 /// The engine and how it is asked, for finals and, optionally, previews.
 pub struct Decoders {
-    engine: Engine,
+    engine: Arc<Engine>,
     final_decode: PreparedOptions,
     preview: Option<PreparedPreview>,
     cleaner: Cleaner,
@@ -60,7 +63,8 @@ pub struct Decoders {
 impl Decoders {
     /// Without `previews`, nothing is shown while someone speaks but what is
     /// final, and the final text is the same.
-    pub fn new(engine: Engine, options: TranscribeOptions, previews: bool) -> Result<Self> {
+    /// The engine can be shared, such as by decoders with other options.
+    pub fn new(engine: Arc<Engine>, options: TranscribeOptions, previews: bool) -> Result<Self> {
         let preview = previews
             .then(|| Job::prepare_preview(&engine, &options))
             .transpose()?;
@@ -177,6 +181,8 @@ enum Message {
     EndOfInput,
     Cancel(u64),
     Completed(Completion),
+    /// The worker panicked, with what it panicked with.
+    WorkerDied(Box<dyn std::any::Any + Send>),
     Shutdown,
 }
 
@@ -245,7 +251,10 @@ impl Iterator for &Updates {
 }
 
 fn cost(view: &Snapshot) -> usize {
-    view.committed.len() + view.tentative.len() + size_of::<Update>()
+    view.committed.len()
+        + view.tentative.len()
+        + view.gaps.len() * size_of::<usize>()
+        + size_of::<Update>()
 }
 
 impl Dictation {
@@ -302,6 +311,9 @@ impl Dictation {
     /// waiting, it is refused, and the dictation going on ends as if the
     /// audio had been interrupted there.
     pub fn push(&mut self, audio: &[f32]) -> std::result::Result<(), Overflow> {
+        if audio.is_empty() {
+            return Ok(());
+        }
         if self.queued.load(Ordering::SeqCst) + audio.len() > AUDIO_BUDGET {
             if !self.gap_sent {
                 self.gap_sent = true;
@@ -310,23 +322,40 @@ impl Dictation {
             return Err(Overflow);
         }
         self.gap_sent = false;
-        self.queued.fetch_add(audio.len(), Ordering::SeqCst);
-        self.send(Message::Audio(audio.to_vec()));
+        self.audio(audio);
         Ok(())
     }
 
-    /// Audio from a file: waits for room rather than refusing it.
+    /// Audio from a file: waits for room rather than refusing it. Returns at
+    /// once if the driver has stopped.
     pub fn feed(&mut self, mut audio: &[f32]) {
         const CHUNK: usize = SAMPLE_RATE;
         while !audio.is_empty() {
             let (now, rest) = audio.split_at(audio.len().min(CHUNK));
             while self.queued.load(Ordering::SeqCst) + now.len() > AUDIO_BUDGET {
+                if self.stopped() {
+                    return;
+                }
                 std::thread::sleep(Duration::from_millis(1));
             }
-            self.queued.fetch_add(now.len(), Ordering::SeqCst);
-            self.send(Message::Audio(now.to_vec()));
+            self.gap_sent = false;
+            self.audio(now);
             audio = rest;
         }
+    }
+
+    /// Count `audio` as waiting and send it.
+    fn audio(&self, audio: &[f32]) {
+        self.queued.fetch_add(audio.len(), Ordering::SeqCst);
+        if !self.send(Message::Audio(audio.to_vec())) {
+            self.queued.fetch_sub(audio.len(), Ordering::SeqCst);
+        }
+    }
+
+    /// The owner has stopped or is stopping, and takes no more audio.
+    fn stopped(&self) -> bool {
+        self.shutdown.load(Ordering::SeqCst)
+            || self.owner.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
     /// The audio stopped, and what comes next does not follow it.
@@ -350,18 +379,21 @@ impl Dictation {
         self.dropped.load(Ordering::SeqCst)
     }
 
-    /// Wait until the driver has stopped by itself, after the end of the input.
-    pub fn join(mut self) {
+    /// Wait until the driver has stopped by itself, after the end of the
+    /// input, and return how many diagnostics found no room. A panic of the
+    /// driver's threads goes on here.
+    pub fn join(mut self) -> usize {
         if let Some(owner) = self.owner.take()
             && let Err(panic) = owner.join()
         {
             std::panic::resume_unwind(panic);
         }
+        self.diagnostics_dropped()
     }
 
-    fn send(&self, message: Message) {
-        // The owner is gone only after a shutdown or the end of the input.
-        self.mailbox.send(message).ok();
+    /// Whether the owner got it. It is gone only once it has stopped.
+    fn send(&self, message: Message) -> bool {
+        self.mailbox.send(message).is_ok()
     }
 }
 
@@ -412,6 +444,7 @@ impl Owner {
                 .expect("spawn the transcription thread")
         };
         let mut events = Vec::new();
+        let mut died = None;
         while let Ok(message) = messages.recv() {
             if self.settings.shutdown.load(Ordering::SeqCst) {
                 break;
@@ -435,6 +468,10 @@ impl Owner {
                 }
                 Message::Cancel(id) => self.cancel(id),
                 Message::Completed(completion) => self.complete(completion),
+                Message::WorkerDied(panic) => {
+                    died = Some(panic);
+                    break;
+                }
                 Message::Shutdown => break,
             }
             for event in events.drain(..) {
@@ -458,15 +495,22 @@ impl Owner {
             .into_iter()
             .chain(self.live.finished().map(|f| f.dictation_id))
             .collect();
+        let reason = if died.is_some() {
+            WORKER_DIED
+        } else {
+            SHUTDOWN
+        };
         for id in open {
-            self.send(Update::Abandoned {
-                id,
-                reason: SHUTDOWN,
-            });
+            self.send(Update::Abandoned { id, reason });
         }
         drop(jobs);
         if worker.join().is_err() {
             panic!("the transcription thread panicked");
+        }
+        // The updates end before the panic goes on to whoever joins.
+        drop(self);
+        if let Some(panic) = died {
+            std::panic::resume_unwind(panic);
         }
     }
 
@@ -616,11 +660,41 @@ fn worker(
     shutdown: &AtomicBool,
     mut notes: fn(Note<'_>),
 ) {
-    let stop = || shutdown.load(Ordering::SeqCst);
     for job in jobs {
-        let cancel = Cancel::when(&stop);
         let started = Instant::now();
-        let result = match &decoders.preview {
+        // A panic, in the engine or in `notes`, is handed to the owner, which
+        // ends every dictation before passing it on, so that nothing waits
+        // for a job that never comes back.
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(decoders, &job, shutdown, &mut notes)
+        }));
+        let message = match run {
+            Ok(result) => Message::Completed(Completion {
+                job,
+                result,
+                took: started.elapsed(),
+            }),
+            Err(panic) => {
+                mailbox.send(Message::WorkerDied(panic)).ok();
+                return;
+            }
+        };
+        if mailbox.send(message).is_err() {
+            return;
+        }
+    }
+}
+
+fn run(
+    decoders: &Decoders,
+    job: &Job,
+    shutdown: &AtomicBool,
+    notes: &mut fn(Note<'_>),
+) -> Result<Outcome> {
+    let stop = || shutdown.load(Ordering::SeqCst);
+    let cancel = Cancel::when(&stop);
+    {
+        match &decoders.preview {
             Some(preview) if job.is_preview() => job
                 .run(
                     (&decoders.engine, &decoders.final_decode),
@@ -628,29 +702,15 @@ fn worker(
                     cancel,
                 )
                 .map(|report| {
-                    let text = filter::preview_text(&report.transcript, &mut notes);
+                    let text = filter::preview_text(&report.transcript, notes);
                     Outcome::Preview(report.transcript, text)
                 }),
             // Previews are never handed out without their options.
             _ if job.is_preview() => Err(Error::Cancelled),
             _ => decoders
                 .cleaner
-                .final_text(
-                    &job,
-                    &decoders.engine,
-                    &decoders.final_decode,
-                    cancel,
-                    &mut notes,
-                )
+                .final_text(job, &decoders.engine, &decoders.final_decode, cancel, notes)
                 .map(|(text, work)| Outcome::Final(text, work)),
-        };
-        let completion = Completion {
-            job,
-            result,
-            took: started.elapsed(),
-        };
-        if mailbox.send(Message::Completed(completion)).is_err() {
-            return;
         }
     }
 }

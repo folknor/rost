@@ -1,52 +1,37 @@
+// The listener is driven only by `live`, through its hook.
+#![cfg_attr(not(feature = "live"), allow(dead_code))]
+
 use crate::listen::{Heard, Observation, Role, WakeWords};
-use crate::segmentation::{AudioPiece, Boundary, Recording, Sealed};
+use crate::segmentation::{Boundary, Recording, Sealed};
 use crate::vad::{End, EndpointOptions, FRAME_SAMPLES, FrameBuffer, Stream, Threshold};
 
-/// What happened in the audio.
-pub enum Event {
+/// What happened in the audio. The audio itself stays in the recording, whose
+/// ranges count from its start; the hook reads it from there.
+pub(crate) enum Event {
     /// The wake word was heard and a dictation began.
     Started { dictation_id: u64 },
-    /// Part of the dictation, which goes on.
-    Piece(AudioPiece),
-    /// The dictation is over. `audio` is the rest of it, empty if quiet.
-    Finished {
-        reason: &'static str,
-        audio: Vec<f32>,
-    },
+    /// A piece of the dictation was cut off, and the dictation goes on. The
+    /// hook was given the cut itself.
+    Piece,
+    /// The dictation is over and keeps what was said.
+    Finished { reason: &'static str },
     /// The dictation is over and nothing of it should be typed.
     Abandoned { reason: &'static str },
 }
 
-/// A second reader of each recording, inside the crate. It sees the same
-/// frames, scores and cuts as the listener, at the moment the listener makes
-/// them. This module does not know what reads it.
+/// The reader of each recording. It sees the same frames, scores and cuts as
+/// the listener, at the moment the listener makes them. This module does not
+/// know what reads it.
 pub(crate) trait RecordingHook {
-    /// Keep the audio of cut pieces in the recording, so that its ranges
-    /// count from the start of the recording. The hook then reads the audio
-    /// from the recording it is given, and the `Piece` and `Finished` events
-    /// handed to it carry no audio.
-    const RETAIN: bool;
-
     /// The recording goes on after a frame. `cut` is the piece cut on it.
-    fn continued(&mut self, _boundary: &Boundary, _cut: Option<Sealed>) {}
+    fn continued(&mut self, boundary: &Boundary, cut: Option<Sealed>);
 
     /// The recording is over and keeps what was said: `rest` is the last
     /// piece. `word_removed` says whether a submit word was taken off first.
-    fn finished(&mut self, _boundary: Boundary, _rest: Sealed, _word_removed: bool) {}
+    fn finished(&mut self, boundary: Boundary, rest: Sealed, word_removed: bool);
 
     /// Hand on an event. `false` drops the recording.
     fn event(&mut self, event: Event) -> bool;
-}
-
-/// The listener's own caller, with no second reader.
-struct Plain<F>(F);
-
-impl<F: FnMut(Event) -> bool> RecordingHook for Plain<F> {
-    const RETAIN: bool = false;
-
-    fn event(&mut self, event: Event) -> bool {
-        (self.0)(event)
-    }
 }
 
 type Observer = Box<dyn FnMut(u64, Observation<'_>) + Send>;
@@ -152,14 +137,9 @@ impl Listener {
         self
     }
 
-    /// Feed audio samples (16kHz mono f32).
-    ///
-    /// Events go to `handle` before any later audio is looked at. If it returns
-    /// `false`, the current dictation is dropped.
-    pub fn process(&mut self, audio: &[f32], handle: impl FnMut(Event) -> bool) {
-        self.process_with(audio, &mut Plain(handle));
-    }
-
+    /// Feed audio samples (16kHz mono f32). Events go to `hook` before any
+    /// later audio is looked at. If it refuses one, the current dictation is
+    /// dropped.
     pub(crate) fn process_with<H: RecordingHook>(&mut self, mut audio: &[f32], hook: &mut H) {
         let start = self.position;
         let len = audio.len();
@@ -192,17 +172,21 @@ impl Listener {
     }
 
     /// The audio stopped, and whatever comes next does not follow it. Ends the
-    /// dictation, keeping what was said.
-    pub fn audio_lost(&mut self, reason: &'static str) -> Option<Event> {
-        self.audio_lost_with(reason, &mut Plain(|_: Event| true))
-    }
-
-    /// The event is returned rather than handed to `hook`.
+    /// dictation, keeping what was said if it had speech, or all of it for an
+    /// open-ended listener. The event is returned rather than handed to `hook`.
     pub(crate) fn audio_lost_with<H: RecordingHook>(
         &mut self,
         reason: &'static str,
         hook: &mut H,
     ) -> Option<Event> {
+        // An open-ended recording has no speech check: it keeps what came,
+        // as at the end of the input, and takes no more.
+        if matches!(self.ears, Ears::Speech { .. }) {
+            let tail = std::mem::take(&mut self.partial);
+            let dictation = self.dictation.take()?;
+            finish(dictation, tail.tail(), false, hook);
+            return Some(Event::Finished { reason });
+        }
         if let Ears::Models { wake_words, .. } = &mut self.ears {
             wake_words.reset();
             // Report it now, at the loss, rather than with the next audio.
@@ -213,20 +197,12 @@ impl Listener {
         Some(lose(self.dictation.take()?, tail.tail(), reason, hook))
     }
 
-    /// No more audio comes. An open-ended listener keeps all of its
-    /// recording, speech or not; after a wake word this is the same as
-    /// [`Self::audio_lost`]. The event is returned rather than handed to `hook`.
+    /// No more audio comes, which is a loss like any other: an open-ended
+    /// listener keeps all of its recording, speech or not, and after a wake
+    /// word the speech check applies. The event is returned rather than
+    /// handed to `hook`.
     pub(crate) fn end_of_input_with<H: RecordingHook>(&mut self, hook: &mut H) -> Option<Event> {
-        let reason = "the input ended";
-        if !matches!(self.ears, Ears::Speech { .. }) {
-            return self.audio_lost_with(reason, hook);
-        }
-        let tail = std::mem::take(&mut self.partial);
-        let dictation = self.dictation.take()?;
-        Some(Event::Finished {
-            reason,
-            audio: finish(dictation, tail.tail(), false, hook),
-        })
+        self.audio_lost_with("the input ended", hook)
     }
 
     /// Drop the recording going on, as if its caller had refused it.
@@ -378,26 +354,18 @@ pub(crate) fn record<H: RecordingHook>(
                 return (None, Some(Event::Abandoned { reason }));
             }
             None => {
-                let piece = if H::RETAIN {
-                    let cut = dictation.cut();
-                    let piece = cut.as_ref().filter(|cut| !cut.quiet).map(|cut| AudioPiece {
-                        audio: Vec::new(),
-                        forced: cut.forced,
-                    });
-                    hook.continued(dictation.boundary(), cut);
-                    piece
-                } else {
-                    dictation.take_piece()
-                };
-                if piece.as_ref().is_some_and(|piece| piece.forced) {
+                let cut = dictation.cut();
+                let forced = cut.as_ref().filter(|cut| !cut.quiet).map(|cut| cut.forced);
+                hook.continued(dictation.boundary(), cut);
+                if forced == Some(true) {
                     observe(Observation::ForcedCut);
                 }
-                return (Some(dictation), piece.map(Event::Piece));
+                return (Some(dictation), forced.map(|_| Event::Piece));
             }
         }
     };
-    let audio = finish(dictation, &[], word_removed, hook);
-    (None, Some(Event::Finished { reason, audio }))
+    finish(dictation, &[], word_removed, hook);
+    (None, Some(Event::Finished { reason }))
 }
 
 /// The audio stopped in the middle of a recording. `tail` is less than a frame.
@@ -408,26 +376,15 @@ pub(crate) fn lose<H: RecordingHook>(
     hook: &mut H,
 ) -> Event {
     if dictation.has_speech() {
-        Event::Finished {
-            reason,
-            audio: finish(dictation, tail, false, hook),
-        }
+        finish(dictation, tail, false, hook);
+        Event::Finished { reason }
     } else {
         Event::Abandoned { reason }
     }
 }
 
-fn finish<H: RecordingHook>(
-    dictation: Recording,
-    tail: &[f32],
-    word_removed: bool,
-    hook: &mut H,
-) -> Vec<f32> {
-    if !H::RETAIN {
-        return dictation.finish(tail);
-    }
+fn finish<H: RecordingHook>(dictation: Recording, tail: &[f32], word_removed: bool, hook: &mut H) {
     let mut boundary = dictation.into_boundary();
     let rest = boundary.finish(tail);
     hook.finished(boundary, rest, word_removed);
-    Vec::new()
 }

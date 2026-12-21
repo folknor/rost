@@ -1,9 +1,10 @@
 use std::num::NonZeroU8;
 use std::path::{Component, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
-use roest::live::policy;
+use roest::live::{Decoders, Dictation, Settings, Source, Update, policy};
 use roest_whisper::{Cancel, Engine, EngineOptions, Language, TranscribeOptions};
 use serde::Deserialize;
 
@@ -22,9 +23,10 @@ pub struct Args {
     /// empty one is the run without. None given means only the run without
     #[arg(long)]
     prompt: Vec<String>,
-    /// A Silero VAD model. With it each clip is transcribed as text shown while speaking ends up:
-    /// in the pieces of `roest::live`, without the parts it leaves out
-    #[arg(long)]
+    /// A Silero VAD model. With it each clip is one dictation through `roest::live::Dictation`,
+    /// the driver røst runs: in its pieces, without the parts it leaves out, cleaned as røst types
+    /// it. Needs --clean, since røst types nothing else
+    #[arg(long, requires = "clean")]
     live: Option<PathBuf>,
     /// Score the text røst types: without known hallucinations and repetition loops, and
     /// decoded again with full context where there is more text than fits in the audio
@@ -295,7 +297,7 @@ pub fn run(args: &Args) -> Result<()> {
             let loaded = Engine::load(model, &options)
                 .with_context(|| format!("cannot load {}", model.display()))?;
             println!("Whisper compute {}", loaded.compute());
-            Some(loaded)
+            Some(Arc::new(loaded))
         };
         for prompt in &prompts {
             println!("\nPrompt: {prompt:?}");
@@ -305,15 +307,20 @@ pub fn run(args: &Args) -> Result<()> {
                 continue;
             };
             let raw = run_options(args, prompt.clone(), language);
-            let cleaner = args
-                .clean
-                .then(|| roest::live::filter::Cleaner::new(engine, &raw))
-                .transpose()?;
-            let options = engine.prepare_options(raw)?;
+            let how = match &silero {
+                Some(silero) => How::Live(
+                    silero,
+                    Arc::new(Decoders::new(Arc::clone(engine), raw, false)?),
+                ),
+                None if args.clean => How::Clean(
+                    roest::live::filter::Cleaner::new(engine, &raw)?,
+                    engine.prepare_options(raw)?,
+                ),
+                None => How::Raw(engine.prepare_options(raw)?),
+            };
             for (clip, samples, reference) in &clips {
-                let transcript =
-                    transcribe(engine, &options, silero.as_ref(), cleaner.as_ref(), samples)
-                        .with_context(|| format!("cannot transcribe {}", clip.file.display()))?;
+                let transcript = transcribe(engine, &how, samples)
+                    .with_context(|| format!("cannot transcribe {}", clip.file.display()))?;
                 let counts = compare(reference, &transcript, &clip.ignore);
                 counts.print(&clip.file.display().to_string());
                 println!(
@@ -328,39 +335,57 @@ pub fn run(args: &Args) -> Result<()> {
     Ok(())
 }
 
-/// One clip, whole or in the pieces of `roest::live`, raw or as røst types it.
-fn transcribe(
-    engine: &Engine,
-    options: &roest_whisper::PreparedOptions,
-    silero: Option<&roest::vad::Silero>,
-    cleaner: Option<&roest::live::filter::Cleaner>,
-    samples: &[f32],
-) -> roest_whisper::Result<String> {
-    let threshold = roest::vad::Threshold::default();
+/// How a clip becomes text.
+enum How<'a> {
+    /// One whole decode, as the model wrote it.
+    Raw(roest_whisper::PreparedOptions),
+    /// One whole decode, cleaned as røst cleans a piece.
+    Clean(roest::live::filter::Cleaner, roest_whisper::PreparedOptions),
+    /// One dictation through the driver røst runs: its pieces, cleaned.
+    Live(&'a roest::vad::Silero, Arc<Decoders>),
+}
+
+/// One clip, whole or as røst types a dictation of it.
+fn transcribe(engine: &Engine, how: &How<'_>, samples: &[f32]) -> Result<String> {
     let never = Cancel::never();
-    match (silero, cleaner) {
-        (Some(silero), Some(cleaner)) => roest::live::transcribe_clean(
-            engine,
-            options,
-            cleaner,
-            Some(silero.stream()),
-            threshold,
-            samples,
-            never,
-        ),
-        (Some(silero), None) => roest::live::transcribe(
-            engine,
-            options,
-            Some(silero.stream()),
-            threshold,
-            samples,
-            never,
-        ),
-        (None, Some(cleaner)) => cleaner.transcribe(engine, samples, options, never, &mut |_| {}),
-        (None, None) => engine
-            .transcribe(samples, options, never)
-            .map(|report| report.transcript.text()),
-    }
+    Ok(match how {
+        How::Raw(options) => engine
+            .transcribe(samples, options, never)?
+            .transcript
+            .text(),
+        How::Clean(cleaner, options) => {
+            cleaner.transcribe(engine, samples, options, never, &mut |_| {})?
+        }
+        How::Live(silero, decoders) => {
+            let source = Source::Whole {
+                vad: silero.stream(),
+                threshold: roest::vad::Threshold::default(),
+            };
+            let (mut dictation, updates) =
+                Dictation::start(source, Arc::clone(decoders), Settings::default());
+            // Read the updates while the clip goes in, so that they never pile up.
+            let mut text = None;
+            let mut abandoned = None;
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    dictation.feed(samples);
+                    dictation.end_of_input();
+                });
+                for update in &updates {
+                    match update {
+                        Update::Done { text: done, .. } => text = Some(done.render("[...]")),
+                        Update::Abandoned { reason, .. } => abandoned = Some(reason),
+                        _ => {}
+                    }
+                }
+            });
+            dictation.join();
+            if let Some(reason) = abandoned {
+                anyhow::bail!("abandoned: {reason}");
+            }
+            text.context("the dictation never ended")?
+        }
+    })
 }
 
 #[cfg(test)]

@@ -376,39 +376,6 @@ fn a_partial_frame_does_not_trigger_a_cut_or_disappear_on_a_submit_miss() {
 }
 
 #[test]
-fn retained_and_drained_pieces_match_through_cuts_and_submit() {
-    let mut scores = vec![SPEECH; PIECE_FRAMES * 2];
-    scores[400..420].fill(QUIET);
-    scores[1050..1070].fill(QUIET);
-    scores[1100] = None;
-    scores[1720..1730].fill(QUIET);
-
-    let mut drained = Boundary::new(Threshold::default());
-    let mut expected = Vec::new();
-    for (i, &score) in scores.iter().enumerate() {
-        drained.push_frame(&[i as f32; FRAME_SAMPLES], score);
-        if let Some(piece) = drained.take_piece() {
-            expected.push(piece.audio);
-        }
-    }
-    assert_eq!(expected.len(), 2);
-    assert!(drained.remove_last_word());
-    expected.push(drained.into_audio(&[]));
-
-    let mut live = live();
-    live.push_frames(&scores);
-    live.push(&[0.25; 7]);
-    assert!(live.end_before_submit());
-    assert_eq!(live.snapshot().received, 1730 * FRAME_SAMPLES);
-    for audio in expected {
-        let job = live.job().expect("retained piece");
-        assert_eq!(job.samples(), audio);
-        live.apply(&job, &said(&job.range()));
-    }
-    assert!(live.snapshot().done);
-}
-
-#[test]
 fn a_second_possible_submit_word_supersedes_the_first() {
     let mut live = live().with_submit_word();
     live.push_frames(&[SPEECH; 50]);

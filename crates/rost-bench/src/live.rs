@@ -1,25 +1,27 @@
-//! Replays recordings through `roest::live` as if they were spoken now, on a clock of audio time.
+//! Replays recordings through `roest::live::Dictation`, the driver røst and every other consumer
+//! runs, as if they were spoken now, on a clock of audio time.
 //!
-//! Each job is timed for real on this machine and takes `--slowdown` times as long on the clock,
-//! so that a faster machine can estimate a slower one. One job runs at a time, and before each all
-//! audio that has arrived by then is pushed, as a caller with one worker thread would. The clock
-//! does not wait by default. With `--clocked`, a separate thread delivers frames on time,
-//! even during a job, so Live can interrupt work made stale by a cut or the end.
+//! The whole recording is one dictation, with no wake word. Frames are delivered on time by this
+//! thread while the driver's own worker transcribes, so the driver can interrupt work made stale by
+//! a cut or the end, exactly as it does for røst. `--slowdown` makes the audio arrive that many
+//! times faster than real time, so that every job takes that many times longer on the clock, to
+//! estimate a slower machine. The text measured is the text røst would show and type.
 //!
 //! With `--json` it replays one recording `--passes` times and prints one JSON object of
 //! measurements, with a digest of the final text in place of the text, for `brokkr bench live`.
 
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use roest::live::{Job, Live, Snapshot};
-use roest::vad::{Silero, Threshold};
-use roest_whisper::{
-    Cancel, Engine, EngineOptions, PreparedOptions, PreparedPreview, TranscriptionReport,
+use roest::live::{
+    Decoders, Diagnostic, Dictation, JobOutcome, Settings, Snapshot, Source, Update,
 };
+use roest::vad::{Silero, Threshold};
+use roest_whisper::{Engine, EngineOptions};
 use serde_json::json;
 
 use crate::digest::digest;
@@ -39,12 +41,9 @@ pub struct Args {
     /// Threads for the engine
     #[arg(long)]
     threads: NonZeroUsize,
-    /// How many times longer each job takes on the clock than here
+    /// How many times faster than real time the audio arrives
     #[arg(long)]
     slowdown: f64,
-    /// Deliver audio on its own clock while a worker transcribes
-    #[arg(long)]
-    clocked: bool,
     /// Print each update's text
     #[arg(long)]
     show_text: bool,
@@ -59,8 +58,11 @@ pub struct Args {
 const RATE: f64 = roest::vad::SAMPLE_RATE as f64;
 const _: () = assert!(roest::vad::SAMPLE_RATE == roest_whisper::SAMPLE_RATE);
 
-/// What one job left on screen, at a time on the clock.
-struct Update {
+/// Room for the diagnostics of a replay. One that finds none fails the replay.
+const DIAGNOSTICS: usize = 1 << 16;
+
+/// What one change left on screen, at a time on the clock.
+struct Change {
     at: f64,
     /// The end of the audio its text is from, in seconds.
     shown_to: Option<f64>,
@@ -73,7 +75,7 @@ struct Update {
 /// One replay of a recording.
 struct Replay {
     length: f64,
-    updates: Vec<Update>,
+    changes: Vec<Change>,
     /// When the final text was there, on the clock.
     done: f64,
     /// Seconds spent in jobs, on this machine.
@@ -86,19 +88,10 @@ struct Replay {
     text: String,
 }
 
-fn worker_panic(panic: &(dyn std::any::Any + Send)) -> anyhow::Error {
-    let message = panic
-        .downcast_ref::<&str>()
-        .copied()
-        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-        .unwrap_or("unknown panic payload");
-    anyhow::anyhow!("live benchmark worker panicked: {message}")
-}
-
 impl Replay {
-    /// The updates while audio still arrives that changed what is on screen.
-    fn live(&self) -> Vec<&Update> {
-        self.updates
+    /// The changes while audio still arrives.
+    fn live(&self) -> Vec<&Change> {
+        self.changes
             .iter()
             .filter(|u| u.at <= self.length)
             .collect()
@@ -116,34 +109,7 @@ impl Replay {
     }
 
     fn withdrawals(&self) -> usize {
-        self.updates.iter().filter(|u| u.withdrawn).count()
-    }
-}
-
-struct DecodeOptions {
-    final_decode: PreparedOptions,
-    preview: PreparedPreview,
-}
-
-impl DecodeOptions {
-    fn run(&self, job: &Job, engine: &Engine) -> roest_whisper::Result<TranscriptionReport> {
-        job.run(
-            (engine, &self.final_decode),
-            (engine, &self.preview),
-            Cancel::never(),
-        )
-    }
-}
-
-fn report_decode(args: &Args, job: &Job, report: &TranscriptionReport) {
-    if args.show_text && !args.json {
-        eprintln!(
-            "decode {:?}, preview {}, mel cache bypassed {}, windows {:?}",
-            job.range(),
-            job.is_preview(),
-            report.mel_cache_bypassed,
-            report.windows
-        );
+        self.changes.iter().filter(|u| u.withdrawn).count()
     }
 }
 
@@ -165,33 +131,29 @@ pub fn run(args: &Args) -> Result<()> {
         Err(error @ roest::vad::Error::Io { .. }) => return Err(error.into()),
         result => result.with_context(|| format!("cannot load {}", args.silero.display()))?,
     };
-    let raw = settings::live_options();
-    let options = DecodeOptions {
-        preview: Job::prepare_preview(&engine, &raw)?,
-        final_decode: engine.prepare_options(raw)?,
-    };
+    let compute = engine.compute().to_string();
+    let isa = engine.compute().isa();
+    let threads = engine.compute().threads();
+    let decoders = Arc::new(Decoders::new(
+        Arc::new(engine),
+        settings::live_options(),
+        true,
+    )?);
     if args.json {
-        return json_report(args, &engine, &silero, &options);
+        return json_report(args, &decoders, &silero, isa, threads);
     }
     println!(
-        "model {}, slowdown {}, compute {}",
+        "model {}, slowdown {}, compute {compute}",
         args.model.display(),
         args.slowdown,
-        engine.compute()
     );
     for path in &args.recording {
         let samples = wav::read(path)?;
         for _ in 0..args.passes.get() {
-            let replay = replay(args, &engine, &silero, &options, &samples)?;
-            let started = Instant::now();
-            let whole = engine
-                .transcribe(&samples, &options.final_decode, Cancel::never())?
-                .transcript
-                .text();
-            let whole_took = started.elapsed().as_secs_f64() * args.slowdown;
-            report(path, &replay, replay.text == whole, whole_took);
-            if replay.text != whole {
-                println!("  live:  {:?}\n  whole: {whole:?}", replay.text);
+            let replay = replay(args, &decoders, &silero, &samples)?;
+            report(path, &replay);
+            if args.show_text {
+                println!("  final: {:?}", replay.text);
             }
         }
     }
@@ -200,21 +162,22 @@ pub fn run(args: &Args) -> Result<()> {
 
 fn json_report(
     args: &Args,
-    engine: &Engine,
+    decoders: &Arc<Decoders>,
     silero: &Silero,
-    options: &DecodeOptions,
+    isa: roest_whisper::kernels::Isa,
+    threads: usize,
 ) -> Result<()> {
     let [path] = args.recording.as_slice() else {
         anyhow::bail!("--json takes one recording");
     };
     let samples = wav::read(path)?;
-    // The simulated clock can land between microseconds. Round these
-    // observations, while crate::micros counts whole ticks of a Duration.
+    // The clock can land between microseconds. Round these observations,
+    // while crate::micros counts whole ticks of a Duration.
     let micros = |seconds: f64| (seconds * 1e6).round();
     let mut passes = Vec::new();
     let mut text: Option<String> = None;
     for _ in 0..args.passes.get() {
-        let replay = replay(args, engine, silero, options, &samples)?;
+        let replay = replay(args, decoders, silero, &samples)?;
         // The pieces are cut by the detector alone, so the final text does not depend on timing.
         if let Some(text) = &text {
             ensure!(
@@ -246,8 +209,8 @@ fn json_report(
     let text = text.unwrap_or_default();
     let report = json!({
         "report_schema": crate::REPORT_SCHEMA,
-        "build": crate::build(engine.compute().isa()),
-        "threads": engine.compute().threads(),
+        "build": crate::build(isa),
+        "threads": threads,
         "slowdown": args.slowdown,
         "samples": samples.len(),
         "passes": passes,
@@ -257,225 +220,113 @@ fn json_report(
     Ok(())
 }
 
-fn observed_live(args: &Args, silero: &Silero) -> Live {
-    let live = Live::new(Some(silero.stream()), Threshold::default());
-    if args.show_text && !args.json {
-        live.with_observer(|event| eprintln!("{event:?}"))
-    } else {
-        live
-    }
-}
-
+/// Deadlines are absolute, so late wakeups do not stretch the recording.
 fn replay(
     args: &Args,
-    engine: &Engine,
+    decoders: &Arc<Decoders>,
     silero: &Silero,
-    options: &DecodeOptions,
     samples: &[f32],
 ) -> Result<Replay> {
-    if args.clocked {
-        return clocked(args, engine, silero, options, samples);
-    }
-    let length = samples.len() as f64 / RATE;
-    let mut live = observed_live(args, silero);
-    let mut clock = 0.0f64;
-    let mut pushed = 0;
-    let mut updates: Vec<Update> = Vec::new();
-    let mut before = live.snapshot();
-    let mut busy = 0.0f64;
-    let mut jobs = 0;
-    let mut work = roest_whisper::transcript::Work::default();
-    loop {
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "the clock is positive and far below the limit"
-        )]
-        let arrived = ((clock * RATE) as usize).min(samples.len());
-        live.push(&samples[pushed..arrived]);
-        pushed = arrived;
-        if pushed == samples.len() {
-            live.end();
-        }
-        let after = live.snapshot();
-        observe(&mut updates, &before, &after, clock, args.show_text);
-        before = after;
-        let Some(job) = live.job() else {
-            if before.done {
-                break;
-            }
-            // Wait for the next frame of audio.
-            clock = clock.max(pushed as f64 / RATE) + roest::vad::FRAME_SAMPLES as f64 / RATE;
-            continue;
-        };
-        let started = Instant::now();
-        let report = options.run(&job, engine)?;
-        let took = started.elapsed().as_secs_f64();
-        report_decode(args, &job, &report);
-        let transcript = report.transcript;
-        work += transcript.work;
-        busy += took;
-        jobs += 1;
-        clock += took * args.slowdown;
-        live.apply(&job, &transcript);
-        let after = live.snapshot();
-        observe(&mut updates, &before, &after, clock, args.show_text);
-        before = after;
-    }
-    Ok(Replay {
-        length,
-        updates,
-        done: clock,
-        busy,
-        slowdown: args.slowdown,
-        jobs,
-        work,
-        cancelled: 0,
-        pieces: live.pieces().count(),
-        text: live.text().unwrap_or_default(),
-    })
-}
-
-struct Completion {
-    job: Job,
-    result: roest_whisper::Result<TranscriptionReport>,
-    took: Duration,
-}
-
-// The audio thread owns Live. Deadlines are absolute, so late wakeups do not
-// stretch the recording. At most one job is in flight, even across a cut.
-fn clocked(
-    args: &Args,
-    engine: &Engine,
-    silero: &Silero,
-    options: &DecodeOptions,
-    samples: &[f32],
-) -> Result<Replay> {
-    let mut live = observed_live(args, silero);
+    let (diagnostics, jobs) = mpsc::sync_channel(DIAGNOSTICS);
+    let (mut dictation, updates) = Dictation::start(
+        Source::Whole {
+            vad: silero.stream(),
+            threshold: Threshold::default(),
+        },
+        Arc::clone(decoders),
+        Settings {
+            diagnostics: Some(diagnostics),
+            ..Settings::default()
+        },
+    );
     let mut replay = Replay {
         length: samples.len() as f64 / RATE,
-        updates: Vec::new(),
+        changes: Vec::new(),
         done: 0.0,
         busy: 0.0,
         slowdown: args.slowdown,
         jobs: 0,
-        work: Default::default(),
+        work: roest_whisper::transcript::Work::default(),
         cancelled: 0,
         pieces: 0,
         text: String::new(),
     };
-    std::thread::scope(|scope| -> Result<()> {
-        let (send, work) = mpsc::channel::<Job>();
-        let (reply, receive) = mpsc::channel();
-        let worker = scope.spawn(move || {
-            for job in work {
-                let start = Instant::now();
-                let result = options.run(&job, engine);
-                if reply
-                    .send(Completion {
-                        job,
-                        result,
-                        took: start.elapsed(),
-                    })
-                    .is_err()
-                {
-                    break;
-                }
+    let start = Instant::now();
+    let clock = || start.elapsed().as_secs_f64() * args.slowdown;
+    let mut pushed = 0;
+    let mut before = Snapshot::default();
+    let mut finished = false;
+    while !finished {
+        while pushed < samples.len() {
+            let next = (pushed + roest::vad::FRAME_SAMPLES).min(samples.len());
+            if next as f64 / RATE > clock() {
+                break;
             }
-        });
-        let result = (|| -> Result<()> {
-            let start = Instant::now();
-            let clock = || start.elapsed().as_secs_f64() * args.slowdown;
-            let mut pushed = 0;
-            let mut running = false;
-            let mut before = live.snapshot();
-            let mut completed: Option<Completion> = None;
-            loop {
-                while pushed < samples.len() {
-                    let next = (pushed + roest::vad::FRAME_SAMPLES).min(samples.len());
-                    if next as f64 / RATE > clock() {
-                        break;
-                    }
-                    live.push(&samples[pushed..next]);
-                    pushed = next;
-                }
-                if pushed == samples.len() {
-                    live.end();
-                }
-                if let Some(reply) = completed.take() {
-                    replay.complete(args, &mut live, reply)?;
-                    running = false;
-                }
-                let after = live.snapshot();
-                observe(
-                    &mut replay.updates,
-                    &before,
-                    &after,
-                    clock(),
-                    args.show_text,
+            dictation.feed(&samples[pushed..next]);
+            pushed = next;
+            if pushed == samples.len() {
+                dictation.end_of_input();
+            }
+        }
+        let wait = if pushed < samples.len() {
+            let next = (pushed + roest::vad::FRAME_SAMPLES).min(samples.len());
+            (next as f64 / RATE - clock()).max(0.0) / args.slowdown
+        } else {
+            f64::from(u32::MAX)
+        };
+        let update = match updates.recv_timeout(Duration::from_secs_f64(wait)) {
+            Ok(update) => update,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => anyhow::bail!("the driver stopped early"),
+        };
+        match update {
+            Update::Text { view, .. } => {
+                observe(&mut replay.changes, &before, &view, clock(), args.show_text);
+                before = view;
+            }
+            Update::Done { text, .. } => {
+                replay.done = clock();
+                replay.pieces = text.pieces.len();
+                ensure!(
+                    !text
+                        .pieces
+                        .iter()
+                        .any(|p| matches!(p, roest::live::PieceText::Failed)),
+                    "a piece failed to transcribe"
                 );
-                before = after;
-                if before.done {
-                    replay.done = clock();
-                    // A candidate may already have supplied the final while
-                    // a preview is stopping. Count its work, not its latency.
-                    if running {
-                        replay.complete(args, &mut live, receive.recv()?)?;
-                    }
-                    break;
-                }
-                if !running && let Some(job) = live.job() {
-                    send.send(job)?;
-                    replay.jobs += 1;
-                    running = true;
-                }
-                if pushed == samples.len() {
-                    ensure!(running, "missing final job");
-                    completed = Some(receive.recv()?);
-                } else {
-                    let next = (pushed + roest::vad::FRAME_SAMPLES).min(samples.len());
-                    let wait = (next as f64 / RATE - clock()).max(0.0) / args.slowdown;
-                    match receive.recv_timeout(Duration::from_secs_f64(wait)) {
-                        Ok(reply) => completed = Some(reply),
-                        Err(mpsc::RecvTimeoutError::Timeout) => (),
-                        Err(e) => return Err(e.into()),
-                    }
-                }
+                replay.text = text.render("");
+                finished = true;
             }
-            Ok(())
-        })();
-        drop(send);
-        worker
-            .join()
-            .map_err(|panic| worker_panic(panic.as_ref()))?;
-        result
-    })?;
-    replay.pieces = live.pieces().count();
-    replay.text = live.text().context("unfinished replay")?;
+            Update::Abandoned { reason, .. } => {
+                anyhow::bail!("the dictation was abandoned: {reason}")
+            }
+            Update::Started { .. } | Update::Cut { .. } | Update::Ended { .. } => {}
+        }
+    }
+    // Wait for the driver, so that a preview still stopping is counted too.
+    ensure!(
+        dictation.join() == 0,
+        "diagnostics were lost, so the job counts are wrong"
+    );
+    for Diagnostic::Job {
+        range,
+        preview,
+        took,
+        outcome,
+    } in jobs.try_iter()
+    {
+        replay.jobs += 1;
+        replay.busy += took.as_secs_f64();
+        match outcome {
+            JobOutcome::Done(work) => replay.work += work,
+            JobOutcome::Cancelled => replay.cancelled += 1,
+            JobOutcome::Failed => anyhow::bail!("a job failed: {range:?}, preview {preview}"),
+        }
+    }
     Ok(replay)
 }
 
-impl Replay {
-    fn complete(&mut self, args: &Args, live: &mut Live, completion: Completion) -> Result<()> {
-        let Completion { job, result, took } = completion;
-        self.busy += took.as_secs_f64();
-        match result {
-            Ok(report) => {
-                report_decode(args, &job, &report);
-                self.work += report.transcript.work;
-                live.apply(&job, &report.transcript);
-            }
-            Err(roest_whisper::Error::Cancelled) if job.cancelled() => {
-                self.cancelled += 1;
-                live.abandon(&job);
-            }
-            Err(error) => return Err(error.into()),
-        }
-        Ok(())
-    }
-}
-
-fn observe(updates: &mut Vec<Update>, before: &Snapshot, after: &Snapshot, at: f64, show: bool) {
+fn observe(changes: &mut Vec<Change>, before: &Snapshot, after: &Snapshot, at: f64, show: bool) {
     if after.committed == before.committed && after.tentative == before.tentative {
         return;
     }
@@ -488,7 +339,7 @@ fn observe(updates: &mut Vec<Update>, before: &Snapshot, after: &Snapshot, at: f
         .map(|range| range.end)
         .or(after.committed_range.as_ref().map(|range| range.end))
         .map(|end| end as f64 / RATE);
-    updates.push(Update {
+    changes.push(Change {
         at,
         shown_to,
         erased: erased(before, after),
@@ -537,15 +388,14 @@ fn erased(before: &Snapshot, after: &Snapshot) -> usize {
     old - matched[new.len()]
 }
 
-fn report(path: &Path, replay: &Replay, same: bool, whole: f64) {
+fn report(path: &Path, replay: &Replay) {
     let (mut gaps, mut ages) = (replay.gaps(), replay.ages());
     let live = replay.live();
     let first = live.first().map_or(f64::NAN, |u| u.at);
     println!(
         "{}: {:.1} s, {} jobs ({} cancelled), {} updates while speaking, first at {first:.2} s\n\
          gap median {:.2} max {:.2} s, age of newest shown audio median {:.2} max {:.2} s\n\
-         final {:.2} s after the end, busy {:.0}%, {} pieces, {} withdrawals, \
-         final {} the whole transcription ({whole:.2} s)",
+         final {:.2} s after the end, busy {:.0}%, {} pieces, {} withdrawals",
         path.display(),
         replay.length,
         replay.jobs,
@@ -559,7 +409,6 @@ fn report(path: &Path, replay: &Replay, same: bool, whole: f64) {
         100.0 * replay.busy * replay.slowdown / replay.done.max(replay.length),
         replay.pieces,
         replay.withdrawals(),
-        if same { "equals" } else { "differs from" },
     );
 }
 
@@ -597,49 +446,26 @@ mod tests {
             tentative_range: Some(0..roest::vad::SAMPLE_RATE),
             ..Snapshot::default()
         };
-        let mut updates = Vec::new();
-        observe(&mut updates, &blank, &preview, 1.25, false);
-        observe(&mut updates, &preview, &preview, 1.5, false);
-        observe(&mut updates, &preview, &blank, 1.75, false);
-        assert_eq!(updates.len(), 2);
-        assert_eq!(updates[0].shown_to, Some(1.0));
-        assert_eq!(updates[1].shown_to, None);
-        assert!(updates[1].withdrawn);
+        let mut changes = Vec::new();
+        observe(&mut changes, &blank, &preview, 1.25, false);
+        observe(&mut changes, &preview, &preview, 1.5, false);
+        observe(&mut changes, &preview, &blank, 1.75, false);
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].shown_to, Some(1.0));
+        assert_eq!(changes[1].shown_to, None);
+        assert!(changes[1].withdrawn);
     }
 
     #[test]
-    fn ages_committed_words_from_their_piece_with_a_newer_pending_or_empty_cut() {
-        let mut live = Live::new(None, Threshold::default());
-        let piece_samples = roest::live::PIECE_FRAMES * roest::vad::FRAME_SAMPLES;
-        live.push(&vec![0.25; piece_samples + roest::vad::FRAME_SAMPLES]);
-        live.end();
-        let first = live.job().expect("first final");
-        let last = live.job().expect("last final");
-        let committed_range = first.range();
-        assert!(last.range().end > committed_range.end);
-        let transcript = roest_whisper::Transcript {
-            segments: vec![roest_whisper::Segment {
-                start: Duration::ZERO,
-                end: Duration::ZERO,
-                text: "hei".into(),
-                no_speech_prob: 0.0,
-                avg_logprob: 0.0,
-            }],
-            ..Default::default()
+    fn ages_committed_words_from_their_piece() {
+        let piece = 0..30 * roest::vad::SAMPLE_RATE;
+        let screen = Snapshot {
+            committed: "hei".into(),
+            committed_range: Some(piece.clone()),
+            ..Snapshot::default()
         };
-        live.apply(&first, &transcript);
-        let pending = live.snapshot();
-        assert!(!pending.done);
-        live.apply(&last, &roest_whisper::Transcript::default());
-        let finished = live.snapshot();
-        assert!(finished.done);
-
-        for screen in [pending, finished] {
-            assert_eq!(screen.committed, "hei");
-            assert_eq!(screen.committed_range, Some(committed_range.clone()));
-            let mut updates = Vec::new();
-            observe(&mut updates, &Snapshot::default(), &screen, 30.0, false);
-            assert_eq!(updates[0].shown_to, Some(committed_range.end as f64 / RATE));
-        }
+        let mut changes = Vec::new();
+        observe(&mut changes, &Snapshot::default(), &screen, 30.0, false);
+        assert_eq!(changes[0].shown_to, Some(piece.end as f64 / RATE));
     }
 }

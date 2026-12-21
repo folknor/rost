@@ -147,52 +147,41 @@ profile = "release"
 params.context = { choices = ["fit", "full"], default = "fit", help = "fit: what the audio covers plus the margin; full: 30 s" }
 params.audio-cache = { choices = ["f32", "bf16"], default = "f32", help = "the storage of the audio's keys and values" }
 
-# Text while someone speaks: the live module of crates/roest on a recording replayed as if spoken now, on a clock of
-# audio time. One job runs at a time and takes as long on the clock as it took here; the clock does
-# not wait, so a replay takes as long as its jobs. A process replays the recording
-# `passes.live` times.
+# Text while someone speaks: a recording replayed as if spoken now through roest::live::Dictation,
+# the driver røst and every other consumer runs, as one dictation with no wake word. Frames arrive
+# on a clock of audio time while the driver's worker transcribes, so a cut or the end can
+# interrupt work it made stale. A process replays the recording `passes.live` times.
 #
 #   brokkr bench --rounds 6 --commit OLD --commit NEW live --recording window
+#   brokkr bench --rounds 1 --versus model live --threads 6 --recording npsc-window \
+#     --model nb-whisper-small-q5_0,nb-whisper-medium-q5_0
 #
 # The wall is not what to read: a faster engine runs more jobs in the same audio, and brokkr keeps
 # the record of the fastest round, which may be one where a slow job held back later ones. Read the
 # records of all rounds: per replay `final_after_end_us` (how long after the end of the speech the
 # final text was there), `gap_median_us` and `gap_max_us` between changes of the text on screen
 # while speaking, `age_median_us` and `age_max_us` (how old the newest audio on screen was),
-# `busy_us` (time in jobs on this machine), `jobs` and `withdrawals`. `--slowdown 4` makes every job
-# take four times as long on the clock, to guess at a slower machine; on kdbrain use 1. The verdict
-# is a digest of the final text, which does not depend on timing. One job runs to its end before
-# the audio after it arrives. Use live-clock below to measure cancellation. Timing fields
-# with no observations are null.
+# `busy_us` (time in jobs on this machine), `jobs`, `cancelled` and `withdrawals`. `--slowdown 4`
+# makes the audio arrive four times faster than real time, so every job takes four times as long
+# on the clock, to guess at a slower machine; keep 1 on the target host. The verdict is a digest of
+# the final text, cleaned as røst types it, which does not depend on timing. Timing fields with no
+# observations are null.
 #
-# Where available, each replay's `work` sums the same counters as transcribe across
-# completed jobs, including speculative ones. Interrupted jobs count toward jobs,
-# busy_us and cancelled. `withdrawals` counts decreases in bytes, even at the
-# final. During speech, `words_erased` sums old words lost or replaced in each change
-# (whitespace-delimited, exact, preserving order), `max_erased` is the worst single
-# change and `revisions` counts changes that erased at least one word. Read them
-# alongside ages and gaps. The displayed text and the counts never guide decoding.
+# Each replay's `work` sums the same counters as transcribe across completed jobs, including
+# speculative ones. Interrupted jobs count toward jobs, busy_us and cancelled. `withdrawals`
+# counts decreases in bytes of the text shown while speaking. During speech, `words_erased` sums
+# old words lost or replaced in each change (whitespace-delimited, exact, preserving order),
+# `max_erased` is the worst single change and `revisions` counts changes that erased at least one
+# word. Read them alongside ages and gaps. The displayed text and the counts never guide decoding.
 [bench.live]
 uses = ["speech", "replay"]
 script_file = "live.lua"
-description = "Replay a recording through live text many times"
-version = 2
-changelog = [{ version = 2, note = "Shared screen observation and nullable timings" }]
-target = "rost-bench"
-profile = "release"
-
-# The same inputs and metrics as live, with a separate audio clock. Frames and the end
-# reach Live while a job runs. Read cancelled alongside jobs and final_after_end_us.
-# The replay waits for the next frame when idle. Slowdown scales audio time against
-# wall time. Keep 1 on the target host. The other live metrics above still apply.
-#   brokkr bench --rounds 1 --versus model live-clock --threads 6 --recording npsc-window \
-#     --model nb-whisper-small-q5_0,nb-whisper-medium-q5_0
-[bench.live-clock]
-uses = ["speech", "replay"]
-script_file = "live-clock.lua"
-description = "Replay a recording through live text with a worker and a separate audio clock"
-version = 2
-changelog = [{ version = 2, note = "Shared screen observation and nullable timings" }]
+description = "Replay a recording through the dictation driver many times"
+version = 3
+changelog = [
+  { version = 2, note = "Shared screen observation and nullable timings" },
+  { version = 3, note = "Runs on the dictation driver røst runs, always on its own audio clock: cleaned final text, the product's job order and cancellation. The unclocked replay and live-clock are gone" },
+]
 target = "rost-bench"
 profile = "release"
 

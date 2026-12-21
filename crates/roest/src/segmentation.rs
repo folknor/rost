@@ -1,11 +1,9 @@
 //! One recording divided into pieces, for the listener and the live text alike.
 //!
-//! [`Boundary`] cuts whole detector frames. Sample ranges index the audio still
-//! in the buffer. [`Recording`] adds the end of a recording. Neither seals a
-//! piece on its own: each entry point decides when. The listener cuts a full
-//! piece on the frame that filled it, and live text read from the listener's
-//! recording follows those cuts. Standalone live text cuts when the next frame
-//! arrives.
+//! [`Boundary`] cuts whole detector frames and keeps all the audio, so sample
+//! ranges count from the start of the recording. [`Recording`] adds the end of
+//! a recording. Neither seals a piece on its own: the listener cuts a full
+//! piece on the frame that filled it, and the live text follows those cuts.
 
 use std::ops::Range;
 
@@ -33,25 +31,20 @@ const MIN_WORD_GAP: usize = 10;
 /// the start of the word. This two-second limit protects dictated speech.
 const MAX_WORD_FRAMES: usize = 2 * SAMPLE_RATE / FRAME_SAMPLES;
 
-/// A non-quiet piece of a recording that is still going on.
-pub struct AudioPiece {
-    /// Mono samples at 16 kHz.
-    pub audio: Vec<f32>,
+/// A piece cut off a recording, or its last piece.
+pub(crate) struct Sealed {
+    pub range: Range<usize>,
+    /// Every whole frame is clearly quiet, so it gets no text.
+    pub quiet: bool,
     /// There was no pause to cut in, so the cut may go through a word.
     pub forced: bool,
 }
 
-pub(crate) struct Sealed {
-    pub range: Range<usize>,
-    pub quiet: bool,
-    pub forced: bool,
-}
-
-/// Piece boundaries for callers that already have a detector.
+/// Piece boundaries of one recording, from its scored frames.
 ///
 /// Supply each whole frame with its score. If the recording continues, call
-/// [`Self::take_piece`] after each frame. At the end, use [`Self::into_audio`]
-/// for the remainder, optionally after [`Self::remove_last_word`].
+/// [`Self::cut`] after each frame. At the end, [`Self::finish`] seals the rest,
+/// optionally after [`Self::remove_last_word`].
 pub struct Boundary {
     threshold: Threshold,
     probabilities: Vec<Option<f32>>,
@@ -77,7 +70,7 @@ impl Boundary {
     }
 
     /// Add one 16 kHz mono frame. Pass `None` if the detector failed.
-    /// Panics if a full piece is still waiting for [`Self::take_piece`].
+    /// Panics if a full piece is still waiting for [`Self::cut`].
     pub fn push_frame(&mut self, frame: &[f32; FRAME_SAMPLES], probability: Option<f32>) {
         assert!(!self.ended, "audio after the end");
         assert!(self.frames() < PIECE_FRAMES, "cut the full piece first");
@@ -127,21 +120,8 @@ impl Boundary {
         cut_point(&self.probabilities, self.threshold, MIN_PIECE_FRAMES)
     }
 
-    /// Cut a full piece and release its samples. Returns nothing if the
-    /// piece is still growing or the cut audio was entirely quiet.
-    pub fn take_piece(&mut self) -> Option<AudioPiece> {
-        let piece = self.cut()?;
-        let audio = self.audio.drain(..self.open);
-        self.open = 0;
-        let result = (!piece.quiet).then(|| AudioPiece {
-            audio: audio.collect(),
-            forced: piece.forced,
-        });
-        self.check_alignment();
-        result
-    }
-
-    /// Retain the audio for jobs and remember any pause that straddled the cut.
+    /// Cut a full piece, keeping its audio for jobs, and remember any pause
+    /// that straddled the cut. Nothing while the piece is still growing.
     pub(crate) fn cut(&mut self) -> Option<Sealed> {
         if self.frames() < PIECE_FRAMES {
             return None;
@@ -163,16 +143,8 @@ impl Boundary {
         })
     }
 
-    /// Return the remaining audio with a final incomplete frame. Discard
-    /// both if every whole frame is quiet. Panics for a tail of a frame or more.
-    pub fn into_audio(mut self, tail: &[f32]) -> Vec<f32> {
-        if self.finish(tail).quiet {
-            Vec::new()
-        } else {
-            self.audio
-        }
-    }
-
+    /// Seal the rest with a final incomplete frame. It is quiet if every
+    /// whole frame is. Panics for a tail of a frame or more.
     pub(crate) fn finish(&mut self, tail: &[f32]) -> Sealed {
         assert!(!self.ended, "already finished");
         assert!(tail.len() < FRAME_SAMPLES, "tail contains a whole frame");
@@ -233,9 +205,9 @@ impl Boundary {
 /// A recording: its pieces, and, with endpoint options, when it is over.
 ///
 /// Feed whole scored frames with [`Self::push`]. A full piece must be cut
-/// before the next frame: [`Self::take_piece`] after the frame that filled it,
-/// once nothing about that frame ends the recording, as the listener does.
-/// The partial frame at the end is the caller's, handed to [`Self::finish`].
+/// before the next frame: [`Self::cut`] after the frame that filled it, once
+/// nothing about that frame ends the recording, as the listener does. The
+/// partial frame at the end is the caller's, handed to [`Boundary::finish`].
 pub struct Recording {
     boundary: Boundary,
     endpointer: Option<Endpointer>,
@@ -263,22 +235,10 @@ impl Recording {
         self.endpointer.as_ref().is_some_and(Endpointer::qualified)
     }
 
-    /// Cut off a full piece and release its samples. Quiet pieces are
-    /// discarded just as in `finish`, while the recording stays open.
-    pub fn take_piece(&mut self) -> Option<AudioPiece> {
-        self.boundary.take_piece()
-    }
-
     /// Remove the submit word, just heard, from the end. See
     /// [`Boundary::remove_last_word`].
     pub fn remove_last_word(&mut self) -> bool {
         self.boundary.remove_last_word()
-    }
-
-    /// End the recording. Returns the audio not yet cut off with `tail`, less
-    /// than a frame, after it, or nothing if every whole frame is quiet.
-    pub fn finish(self, tail: &[f32]) -> Vec<f32> {
-        self.boundary.into_audio(tail)
     }
 
     /// Cut a full piece and keep its samples, so that ranges stay indices
@@ -329,13 +289,20 @@ mod tests {
 
     /// Feed one probability per frame, cutting as the listener does. Every
     /// sample holds its frame's number.
-    fn feed(recording: &mut Recording, probabilities: &[Option<f32>]) -> Vec<AudioPiece> {
+    /// The pieces that are not quiet.
+    fn feed(recording: &mut Recording, probabilities: &[Option<f32>]) -> Vec<Sealed> {
         let mut pieces = Vec::new();
         for (i, &p) in probabilities.iter().enumerate() {
             assert_eq!(recording.push(&[i as f32; FRAME_SAMPLES], p), None);
-            pieces.extend(recording.take_piece());
+            pieces.extend(recording.cut().filter(|cut| !cut.quiet));
         }
         pieces
+    }
+
+    /// End the recording and seal the rest.
+    fn rest(recording: Recording, tail: &[f32]) -> (Sealed, Boundary) {
+        let mut boundary = recording.into_boundary();
+        (boundary.finish(tail), boundary)
     }
 
     #[test]
@@ -349,14 +316,15 @@ mod tests {
 
         assert_eq!(pieces.len(), 1);
         assert!(!pieces[0].forced);
-        assert_eq!(pieces[0].audio.len(), 410 * FRAME_SAMPLES);
+        assert_eq!(pieces[0].range, 0..410 * FRAME_SAMPLES);
 
-        let mut all = pieces[0].audio.clone();
-        all.extend(recording.finish(&[1000.0; 5]));
+        let (rest, boundary) = rest(recording, &[1000.0; 5]);
+        assert!(!rest.quiet);
+        assert_eq!(rest.range, 410 * FRAME_SAMPLES..1000 * FRAME_SAMPLES + 5);
         let expected: Vec<f32> = (0..1000 * FRAME_SAMPLES + 5)
             .map(|i| (i / FRAME_SAMPLES) as f32)
             .collect();
-        assert!(all == expected);
+        assert!(boundary.audio() == expected);
     }
 
     #[test]
@@ -365,7 +333,7 @@ mod tests {
         probabilities[500] = Some(0.2); // one frame is not a pause
         let pieces = feed(&mut recording(), &probabilities);
         assert!(pieces[0].forced);
-        assert_eq!(pieces[0].audio.len(), 501 * FRAME_SAMPLES);
+        assert_eq!(pieces[0].range.len(), 501 * FRAME_SAMPLES);
     }
 
     #[test]
@@ -374,11 +342,13 @@ mod tests {
         probabilities[400..450].fill(None);
         probabilities[600..605].fill(QUIET);
         let pieces = feed(&mut recording(), &probabilities);
-        assert_eq!(pieces[0].audio.len(), 602 * FRAME_SAMPLES);
+        assert_eq!(pieces[0].range.len(), 602 * FRAME_SAMPLES);
 
         let mut recording = recording();
         feed(&mut recording, &[QUIET, None, QUIET]);
-        assert_eq!(recording.finish(&[]).len(), 3 * FRAME_SAMPLES);
+        let (rest, _) = rest(recording, &[]);
+        assert!(!rest.quiet);
+        assert_eq!(rest.range.len(), 3 * FRAME_SAMPLES);
     }
 
     /// How many frames are left of these after removing the submit word.
@@ -453,7 +423,7 @@ mod tests {
         assert!(!recording.has_speech());
         assert!(feed(&mut recording, &[SPEECH; 10]).is_empty());
         assert!(recording.has_speech());
-        assert!(!recording.finish(&[]).is_empty());
+        assert!(!rest(recording, &[]).0.quiet);
     }
 
     #[test]
@@ -471,7 +441,7 @@ mod tests {
     fn a_quiet_rest_is_dropped() {
         let mut recording = recording();
         feed(&mut recording, &[QUIET; 50]);
-        assert!(recording.finish(&[0.0; 5]).is_empty());
+        assert!(rest(recording, &[0.0; 5]).0.quiet);
     }
 
     #[test]
@@ -482,6 +452,8 @@ mod tests {
             assert_eq!(recording.push(&frame, None), None);
         }
         assert!(!recording.has_speech());
-        assert_eq!(recording.finish(&[]).len(), PIECE_FRAMES * FRAME_SAMPLES);
+        let (rest, _) = rest(recording, &[]);
+        assert!(!rest.quiet);
+        assert_eq!(rest.range.len(), PIECE_FRAMES * FRAME_SAMPLES);
     }
 }

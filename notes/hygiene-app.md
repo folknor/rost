@@ -92,28 +92,26 @@ BUG-108 in `notes/bugs.md`.
 
 ## APP-015 - Typing failures and a dead worker are told only to the journal
 
-`worker_loop` logs `Failed to type the dictation` at error level and moves on.
-The user is looking at a window, not the journal, and gets no sound or
-notification, and the text is not kept anywhere. The doc is right that it must
-not be retyped, but it could be saved. If the worker thread panics (an engine
-bug, say), `try_send` fails and every later dictation reports "The transcription
-worker is stuck or gone", forever, without saying which of the two it was. The
-`JoinHandle` is dropped, and nothing restarts the worker. A dictation lost to a
-full queue also loses the jobs already queued for it, which is correct, but the
-log does not say how much audio was thrown away. Suggested: write lost text
-somewhere the user owns (`$XDG_STATE_HOME/rost/lost.txt`) or play an error
-sound; keep the `JoinHandle`, check `is_finished()` when a send fails, and
-report or respawn. Enforcement: a test once the worker can be tested (APP-008).
-(app-pipeline 3.4, 4.1)
+The typist thread in `output.rs` logs `Failed to type the dictation` at error
+level and moves on. The user is looking at a window, not the journal, and gets
+no sound or notification, and the text is not kept anywhere. The doc is right
+that it must not be retyped, but it could be saved. If the dictation driver's
+owner or worker thread panics (an engine bug, say), the driver panics at drop
+and the program ends, but until then `push` keeps accepting audio that nobody
+reads and the output thread sees the updates stop, with nothing said. A
+dictation abandoned because audio was refused (`OVERFLOW`) does not say how
+much audio was thrown away. Suggested: write lost text somewhere the user owns
+(`$XDG_STATE_HOME/rost/lost.txt`) or play an error sound; have the driver report
+a dead thread as a terminal update and refuse `push`. (app-pipeline 3.4, 4.1)
 
-The design hunt (cli-io 1.6) adds why the pipeline can only log: `type_text`
+The design hunt (cli-io 1.6) adds why the typist can only log: `type_text`
 returns `anyhow::Result<()>`, while its doc states the key fact ("the text must
 not be typed again after an error, since part of it may already have
 arrived") that nothing in the type carries. Three outcomes a caller could act
 on: `NotTyped` (ydotool missing, reaper busy, memfd failure: nothing reached the
 window, retrying or keeping the text is safe), `Partial { read, of }` /
 `TimedOut` / `Failed(status)` (some text may be in the window, never retry), and
-`Typed`. A `TypeError` enum lets `pipeline.rs` decide and the tests match
+`Typed`. A `TypeError` enum lets the typist decide and the tests match
 variants instead of substrings. The object around it is STR-054, the permanent
 reaper failure BUG-107.
 

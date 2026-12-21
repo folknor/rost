@@ -20,7 +20,7 @@ the single owner should live. Shape and placement findings are in
 `notes/structural.md`, defects in `notes/bugs.md`. Where an existing hygiene
 entry already covered the mechanism, this hunt's account was added to it
 instead: WSP-005, WSP-008, WSP-009, WSP-010, WSP-011, WSP-012 and WSP-013 in
-`notes/hygiene-whisper.md`, VL-006 and VL-010 in `notes/hygiene-vad-live.md`,
+`notes/hygiene-whisper.md`, VL-006 in `notes/hygiene-vad-live.md`,
 APP-001, APP-007, APP-015 and APP-020 in `notes/hygiene-app.md`, BEN-006 in
 `notes/hygiene-bench.md`. Each entry names the scope reports it came from, in
 parentheses. Unverified: hunters read the code and did not run it.
@@ -56,7 +56,6 @@ vad 2.7; wake-listen 2.1; live T11; cli-io 2.4; cli-app 2.12; bench 2.3)
 - `live/preview.rs`: `ROLL / FRAME_SAMPLES`, `LIMIT / FRAME_SAMPLES` (312.5
   truncated to 312), `8 * FRAME_SAMPLES`, `4 * FRAME_SAMPLES`, `first - 10`,
   `through >= 3`
-- `roest-cli/pipeline.rs`: `MAX_SECONDS * SAMPLE_RATE / FRAME_SAMPLES`
 - integer frame counts with the duration only in a comment: `attempt::MAX_GAP =
   10`, `MIN_WORD_GAP = 10`, `cut::MIN_PAUSE = 3`. `attempt.rs` says "use the same
   gap for clip grouping and live speech qualification", which covers two of the
@@ -131,28 +130,21 @@ The same five lines appear in `listen::listener::frame` (`Err` gives `None` plus
 
 ## CON-007 - When a full piece is sealed
 
-`segmentation.rs` says the listener cuts on the frame that filled the piece
-"once nothing ends the dictation" (and `Driver::continued` follows it), while
-standalone `Live::judged` cuts when the next frame arrives, calling
-`boundary.cut()` before `push_frame`. `Boundary::push_frame` asserts the caller
-cut first: two policies chosen by call order and enforced by a panic, which is
-why `Live::push`'s doc says "ending at exactly `PIECE_FRAMES` still gives one
-piece". `Recording` already exists as "Boundary plus optional endpointer", but
-`Live` holds a bare `Boundary` and reimplements the timing. Owner: `Recording`,
-with one `push` reporting `Continued(Option<Sealed>) | Ended`, and one policy
-(`finish` handling the recording that ends on a piece boundary). `Live` becomes
-`Recording::new(threshold, None)` plus `TextState`. This is also why BUG-111's
-bench pieces differ from røst's. (vad 2.6; live D4)
+Every consumer now cuts by the listener's rule, on the frame that filled the
+piece once nothing ends the dictation. The other rule survives only in the
+test-only `Live` in `live/mod.rs` (`Live::judged` cuts when the next frame
+arrives), which the text tests in `live/tests.rs` drive, so those tests check
+the text's rules under a cut timing røst no longer has. `Boundary::push_frame`
+still asserts the caller cut first, a policy enforced by a panic. Owner:
+`Recording`, with one `push` reporting `Continued(Option<Sealed>) | Ended`, and
+the text tests moved onto the listener's recording. (vad 2.6; live D4)
 
 ## CON-008 - The piece limit, the preview margin and the default final margin are one number with several readers
 
 `segmentation::PIECE_FRAMES` hard-codes 28 s; `policy::LONGEST_CLIP` derives the
 same 28 s from `WINDOW_POSITIONS - CONTEXT_MARGIN`; a const assert in
 `live/mod.rs` keeps `PIECE_FRAMES * FRAME_SAMPLES == LONGEST_CLIP`, so raising
-`CONTEXT_MARGIN` to 150 breaks the build rather than following. `pipeline.rs`'s
-`QUEUE_LEN` assert divides by `MIN_PIECE_FRAMES` and multiplies
-`listener::MAX_SECONDS`, `SAMPLE_RATE` and `FRAME_SAMPLES`, so the program
-encodes the library's piece-count bound. On the options side, `policy::options`
+`CONTEXT_MARGIN` to 150 breaks the build rather than following. On the options side, `policy::options`
 hard-codes `fit(CONTEXT_MARGIN)`, `job.rs::preview_options` forces the same
 margin for previews whatever the final options are, the bench's
 `settings::options` overwrites `audio_context`, `score::run_options` passes
@@ -319,33 +311,17 @@ observations (`Vad`, `RecordingStarted`) after `hear` returns. `WakeWords`'
 report the reset itself. Owner: a per-chunk summary (scores, failures, peak,
 samples) handed over once. (wake-listen 2.9, 3.3)
 
-## CON-022 - The one-job-out live scheduling loop is written three times
-
-`rost-bench/src/live.rs::replay`, `live.rs::clocked` and
-`roest-cli/src/live_test.rs::Text` each push the audio that has arrived, call
-`job()` if nothing is in flight, run it on a worker, hand back the result and
-watch for `done`. `roest::live` documents the protocol in prose ("Hand each job
-back once: ..."). They already disagree on errors (VL-010) and on cleaning
-(BUG-111). Owner: `roest::live` ships the loop as a `Driver`/`Worker` that owns
-the engine, the prepared options, the preview options and the cleaner, and
-returns typed outcomes; callers supply a clock and an observer. The bench's two
-modes become two clocks over one driver, live-test a third. `Replay`'s `jobs`,
-`cancelled` and `pieces` counts would then be `Live::stats()`, since `Live`
-already emits `Event::JobCancelled` and the bench should not need to know which
-outcomes count as a cancellation. (bench 2.5, 3, 4.3)
-
 ## CON-023 - Whether a recording's text is finished
 
-`Snapshot::done` (ended and nothing pending), `Live::text` and
-`Sessions::pop_finished` each build a full `Snapshot`, cloning every string, to
-read one bool; live-test's `drain` uses `finished().next().is_none()`.
-`pop_finished` runs on every audio chunk in live-test. Owner:
+`Snapshot::done` (ended and nothing pending) and `Sessions::pop_finished` build
+a full `Snapshot`, cloning every string, to read one bool, and the dictation
+driver's owner loop asks `finished().next().is_none()` after every message.
+`pop_finished` runs after every message the driver handles. Owner:
 `TextState::is_done(&Boundary)`. (live D8)
 
 ## CON-024 - Whether a cut piece is reported
 
-`listen` emits `Event::Piece` only for a non-quiet cut (`take_piece` returns
-`None` for a quiet one); `Driver::continued` independently checks `!cut.quiet`
+`listen` emits `Event::Piece` only for a non-quiet cut; `Driver::continued` independently checks `!cut.quiet`
 before stashing `self.cut`, and `Driver::event(Piece)` then calls `.expect("a
 piece was cut")`; likewise `ended` with `expect("a dictation ended")`. The
 `continued`/`finished` callback followed by a separate `event` callback is a
@@ -661,22 +637,15 @@ in one table. (bench 2.9; whisper-kernels 1.1)
 
 ## CON-046 - Which dictation an event belongs to has three identities
 
-Only `listen::Event::Started` carries `dictation_id: u64`; `Piece`, `Finished`
-and `Abandoned` do not, so `pipeline::Pipeline` stores `dictation_id` and
-`recording: Option<Arc<AtomicBool>>` to remember which dictation the next event
-belongs to, and the worker's `Pending` identifies a dictation by `Arc::ptr_eq` on
-the abandonment flag. `live::ListenerEvent::Finished` does carry an id and
-`ListenerEvent::Abandoned` carries none, so the two event enums disagree in
-shape, and live-test's `ended: VecDeque<(u64, Instant)>` cannot match an
-abandon. `Pipeline` re-derives "is a recording open" from the event sequence and
-has an error path, "Received dictation audio without a wake word", for a
-sequence the listener cannot produce; `LiveListener` tracks its own
-per-dictation state too. The bare `u64` is swappable with sample positions in
-the observer signature `FnMut(u64, Observation)`. Owner: a
-`DictationId(NonZeroU64)` minted only by the listener and carried on every
-event; the pipeline keys `Pending` on it and the flag becomes only a flag. Job
-identity in `roest::live` has the same problem (BUG-113). (cli-app 1.2, 2.2;
-live T6; wake-listen 1.5)
+Every public `live::Update` carries the dictation's id, but inside the library
+only `listen::Event::Started` and `ListenerEvent::Finished` do:
+`ListenerEvent::Abandoned` carries none, so the dictation driver's owner keeps
+`current` to know which dictation an abandon or a cut belongs to, and
+`LiveListener` tracks the same per-dictation state again in `Sessions::active`.
+The bare `u64` is swappable with sample positions in the observer signature
+`FnMut(u64, Observation)`. Owner: a `DictationId(NonZeroU64)` minted only by the
+listener and carried on every event. Job identity in `roest::live` has the same
+problem (BUG-113). (cli-app 1.2, 2.2; live T6; wake-listen 1.5)
 
 ## CON-048 - Ctrl+C is handled twice
 

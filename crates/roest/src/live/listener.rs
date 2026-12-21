@@ -27,7 +27,6 @@ pub enum ListenerEvent {
 /// A dictation that is over, whose text may still be coming.
 pub struct Finished {
     pub dictation_id: u64,
-    pub reason: &'static str,
     /// The recording and its text. It takes no more audio.
     pub live: Live,
 }
@@ -46,7 +45,7 @@ impl Finished {
 /// them, so the text gets the pieces the listener's caller gets, with sample
 /// ranges from the start of the dictation.
 ///
-/// Hand out jobs with [`Self::job`] and return them with [`Self::apply`],
+/// Hand out jobs with [`Self::job`] and return them with [`Self::apply_preview`],
 /// [`Self::apply_final`], [`Self::fail_final`] or [`Self::retry`], between
 /// calls with audio. A dictation that ends moves to [`Self::finished`] with
 /// its jobs still outstanding, while a new one can start. Take them in the
@@ -71,7 +70,7 @@ impl LiveListener {
         }
     }
 
-    /// Feed audio samples (16kHz mono f32), as [`Listener::process`]. If
+    /// Feed audio samples (16kHz mono f32). If
     /// `handle` returns `false`, the current dictation is dropped and its jobs
     /// revoked, and a dictation whose end is refused does not reach
     /// [`Self::finished`].
@@ -87,7 +86,7 @@ impl LiveListener {
         self
     }
 
-    /// The audio stopped, as [`Listener::audio_lost`].
+    /// The audio stopped, and what comes next does not follow it.
     pub fn audio_lost(&mut self, reason: &'static str) -> Option<ListenerEvent> {
         let mut out = None;
         let mut driver = Driver::new(&mut self.sessions, |event| {
@@ -143,29 +142,26 @@ impl LiveListener {
         self.sessions.job(self.listener.recording())
     }
 
-    /// See [`Live::apply`].
-    pub fn apply(&mut self, job: &Job, transcript: &Transcript) {
-        self.sessions.with(job, |text| text.apply(job, transcript));
-    }
-
-    /// See [`Live::apply_preview`].
+    /// A preview's result, shown as `text`.
     pub fn apply_preview(&mut self, job: &Job, transcript: &Transcript, text: String) {
         self.sessions
             .with(job, |state| state.apply_preview(job, transcript, text));
     }
 
-    /// See [`Live::apply_final`].
+    /// The final text of a piece. Ignored for a job no longer wanted.
     pub fn apply_final(&mut self, job: &Job, text: String) {
         self.sessions
             .with(job, |state| state.apply_final(job, text));
     }
 
-    /// See [`Live::fail_final`].
+    /// A final failed for good, which leaves a gap. A final run before its
+    /// piece was cut is asked for again once it is cut.
     pub fn fail_final(&mut self, job: &Job) {
         self.sessions.with(job, |text| text.fail_final(job));
     }
 
-    /// See [`Live::retry`].
+    /// Give up an interrupted job, which is handed out again if still
+    /// needed. The final of a cut piece retried too often fails.
     pub fn retry(&mut self, job: &Job) {
         self.sessions.with(job, |text| text.retry(job));
     }
@@ -272,8 +268,6 @@ impl<'a, F: FnMut(ListenerEvent) -> bool> Driver<'a, F> {
 }
 
 impl<F: FnMut(ListenerEvent) -> bool> RecordingHook for Driver<'_, F> {
-    const RETAIN: bool = true;
-
     fn continued(&mut self, boundary: &Boundary, cut: Option<Sealed>) {
         // The listener's recording and the active text start and stop together.
         let active = self.sessions.active.as_mut().expect("an active dictation");
@@ -311,7 +305,7 @@ impl<F: FnMut(ListenerEvent) -> bool> RecordingHook for Driver<'_, F> {
                 }
                 accepted
             }
-            listen::Event::Piece(_) => {
+            listen::Event::Piece => {
                 let (range, forced) = self.cut.take().expect("a piece was cut");
                 let accepted = (self.handle)(ListenerEvent::Piece { range, forced });
                 if !accepted {
@@ -326,11 +320,9 @@ impl<F: FnMut(ListenerEvent) -> bool> RecordingHook for Driver<'_, F> {
                     reason,
                 });
                 if accepted {
-                    self.sessions.finished.push_back(Finished {
-                        dictation_id,
-                        reason,
-                        live,
-                    });
+                    self.sessions
+                        .finished
+                        .push_back(Finished { dictation_id, live });
                 }
                 accepted
             }

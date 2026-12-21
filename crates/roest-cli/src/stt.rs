@@ -26,8 +26,8 @@ pub fn decoders(config: &SttConfig, previews: bool) -> Result<Arc<Decoders>> {
     let engine = Engine::load(Path::new(model_path), &EngineOptions::default())
         .context("Failed to load whisper model")?;
     info!(compute = %engine.compute(), "Whisper compute");
-    let decoders =
-        Decoders::new(engine, options, previews).context("Cannot prepare whisper options")?;
+    let decoders = Decoders::new(Arc::new(engine), options, previews)
+        .context("Cannot prepare whisper options")?;
 
     info!("Warming up whisper model with 1s of silence");
     // One decode, without the retry, as a short dictation's first decode.
@@ -64,12 +64,16 @@ pub fn run_file(
     mut each: impl FnMut(Update),
 ) {
     let (mut dictation, updates) = Dictation::start(source, decoders, settings(Arc::default()));
-    // Updates are never refused while the file is fed, so read them after.
-    dictation.feed(samples);
-    dictation.end_of_input();
-    for update in &updates {
-        each(update);
-    }
+    // Read the updates while the file goes in, so that they never pile up.
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            dictation.feed(samples);
+            dictation.end_of_input();
+        });
+        for update in &updates {
+            each(update);
+        }
+    });
     dictation.join();
 }
 

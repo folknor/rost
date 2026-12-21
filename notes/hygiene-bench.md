@@ -23,9 +23,8 @@ documented 30 s floor (the noise guard) is violated silently, and nothing
 reports a run that fell below it. `bench.toml` names `bygg` and `kdbrain` and
 their CPUs ("kdbrain has avx but not avx2", "on kdbrain use 1"), so when a host
 is replaced, every calibration claim goes stale with nothing to flag it. `live`
-takes `Instant::now()` directly in both replays. The unclocked replay exists to
-simulate a clock, yet job durations still come from the wall, so testing its
-gap, age and withdrawal arithmetic requires a real engine. `score` and `live`
+takes `Instant::now()` directly for its clock, so testing its gap, age and
+withdrawal arithmetic requires a real engine. `score` and `live`
 without `--threads` take the core count from rost-whisper's detection. `score`
 has no `--threads` at all and does not print the count, so score runs on
 different hosts or cgroup limits are not comparable and do not say so.
@@ -38,7 +37,7 @@ may show it. Suggested: the Lua fails or warns when the measured wall time is
 below the documented floor; the prose describes the calibration target by
 property ("the development machine, with AVX2 and 6 physical cores"), or a
 `[calibration] host = ...` table records it as data; a `Clock` trait or
-`fn() -> Duration` passed into `replay`/`clocked`; `score` reports its thread
+`fn() -> Duration` passed into `replay`; `score` reports its thread
 count; the transcribe Lua sets `OPENBLAS_NUM_THREADS` for the whisper.cpp
 engine, if brokkr allows env per call. Enforcement: the wall-floor check, a Lua
 test on the call's env, and a type for the clock. (bench-tooling 2.2, 2.3, 6,
