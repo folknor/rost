@@ -165,11 +165,11 @@ pub fn run(args: &Args) -> Result<()> {
 
 /// The positions every window of the recording gets. whisper.cpp has one number for all of them, so
 /// the engine does not fit its own to what is left after the first window.
-fn audio_context(args: &Args, samples: &[f32], full: usize) -> Result<usize> {
-    Ok(match args.context {
+fn audio_context(window: Window, margin: u16, samples: usize, full: usize) -> Result<usize> {
+    Ok(match window {
         Window::Full => full,
         Window::Fit | Window::FitThenFull => {
-            fit(args.margin).positions(samples.len().div_ceil(SAMPLES_PER_FRAME), full)?
+            fit(margin).positions(samples / SAMPLES_PER_FRAME, full)?
         }
     })
 }
@@ -186,7 +186,7 @@ fn rost(args: &Args, samples: &[f32], audio_cache: Format) -> Result<Outcome> {
     let load = start.elapsed();
 
     let full = engine.model().dims.audio_context;
-    let audio_context = audio_context(args, samples, full)?;
+    let audio_context = audio_context(args.context, args.margin, samples.len(), full)?;
     let mut options = TranscribeOptions {
         search: match args.beam.get() {
             1 => Search::Greedy,
@@ -242,7 +242,12 @@ fn whisper_cpp(args: &Args, samples: &[f32]) -> Result<Outcome> {
     let context = load(&args.model)?;
     let load = start.elapsed();
 
-    let audio_context = audio_context(args, samples, usize::try_from(context.n_audio_ctx())?)?;
+    let audio_context = audio_context(
+        args.context,
+        args.margin,
+        samples.len(),
+        usize::try_from(context.n_audio_ctx())?,
+    )?;
     let mut outcome = Outcome {
         load,
         passes: Vec::new(),
@@ -292,4 +297,20 @@ fn whisper_cpp(args: &Args, samples: &[f32]) -> Result<Outcome> {
 fn load(path: &Path) -> Result<WhisperContext> {
     WhisperContext::new_with_params(path, WhisperContextParameters::default())
         .with_context(|| format!("cannot load {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SAMPLES_PER_FRAME, Window, audio_context};
+
+    #[test]
+    fn fitted_context_counts_only_complete_frames() {
+        let samples = 308 * SAMPLES_PER_FRAME;
+        for window in [Window::Fit, Window::FitThenFull] {
+            let positions = |samples| audio_context(window, 100, samples, 1500).expect("context");
+            assert_eq!(positions(samples + 112), 254);
+            assert_eq!(positions(samples + SAMPLES_PER_FRAME), 255);
+            assert_eq!(positions(3000 * SAMPLES_PER_FRAME), 1500);
+        }
+    }
 }

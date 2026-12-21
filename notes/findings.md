@@ -101,14 +101,3 @@ The whisper models (190 MB to 1 GB) and the Silero detector are pinned by digest
 and must be at the same path on every machine, but they are not in git, and nothing fetches them. The
 user's decision: write a download tool that fetches each model and checks its digest. Not now, there is
 more important work first.
-
-## F480. The transcribe bench can fit one position more than the engine
-
-`crates/rost-bench/src/transcribe.rs` rounds the sample count up to 10 ms frames
-before fitting a context. The engine and the encode bench count complete frames.
-When a clip ends 1 to 159 samples into a 20 ms position, this can change the text
-even on a single window. For example, `brokkr.d/speech/npsc-short-east.wav`
-has 49392 samples. With margin 100, transcribe gives it 255 positions and score
-254. This clip is score-only in the bench manifest. The timed `npsc-short` gets
-319 in both. Align the frame counts and test the partial frame case, keeping the
-bench's deliberate fixed context across windows and checking for changed workloads.
