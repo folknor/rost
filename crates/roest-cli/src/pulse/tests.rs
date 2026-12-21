@@ -316,8 +316,12 @@ fn a_refusal_says_why() -> Result<()> {
     })?;
     let error = connection
         .record(Some("gone"), 16_000)
-        .map_or_else(|e| e.to_string(), |_| String::new());
-    assert!(error.contains("no such device"), "{error}");
+        .expect_err("the selected device disappeared");
+    assert_eq!(
+        error.cause,
+        Some(SetupCause::Refused(Refusal::NoSuchEntity))
+    );
+    assert!(error.to_string().contains("no such device"), "{error}");
     finish(server)
 }
 

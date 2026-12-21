@@ -32,15 +32,14 @@ impl std::fmt::Display for SharedError {
 
 impl std::error::Error for SharedError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.0.as_ref().as_ref())
+        self.0.source()
     }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) enum AudioError {
     NotOpen,
-    NotFound { wanted: String, available: String },
-    Open(SharedError),
+    Open(OpenError),
     Lost(SharedError),
     TimedOut(Duration),
     TooSlow,
@@ -51,10 +50,8 @@ impl std::fmt::Display for AudioError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotOpen => f.write_str("The microphone is not open"),
-            Self::NotFound { wanted, available } => {
-                write!(f, "No device matches {wanted:?}. There are: {available}")
-            }
-            Self::Open(error) | Self::Lost(error) => std::fmt::Display::fmt(error, f),
+            Self::Open(error) => std::fmt::Display::fmt(error, f),
+            Self::Lost(error) => std::fmt::Display::fmt(error, f),
             Self::TimedOut(timeout) => write!(f, "No audio for {timeout:?}"),
             Self::TooSlow => {
                 f.write_str("røst could not keep up with the microphone, so audio was lost")
@@ -67,8 +64,58 @@ impl std::fmt::Display for AudioError {
 impl std::error::Error for AudioError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Open(error) | Self::Lost(error) => error.source(),
+            Self::Open(error) => error.source(),
+            Self::Lost(error) => error.source(),
             _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum OpenError {
+    NotFound { wanted: String, available: String },
+    Setup(Arc<pulse::SetupError>),
+}
+
+impl From<pulse::SetupError> for OpenError {
+    fn from(error: pulse::SetupError) -> Self {
+        Self::Setup(Arc::new(error))
+    }
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound { wanted, available } => {
+                write!(f, "No device matches {wanted:?}. There are: {available}")
+            }
+            Self::Setup(error) => std::fmt::Display::fmt(error, f),
+        }
+    }
+}
+
+impl std::error::Error for OpenError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::NotFound { .. } => None,
+            Self::Setup(error) => error.source(),
+        }
+    }
+}
+
+impl OpenError {
+    pub fn same_cause(&self, previous: &Self) -> bool {
+        use pulse::{Refusal, SetupCause};
+        match (self, previous) {
+            (Self::NotFound { .. }, Self::NotFound { .. }) => true,
+            // The server can report the same missing device after local selection.
+            (Self::NotFound { .. }, Self::Setup(error))
+            | (Self::Setup(error), Self::NotFound { .. }) => {
+                error.cause == Some(SetupCause::Refused(Refusal::NoSuchEntity))
+            }
+            (Self::Setup(current), Self::Setup(previous)) => {
+                current.cause.is_some() && current.cause == previous.cause
+            }
         }
     }
 }
@@ -125,7 +172,7 @@ pub fn choose_device(
     direction: Direction,
     wanted: &DeviceChoice,
     previous: Option<&str>,
-) -> Result<Option<String>> {
+) -> Result<Option<String>, OpenError> {
     let DeviceChoice::Named(wanted) = wanted else {
         return Ok(None);
     };
@@ -137,11 +184,10 @@ pub fn choose_device(
     };
     let Some(device) = found.first() else {
         let all: Vec<&Device> = devices.iter().filter(|d| !d.monitor).collect();
-        return Err(AudioError::NotFound {
+        return Err(OpenError::NotFound {
             wanted: wanted.clone(),
             available: names(&all),
-        }
-        .into());
+        });
     };
     if found.len() > 1 && previous != Some(device.name.as_str()) {
         warn!(
@@ -174,7 +220,7 @@ impl<'a> AudioStream<'a> {
     /// After capture starts, callers decide how to recover from interruptions.
     /// Interactive enrollment drains old audio, detection reports the gap, and
     /// the daemon retries after notifying the listener.
-    pub fn start(config: &'a AudioConfig) -> Result<Self> {
+    pub fn start(config: &'a AudioConfig) -> Result<Self, OpenError> {
         let mut stream = Self {
             config,
             capture: Err(AudioError::NotOpen),
@@ -196,7 +242,7 @@ impl<'a> AudioStream<'a> {
     /// Block until an audio chunk is available. Returns 16kHz mono f32 samples.
     ///
     /// After an error nothing more comes before `reopen`.
-    pub fn recv(&mut self) -> Result<Vec<f32>> {
+    pub fn recv(&mut self) -> Result<Vec<f32>, AudioError> {
         let chunk = self.capture.as_ref().map_err(Clone::clone)?.recv()?;
         if let Some(dump) = &mut self.dump {
             dump.write_samples(&chunk);
@@ -205,7 +251,7 @@ impl<'a> AudioStream<'a> {
     }
 
     /// Close the microphone and open it again.
-    pub fn reopen(&mut self) -> Result<()> {
+    pub fn reopen(&mut self) -> Result<(), OpenError> {
         // First, since a device may refuse to be opened twice.
         drop(std::mem::replace(
             &mut self.capture,
@@ -223,9 +269,8 @@ impl<'a> AudioStream<'a> {
                 Ok(())
             }
             Err(e) => {
-                let error = AudioError::Open(e.into());
-                self.capture = Err(error.clone());
-                Err(error.into())
+                self.capture = Err(AudioError::Open(e.clone()));
+                Err(e)
             }
         }
     }
@@ -274,7 +319,7 @@ impl Drop for Capture {
 }
 
 impl Capture {
-    fn start(config: &AudioConfig, previous: Option<&str>) -> Result<(Self, Device)> {
+    fn start(config: &AudioConfig, previous: Option<&str>) -> Result<(Self, Device), OpenError> {
         let mut connection = Connection::open()?;
         let source = choose_device(
             &mut connection,
@@ -284,9 +329,10 @@ impl Capture {
         )?;
         let device = connection
             .record(source.as_deref(), roest::wav::SAMPLE_RATE)
-            .context("Failed to open the microphone")?;
+            .map_err(|e| e.context("Failed to open the microphone"))?;
         Ok((
-            Self::read(connection, CaptureTiming::DEFAULT, capture_time)?,
+            Self::read(connection, CaptureTiming::DEFAULT, capture_time)
+                .map_err(pulse::SetupError::from)?,
             device,
         ))
     }

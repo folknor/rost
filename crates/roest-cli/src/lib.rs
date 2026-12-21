@@ -569,10 +569,10 @@ fn receive_until_shutdown<S, T>(
 /// Keep trying to open the microphone until it works or røst is stopped.
 fn reopen_until_shutdown(
     shutdown: &AtomicBool,
-    mut reopen: impl FnMut() -> Result<()>,
+    mut reopen: impl FnMut() -> Result<(), audio::OpenError>,
     mut wait: impl FnMut(),
 ) {
-    let mut last_cause = None;
+    let mut last_error = None;
     while !shutdown.load(Ordering::SeqCst) {
         match reopen() {
             Ok(()) => {
@@ -580,43 +580,19 @@ fn reopen_until_shutdown(
                 return;
             }
             Err(e) => {
-                let cause = reopen_cause(&e);
-                if cause.is_some() && cause == last_cause {
+                if last_error
+                    .as_ref()
+                    .is_some_and(|previous| e.same_cause(previous))
+                {
                     debug!("Cannot open the microphone yet: {e:#}");
                 } else {
                     warn!("Cannot open the microphone yet: {e:#}");
                 }
-                last_cause = cause;
+                last_error = Some(e);
             }
         }
         wait();
     }
-}
-
-#[derive(PartialEq, Eq)]
-enum ReopenCause {
-    DeviceNotFound,
-    ServerRefused(u32),
-    Io(std::io::ErrorKind),
-}
-
-fn reopen_cause(error: &anyhow::Error) -> Option<ReopenCause> {
-    for cause in error.chain() {
-        if matches!(
-            cause.downcast_ref::<audio::AudioError>(),
-            Some(audio::AudioError::NotFound { .. })
-        ) {
-            return Some(ReopenCause::DeviceNotFound);
-        }
-        if let Some(refusal) = cause.downcast_ref::<pulse::ServerRefused>() {
-            return Some(ReopenCause::ServerRefused(refusal.code));
-        }
-        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
-            return Some(ReopenCause::Io(io.kind()));
-        }
-    }
-    // Message-only errors provide no stable class for deduplication.
-    None
 }
 
 #[cfg(test)]
@@ -631,7 +607,10 @@ mod cli_tests {
             &shutdown,
             || {
                 attempts += 1;
-                anyhow::bail!("microphone unavailable");
+                Err(audio::OpenError::NotFound {
+                    wanted: "mic".into(),
+                    available: String::new(),
+                })
             },
             || shutdown.store(true, Ordering::SeqCst),
         );

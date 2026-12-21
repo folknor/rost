@@ -264,7 +264,7 @@ pub fn run(
             vad.reset();
             eprintln!("  Recording... speak now!");
             record(
-                || audio_stream.recv(),
+                || Ok(audio_stream.recv()?),
                 |chunk| Ok(extractor.process(chunk)?),
                 |frame| Ok(vad.process(frame)?),
                 &vad_config,

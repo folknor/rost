@@ -137,13 +137,21 @@ pub struct Connection {
 
 impl Connection {
     /// Connect and authenticate within the sound server setup budget.
-    pub fn open() -> Result<Self> {
-        Self::open_with(|_| Ok(()))
+    pub fn open() -> Result<Self, SetupError> {
+        Self::connect_with(|_| Ok(()))
     }
 
     /// Expose the socket before authentication so a worker can be interrupted.
     pub fn open_with(on_connect: impl FnOnce(&UnixStream) -> Result<()>) -> Result<Self> {
-        let server = SERVER.as_ref().map_err(Clone::clone)?;
+        Ok(Self::connect_with(on_connect)?)
+    }
+
+    fn connect_with(
+        on_connect: impl FnOnce(&UnixStream) -> Result<()>,
+    ) -> Result<Self, SetupError> {
+        let server = SERVER
+            .as_ref()
+            .map_err(|e| SetupError::from(anyhow::Error::from(e.clone())))?;
         let deadline = Instant::now() + SERVER_LIMIT;
         let mut failures = Vec::new();
         for path in &server.paths {
@@ -151,11 +159,11 @@ impl Connection {
                 Ok(socket) => {
                     on_connect(&socket)?;
                     let connection = Self::handshake(socket, &server.cookie, deadline)
-                        .with_context(|| {
-                            format!(
+                        .map_err(|e| {
+                            e.context(format!(
                                 "The sound server at {} did not let us in (cookie paths tried: {:?})",
                                 path.display(), server.cookie_paths
-                            )
+                            ))
                         })?;
                     info!(socket = %path.display(), "Connected to the sound server");
                     return Ok(connection);
@@ -163,13 +171,16 @@ impl Connection {
                 Err(e) => failures.push(format!("{}: {e}", path.display())),
             }
         }
-        bail!(
-            "No PulseAudio or PipeWire (pipewire-pulse) server found. Tried {}",
-            failures.join("; ")
-        )
+        Err(SetupError::new(
+            SetupCause::NoServer,
+            anyhow::anyhow!(
+                "No PulseAudio or PipeWire (pipewire-pulse) server found. Tried {}",
+                failures.join("; ")
+            ),
+        ))
     }
 
-    fn handshake(socket: UnixStream, cookie: &[u8], deadline: Instant) -> Result<Self> {
+    fn handshake(socket: UnixStream, cookie: &[u8], deadline: Instant) -> Result<Self, SetupError> {
         let mut connection = Self {
             socket,
             sequence: 0,
@@ -181,10 +192,12 @@ impl Connection {
         // The flags for shared memory stay off, so audio comes over the socket.
         let reply = connection.request(command::AUTH, |w| w.u32(wire::VERSION).blob(cookie))?;
         let version = Reader(&reply).u32()? & 0xffff;
-        ensure!(
-            version >= wire::VERSION,
-            "The sound server is too old: its protocol version is {version}"
-        );
+        if version < wire::VERSION {
+            return Err(anyhow::anyhow!(
+                "The sound server is too old: its protocol version is {version}"
+            )
+            .into());
+        }
         let pid = std::process::id().to_string();
         connection.request(command::SET_CLIENT_NAME, |w| {
             w.properties(&[
@@ -207,27 +220,28 @@ impl Connection {
             .context("Failed to duplicate the socket to the sound server")
     }
 
-    pub fn devices(&mut self, direction: Direction) -> Result<Vec<Device>> {
+    pub fn devices(&mut self, direction: Direction) -> Result<Vec<Device>, SetupError> {
         let command = match direction {
             Direction::Capture => command::GET_SOURCE_INFO_LIST,
             Direction::Playback => command::GET_SINK_INFO_LIST,
         };
         let reply = self.request(command, Ok)?;
-        parse_devices(&reply, direction)
+        Ok(parse_devices(&reply, direction)?)
     }
 
     /// The device with this name, which a stream was just connected to.
-    fn device(&mut self, direction: Direction, name: Option<String>) -> Result<Device> {
+    fn device(&mut self, direction: Direction, name: Option<String>) -> Result<Device, SetupError> {
         let name = name.context("The sound server has no device to use")?;
-        self.devices(direction)?
+        Ok(self
+            .devices(direction)?
             .into_iter()
             .find(|d| d.name == name)
-            .with_context(|| format!("{name} disappeared while it was being opened"))
+            .with_context(|| format!("{name} disappeared while it was being opened"))?)
     }
 
     /// Start recording mono audio at `rate`, from `source` or else from the one
     /// the server chooses. Read it with `next`. Returns where it comes from.
-    pub fn record(&mut self, source: Option<&str>, rate: u32) -> Result<Device> {
+    pub fn record(&mut self, source: Option<&str>, rate: u32) -> Result<Device, SetupError> {
         let fragment = bytes_in(FRAGMENT_MS, rate);
         // Corked at first, so that nothing is heard from the wrong device.
         let reply = self.request(command::CREATE_RECORD_STREAM, |w| {
@@ -256,19 +270,25 @@ impl Connection {
         values.expect_mono_float(rate)?;
         values.index()?; // Source index precedes the source name used for device lookup.
         let device = self.device(Direction::Capture, values.string()?)?;
-        if let Some(source) = source {
-            ensure!(
-                device.name == source,
+        if let Some(source) = source
+            && device.name != source
+        {
+            return Err(anyhow::anyhow!(
                 "The sound server recorded from {} instead of {source}",
                 device.name
-            );
+            )
+            .into());
         }
-        ensure!(
-            !device.monitor,
-            "The sound server's default is not a microphone but {:?}, which records what the \
+        if device.monitor {
+            return Err(SetupError::new(
+                SetupCause::NotAMicrophone,
+                anyhow::anyhow!(
+                    "The sound server's default is not a microphone but {:?}, which records what the \
              computer plays. Connect a microphone, or name one as input_device",
-            device.description
-        );
+                    device.description
+                ),
+            ));
+        }
         self.record_channel = Some(channel);
         self.request(command::CORK_RECORD_STREAM, |w| {
             Ok(w.u32(channel).bool(false))
@@ -387,7 +407,7 @@ impl Connection {
             };
             match command {
                 command::REPLY if Some(sequence) == drain => return Ok(()),
-                command::ERROR if Some(sequence) == drain => return Err(refusal(&body)),
+                command::ERROR if Some(sequence) == drain => return Err(refusal(&body).into()),
                 command::PLAYBACK_STREAM_KILLED => bail!("The sound server ended the sound"),
                 command::REQUEST => {
                     let mut values = Reader(&body);
@@ -456,7 +476,7 @@ impl Connection {
         &mut self,
         command: u32,
         values: impl FnOnce(Writer) -> Result<Writer>,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Vec<u8>, SetupError> {
         let expected = self.send_command(command, values)?;
         loop {
             let message = self
@@ -476,13 +496,16 @@ impl Connection {
                 // Before uncorking, no capture audio belongs to the caller.
                 Message::Audio { .. } if self.record_channel.is_none() => {}
                 other => {
-                    ensure!(
-                        self.pending.len() < MAX_PENDING_MESSAGES
-                            && message_bytes(&other)
-                                + self.pending.iter().map(message_bytes).sum::<usize>()
-                                <= MAX_PENDING_BYTES,
-                        "Too many messages queued while waiting for the sound server"
-                    );
+                    if self.pending.len() >= MAX_PENDING_MESSAGES
+                        || message_bytes(&other)
+                            + self.pending.iter().map(message_bytes).sum::<usize>()
+                            > MAX_PENDING_BYTES
+                    {
+                        return Err(anyhow::anyhow!(
+                            "Too many messages queued while waiting for the sound server"
+                        )
+                        .into());
+                    }
                     self.pending.push_back(other);
                 }
             }
@@ -523,36 +546,115 @@ pub fn take_samples(bytes: &mut Vec<u8>, count: usize) -> Vec<f32> {
     samples.iter().map(|s| f32::from_le_bytes(*s)).collect()
 }
 
-/// The server's answer to a request it did not carry out.
-#[derive(Debug)]
-pub(crate) struct ServerRefused {
-    pub code: u32,
+/// A refusal from the PulseAudio protocol. NOENTITY is also used for missing devices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    AccessDenied,
+    InvalidArgument,
+    NoSuchEntity,
+    ConnectionRefused,
+    Timeout,
+    BadState,
+    TooLarge,
+    NotSupported,
+    Busy,
+    Other(u32),
 }
 
-impl fmt::Display for ServerRefused {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let meaning = match self.code {
-            1 => "access denied",
-            3 => "invalid argument",
-            5 => "no such device",
-            6 => "connection refused",
-            8 => "timeout",
-            15 => "bad state",
-            18 => "too large",
-            19 => "not supported",
-            26 => "device busy",
-            _ => "see the error codes of PulseAudio",
-        };
-        write!(f, "The sound server refused: {meaning} ({})", self.code)
+impl Refusal {
+    fn from_code(code: u32) -> Self {
+        match code {
+            1 => Self::AccessDenied,
+            3 => Self::InvalidArgument,
+            5 => Self::NoSuchEntity,
+            6 => Self::ConnectionRefused,
+            8 => Self::Timeout,
+            15 => Self::BadState,
+            18 => Self::TooLarge,
+            19 => Self::NotSupported,
+            26 => Self::Busy,
+            code => Self::Other(code),
+        }
     }
 }
 
-impl std::error::Error for ServerRefused {}
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (code, meaning) = match *self {
+            Self::AccessDenied => (1, "access denied"),
+            Self::InvalidArgument => (3, "invalid argument"),
+            Self::NoSuchEntity => (5, "no such device"),
+            Self::ConnectionRefused => (6, "connection refused"),
+            Self::Timeout => (8, "timeout"),
+            Self::BadState => (15, "bad state"),
+            Self::TooLarge => (18, "too large"),
+            Self::NotSupported => (19, "not supported"),
+            Self::Busy => (26, "device busy"),
+            Self::Other(code) => (code, "see the error codes of PulseAudio"),
+        };
+        write!(f, "The sound server refused: {meaning} ({code})")
+    }
+}
 
-fn refusal(body: &[u8]) -> anyhow::Error {
+impl std::error::Error for Refusal {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SetupCause {
+    NoServer,
+    Refused(Refusal),
+    NotAMicrophone,
+    Io(ErrorKind),
+}
+
+#[derive(Debug)]
+pub(crate) struct SetupError {
+    pub cause: Option<SetupCause>,
+    detail: anyhow::Error,
+}
+
+impl SetupError {
+    fn new(cause: SetupCause, detail: anyhow::Error) -> Self {
+        Self {
+            cause: Some(cause),
+            detail,
+        }
+    }
+
+    pub fn context(mut self, message: impl fmt::Display + Send + Sync + 'static) -> Self {
+        self.detail = self.detail.context(message);
+        self
+    }
+}
+
+impl From<anyhow::Error> for SetupError {
+    fn from(detail: anyhow::Error) -> Self {
+        // Socket and wire helpers use anyhow. Classify OS failures as they enter setup.
+        let cause = detail
+            .downcast_ref::<std::io::Error>()
+            .map(|e| SetupCause::Io(e.kind()));
+        Self { cause, detail }
+    }
+}
+
+impl fmt::Display for SetupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.detail, f)
+    }
+}
+
+impl std::error::Error for SetupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.detail.source()
+    }
+}
+
+fn refusal(body: &[u8]) -> SetupError {
     match Reader(body).u32() {
-        Ok(code) => ServerRefused { code }.into(),
-        Err(error) => error,
+        Ok(code) => {
+            let refusal = Refusal::from_code(code);
+            SetupError::new(SetupCause::Refused(refusal), refusal.into())
+        }
+        Err(error) => error.into(),
     }
 }
 

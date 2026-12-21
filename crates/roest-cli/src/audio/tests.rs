@@ -22,6 +22,17 @@ fn stream_with(
     Ok((stream, server))
 }
 
+#[test]
+fn open_error_context_renders_each_message_once() {
+    let setup = pulse::SetupError::from(anyhow::anyhow!("Device disappeared"))
+        .context("Failed to open the microphone");
+    let error = anyhow::Error::from(AudioError::Open(setup.into()));
+    assert_eq!(
+        format!("{error:#}"),
+        "Failed to open the microphone: Device disappeared"
+    );
+}
+
 fn config() -> Result<AudioConfig> {
     Ok(toml::from_str("")?)
 }
