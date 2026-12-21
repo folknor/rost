@@ -41,6 +41,8 @@ enum Command {
     Kernel(kernel::Args),
     /// Replay recordings as if spoken now, and time the text shown while speaking
     Live(live::Args),
+    /// Print the Lua field manifest for the speech reports
+    Schema,
 }
 
 fn main() -> Result<()> {
@@ -50,12 +52,44 @@ fn main() -> Result<()> {
         Command::Encode(args) => encode::run(&args),
         Command::Kernel(args) => kernel::run(&args),
         Command::Live(args) => live::run(&args),
+        Command::Schema => {
+            print!("{}", report::schema()?);
+            Ok(())
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use clap::CommandFactory;
+
+    #[test]
+    fn live_json_conflicts_with_showing_text() {
+        use clap::{Parser, error::ErrorKind};
+
+        let parsed = super::Cli::try_parse_from([
+            "rost-bench",
+            "live",
+            "--model",
+            "model.bin",
+            "--silero",
+            "vad.onnx",
+            "--recording",
+            "recording.wav",
+            "--threads",
+            "1",
+            "--slowdown",
+            "1",
+            "--passes",
+            "1",
+            "--json",
+            "--show-text",
+        ]);
+        assert_eq!(
+            parsed.err().expect("conflicting flags").kind(),
+            ErrorKind::ArgumentConflict
+        );
+    }
 
     #[test]
     fn benchmark_inputs_are_required() {

@@ -11,8 +11,8 @@
 # changelog entry. Brokkr's comparison shows version changes as annotations, so compare walls
 # only within the same version.
 # With --commit, the current scripts require the selected harness to emit the current
-# report schema. Bump REPORT_SCHEMA in rost-bench and report.lua together when the
-# JSON contract changes. This schema is independent of the timing versions below.
+# report schema. Speech schemas come from rost-bench schema, which regenerates
+# bench_lib/report_schema.lua. Report schemas are independent of timing versions.
 #
 # Every bench does enough work that what it measures takes a minute or so on bygg at its defaults,
 # and several times that on kdbrain: a change of a few percent must stand clear of the noise between
@@ -68,14 +68,15 @@ vad = { from = "data.vad", default_only = true, help = "the speech detector" }
 #
 # The record names the audio cache format for rost.
 # For rost builds reporting work, `work` counts one pass (both calls for fit-then-full).
-# For rost, threads is the engine count. For whisper.cpp, it is the configured count.
+# threads_requested records the CLI setting. threads_used records the rost engine count.
+# whisper.cpp does not expose the actual count.
 # The harness verifies the counts repeat. `windows` excludes recovery, `overlap_frames`
 # counts real 10 ms frames encoded again in later windows, and `recovery_halves`
 # counts halves actually tried, even if discarded. `recovery_failures` counts pairs
 # abandoned after a decode error. `fallbacks` counts searches
 # started at fallback temperatures, including speculative ones. `computed_frames`
 # and `reused_frames` count mel transforms and unscaled frames reused respectively.
-# These fields are absent on older builds and whisper.cpp.
+# These fields are absent for whisper.cpp.
 #
 # What each recording is for: `short` is a dictation, where the costs of each call show. `window` is
 # all one window can hold, with a long text. `long` takes two windows. `repeat` looks like a loop to the

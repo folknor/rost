@@ -17,7 +17,7 @@ pub struct Outcome {
     pub passes: Vec<Duration>,
     /// What each pass heard, before any of røst's filters.
     pub text: Option<String>,
-    pub threads: usize,
+    pub threads_used: Option<usize>,
     pub work: Option<roest_whisper::transcript::Work>,
     pub audio_context: usize,
     /// Which build of the engine this is, and the instructions it uses.

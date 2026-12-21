@@ -24,24 +24,6 @@ whose structural findings are in `notes/structural.md` and `notes/consolidations
 Each entry names the scope reports it came from, in parentheses. Unverified:
 hunters read the code and did not run it.
 
-## BUG-102 - Enrollment aborts on one VAD frame error and discards a take that dictation would keep
-
-`roest-cli/src/enroll.rs` `record` calls `speech_probability(frame)?` inside
-`endpointer.push(Some(...))`, so one NaN or clipped frame (above `MAX_SAMPLE`)
-from the microphone aborts the whole enrollment. The listener treats the same
-error as an unknown frame, which `Endpointer` was designed to tolerate up to
-`FAULT_LIMIT`. Enrollment also keeps a take only on `Some(End::Silence |
-End::Limit) if endpointer.qualified()`, while `listen::listener::record` keeps a
-`Fault` end when `has_speech()`, so a fault after qualified speech keeps the
-dictation but discards the enrollment sample. Whether `qualified()` and
-`has_speech()` mean the same thing is not enforced, and enrollment hand-rolls a
-frame loop over `Endpointer` plus `FrameBuffer` that `Recording` already owns.
-
-Suggested: `Endpointer` returns a decided `Outcome { Keep(EndKind),
-Discard(EndKind) }` so no caller combines `End` with `qualified()` itself;
-enrollment feeds `None` on a frame error, or runs on `Recording`. (vad 2.4,
-lateral; cli-app 2.3, 3.5)
-
 ## BUG-103 - An error after a held, above-threshold score gives the same word a second rise
 
 `RisingEdge` owns "was this word heard", and "a high first score counts as a
@@ -59,35 +41,6 @@ the verifier and returns its score, so the score `RisingEdge` sees jumps between
 two networks as the first crosses its cutoff, and a rise can come from the
 switch alone. Worth a test with a verifier at the edge. (wake-listen 2.8, other)
 
-## BUG-104 - `AudioError::Open` prints its message twice
-
-`AudioError::Open(e)` displays as the inner error's `Display`, and its `source()`
-returns `SharedError::source()`, which is the inner error itself, so `{e:#}`
-prints the top message twice ("No device matches ..: No device matches .."). Also
-`NotFound` is nested inside `Open` (created by `choose_device` inside
-`Capture::start`, then wrapped), which works for `lib.rs::reopen_cause` only
-because its chain walk passes through. Suggested: a test that pins the rendered
-message, and the typed outcome of STR-049. (cli-io 1.5)
-
-## BUG-105 - Sound server discovery failure, and a missing cookie, are cached for the life of the process
-
-`pulse.rs` `SERVER: LazyLock<Result<Server, SharedError>>` caches discovery,
-including the cookie bytes and the failure. If `PULSE_COOKIE` points at a file
-that does not exist yet at startup (server not started), the error is cached and
-`reopen_until_shutdown` retries forever against it. If no cookie file exists at
-startup, a zero cookie is cached even if the server writes one later. Socket
-paths are cheap to recompute: run discovery per `open`, or cache only success.
-(cli-io 3.2)
-
-## BUG-106 - The wake sound's sink is resolved once at startup and never again
-
-`AudioPlayer::new` resolves the sink once with `previous = None` and stores the
-name, and `play` asks the server not to move a named stream. Capture re-resolves
-on every reopen, with stickiness. So if a headset is plugged in later, or the
-sink name changes after a server restart, the wake sound goes to the stale name
-for good. The two halves answer "when is the device resolved" differently; see
-CON-037 for the shared owner. (cli-io 2.2)
-
 ## BUG-107 - A failed reaper spawn makes every later dictation fail with a message that says "yet"
 
 `Reaper::failed` in `ydotool.rs` is permanent: once spawning the reaper thread
@@ -96,13 +49,6 @@ reaped yet", for a state that never clears. Suggested: a typed
 `TypeError::Stuck` with an honest message, or a retry of the reaper join.
 (cli-io 3.4)
 
-## BUG-108 - `pulse::bytes_in` divides the rate before multiplying
-
-`bytes_in` computes `rate / 1000 * ms * 4`. At 22050 Hz (the shipped tone files)
-the prebuffer is computed for 22 kHz, and at rates below 1000 it is zero.
-Harmless today. Multiply first, in `u64`. Its private `const BYTES: u32 = 4` is a
-second copy of `BYTES_PER_SAMPLE` (see APP-007). (cli-io 1.2, 2.4)
-
 ## BUG-109 - `probe-vad` on an empty WAV reports NaN RMS
 
 `run_probe_vad` guards the average against an empty recording but not
@@ -110,36 +56,9 @@ second copy of `BYTES_PER_SAMPLE` (see APP-007). (cli-io 1.2, 2.4)
 
 ## BUG-110 - The subcommand config structs accept typos that `rost` refuses
 
-The main `Config` is `deny_unknown_fields`. The per-subcommand structs
-(`EnrollmentVadConfig`, `EmbeddingConfig`, `WakeConfig`, `DictationProbeConfig`)
-are not, so a typo in `[vad]` is rejected by `rost` and accepted by `rost
-enroll`. See CON-050 for the duplicated section shapes behind it. (cli-app 2.9)
-
-## BUG-112 - The whisper.cpp comparison silently drops most of the options
-
-`transcribe.rs::whisper_cpp` maps a `TranscribeOptions` by reading `search`,
-`language`, `suppress_non_speech` and whether `fallback_temperatures` is empty.
-It ignores `timestamps`, `recover_missed_speech`, `thresholds`, `max_tokens`,
-`stop_on_repetition` and the actual temperature ladder (whisper.cpp uses its own
-increment); `prompt` is guarded by a separate `ensure!`. If `policy::options`
-changes any of these, whisper.cpp quietly runs a different configuration and
-the engine comparison stops being fair. `Search::Beam { width: 1 }` maps to
-`BeamSearch { beam_size: 1 }`, which is not the engine's `Greedy`. Suggested: an
-exhaustive destructure of `TranscribeOptions` in a dedicated `whisper_cpp.rs`,
-as `main.rs::work` already does, where every field is mapped, asserted at its
-default, or refused with a typed error. (bench 1.3, 2.1)
-
-## BUG-113 - A live job's cancel flag turns true when it completes normally
-
-`Pending(Arc<AtomicBool>, Range)` is both the job's identity and its cancel
-flag, and its `Drop` sets "cancelled". So `job.cancelled()` turns true on normal
-completion, not only on revocation: "no longer wanted" and "done" are one bit.
-The bench's `Err(Cancelled) if job.cancelled()` is correct only because the
-order suits it, and a worker that checks `cancelled()` after finishing, to log or
-count, would misreport. Also live-test calls `fail_final` on a final that ended
-`Cancelled` because `Live` revoked it, harmless only because the revoked pending
-no longer matches. Suggested: carry `(DictationId, generation)` and a separate
-cancel token. (live T7, lateral)
+The flattened subcommand config wrappers accept unknown top-level sections
+that the main `Config` rejects. See CON-050 for the repeated word fields.
+(cli-app 2.9)
 
 ## BUG-114 - `probe-wakeword` hides the inference failures the main loop warns about
 
@@ -147,10 +66,37 @@ cancel token. (live T7, lateral)
 the failure totals of a window"), so a probe run hides classifier and front-end
 failures that the live main loop reports. (cli-app lateral)
 
-## BUG-115 - The bench's kernel noise comment states a PCM reference that is false here
+## BUG-140 - Register the encoder attention case in Brokkr
 
-`rost-bench/src/kernel.rs::noise` says "Reference PCM uses a signed 16-bit scale:
--32768 maps to -1.0" and divides by 32768, while `roest::wav::PCM_FULL_SCALE` is
-`i16::MAX` (32767). The noise is synthetic, and changing the divisor would rename
-every frozen kernel case, so fix the comment, not the arithmetic. See CON-052.
-(bench 1.5)
+Add `attention-encoder-v2` to `[data.kernels]` in `brokkr.d/bench.toml`.
+The Rust harness accepts the case, but `brokkr bench kernel` only offers
+registered cases. Keep `attention-encoder` for historical comparisons.
+(whisper-kernels lateral)
+
+## BUG-188 - Both expand benchmarks use the decoder product driver
+
+In `rost-bench/src/kernel.rs`, `expand-f32` and `expand-q5_0` use the
+encoder window size but call `Compute::linear`. The encoder runs
+`Window::feed_forward` through `kernels/gemm.rs`, where a task owns a
+strip across all positions and can quantize GELU output directly for
+the next matrix. A regression specific to that path can leave both
+benchmarks unchanged. Give the encoder driver separate case names and
+preserve the two existing cases. (whisper-kernels lateral)
+
+## BUG-189 - Mel test noise claims to use the PCM reference scale
+
+`roest-whisper/src/mel/tests.rs::noise` calls 32768 the reference PCM
+scale. It generates synthetic noise in [-1, 1) while the WAV reader
+divides by 32767. Describe the synthetic range and keep the test inputs
+unchanged. (whisper-kernels lateral)
+
+## BUG-176 - A preview range includes leading silence that the decoder skipped
+
+Feed an open recording 500 quiet frames followed by 10 speech frames.
+With the ten-frame lead-in, the first preview job covers frames 490..510.
+After a nonempty answer, `Preview::shown` in `live/preview.rs` reports
+0..510 in `Snapshot::tentative_range`. Its caller supplies the open piece's
+start, which `TextState::snapshot` also uses to locate held text at a cut.
+Track the first displayed window separately from the piece it belongs to,
+or clarify the range contract. The live benchmark reads only the end.
+Found by inspection. (live lateral)

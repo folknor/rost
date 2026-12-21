@@ -27,7 +27,7 @@ pub fn transcribe(args: &Run<'_>, samples: &[f32], options: &TranscribeOptions) 
         passes: Vec::new(),
         text: None,
         // whisper.cpp exposes the configured thread count through FullParams only.
-        threads: args.threads.get().into(),
+        threads_used: None,
         work: None,
         audio_context,
         build: format!(

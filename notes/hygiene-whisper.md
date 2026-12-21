@@ -60,74 +60,29 @@ which matters if the second program ever targets ARM; and `Avx::add_16`'s
 only because no prefix overflows, an argument made in `quantize_body`, so if it
 broke, AVX results would differ between a native and a generic build.
 
-## WSP-009 - The pool counts cores from procfs and sysfs, falls back silently, and spins without bound across callers' callbacks
+## WSP-009 - Thread defaults and waiting across decoder callbacks
 
-- `physical_cores()` in `pool.rs` reads `/proc/self/status` and
-  `/sys/devices/system/cpu/cpu*/topology/thread_siblings_list` whenever
-  `EngineOptions::threads` is `None`, once at `Engine::load`. It cannot be
-  injected, and its test only checks `<= available_parallelism`.
-  `linux_cores()` returns `None` without procfs (non-Linux, some sandboxes,
-  gVisor) or when any one sibling file is unreadable (an offline CPU, a
-  restricted sysfs in a container). `physical_cores()` then falls back to
-  `available_parallelism()`, which counts logical CPUs, doubling the threads on
-  an SMT host, with two spinners per core, which the `EngineOptions::threads`
-  doc says "adds nothing". That is a silent slowdown, and the app can learn the
-  count only through `engine.compute()`. `Cpus_allowed_list` is read at load, so
-  a later `taskset` or cgroup change is not seen. The function says "linux" but
-  is compiled everywhere.
-- `src/stt.rs` loads with `EngineOptions::default()` and `[stt]` has no `threads`
-  key, so on a shared desktop the engine always takes every physical core.
-- `Pool::region` holds `turn` for the whole body through `dispatch`. The body,
-  the decoder step via `kernels/mod.rs`, runs the caller's serial code between
-  phases, including `cancel.check()`, which calls a closure the caller supplies.
-  rost-live's closure in `job.rs` (`self.cancelled() || cancel.check().is_err()`)
-  chains to another caller's closure. Meanwhile every worker spins in
-  `changed()` without sleeping (yielding every 4096 spins), so N-1 cores burn at
-  100% for as long as the closure takes. Any other transcription on the same
-  engine blocks on `turn` for the whole step, not one loop, although rost-live
-  runs a preview and a final on one engine and the engine docs promise "one
-  never affects another's text, only its speed". That the callback is cheap and
-  never re-enters the engine is not structural. `IN_TASK` and `OWNER` make a
-  re-entrant `transcribe` run inline rather than deadlock, but that run then
-  executes a whole transcription single-threaded inside another's step.
-- `Shared::job` and `Region::job` are both `UnsafeCell<Job>`, published under
-  different protocols (a word CAS against a sense flip), with the same
-  transmute-to-`'static` trick in `dispatch` and `Region::phase`, and a SAFETY
-  comment at each site. The invariant that a region's `dispatch` keeps
-  `Shared::job` pointing at `region.worker` while `Region::job` changes per
-  phase is written down nowhere as one rule. It is correct as far as the hunter
-  traced it.
-- `Region::range` computes `threads = self.done.len() + 1`, while `region()`
-  dispatches `self.workers.len()` tasks. They agree by the order of
-  construction, not by type.
-- Threads are named `whisper-{i}` in every pool, so two engines (preview and
-  final, or two models) give duplicate names in `top -H` and profilers.
+- `cpu::physical_cores` falls back silently to logical CPUs when it cannot
+  read the affinity mask or a sibling list. This can put two workers on
+  one physical core. `Engine::load` chooses once, so later affinity changes
+  are missed. The CLI uses `EngineOptions::default()` and has no thread
+  setting. Consider reporting the count and its source and letting the
+  user limit threads on a shared machine.
+- `Pool::region` holds the pool's turn across a whole decoder step.
+  `decoder/activations.rs` calls the user's cancellation check between
+  layers. Workers spin in `changed`, yielding every 4096 spins, even if
+  the callback blocks. Other callers wait for the turn. Consider bounding
+  the spin or specifying a cheap, nonblocking callback without re-entry.
+  A region nested on another pool's owner thread runs its body without
+  starting a region of its own. The inner pool's loops can still dispatch
+  normally and `products::linear` picks the non-region granularity.
+- Every pool uses the same thread names, which makes engines hard to
+  distinguish in profilers. Consider including a pool number.
+- `buffer::reuse` drops the borrowed scratch allocation when the task
+  panics. A later call may have to allocate again.
 
-Suggested: return the source of the count (`Topology { cores, source: Sysfs | Logical }`),
-log it at startup, and inject the reader (a file-reading closure or a parsed
-`Topology`) so tests can feed SMT, non-SMT, offline-CPU and container layouts;
-a `threads` config key; check cancellation outside the region, between steps,
-or document `Cancel` as "must be cheap, must not block, must not call the
-engine" and refuse re-entry with a thread-local; region workers spin for a
-bounded time, then park; one `Published<Task>` abstraction with the lifetime
-erasure in one function and one SAFETY argument; build `Region` from the
-spawned count; prefix thread names with a pool id. Enforcement: fixture tests
-for the topology; a re-entrancy test (easy) and a worker-CPU test with a slow
-cancel closure (hard); `cargo miri test -p rost-whisper pool` or loom wired into
-brokkr. (whisper-engine 2.4, 6.1, 6.2, 7.1, 7.2, 7.3, 11.1, 11.2; bench-tooling 6)
-
-The design hunt (whisper-kernels 3.6) adds: the two schedulers (dynamic
-`Shared::work`, static `Region::range`) each keep their own copy of "first panic
-wins, forget the rest" and their own `IN_TASK` handling, which a shared
-`PanicSlot::record(payload)` would hold once; `region()` runs `body()` inline
-when `OWNER` is set for any pool, so a region nested in another pool's gets no
-team and `in_region()` returns false for the inner pool, making
-`products::linear` pick the `4 * threads` granularity there (harmless,
-surprising); `physical_cores`, `linux_cores` and `cpu_list` are not pool logic
-and belong with ISA detection in a small `cpu` module, so the engine asks "what
-does this machine have" in one place; and `buffer::reuse` loses the buffer if
-`task` panics (popped, not pushed back), benign but worth knowing since pool
-tasks catch panics and continue.
+(whisper-engine 2.4, 6.1, 6.2, 7.1, 7.2, 7.3, 11.1, 11.2; bench-tooling 6;
+whisper-kernels 3.6)
 
 ## WSP-010 - Engine state reuse, poisoned locks, and retained memory
 
@@ -253,9 +208,9 @@ and the bench cannot sweep them. The couplings between them:
   `decoding::Tiles` must agree with `panel` (16 for f32, 8 for q5_0), which only
   the `products::logits` assert enforces, at run time.
 - `matrix.rs::GROUP = 8`, while the signatures in `vector.rs` say
-  `[[f32; 8]]` and `simd.rs` says `scales(&[u16; 8])`, meaning "eight floats in a
+  `[[f32; 8]]` and `simd.rs` says `load_f16_scales(&[F16; 8])`, meaning "eight floats in a
   256-bit register", which happens to equal `GROUP`.
-- `LINE = 16` in `buffer.rs`, with `Line` at `align(64)` and `Half` at
+- `LINE = 16` in `buffer.rs`, with `Line` at `align(64)` and `Bf16Line` at
   `align(32)`. The 64 is a second spelling, and `size_of::<Line>() == 64` is not
   asserted. `mod.rs` re-exports `LINE as PANEL`, two names for one value.
 - `ATTENTION_BLOCK` sizes stack arrays in `mod.rs` (twice) and in
@@ -305,7 +260,7 @@ since `float_tile` accumulates in K order regardless of chunking, so the
 duplication reads as a coupling it is not; the driver equality itself is
 CON-043 in `notes/consolidations.md`.
 
-## WSP-013 - Kernel work splitting, scratch memory and cache protocols are each written several ways
+## WSP-013 - Kernel work splitting and scratch memory are handled several ways
 
 - Rows are split over threads five ways: `Compute::for_blocks` (two blocks per
   thread, `FEWEST = 4`), `products::linear` (`threads` or `4 * threads` ranges,
@@ -330,51 +285,33 @@ CON-043 in `notes/consolidations.md`.
   to grow a second copy, which doubles the peak.
 - Per-call allocations that grow with the input run against the module doc's
   "products of a few rows do not allocate each time": `window.rs::heads`
-  (`Vec<&mut [T]>` of `heads * padded`, per layer per window), `gemm.rs::audio`
-  (`destinations` and per-head `chunks`), `scalar::attention` (`rows`, per-head
+  (`Vec<&mut [T]>` of `heads * padded`, per layer per window), `AudioCache::write_heads`
+  (`writes`, `heads` and per-head `chunks`), `scalar::attention` (`rows`, per-head
   `scores`), `decoder.rs::forward` (`indices`, `inputs` per step), and
-  `with_streams` from three streams up.
-- The "fits" rule (reuse a cache if its shape is compatible, else rebuild) is
-  restated field by field in `EncoderState::finish` for the cross caches, in
-  `encode` for the self-attention cache, and in `BeamCache::fits`.
-- `KeyValues`' write protocol rests on call order: `parts()` sets `len = first`
-  and `prepared = end`, and `finish(len)` checks `len..=prepared`.
-  `store_window` calls `drop(self.parts(0, count))` only to set `prepared`, then
-  writes through `self.data`. `gemm.rs::audio` must `drop(destinations)` and then
-  call `cache.finish(self.count)` per cache. Nothing checks that every part
-  handed out was written, so stale data from an earlier window would be
-  counted.
+  `Streams::collect` from three streams up.
 - `Decoder::forward` takes `models[0].storage.activations` for the batch, and
   `logits` and `tiles` of `models[0]` serve the whole batch, so stream 0's
   storage doubles as batch storage by convention.
 - `forward` computes `i * inputs[0].len() + p`, right only because
   `prefill_batch` passes the same prompt to every model. A future caller with
   prompts of different lengths would score the wrong rows with no error.
-- `Gemm::audio` and `Inputs::audio` call `self.normalize(..., &stacks[0])` only
-  for its side effect on `self.blocks`, dropping the returned `Input`.
 
 Suggested: one scheduling helper on `Compute` taking the unit of work and a
 minimum grain, with `in_region` made an explicit argument or a `Team` handle;
 scratch owned by `Compute` per worker and freed with the pool, or best-fit
-selection in `reuse`; `KeyValues::fits(&self, want: &Shape)` with the shape
-built by one function; a `Write<'_>` guard from `parts` that `finish` consumes;
-batch scratch owned by the caller of `step_batch` or by `Compute`; a
-`debug_assert!` on equal prompt lengths, or offsets from a running sum;
-`#[must_use]` on `normalize`. Enforcement: the guard type with `#[must_use]`, a
-test that bounds the free-list capacity after a full-context window, and an
-allocation-counting test in the bench. The scheduling split is structural and
+selection in `reuse`. Let the caller of `step_batch` or `Compute` own batch scratch.
+Assert equal prompt lengths or take offsets from a running sum.
+Consider a test that bounds the free-list
+capacity after a full-context window and an allocation-counting test in the
+bench. The scheduling split is structural and
 cannot be linted. (whisper-kernels 1.9, 5.1, 5.2, 6.1, 7.1, 7.2, 7.3, 8.1, 8.2,
 other)
 
-The design hunt (whisper-kernels 2.7, 3.2) reached the same two mechanisms. On
-splitting: each kernel knows the pool's scheduling (static ranges in a region,
-dynamic otherwise) and picks its own task count, and the pool should expose
+Each kernel knows the pool's scheduling (static ranges in a region,
+dynamic otherwise) and picks its own task count. The pool could expose
 `pool.split(len, quantum)` or `for_each_split`, knowing whether it is in a
-region, so kernels say only "this many units, multiples of N". On the
-`parts()`/`finish()` protocol: a `Write<'_>` guard returned by `begin(first,
-count)` with `.parts()` and `.commit(len)` makes "forgot to finish" and "finish
-without parts" unrepresentable, which today are the two `should_panic` tests.
-The split of `KeyValues` by role around it is STR-001 in `notes/structural.md`.
+region, so kernels say only "this many units, multiples of N".
+(whisper-kernels 2.7)
 
 ## WSP-130 - The spectrogram cache poisoning note has a stale cross-reference
 

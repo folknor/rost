@@ -4,9 +4,9 @@
 
 local fields = require("report")
 
-local FIELDS = { "engine", "build", "threads", "beam", "fallback", "audio_context", "samples",
-    "load_us", "best_pass_us", "pass_us" }
 
+-- Brokkr validates before it builds the selected harness. These defaults
+-- are neutral selections for flags that the whisper.cpp CLI never receives.
 function validate(params, keys)
     if params.engine ~= "whisper.cpp" then return end
     if keys.prompt ~= "none" or params["encoder-weights"] ~= "as-stored" then
@@ -47,20 +47,15 @@ function bench(params)
         flags.prompt = params.prompt.text
     end
     local r = binary_with({ warm = inputs, measured = true }, "transcribe", flags):ok()
-    local report = fields.decode(r.stdout)
-    -- Only these, so that nothing the harness may print one day is stored by accident.
-    fields.copy_required(report, record, FIELDS)
+    local report = fields.decode(r.stdout, "transcribe")
+    fields.copy(report, record, "transcribe")
     if params.engine == "rost" then
-        fields.copy_required(report, record, { "audio_cache" })
         if record.audio_cache ~= params["audio-cache"] then
             fail("the harness reported a different audio cache format")
         end
     end
-    -- Older builds and whisper.cpp have no work counts.
-    record.work = fields.work(report.work)
     if #report.pass_us ~= passes then
         fail("the harness reported " .. #report.pass_us .. " passes, not " .. passes)
     end
-    if report.text == nil then fail("the harness reported no digest of the text") end
     return report.text
 end

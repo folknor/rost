@@ -4,7 +4,6 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 use roest::transcribe::policy;
-use serde_json::json;
 
 use crate::cli::{self, Cache, Switch, Weights, Window};
 use crate::engine::{self, Run};
@@ -125,22 +124,29 @@ pub fn run(args: &Args) -> Result<()> {
         return Ok(());
     }
     let passes: Vec<u64> = outcome.passes.iter().copied().map(micros).collect();
-    let report = json!({
-        "report_schema": report::SCHEMA,
-        "engine": args.engine.to_possible_value().map(|v| v.get_name().to_owned()),
-        "build": outcome.build,
-        "audio_cache": args.audio_cache.and_then(|cache| cache.to_possible_value()).map(|v| v.get_name().to_owned()),
-        "threads": outcome.threads,
-        "beam": args.beam,
-        "fallback": args.fallback == Switch::On,
-        "audio_context": outcome.audio_context,
-        "samples": samples.len(),
-        "load_us": micros(outcome.load),
-        "best_pass_us": passes.iter().min(),
-        "pass_us": passes,
-        "work": outcome.work.map(report::work),
-        "text": report::verdict(text),
-    });
-    println!("{report}");
-    Ok(())
+    let report = report::Transcribe {
+        report_schema: report::SPEECH_SCHEMA,
+        engine: args
+            .engine
+            .to_possible_value()
+            .map(|v| v.get_name().to_owned())
+            .context("unknown engine")?,
+        build: outcome.build,
+        audio_cache: args
+            .audio_cache
+            .and_then(|cache| cache.to_possible_value())
+            .map(|v| v.get_name().to_owned()),
+        threads_requested: usize::from(args.threads.get()),
+        threads_used: outcome.threads_used,
+        beam: args.beam.get(),
+        fallback: args.fallback == Switch::On,
+        audio_context: outcome.audio_context,
+        samples: samples.len(),
+        load_us: micros(outcome.load),
+        best_pass_us: passes.iter().copied().min().context("no passes")?,
+        pass_us: passes,
+        work: outcome.work.map(Into::into),
+        text: report::Verdict::of(text),
+    };
+    report::print(&report)
 }

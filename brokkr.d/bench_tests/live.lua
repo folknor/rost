@@ -6,6 +6,9 @@ local function replay()
         gap_median_us = 228000, gap_max_us = 1549000, age_median_us = 227000,
         age_max_us = 1549000, final_after_end_us = 1338000, pieces = 1, withdrawals = 24,
         cancelled = 0,
+        words_erased = 0, max_erased = 0, revisions = 0,
+        work = { windows = 0, overlap_frames = 0, recovery_halves = 0,
+            fallbacks = 0, recovery_failures = 0, computed_frames = 0, reused_frames = 0 },
     }
 end
 
@@ -17,8 +20,8 @@ local function report(passes)
     local list = {}
     for i = 1, passes do list[i] = replay() end
     return {
-        report_schema = 1,
-        build = "rost-whisper, Avx2", threads = 6, slowdown = 1, samples = 430960,
+        report_schema = 2,
+        build = "rost-whisper, Avx2", threads_requested = 6, threads_used = 6, slowdown = 1, samples = 430960,
         passes = list, text = "00112233445566ff",
     }
 end
@@ -80,7 +83,7 @@ test("only counts of work and changed words are stored, per replay", function()
     assert(second.work.fallbacks == 5 and second.work.reused_frames == 32)
     assert(second.work.recovery_failures == 1)
     assert(second.words_erased == 8 and second.max_erased == 3 and second.revisions == 4)
-    assert(second.work.text == nil and r.record.passes[1].work == nil)
+    assert(second.work.text == nil and r.record.passes[1].work.windows == 0)
     all.passes[2].work.windows = nil
     assert(live({ stdout = json.encode(all) }).outcome == "failed")
 end)

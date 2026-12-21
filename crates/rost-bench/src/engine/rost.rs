@@ -47,7 +47,7 @@ pub fn transcribe(
         load,
         passes: Vec::new(),
         text: None,
-        threads: engine.compute().threads(),
+        threads_used: Some(engine.compute().threads()),
         work: None,
         audio_context,
         build: crate::report::build(engine.compute().isa()),

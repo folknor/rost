@@ -14,8 +14,8 @@ end
 
 local function report(changes)
     local all = {
-        report_schema = 1,
-        engine = "whisper.cpp", build = "whisper.cpp 1", threads = 6, beam = 5, fallback = true,
+        report_schema = 2,
+        engine = "whisper.cpp", build = "whisper.cpp 1", threads_requested = 6, beam = 5, fallback = true,
         audio_context = 1447, samples = 430960, load_us = 100, best_pass_us = 900,
         pass_us = pass_list(PASSES), text = "00112233445566ff",
     }
@@ -72,7 +72,7 @@ test("params reach the harness, and the recording decides the passes", function(
 end)
 
 test("rost receives its prompt, weights, and cache format", function()
-    local r = transcribe({ stdout = json.encode(report({ engine = "rost", audio_cache = "bf16" })) },
+    local r = transcribe({ stdout = json.encode(report({ engine = "rost", threads_used = 6, audio_cache = "bf16" })) },
         { "--prompt", "words", "--encoder-weights", "f32", "--audio-cache", "bf16" }, "rost")
     assert(r.outcome == "completed", r.reason)
     local argv = r.calls[1].argv
@@ -127,7 +127,7 @@ test("rost work counts are stored without other fields", function()
     local work = { windows = 2, overlap_frames = 7, recovery_halves = 1,
         recovery_failures = 1,
         fallbacks = 4, computed_frames = 3001, reused_frames = 0, text = "secret" }
-    local all = report({ engine = "rost", audio_cache = "f32", work = work })
+    local all = report({ engine = "rost", threads_used = 6, audio_cache = "f32", work = work })
     local r = transcribe({ stdout = json.encode(all) }, {}, "rost")
     assert(r.outcome == "completed", r.reason)
     assert(r.record.work.overlap_frames == 7 and r.record.work.recovery_halves == 1)
@@ -142,8 +142,8 @@ test("historical harness reports must match the current schema", function()
     old.report_schema = nil
     old.work = { windows = 1 }
     expect_failure(transcribe({ stdout = json.encode(old) }),
-        "incompatible harness report schema (expected 1, got missing)")
-    old.report_schema = 2
+        "incompatible harness report schema (expected 2, got missing)")
+    old.report_schema = 1
     expect_failure(transcribe({ stdout = json.encode(old) }),
-        "incompatible harness report schema (expected 1, got 2)")
+        "incompatible harness report schema (expected 2, got 1)")
 end)

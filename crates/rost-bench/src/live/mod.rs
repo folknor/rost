@@ -18,7 +18,6 @@ use anyhow::{Context, Result, ensure};
 use roest::live::Decoders;
 use roest::vad::Silero;
 use roest_whisper::{Engine, EngineOptions};
-use serde_json::json;
 
 mod clock;
 mod screen;
@@ -45,7 +44,7 @@ pub struct Args {
     #[arg(long)]
     slowdown: f64,
     /// Print each update's text
-    #[arg(long)]
+    #[arg(long, conflicts_with = "json")]
     show_text: bool,
     /// Print measurements as JSON, without any text, for one recording
     #[arg(long)]
@@ -159,7 +158,7 @@ fn json_report(
     let mut passes = Vec::new();
     let mut text: Option<String> = None;
     for _ in 0..args.passes.get() {
-        let replay = replay(args.slowdown, args.show_text, decoders, silero, &samples)?;
+        let replay = replay(args.slowdown, false, decoders, silero, &samples)?;
         // The pieces are cut by the detector alone, so the final text does not depend on timing.
         if let Some(text) = &text {
             ensure!(
@@ -168,38 +167,38 @@ fn json_report(
             );
         }
         let (mut gaps, mut ages) = (replay.gaps(), replay.ages());
-        passes.push(json!({
-            "jobs": replay.jobs,
-            "work": crate::report::work(replay.work),
-            "cancelled": replay.cancelled,
-            "busy_us": micros(replay.busy),
-            "updates": replay.live().len(),
-            "first_update_us": replay.live().first().map(|u| micros(u.at)),
-            "gap_median_us": median(&mut gaps).map(micros),
-            "gap_max_us": max(&gaps).map(micros),
-            "age_median_us": median(&mut ages).map(micros),
-            "age_max_us": max(&ages).map(micros),
-            "final_after_end_us": micros(replay.done - replay.length),
-            "pieces": replay.pieces,
-            "withdrawals": replay.withdrawals(),
-            "words_erased": replay.live().iter().map(|u| u.erased).sum::<usize>(),
-            "max_erased": replay.live().iter().map(|u| u.erased).max().unwrap_or(0),
-            "revisions": replay.live().iter().filter(|u| u.erased > 0).count(),
-        }));
+        passes.push(reports::LivePass {
+            jobs: replay.jobs,
+            work: replay.work.into(),
+            cancelled: replay.cancelled,
+            busy_us: micros(replay.busy),
+            updates: replay.live().len(),
+            first_update_us: replay.live().first().map(|u| micros(u.at)),
+            gap_median_us: median(&mut gaps).map(micros),
+            gap_max_us: max(&gaps).map(micros),
+            age_median_us: median(&mut ages).map(micros),
+            age_max_us: max(&ages).map(micros),
+            final_after_end_us: micros(replay.done - replay.length),
+            pieces: replay.pieces,
+            withdrawals: replay.withdrawals(),
+            words_erased: replay.live().iter().map(|u| u.erased).sum::<usize>(),
+            max_erased: replay.live().iter().map(|u| u.erased).max().unwrap_or(0),
+            revisions: replay.live().iter().filter(|u| u.erased > 0).count(),
+        });
         text.get_or_insert(replay.text);
     }
     let text = text.unwrap_or_default();
-    let report = json!({
-        "report_schema": crate::report::SCHEMA,
-        "build": crate::report::build(isa),
-        "threads": threads,
-        "slowdown": args.slowdown,
-        "samples": samples.len(),
-        "passes": passes,
-        "text": reports::verdict(&text),
-    });
-    println!("{report}");
-    Ok(())
+    let report = reports::Live {
+        report_schema: reports::SPEECH_SCHEMA,
+        build: crate::report::build(isa),
+        threads_requested: args.threads.get(),
+        threads_used: threads,
+        slowdown: args.slowdown,
+        samples: samples.len(),
+        passes,
+        text: reports::Verdict::of(&text),
+    };
+    reports::print(&report)
 }
 
 fn report(path: &Path, replay: &Replay) {

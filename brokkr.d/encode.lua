@@ -3,8 +3,6 @@
 
 local fields = require("report")
 
-local FIELDS = { "build", "threads", "positions", "frames", "samples", "load_us", "best_pass_us",
-    "pass_us", "mel_us" }
 
 function preflight(params)
     for _, file in ipairs({ params.model.file, params.recording.file }) do
@@ -27,8 +25,8 @@ function bench(params)
         ["encoder-weights"] = params["encoder-weights"],
         ["audio-cache"] = params["audio-cache"],
     }):ok()
-    local report = fields.decode(r.stdout)
-    fields.copy_required(report, record, FIELDS)
+    local report = fields.decode(r.stdout, "encode")
+    fields.copy(report, record, "encode")
     if #report.pass_us ~= passes then
         fail("the harness reported " .. #report.pass_us .. " passes, not " .. passes)
     end

@@ -24,76 +24,21 @@ hunters read the code and did not run it.
 
 ## Whisper kernels
 
-### STR-001 - Split `KeyValues` by role, so each role holds only the storage it can have
-
-`key_values.rs` (about 960 lines) is one type for four jobs: the encoder window
-cache (`store_window`, parallel scatter, f32), the cross-attention audio cache
-(`audio_heads` / `AudioHead`, bf16 or f32, written once per window by
-`Gemm::audio`, `with_format`), the decoder text prefix (`parts` / `finish` /
-`Part`, `copy_from`), and the beam machinery (`panel`, `step_table`,
-`append_row`, `Branches`). Each role's limits are enforced at run time:
-`Format::{F32, Bf16}` is a runtime field of `Shape`, and `append_row` ("text
-caches use f32"), `flash_body` ("encoder self-attention uses f32"),
-`score_panels` and `sum_panels` (`let Lines::Floats(data) = panel.lines() else
-unreachable!()`), `KeyValues::row` and `copy_from` all `unreachable!` on the
-other format. Storage is picked by format and layout together in `with_format`
-(`format == Bf16 && lanes == LINE`; bf16 in the scalar layout is rounded f32) and
-re-read by `write_head`. Proposal: a shared `Layout` plus `Storage` core (see
-CON-040) with thin role types `WindowCache`, `AudioCache<F>`, `TextCache` and
-`StepTable`, or `KeyValues<S: Storage>` with `S = F32Lines | Bf16Lines |
-F32Rows`, which turns the `unreachable!` arms into type errors and moves
-`Branches` (beam-history knowledge) next to `beams.rs`, its only builder. The
-`parts()`/`finish()` two-call contract is in WSP-013. (whisper-kernels 1.2, 3.2)
-
-### STR-002 - Two 16-bit float formats share the word "half"
-
-`buffer::Half`, `to_half` and `from_half` are bfloat16 (the upper 16 bits of an
-f32); `q5_0::f16_to_f32` and `Simd::scales` are IEEE binary16; `Simd::load_half`
-loads bf16. Rename to `Bf16`/`Bf16Line`/`to_bf16` and `F16`, or better give both
-newtypes (`Bf16(u16)`, `F16(u16)`) so a q5_0 scale cannot be passed to
-`from_half`. Likewise three enums named `Format` or close to it:
-`kernels::Format` (cache f32/bf16, which should be `CacheFormat`),
-`encoder::reference`'s test `Format` (F32/Q5_0) and `engine::WeightFormat`.
-(whisper-kernels 1.3, 4.9)
-
 ### STR-003 - Positions, lanes, lines, chunks, floats and blocks are all `usize` in the kernels
 
 `window::Inputs::blocks(len)` takes a float count and divides by `BLOCK`, while
-`buffer::with_inputs(len)` takes a block count. `KeyValues` mixes positions,
+`buffer::with_inputs(len)` takes a block count. The cache layout mixes positions,
 chunks (`position / lanes`), lines (`/ LINE`), floats (`shape.chunk()`) and
-`Half` words. `width` means per-head width (`KeyValues::width`, `Gemm::audio`,
+`Bf16` values. `width` means per-head width (`Shape::width`, `Gemm::audio`,
 `Batch::width`), row width (`Rows::width`), output width (`Gemm::write`) and a
 pool tile width; `stride` means blocks per row in `gemm.rs`, values between rows
 in `Rows`, and lines between segments in `vector::Panel`; `per_row` is
-`gemm.rs`'s `stride`. `KeyValues::new(isa, heads, state, capacity)`,
+`gemm.rs`'s `stride`. `Compute::text_cache(heads, state, capacity)`,
 `Rows::new(data, count, width, stride)` and `vector::integer_products(inputs,
 stride, skip, groups, sums)` take three or four swappable `usize`. Proposal:
 kernel-internal newtypes `Positions`, `Blocks` (q5_0 blocks of 32) and `Lines`
 (16-float lines) carrying the conversions, a `CacheShape` builder with named
 fields, and `Rows::strided { count, width, stride }`. (whisper-kernels 1.4)
-
-### STR-004 - `Run` and `Seen` are public structs validated on every call
-
-`Run { source, queries, seen }` has `pub` fields, and `Compute::check_runs`
-validates heads, the `Isa`, `most_seen` and branch `check` on every `attention`
-and `add_attention`; `Seen::Causal { before }` saturates on overflow "so that it
-is refused", a validity check inside arithmetic. Build `Run`s through
-constructors on the cache (`cache.all()`, `cache.causal(before, queries)`,
-`branches.run(...)`) so `check_runs` shrinks to the cross-run invariant (equal
-heads). Related: `Branches::len` adds `+ 1` for "the newest table, which the
-projection is still writing", resolved by `past.get(i).unwrap_or(current)`, so
-any position past `past.len()` silently reads `current`; an explicit `i ==
-past.len()` check with an assert would catch misuse. (whisper-kernels 1.5, 4.8)
-
-### STR-005 - A matrix's input format is a property of its weights, checked by hand
-
-`gemm::Input::{Floats, Blocks}` and `takes_blocks(layer)` must agree:
-`Gemm::new` asserts it both ways, `Gemm::write` `unreachable!`s on `Blocks`
-under scalar, `Gemm::strip` has a `_ => unreachable!` arm. If `Matrix` exposed
-`type Input` (`PanelMatrix<F32>` takes `Rows`, `PanelMatrix<Q5_0>` takes
-`&[InputBlock]`), the pairing would be a type fact. `Epilogue::Gelu` for
-`gelu_blocks` shows the epilogue and the output format are one axis ("what the
-next consumer wants") split over two mechanisms. (whisper-kernels 1.6)
 
 ### STR-006 - Matrix construction failures are prose
 
@@ -101,7 +46,7 @@ next consumer wants") split over two mechanisms. (whisper-kernels 1.6)
 sizes, non-whole blocks and non-finite scales; the loader could branch on these
 (a corrupt file against an unsupported shape). A `MatrixError { Shape { rows,
 cols, len }, PartialBlock { cols }, NonFiniteScale { block } }` costs little and
-says which block. See STR-017 for the model errors around it.
+says which block.
 (whisper-kernels 1.7)
 
 ### STR-007 - `kernels` depends on `model`
@@ -118,14 +63,11 @@ way. (whisper-kernels 3.1, headline)
 
 ### STR-008 - `Compute` is both the engine handle and the scalar/vector router, and decoding reaches into kernel internals
 
-With the backend split of WSP-008, the router becomes a trait and `mod.rs` keeps
-`Rows`, `Linear`, `LayerNorm`, `Epilogue` and a thin `Compute`.
-`Isa::gelu/softmax/log_sum_exp` as inherent methods on the proof type belong on
-the backend. `products.rs` has `impl Compute { fn logits }` made for
-`decoding/head.rs`, and together with `pub(crate) use vector::{accumulate,
-relative}` and `with_floats` exported to `head.rs`, the decoding layer reaches
-raw `vector::` entries and the thread-local scratch; that should be one named
-kernel operation ("tiled logits with a consumer") on the backend.
+Consider a trait for the operations dispatched by `Compute` and the slice
+operations on `Isa`. In `decoding/head.rs`, the caller of `VectorProduct::logits`
+still coordinates `VectorIsa::relative`, `VectorIsa::accumulate` and the
+thread-local scratch from `with_floats`. Consider one operation for tiled
+logits with a consumer that keeps those details inside the kernels.
 (whisper-kernels 3.3)
 
 ### STR-009 - Lay the kernels out by algorithm, not by instruction level
@@ -179,12 +121,11 @@ timestamp steps, converted by hand at each border.
 - roest::vad and live: frames in `Cut::at`, `Spoken::frames`,
   `Boundary::frames()`, `last_word_start()` and the piece constants; samples in
   `Sealed::range`, `speech_ranges`, `live::Event::*::range`, `Snapshot::*_range`,
-  `received`, `Boundary::open()` and `preview::{PREFER, ROLL, LIMIT}`; `u64`
+  `received` and `Boundary::open()`; `u64`
   samples in `Listener::position` and the observer's `at`; `u32` ms in
   `EndpointOptions` and `ClipOptions`; `f32` seconds in `roest_cli::seconds`.
-  `preview.rs` writes `frames[(start - open) / FRAME_SAMPLES..(through - open) /
-  FRAME_SAMPLES]`, sample offsets in, frames indexed; `text.rs` and `preview.rs`
-  write `open + at * FRAME_SAMPLES`. `cut_point` takes `earliest` in frames while
+  `Boundary::frame_of` and `sample_of` convert between absolute samples and
+  frames in the open piece, still both `usize`. `cut_point` takes `earliest` in frames while
   `speech_ranges` takes ms: one public module, two unit conventions.
 - roest::wake and listen: `Listener.position: u64`, `WakeWords.fed: u64`,
   `Observation::Fed { samples: usize }`, and `process_timed -> Vec<(usize,
@@ -209,13 +150,11 @@ CON-002. (whisper-model 1.1; vad 1.1; live T3; wake-listen 1.5; bench 3)
 
 ### STR-012 - Tokens are bare `u32`, and drafts cross the public API as ids
 
-Text tokens, special tokens and timestamps are all `u32`, classified by
-comparing against `SpecialTokens` fields at each site (CON-029). `draft: &[u32]`
-and `Transcript::preview_tokens: Vec<u32>` cross the public API as bare ids, so a
+`draft: &[u32]` and `Transcript::preview_tokens: Vec<u32>` cross the public
+API as bare ids, so a
 caller can pass ids from another model, a timestamp or the end token, and
-`decode_one` filters them with `take_while(id < end_of_text)`. `Step::tokens`,
-`Text::tokens` and `DecodedWindow::tokens` likewise. Proposal:
-`SpecialTokens::classify` done once where a token is chosen, and a `Draft`
+`decode_one` stops at the first non-text id. `Step::tokens`, `Text::tokens`
+and `DecodedWindow::tokens` also hold bare ids. Consider a `Draft`
 minted only by `Engine::preview_mel`, provably text tokens of this engine's
 vocabulary. (whisper-model 1.2)
 
@@ -248,13 +187,6 @@ suppress_non_speech, max_tokens }` that cannot carry beam width, timestamps or
 temperatures. This is what CON-026 and CON-027 collapse into. (whisper-model 1.3,
 1.4, 4; bench 3)
 
-### STR-014 - `Selection::width == 0` means "sampling"
-
-`head.rs` `Selection { width: usize }`, `sampling()` is `width == 0`, `count()`
-is `if width == 1 { 1 } else { width + 1 }`, and `Attempt::selections` maps
-`Choice::Draw` to `width: 0`: a sentinel integer for a variant `Choice` already
-has. Carry the enum, or the `Ranking` of CON-025. (whisper-model 1.5)
-
 ### STR-015 - Bare tuples at internal seams carry counts that end up in `Work`
 
 `Spectrogram::section -> Result<(Mel, usize, &[f32], bool)>` (reused frames and
@@ -273,53 +205,6 @@ Result<(DecodedWindow, usize)>` and `decode_batch -> Vec<(DecodedWindow, usize)>
 (`roest::live::Cleaner`, `job.rs`) already hold engine and options together, and
 the `Arc` can stay as an owned variant if a `'static` form is needed.
 (whisper-model 1.7)
-
-### STR-017 - Whisper model failures are prose, with the path glued on by formatting
-
-`Error::Model(String)` covers wrong magic, GGUF, unsupported tensor type, wrong
-shape, missing or extra tensor, non-finite values, wrong vocabulary size, wrong
-audio context, and a vocabulary that cannot encode; `loader::read` rewrites the
-string to prepend the path. `Vocab::encode` returns `Error::Model` at
-transcription time (through `prompt` in `prepare_options`) for a fault that is a
-property of the loaded model and should be refused at load. A caller cannot tell
-"this is a GGUF file, convert it" from "this file is truncated" except by
-parsing English. Proposal: `Error::Model { path, kind: ModelError }`. One
-convention with `roest`'s loaders is CON-012. (whisper-model 1.8)
-
-### STR-018 - A job's kind is a `bool`, and one error variant means two things
-
-`Job { preview: bool }`, and `TextState::apply_preview`, `apply_final`,
-`fail_final`, `Job::run`, `Job::run_final` (a `debug_assert`),
-`Cleaner::final_text` and the dictation driver's worker and `complete` (`Err(_)
-if job.is_preview() => retry`) all branch on `is_preview()`, and `TextState` has
-to define each wrong pairing ("a preview given to `apply_final` is released").
-`Cleaner::final_text` returns `Err(Error::Cancelled)` for a preview, a type
-misuse reported as a cancellation, and the worker answers a preview it has no
-options for the same way. Proposal: `job()` returns `enum Job { Final(FinalJob),
-Preview(PreviewJob) }`, with `PreviewJob::run(engine, &PreparedPreview)` and
-`FinalJob::run(engine, &PreparedOptions)` replacing the pair of tuples that makes
-every final caller build a preview engine too, and `final_text(&FinalJob, ..)`.
-(live T1, lateral; whisper-model 1.9)
-
-### STR-019 - The scoring head is in the wrong module and makes a cycle
-
-`decoding/head.rs` holds `Tiles` (living in `decoder::Storage` and driven from
-`Decoder::forward` inside the output product) and `Selection` (taken by
-`TokenModel::step_search`), so `decoder` depends on `decoding`, `decoding` on
-`token_model`, and `token_model` names `decoding::Selection`: the trait meant to
-separate search from network carries a search type into the network. With
-CON-025 the seam is a third component, "rank a row under `Rules`". Move `Rules`,
-`Progress`, `Ranking` and the tiled ranking into a `scoring` module below both
-`decoder` and `decoding`; `TokenModel::step` returns per-row
-`Scored::{Ranked(Ranked), Raw}` instead of leaving `logits(row)` to panic for
-rows the fused path answered (`scored = 0` in `forward`), and the positional
-coupling `requests[offset].sampling()` (requests indexed by row offset across
-streams) becomes a property of the returned value. (whisper-model 3.1)
-
-### STR-020 - `WeightFormat` is owned by `engine` and used by `loader`
-
-`loader.rs` imports `crate::engine::WeightFormat`: the lower layer depends on the
-top one. Move it to `model` or `loader` and re-export. (whisper-model 3.2)
 
 ### STR-021 - Resolve the options once into a plan
 
@@ -345,21 +230,6 @@ computed, reused, bypassed }`, the window loop returns `Work`, the report is
 assembled once, and previews return their own type carrying the draft
 (STR-012). (whisper-model 3.4, 4)
 
-### STR-023 - `mel.rs` does four jobs
-
-Filter-bank validation, the `Mel` value, the streaming `Spectrogram` cache (a
-mutex with `try_lock`, a prefix, running peaks) and a hand-written Stockham FFT.
-The cache is the only part with concurrency and subtle correctness (stable-frame
-arithmetic, the peaks prefix). Split into `mel/fft.rs`, `mel/filters.rs` and
-`mel/spectrogram.rs`. `Spectrogram` is owned here because it must share
-`transform` and `scaled`, but its API (`append`, sample ranges) is the live
-layer's, its only production user. `MelFilters::validate` runs on every
-`log_mel` and every cache reset after the loader checked them, a chokepoint only
-because the fields are `pub`: make them private and validated at construction.
-`Prefix::start` keys the cache on the range start, so a caller alternating two
-starts recomputes everything; worth a doc line. The per-call filter comparison
-and growth are in WSP-010 and WSP-011. (whisper-model 3.5, 2.12, 4)
-
 ### STR-024 - `engine.rs` mixes the window loop, recovery wiring, batching and the workspace pool
 
 `Engine` (public API, workspace pool), `Pass` (encode and build the decoder, the
@@ -377,7 +247,7 @@ down a thread pool first. (whisper-model 3.6, 4)
 stage at a time", publishing `Window`'s fields, `EncoderState::positions`,
 `Decoder::new`, `BeamCache`, `Dims`, `Model`'s weights, `SpecialTokens`'s fields
 and `Mel::copy_window`. The crate is being prepared for crates.io and shared
-with a second program, and STR-011, STR-012 and STR-019 all change these types.
+with a second program, and STR-011 and STR-012 both affect these types.
 Put the stage-by-stage API behind a `stages` (or `unstable`) feature used by
 rost-bench, and keep the default surface to what `lib.rs` re-exports. `Pool` and
 `Tile` are `pub` too and could be `pub(crate)` unless the bench needs them.
@@ -408,6 +278,23 @@ while `engine.rs`, `decoder.rs` and `mel.rs` keep large inline modules.
   whisper.cpp's beam mode, and rost-bench comparisons should say so.
 
 (whisper-model 4)
+
+### STR-068 - Loader tests detect quantization by formatting entire matrices
+
+`crates/roest-whisper/src/loader/tests.rs` checks whether the debug output of
+a `Matrix` contains `Q5_0`. The helper `is_quantized` depends on variant names
+and formats all the weights, including the full token embedding in the three
+ignored Norwegian model tests. A test-only query on `Matrix` could match the
+weight format directly in both row and panel layouts.
+
+### STR-132 - Whisper attribution points to old decoder locations
+
+In `crates/roest-whisper/THIRD-PARTY-NOTICES.md`, the oxinfer selection code
+is now `extend_best` in `src/token_model/scoring.rs` and its test lives in
+`src/token_model/scoring/tests.rs`. The svod loop is `Attempt::pick` in
+`src/decoding/search.rs`. The kjarni and OpenAI references to `SYMBOLS` belong
+in `src/vocab.rs`. The blank and timestamp masks live in
+`src/token_model/scoring/rules.rs`. Refresh the source pointers in those notices.
 
 ## VAD, wake and listen
 
@@ -453,30 +340,18 @@ T5; cli-app 1.1)
 
 ### STR-030 - `vad::Error` is one enum for three moments
 
-It mixes load failures (`Io`, `UnknownNetwork`, `Damaged`, `NonFiniteWeight`,
-`Model`), option failures (`Options`) and per-frame failures (`Audio`,
-`Diverged`); `Stream::push` can return only the last two but its signature says
-any of eight, and `Threshold::new` returns the whole `Error`, not `OptionError`.
-Proposal: `LoadError`, `OptionError` (the return type of `Threshold::new` and
-`speech_ranges`) and `FrameError { Audio, Diverged }`, so `Stream::push ->
-Result<Probability, FrameError>` and `Observation::VadFailed` and
-`Event::DetectorFailed` carry a `FrameError`. In the same area:
-`Error::Model(String)` is prose for four facts (no 16 kHz graph, weight missing,
-weight duplicated, fails the silence self-test); `Silero::from_bytes` maps
-whatever the self-test returns to `Model("it cannot even tell silence")`,
-dropping whether it diverged; and `onnx::Tensor::finite_floats` reports a shape
-mismatch as `ErrorKind::Invalid`, which `vad/file.rs` turns into
-`Error::Damaged`, though a well-formed file of another shape is not damaged
-(unreachable today, the fingerprint covers shapes). The bench's dependence on
-the variants is CON-058, the shared loader error CON-012. (vad 1.4)
+It mixes path and model load failures, option failures and per-frame failures.
+`Stream::push` can return only `Audio` and `Diverged`, and `Threshold::new`
+returns the whole `Error`. Proposal: expose the load error separately from
+`OptionError` (for `Threshold::new` and `speech_ranges`) and
+`FrameError { Audio, Diverged }` (for `Stream::push` and the listener events).
+See CON-058 for the bench callers that match the path error. (vad 1.4)
 
 ### STR-031 - Known networks are bare tuples, and `fnv1a` is public for a log line
 
-`KNOWN: [(u64, &str); 4]` and `wake::file::fixed(file, expected: u64, name:
-&str)` use a bare `u64` plus a label, and `Error::UnknownNetwork { supported:
-String }` is a pre-joined list. A `KnownNetwork { fingerprint: Fingerprint,
-label: &'static str }` with `supported: &'static [KnownNetwork]` keeps it
-structured for a caller. `roest-cli/vad.rs` reads the bytes itself to log
+The fixed ONNX loaders and `ModelError::UnknownNetwork` represent supported
+exports as tuples of a bare `u64` and a label. Consider
+`KnownNetwork { fingerprint: Fingerprint, label: &'static str }`. `roest-cli/vad.rs` reads the bytes itself to log
 `fnv1a(bytes)` and then calls `from_bytes`, bypassing `Silero::load`, so
 `roest::fnv1a` is public from the private `onnx` module only for that log line
 (and for the bench's digests), and the log shows two fingerprints of one model.
@@ -484,31 +359,6 @@ If the file hash matters `Silero` should expose it, or `network_fingerprint`
 should be enough; and a `roest::digest` (or a `Digest` type at the bottom of the
 graph, in roest-whisper) is the honest home for the bench's use. (vad 1.6, 3.6;
 bench 4.4)
-
-### STR-032 - Give the recording its own module, and put the queries `live` asks on `Boundary`
-
-`segmentation.rs` sits at the crate root behind the `vad` feature with
-`allow(dead_code)` unless both `live` and `listen` are on: a boundary that
-follows the feature matrix, not a seam. It knows Whisper's 30 s window
-(`PIECE_FRAMES`) and submit-word rules (`MIN_WORD_GAP`, `MAX_WORD_FRAMES`,
-`remove_last_word`), though the VAD module doc says it "knows nothing about ...
-speech to text". `Boundary` exposes `audio()`, `open()`, `ended()`,
-`probabilities()`, `threshold()`, `is_quiet()`, `is_speech()`,
-`proposed_cut()`, `last_word_start()` and `cut()` as `pub(crate)` so
-`live/text.rs` and `live/preview.rs` can re-derive the cut stability rule, the
-audibility rules (CON-005) and their own cut windows (`preview.rs` calls
-`cut_point` on `boundary.probabilities()` with `boundary.threshold()`): state in
-`Boundary`, behaviour over three files. It now always keeps the audio, so
-ranges are absolute, and it is crate-private.
-
-Proposal: a `roest::recording` module (its own feature, needed by `listen` and
-`live`) owning `Boundary`, `Recording`, the piece constants derived from
-`LONGEST_CLIP` (CON-008), the submit-word rule and every "is this span audible /
-is this cut stable" query (`has_speech(Frame..Frame)`, `pause_before(Sample)`,
-`candidate_end()`). `Recording` is the listener's recording and `Boundary` the
-part `live` shares; name that split in the tree (`listen::recording` plus a
-shared `segment`) rather than gating dead code. `vad` then really knows nothing
-about pieces. (vad 3.1; wake-listen 3.5; live S3)
 
 ### STR-033 - `vad` is a detector and a policy sharing one namespace
 
@@ -538,10 +388,10 @@ ownership. (vad 3.2)
 ### STR-035 - Roles are an enum in one place and three named fields everywhere else
 
 `listen::Role { Wake, Submit, Cancel }` exists, yet `Heard { wake, submit,
-cancel: bool }`, `WakeWords { wake: Detector, submit: Option<Detector>, cancel:
-Option<Detector> }` (with `WakeWords::word(role)` matching back into the
-fields), `WakeWords::hear` (three hand-written `hear(Role::X, ..)` calls),
-`WakeWords::new(extractor, wake, submit: Option<Word>, cancel: Option<Word>)`,
+cancel: bool }`, `Detectors { wake: Detector, submit: Option<Detector>, cancel:
+Option<Detector> }` (with `Detectors::word(role)` matching back into the
+fields), `Detectors::hear` (three hand-written `hear(Role::X, ..)` calls),
+`WakeWords::new(front_end, wake, submit: Option<Word>, cancel: Option<Word>)`,
 `wakeword::load(wake, submit, cancel)` and `listener::new(.., wake, submit,
 cancel)` (positional, swappable) spell the roles by hand. The program has three
 more role tables: `wakeword.rs` `const ROLES: [Role; 3]` with `words:
@@ -557,103 +407,28 @@ aggregation both `WakeDiag` and the probe do over `Observation::Score` (max
 confidence, count, rises per window) could be a small library type any embedder
 of `listen` wants. (wake-listen 1.2, 3.4; cli-app 1.6)
 
-### STR-036 - `WakeWords` keeps a clock the listener ignores
+### STR-037 - Classifier inputs are flat and encoder parsing assumes a fixed export
 
-`WakeWords::process` keeps its own `fed` counter, while `WakeWords::hear` (used
-by `Listener`) takes the listener's `at` and ignores `fed`, which is silently
-stale inside a listener; a caller mixing the two gets positions that disagree.
-Either `WakeWords` owns the clock and the listener reads it, or it is always
-passed in. (wake-listen 1.6, 3.3)
-
-### STR-037 - Classifier windows are flat slices, and `Detector` keeps state in step by hand
-
-`Classifier::score(&[f32])` checks `input.len() == window * DIM` at run time and
-`Detector` keeps a flat `Vec<f32>` it drains; `&[Embedding]` (with
-`as_flattened` inside) leaves only the count to check. `Detector::score`'s error
-context computes `frames_seen - classifier_window`, safe because the buffer is
-full there, but resting on `frames_seen` and the buffer being reset together;
-store the window start instead. `Detector` caches `classifier_window` from
-`word.window()`, which cannot drift and is unnecessary. In `wake/embedding.rs`,
+`Classifier::score(&[f32])` checks the value count at run time. Its caller in
+`wake/detector.rs` flattens a window of embeddings. Accepting `&[Embedding]`
+would leave only the number of embeddings to check. In `wake/embedding.rs`,
 `MaxPool` reads `pair` from `strides[0] == 2` with `v[0]` on an `Ints` that could
 be empty, and `Encoder::read` ignores every unknown op (`_ => {}`); both are safe
 only because `file::fixed` pins the exact export, so the fingerprint is the real
 validation and the comments should say so (`v.first()` if it is ever relaxed).
 (wake-listen 1.7, other)
 
-### STR-038 - Move the streaming openWakeWord front end into `wake`
-
-How 16 kHz audio becomes embeddings is decided in two files:
-`listen/embedding.rs` (`HISTORY = SAMPLES - HOP`, `consume_hops`, the PCM-16
-scale and rounding, the buffered audio and the hop-end arithmetic) and
-`wake/embedding.rs` (`INITIAL_MEL_FRAMES_TO_SKIP`, `first_hop`, mel
-normalization, the encoder's row history); `wake/mel.rs` documents a
-precondition ("already rounded to the PCM16 range") that only `listen`
-enforces; `EmbeddingExtractor::reset` clears its buffer and calls
-`Encoder::reset`. The extractor has no listener logic, is described as "stages
-1-2 of openWakeWord", and the CLI's DTW enrollment uses it with no listener.
-Move it, with `HISTORY`, `consume_hops`, the PCM-16 scaling and
-`ModelIdentity`, into `wake` as `wake::FrontEnd`, and make `Mel` and `Encoder`
-`pub(crate)`: `wake` becomes "bytes in, embeddings with positions out" plus
-`Classifier`, the cross-module preconditions turn private, `listen` depends on
-`wake` through one type, and the `EMBEDDING_DIM` alias goes. Consider moving
-`Detector` and `RisingEdge` too, as `wake::Detector`, leaving
-`listen::WakeWords` only the role mapping and the observer protocol. Its tests
-move with it. (wake-listen 2.3, 3.1, 3.3, 3.6)
-
 ### STR-039 - The listener's state machine has no seam of its own
 
-`Ears::Scripted` is a test-only variant in the production enum
-(`#[cfg(all(test, feature = "live"))]`); `record` and `lose` are `pub(crate)`
-free functions re-exported for the live tests, and the listener is driven only
-through `RecordingHook`, so a `listen` build without `live` allows dead code
-across the file. And the state machine has no tests in `listen`: it is exercised
-only from `live/listener/tests.rs` through `Ears::Scripted`, so building `roest`
-with `listen` and without `live` runs no listener test. Proposal: a pure
+`listen/listener.rs` builds only with `live`. `Ears::Scripted` is a test-only
+variant in the production enum. `record` and `lose` are `pub(crate)` free
+functions re-exported for the live tests. The state machine is exercised
+only from `live/listener/tests.rs` through `Ears::Scripted`. Proposal: a pure
 `ListenState::step(heard, probability) -> Transition`, or a trait for "hears
 words and speech" that lets tests supply a fake, with the state-machine tests in
 `listen`. (wake-listen 3.2, 3.6)
 
 ## Live
-
-### STR-041 - Split røst's transcription policy out of `roest::live`, below `segmentation`
-
-`roest::live` is two things: the dictation driver and its streaming text
-(`Dictation`, `TextState`, `Preview`, `Job`, `LiveListener`) and røst's
-transcription policy (`filter`, `policy`), which the main program imports from
-`roest::live::policy` without using anything live, and which `job.rs` uses for
-previews and the bench for engine defaults and whole-clip scoring. 4ae6620 moved the filters into `live` because it had
-become the shared place. The seam is "how røst turns audio into text" (policy,
-filter, `Cleaner`, the final-decode path, piece rendering of BUG-101) against
-"how that text is shown while it grows". `policy` also sits above
-`segmentation` while defining its limit: `segmentation.rs` refers to
-`live::policy::LONGEST_CLIP` in prose because a code dependency would point the
-wrong way. Proposal: `roest::transcribe` (or `roest::policy` / `roest::stt`)
-holding policy, filter, `Cleaner` and `FinalText`, with
-`live` depending on it; the window arithmetic (`CONTEXT_MARGIN`, `LONGEST_CLIP`,
-`fit`) moving into roest-whisper as `AudioContext` facts or into that module
-below `segmentation`, which allows CON-008's derivation. (live S1, S2; bench 4.4)
-
-### STR-043 - A piece's request state is a bool soup, and `Sealed` has two bools
-
-`Piece` holds `pending: Option<Pending>`, `speculative: bool`, `hold: bool`,
-`retries: u8` and `outcome: Outcome`; `speculative` means something only with
-`pending: Some`, and `hold` only on the candidate (cleared in `seal`). Make it
-`enum Request { Idle { retries }, Running { pending, speculative }, HeldUntilCut
-}` beside `Outcome`, so a cut piece with `hold` or `speculative` with no request
-is unrepresentable. `Sealed { quiet, forced }`: `finish` always gives `forced:
-false` and a quiet piece's `forced` means nothing; use `enum Sealed {
-Quiet(range), Audible { range, cut: CutKind::{Pause, Forced, End} } }`. (live T8,
-T9)
-
-### STR-044 - `job.rs` holds the job handle, the mel cache and the preview policy
-
-The job handle, the `Inputs`/`Input` mel cache (a scheduling optimisation shared
-by pieces and previews) and `preview_options` (transcription policy, STR-041)
-share one file; split them. In `Preview::job`, `from += first - 10` relies on
-`first >= ROLL / FRAME_SAMPLES`, but `start = open + from * FRAME_SAMPLES` can
-move `start` past `self.range.start`, and then `start == open` picks
-`inputs.piece` or `inputs.tail` by coincidence: which mel cache is used follows
-the arithmetic, not intent. (live S8, lateral)
 
 ### STR-045 - WAV reading takes any header and fails in prose
 
@@ -662,63 +437,10 @@ contract, but a wrong header is accepted silently. Errors (`"not a WAV file"`,
 `"not 16 kHz mono 16-bit PCM"`) go through `crate::error` strings, so a probe
 caller cannot tell "wrong format, resample it" from "truncated"; a `WavError`
 costs little. `MAX_MONO_SAMPLES` also caps `pcm16_header`'s multi-channel total,
-so the name is wrong for `playback.rs`'s stereo use. The rate is CON-001, the
+so the name is wrong for `playback/clip.rs`'s stereo use. The rate is CON-001, the
 writer CON-052. (live T11, T12, lateral)
 
 ## The program's OS edges
-
-### STR-046 - Device identity is a string in three roles
-
-A device travels as `String` (`Device::name`), `Option<&str>` (`previous`,
-`source`, `sink`) and `Option<String>` (`AudioStream::device`,
-`AudioPlayer::sink`, `routed_sink`), compared against free text in
-`pulse::matching`. Three things share it: what the user typed (a pattern, exact
-name or substring of name or description), the server's stable internal name,
-and "none named, the server picks" (`None`). `config::DeviceChoice` types the
-first and third at the config edge, but `audio::choose_device` flattens it back
-to `Option<String>`. `matching(devices, wanted, previous)` takes a swappable
-pattern and name. Proposal: `DeviceName` (minted only by `parse_devices` or a
-stream reply), `DevicePattern` (minted only by config), and `Target { Default,
-Named(DeviceName) }` taken by `record` and `play`; the "fail rather than be
-moved" flag (`.bool(source.is_some())` in `record`, `.bool(sink.is_some())` in
-`play`) becomes a property of `Target`, decided once. (cli-io 1.1)
-
-### STR-047 - Protocol integers are bare `u32`
-
-`wire::command::*` are bare consts, `Message::Command { command: u32, sequence:
-u32 }`, `Message::Audio { channel: u32 }`, `Writer::new(command, sequence)` (so
-`Writer::new(seq, cmd)` compiles) and `audio_frame(channel, ..)`. The `match
-command { ... _ => }` arms in `recorded` and `play` cannot be checked for
-exhaustiveness, so a new server event silently falls into "Ignored a message".
-Newtypes `Sequence` and `Channel` and an enum `Command` with `Unknown(u32)`;
-writers still pass `u32(UNSET)` by hand in six places although `Reader::index`
-already converts it to `Option`. `Reader::format` returns a bare `(u8, u8, u32)`
-compared against another tuple in `expect_mono_float` (the `SampleSpec` of
-APP-007). (cli-io 1.3, 1.2)
-
-### STR-048 - Server refusal codes are numbers
-
-`ServerRefused { code: u32 }` with a match from number to prose, and `lib.rs`
-`ReopenCause::ServerRefused(u32)` dedups on the raw number, so NoSuchDevice and
-DeviceNotFound, one operator situation, dedup as two causes. A
-`#[non_exhaustive] enum Refusal { AccessDenied, NoSuchDevice, Busy, ...,
-Other(u32) }` lets the reopen loop branch on meaning. (cli-io 1.4)
-
-### STR-049 - Audio failures reach every caller as `anyhow`, and the main loop rebuilds the type by downcasting
-
-`AudioError` is a good typed enum (`NotFound`, `Open`, `Lost`, `TimedOut`,
-`TooSlow`, `Ended`, `NotOpen`), but `AudioStream::recv` and `reopen` return
-`anyhow::Result`. `lib.rs::run_main_loop` logs and reopens whatever the variant;
-`lib.rs::reopen_cause` recovers the variant by walking `error.chain()` and
-`downcast_ref`ing `AudioError`, `ServerRefused` and `io::Error`, just to decide a
-log level; live-test ends the session on any audio error, detect ends on any,
-enroll drains by reopening. None can tell `TooSlow` (ours, retrying is right)
-from `NotFound` (config or hardware, retrying is waiting) from `Lost` (server
-restarted). Proposal: `recv -> Result<Chunk, AudioError>` and `reopen ->
-Result<(), AudioError>`, with `AudioError::Open` carrying `OpenError {
-NotFound{..}, NoServer, Refused(Refusal), NotAMicrophone, Io(ErrorKind),
-Protocol(..) }`; `ReopenCause` is then `OpenError` without its payload, and goes.
-The doubled message is BUG-104. (cli-io 1.5; cli-app 1.9)
 
 ### STR-050 - Playback's caps and paths are untyped
 
@@ -728,85 +450,17 @@ of APP-001). `MAX_CLIP_SECONDS: usize` and `MAX_CLIP_SAMPLES: usize = 1_920_000`
 are 10 s at 192 kHz, a relationship stated nowhere: one cap in time, or derive
 the sample cap. (cli-io 1.7)
 
-### STR-051 - `audio.rs` does four jobs, and `pulse` imports from its own caller
-
-`audio.rs` holds device listing and selection (`list_devices`, `choose_device`,
-used by capture, playback and the `devices` subcommand), the capture thread,
-watchdog and chunker (`Capture`, `read_audio`, `capture_time`), the reconnecting
-stream (`AudioStream`), and a crash-safe WAV writer (`WavDump`). `audio::env`, a
-process-environment helper used by `lib.rs` (`RUST_LOG`, `ROST_DUMP_WAV`),
-`enroll.rs` (`XDG_DATA_HOME`, `HOME`), `pulse.rs` and the playback tests, is not
-audio, and makes `pulse` import from its own caller (`use crate::audio::{SharedError,
-env}`), an upward edge; `SharedError` is a generic utility borrowed the same way.
-Moves: `crate::env` at the top level, `SharedError` with it, `WavDump` into
-`roest::wav` (CON-052), device selection into its own module (CON-037), and
-`audio.rs` left as capture (`AudioStream`, `Capture`, the watchdog of
-CON-038). (cli-io 3.1)
-
-### STR-052 - Split `pulse` into discovery, connection and typestate stream handles that speak f32
-
-`pulse.rs` mixes server discovery from the environment (`socket_paths`,
-`cookie`, machine-id, the `SERVER` `LazyLock` of BUG-105), raw connect with
-`SO_PASSCRED`, the request/reply engine, stream setup for record and play,
-device-list parsing and the refusal table. Split into `pulse/discover.rs`,
-`pulse/connection.rs` (framing loop, `request`, pending queue, the `Interrupt`
-of CON-039), `pulse/record.rs` and `pulse/play.rs`, with `wire.rs` as is.
-`Connection` is "used for one stream at most" by comment only: `recorded()`
-before `record()` fails with a misleading "wrong recording channel", and `play()`
-on a recording connection is accepted. Typestate fixes it:
-`Connection::record(self, ..) -> Recording` and `Connection::play(self, ..)`,
-`Recording::next(deadline) -> Result<Option<Vec<f32>>, Lost>`,
-`Recording::interrupt() -> Interrupt`; `record_channel: Option<u32>` disappears
-and the "drop audio before uncorking" special case in `request` becomes
-structural. The f32 API and `SampleSpec` are in APP-007. (cli-io 3.2)
-
-### STR-053 - `AudioStream` borrows the whole config, and drains by reopening the device
-
-`AudioStream<'a>` borrows all of `AudioConfig` and needs only `input_device`;
-the lifetime leaks into `live_test`, `detect`, `enroll` and `lib` signatures. Own
-a `DevicePattern` or `Target`. `AudioStream::drain` is `reopen`: closing and
-reopening to discard old audio, which for a Bluetooth headset is the 5 s
-`FIRST_AUDIO_TIMEOUT` path every time enrollment asks for a sample, and re-runs
-device selection, which may pick another device. A drain that empties the
-channel and reopens only if capture already ended would keep the device. The 8 s
-channel means any enrollment pause longer than that already ends capture with
-`TooSlow`, so drain-by-reopen is partly forced by the channel depth (APP-007);
-worth deciding deliberately. (cli-io 3.3)
-
-### STR-054 - The typing edge should be an object behind an output trait
-
-`Reaper` is owned by the caller (the typist thread in `output.rs` builds one)
-and threaded through `type_text(text, &mut reaper)`, while all its behaviour is
-in `ydotool.rs`. Make it `Typist { reaper }` with `type_text(&mut self, ..) ->
-Result<(), TypeError>` (the typed outcome of APP-015). `output.rs` and
-`live_test.rs` both read `Update`s and act on `Done`, one typing and one
-showing: one `Output` seam over the update stream would serve both. The permanent reaper failure is BUG-107. Minor: the time budget is per byte
-while ydotool types per character, so text with "æøå" gets more budget than
-needed (the safe side); the 10 ms `try_wait` poll could be a `pidfd` plus
-`poll`. (cli-io 3.4)
-
-### STR-055 - `playback.rs` mixes decoding and playing
-
-`SoundClip`/`decode` (symphonia, mixdown, caps) is a file-format concern with no
-sound-server dependency, `AudioPlayer` a pulse concern, and the tone fixtures in
-`playback/` serve only the decoder. Split `clip.rs` from `player.rs`; the volume
-scaling and byte encoding in `AudioPlayer::new` go once `pulse` takes `&[f32]`
-(the scaling stays, in f32, since the comment explains why the server-remembered
-volume is preferred to a stream volume). (cli-io 3.5)
-
 ### STR-056 - The OS-edge tests and smaller flags
 
 - `audio/tests.rs` drives capture through `pulse::tests::FakeServer`, which is
   why `pulse` exposes `pub mod tests`. Move the fake to `pulse/fake.rs` behind
-  `#[cfg(test)]`; with STR-052's typestate, capture tests could use a `trait
+  `#[cfg(test)]`; with a dedicated recording handle, capture tests could use a `trait
   Source` fake with no socket, the wire-level fake staying for `pulse`.
-- Error assertions match strings (`ydotool`'s `"could not be reaped"`, `"not
-  done"`, `"failed"`, `"0 of 3"`; `playback::oversized_wake_sound_is_refused`;
-  `audio::tests::error` returning `String`) and become variant matches with
-  STR-049 and APP-015.
+- Error assertions in `playback::clip::tests::oversized_wake_sound_is_refused` and
+  `audio::tests::error` still match strings.
 - `ydotool::tests::a_hanging_command_is_stopped` sleeps 2 s and writes into
   `target/`, the slowest unit test in scope.
-- `Connection::request` recomputes the pending byte total with an iterator sum
+- `Connection::wait_reply` recomputes the pending byte total with an iterator sum
   on every queued message (quadratic, bounded by 256 messages); keep a running
   total.
 - `Connection::receive` reads into a 16 KiB stack buffer, copies into
@@ -842,33 +496,7 @@ everything it does not match to it, so a new `Observation` variant compiles and
 is never logged. Match exhaustively in one place (`ListenerDiag`) and forward
 only the word-related variants. (cli-app 3.6)
 
-### STR-060 - `vad.rs` wraps Silero for enrollment only, and a unit test reads the shipped config
-
-`SileroVad` (stream plus diag) is used only by enrollment; the listener builds
-its own `Stream` and gets `VadDiag` via observations, and `vad::load` is shared.
-Once enrollment runs on `Recording` (BUG-102), `SileroVad` goes and `vad.rs` is
-`load`, `VadDiag` and the synthetic probe. Separately,
-`enrollment_commands_default_to_configured_models` reads the shipped
-`config.toml`, tying a unit test to a user-editable file. (cli-app 3.5, 3.8)
-
 ## The bench
-
-### STR-061 - Cut the bench along its real seams
-
-Files are split per subcommand, with `settings.rs` a grab-bag and `main.rs`
-holding report helpers (`micros`, `work`, `build`, `REPORT_SCHEMA`). The seams:
-engines under test, a rost and a whisper.cpp adapter behind one `trait Engine {
-load, transcribe -> Outcome }` (today both inline in `transcribe.rs`, sharing an
-`Outcome` whose `work: Option` and `threads` mean different things per engine);
-the report (CON-054); the corpus (`fasit.json` loading, digests, clip
-validation, now inside `score.rs`); scoring (`Reference`, `compare`, `align`,
-pure deterministic code mixed into a file that loads models and prints); live
-replay (clocks and screen metrics, over the library's `Dictation`);
-and kernels (fine but for CON-056). Layout: `engine/{rost.rs, whisper_cpp.rs}`,
-`report.rs`, `corpus.rs`, `score/{align.rs, run.rs}`, `live/{clock.rs,
-screen.rs}`, `kernel.rs`, and `cli.rs` for the clap adapters now in
-`settings.rs`. Moving scoring out of the whisper.cpp crate is in BEN-006. (bench
-4.1)
 
 ### STR-062 - The bench should drive the product's types, not rebuild them
 
@@ -878,7 +506,7 @@ time. The live replay and `score --live` now run the product's `Dictation`.
 Rule worth adopting: the bench may choose inputs, clocks and outputs, but every
 transformation of audio to text goes through a library entry point røst itself
 calls. Its tests mirror the
-accident: `main.rs` string-parses Lua and `settings.rs` parses `bench.toml`,
+accident: `report.rs` string-parses Lua and `cli.rs` parses `bench.toml`,
 pairwise tests between copies (CON-035, CON-054) that miss the Lua `FIELDS`
 lists and the kernel names. Once the binary is the source of the schema and
 limits, they become "the binary's manifest is well formed" and the copies go.
@@ -905,7 +533,7 @@ limits, they become "the binary's manifest is well formed" and the copies go.
   that `.window()` loses.
 - Thread counts are `NonZeroU16` in transcribe, encode and kernel and
   `NonZeroUsize` in live: pick one.
-- `settings::positions` gives every window one `Positions(n)` for parity with
+- `cli::positions` gives every window one `Positions(n)` for parity with
   whisper.cpp, while `score` fits each window, a difference held only in
   comments: a named `AudioContext::fixed_for_clip(samples, full)` makes it
   visible at the call site.

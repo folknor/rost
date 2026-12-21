@@ -11,12 +11,11 @@ use std::num::{NonZeroU8, NonZeroU16, NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use roest_whisper::decoder::{Decoder, Storage};
 use roest_whisper::encoder::{EncoderState, encode};
 use roest_whisper::mel::log_mel;
 use roest_whisper::{Cancel, EngineOptions, FRAMES_PER_POSITION};
-use serde_json::json;
 
 use crate::cli::{self, Cache, Weights, Window};
 use crate::report::micros;
@@ -97,18 +96,18 @@ pub fn run(args: &Args) -> Result<()> {
     }
     let pass_us: Vec<u64> = passes.into_iter().map(micros).collect();
     let mel_us: Vec<u64> = mel_times.into_iter().map(micros).collect();
-    let report = json!({
-        "report_schema": crate::report::SCHEMA,
-        "build": crate::report::build(compute.isa()),
-        "threads": compute.threads(),
-        "positions": positions,
-        "frames": positions * FRAMES_PER_POSITION,
-        "samples": samples.len(),
-        "load_us": micros(load),
-        "best_pass_us": pass_us.iter().min(),
-        "pass_us": pass_us,
-        "mel_us": mel_us,
-    });
-    println!("{report}");
-    Ok(())
+    let report = crate::report::Encode {
+        report_schema: crate::report::SPEECH_SCHEMA,
+        build: crate::report::build(compute.isa()),
+        threads_requested: usize::from(args.threads.get()),
+        threads_used: compute.threads(),
+        positions,
+        frames: positions * FRAMES_PER_POSITION,
+        samples: samples.len(),
+        load_us: micros(load),
+        best_pass_us: pass_us.iter().copied().min().context("no passes")?,
+        pass_us,
+        mel_us,
+    };
+    crate::report::print(&report)
 }
