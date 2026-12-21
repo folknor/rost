@@ -38,7 +38,7 @@ pub(super) const KNOWN: [(u64, &str); 4] = [
 ];
 
 /// Reads a network whose file has one of the fingerprints in `known`.
-pub fn read(file: &[u8], known: &[(u64, &str)]) -> Result<Network> {
+pub fn read(file: &[u8], known: &[(u64, &str)]) -> Result<(Network, u64)> {
     let model = Model::read(file).map_err(Error::Damaged)?;
     let found = fingerprint(&model).map_err(Error::Damaged)?;
     if !known.iter().any(|&(fingerprint, _)| fingerprint == found) {
@@ -71,6 +71,7 @@ pub fn read(file: &[u8], known: &[(u64, &str)]) -> Result<Network> {
                 rost_onnx::ErrorKind::Invalid => Error::Damaged(error),
             })
     })
+    .map(|network| (network, found))
 }
 
 /// The one constant of a graph whose name ends like this.
@@ -176,7 +177,8 @@ mod tests {
         let trained = file("reflect", BRANCHES, 0.001);
         let [before, after] = [&original, &trained].map(|file| {
             let mut state = State::START;
-            let network = read(file, &known).expect("the same network");
+            let (network, fingerprint) = read(file, &known).expect("the same network");
+            assert_eq!(fingerprint, known[1].0);
             network
                 .run(&mut state, &[0.0; FRAME_SAMPLES])
                 .expect("a probability")

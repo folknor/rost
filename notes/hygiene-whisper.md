@@ -15,11 +15,6 @@
 
 Filed from the hygiene hunt. This file covers `crates/rost-whisper`: the engine, decoding, the pool and the kernels. The other areas are in `notes/hygiene-app.md`, `notes/hygiene-whisper.md`, `notes/hygiene-vad-live.md` and `notes/hygiene-bench.md`, and the defects in `notes/bugs.md`. Each entry names the scope reports it came from, in parentheses. Unverified: hunters read the code and did not run it.
 
-## WSP-003 - Expose the recognized Silero model identity from rost-vad
-
-Expose the recognized Silero model version or network fingerprint on successful
-load in `rost-vad`.
-
 ## WSP-005 - The AVX kernel tested on the dev host is not the AVX kernel that ships, and other arches do not build
 
 `lib.rs` says "Each machine builds its own binary and may use `target-cpu=native`".
@@ -369,3 +364,9 @@ test that bounds the free-list capacity after a full-context window, and an
 allocation-counting test in the bench. The scheduling split is structural and
 cannot be linted. (whisper-kernels 1.9, 5.1, 5.2, 6.1, 7.1, 7.2, 7.3, 8.1, 8.2,
 other)
+
+## WSP-130 - The spectrogram cache poisoning note has a stale cross-reference
+
+WSP-010's spectrogram-cache bullet cites WSP-003, which covered Silero model
+identity and has closed. Drop the unrelated citation when WSP-010 is next
+edited.

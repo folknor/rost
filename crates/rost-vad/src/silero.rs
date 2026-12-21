@@ -17,6 +17,7 @@ const MAX_SAMPLE: f32 = 100.0;
 #[derive(Clone)]
 pub struct Silero {
     network: Arc<Network>,
+    network_fingerprint: u64,
 }
 
 impl Silero {
@@ -33,8 +34,11 @@ impl Silero {
 
     /// Loads a supported Silero VAD ONNX model from memory and tries it on silence.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let network = Arc::new(file::read(bytes, &file::KNOWN)?);
-        let silero = Self { network };
+        let (network, network_fingerprint) = file::read(bytes, &file::KNOWN)?;
+        let silero = Self {
+            network: Arc::new(network),
+            network_fingerprint,
+        };
         // Twice, so that the second frame follows another.
         let mut stream = silero.stream();
         for _ in 0..2 {
@@ -43,6 +47,12 @@ impl Silero {
                 .map_err(|_| Error::Model("it cannot even tell silence".into()))?;
         }
         Ok(silero)
+    }
+
+    /// Fingerprint used to recognize the supported ONNX network. Selected
+    /// weight payloads are excluded, so different weights can share it.
+    pub fn network_fingerprint(&self) -> u64 {
+        self.network_fingerprint
     }
 
     /// Starts on new audio.
@@ -201,10 +211,18 @@ mod tests {
     #[ignore = "requires an external Silero VAD ONNX file"]
     fn silero_gives_what_onnx_runtime_gave() {
         let Some(bytes) = model() else { return };
-        let network = file::read(&bytes, &[(0xf1f5_d315_aa77_10fb, "6.2.1 (golden fixture)")])
-            .unwrap_or_else(|err| panic!("golden.txt requires the Silero VAD 6.2.1 export in ROST_TEST_VAD_MODEL_DIR: {err}"));
+        let (network, network_fingerprint) = file::read(
+            &bytes,
+            &[(0xf1f5_d315_aa77_10fb, "6.2.1 (golden fixture)")],
+        )
+        .unwrap_or_else(|err| {
+            panic!(
+                "golden.txt requires the Silero VAD 6.2.1 export in ROST_TEST_VAD_MODEL_DIR: {err}"
+            )
+        });
         let silero = Silero {
             network: Arc::new(network),
+            network_fingerprint,
         };
         let mut golden = include_str!("golden.txt").lines();
         let probabilities = numbers(golden.next().expect("a line"));
