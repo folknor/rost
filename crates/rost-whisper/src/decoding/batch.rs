@@ -20,7 +20,7 @@ pub(crate) fn decode_batch(
     cancel: Cancel<'_>,
 ) -> Result<Vec<(DecodedWindow, usize)>> {
     assert_eq!(models.len(), windows.len());
-    let prompt = &prepared.prompt;
+    let prompt = prepared.prompt;
     let len = prompt.tokens.len();
     Decoder::prefill_batch(models, &prompt.tokens, &[len - 1, prompt.start], cancel)?;
     let mut sessions = models

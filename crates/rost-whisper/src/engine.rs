@@ -72,7 +72,7 @@ struct Workspace {
 pub struct PreparedOptions {
     identity: Arc<()>,
     options: TranscribeOptions,
-    prompt: Arc<Prompt>,
+    prompt: Prompt,
 }
 
 /// Engine-bound options checked for untimed greedy preview decoding.
@@ -89,7 +89,7 @@ impl Engine {
         Ok(PreparedOptions {
             identity: Arc::clone(&self.identity),
             options,
-            prompt: Arc::new(prompt),
+            prompt,
         })
     }
 
@@ -101,7 +101,7 @@ impl Engine {
         }
         Ok(Prepared {
             options: &prepared.options,
-            prompt: Arc::clone(&prepared.prompt),
+            prompt: &prepared.prompt,
         })
     }
 

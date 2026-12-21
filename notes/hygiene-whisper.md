@@ -369,11 +369,3 @@ test that bounds the free-list capacity after a full-context window, and an
 allocation-counting test in the bench. The scheduling split is structural and
 cannot be linted. (whisper-kernels 1.9, 5.1, 5.2, 6.1, 7.1, 7.2, 7.3, 8.1, 8.2,
 other)
-
-## WSP-110 - Each prepared transcription clones an Arc for a borrowed prompt
-
-`engine.rs` owns the tokenized prompt in `PreparedOptions`. Its
-`checked_options` clones an `Arc<Prompt>` for the internal
-`decoding::Prepared` view even though that view already borrows the same
-options for its entire lifetime. Check whether the view can borrow the prompt
-as well, leaving the engine identity check independent of prompt storage.
