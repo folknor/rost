@@ -1,0 +1,117 @@
+//! One window of a clip: encode it, decode it, and try again in two parts if speech was missed.
+
+use std::ops::Range;
+
+use super::Engine;
+use super::recovery::Split;
+use crate::cancel::Cancel;
+use crate::decoder::{self, Decoder};
+use crate::decoding::{DecodedWindow, Draft, Plan, Window, decode_one, decode_pair};
+use crate::encoder::{EncoderState, encode};
+use crate::error::Result;
+use crate::mel::{Input, MelSection};
+use crate::{ContextLength, Frames};
+
+/// The buffers of one transcription. They hold no result: each window is encoded and projected into
+/// them afresh.
+#[derive(Default)]
+pub(super) struct Workspace {
+    pub audio: EncoderState,
+    pub decoder: decoder::Storage,
+    /// For the second of two parts decoded side by side.
+    pub right: decoder::Storage,
+}
+
+/// The windows of one clip, with what they have in common.
+pub(super) struct Pass<'a> {
+    pub engine: &'a Engine,
+    pub plan: &'a Plan,
+    pub input: &'a Input<'a>,
+    pub cancel: Cancel<'a>,
+}
+
+impl Pass<'_> {
+    /// The text of `window`. The first window of a preview comes with a draft, which can be empty,
+    /// and leaves in its place what it chose.
+    pub fn window(
+        &self,
+        workspace: &mut Workspace,
+        window: Window,
+        draft: Option<&mut Draft>,
+    ) -> Result<DecodedWindow> {
+        let vocab = &self.engine.model.vocab;
+        let Workspace {
+            audio,
+            decoder,
+            right,
+        } = workspace;
+        let mel = self.input.mel.after(window.start);
+        let mut stream = self.stream(decoder, audio, mel, window.length)?;
+        let hint = draft.as_deref().cloned().unwrap_or_default();
+        let mut decoded = decode_one(&mut stream, vocab, self.plan, window, &hint, self.cancel)?;
+        if let Some(draft) = draft {
+            *draft = Draft::new(vocab.special(), &decoded.tokens);
+        }
+        if self.plan.recover
+            && let Some(split) = Split::find(&decoded, window, self.input.samples)
+        {
+            let halves = self.pair([decoder, right], audio, split.parts(window.start));
+            split.settle(&mut decoded, halves)?;
+        }
+        Ok(decoded)
+    }
+
+    /// The encoder scratch can be reused immediately. The stream has
+    /// its own projected audio, even when it runs beside another.
+    pub fn stream<'a>(
+        &'a self,
+        storage: &'a mut decoder::Storage,
+        audio: &mut EncoderState,
+        mel: MelSection<'_>,
+        length: ContextLength,
+    ) -> Result<Decoder<'a>> {
+        let engine = self.engine;
+        encode(
+            &engine.model.encoder,
+            &engine.compute,
+            mel,
+            length,
+            audio,
+            self.cancel,
+        )?;
+        Decoder::new(
+            &engine.model.decoder,
+            &engine.compute,
+            storage,
+            audio,
+            self.plan.capacity,
+            engine.audio_cache,
+            self.cancel,
+        )
+    }
+
+    /// Decodes two parts of a clip side by side, each on its own.
+    pub fn pair(
+        &self,
+        storage: [&mut decoder::Storage; 2],
+        audio: &mut EncoderState,
+        parts: [Range<Frames>; 2],
+    ) -> Result<[DecodedWindow; 2]> {
+        let windows = parts
+            .each_ref()
+            .map(|p| Window::new(p.start, self.plan.audio_context, p.end - p.start));
+        let [first, second] = parts.map(|part| self.input.mel.section(part));
+        let [left, right] = storage;
+        let mut streams = [
+            self.stream(left, audio, first, windows[0].length)?,
+            self.stream(right, audio, second, windows[1].length)?,
+        ];
+        decode_pair(
+            &mut streams,
+            &self.engine.model.vocab,
+            self.plan,
+            windows,
+            self.cancel,
+        )
+    }
+}

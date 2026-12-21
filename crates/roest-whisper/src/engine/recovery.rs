@@ -2,9 +2,11 @@
 //! for. The words can even be from the *end* of the recording, timed much too early.
 //! Appending a decode from the timestamp would then repeat them. See reference/whisper-omissions.md.
 
+use std::ops::Range;
+
 use crate::decoding::{DecodedWindow, Window};
 use crate::error::{Error, Result};
-use crate::transcript::{WindowSegment, Work};
+use crate::transcript::WindowSegment;
 use crate::{FRAMES_PER_SECOND, Frames, MAX_LETTERS_PER_SECOND, Recovery, SAMPLES_PER_FRAME};
 
 #[cfg(test)]
@@ -23,66 +25,79 @@ const MIN_ADDED_WORDS: usize = 3;
 const MAX_MISSING_WORDS: usize = 2;
 const REPEATED_WORD_SPAN: usize = 8;
 
-/// Try two disjoint pieces once. Neither can itself retry or move the next window.
-/// `decode` gets where to cut, from the start of the window.
-pub(super) fn retry(
-    decoded: &mut DecodedWindow,
-    window: Window,
-    samples: &[f32],
-    work: &mut Work,
-    decode: impl FnMut(Frames) -> Result<(DecodedWindow, DecodedWindow, usize)>,
-) -> Result<Recovery> {
-    if decoded.advance != window.longest_advance()
-        || decoded.report.stop != crate::StopReason::EndToken
-    {
-        return Ok(Recovery::NotAttempted);
-    }
-    let start = window.start.samples();
-    let end = start + decoded.advance.samples();
-    split(&mut decoded.segments, &samples[start..end], work, decode)
+/// Two disjoint parts of a window, to be tried once. Neither can itself retry or move the next
+/// window. Together they are as long as the window's advance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Split {
+    left: Frames,
+    right: Frames,
 }
 
-fn split(
-    original: &mut Vec<WindowSegment>,
-    samples: &[f32],
-    work: &mut Work,
-    mut decode: impl FnMut(Frames) -> Result<(DecodedWindow, DecodedWindow, usize)>,
-) -> Result<Recovery> {
-    let frames = Frames::whole_in(samples.len());
-    let Some(last) = original.last() else {
-        return Ok(Recovery::NotAttempted);
-    };
-    let end = last.end;
-    // Short gaps also occur when the model heard the ending. On npsc-long the
-    // small model left 1.04 s. Splitting at a pause lost 29 consecutive words
-    // in the middle even though both pieces passed credible(). Keep the gap
-    // and word checks independent. See reference/whisper-omissions.md.
-    if frames < SHORTEST_WINDOW || frames.saturating_sub(end) < GAP {
-        return Ok(Recovery::NotAttempted);
-    }
-    let Some(cut) = pause(samples, end) else {
-        return Ok(Recovery::NotAttempted);
-    };
-    let (left, right, fallbacks) = match decode(cut) {
-        Ok(pair) => pair,
-        Err(Error::Cancelled) => return Err(Error::Cancelled),
-        Err(_) => {
-            work.recovery_failures += 1;
-            return Ok(Recovery::DecodeFailed);
+impl Split {
+    /// Where to split `window` of the clip `samples`, if its text seems to have missed speech.
+    pub fn find(decoded: &DecodedWindow, window: Window, samples: &[f32]) -> Option<Self> {
+        let frames = decoded.advance;
+        if frames != window.longest_advance() || decoded.report.stop != crate::StopReason::EndToken
+        {
+            return None;
         }
-    };
-    work.recovery_halves += 2;
-    work.fallbacks += fallbacks;
-    if !credible(&left, cut) || !credible(&right, frames - cut) {
-        return Ok(Recovery::UncredibleHalf);
+        let end = decoded.segments.last()?.end;
+        // Short gaps also occur when the model heard the ending. On npsc-long the
+        // small model left 1.04 s. Splitting at a pause lost 29 consecutive words
+        // in the middle even though both pieces passed credible(). Keep the gap
+        // and word checks independent. See reference/whisper-omissions.md.
+        if frames < SHORTEST_WINDOW || frames.saturating_sub(end) < GAP {
+            return None;
+        }
+        let heard = &samples[window.start.samples()..][..frames.samples()];
+        let left = pause(heard, end)?;
+        Some(Self {
+            left,
+            right: frames - left,
+        })
     }
-    let mut replacement = left.segments;
-    replacement.extend(right.segments.into_iter().map(|s| s.delayed(cut)));
-    let outcome = recovers(original, &replacement);
-    if outcome == Recovery::Accepted {
-        *original = replacement;
+
+    /// The parts on the clock of the clip, for a window that starts at `start`.
+    pub fn parts(self, start: Frames) -> [Range<Frames>; 2] {
+        let middle = start + self.left;
+        [start..middle, middle..middle + self.right]
     }
-    Ok(outcome)
+
+    /// Judge what the two parts gave, and take their text if it is better. Whatever goes wrong
+    /// leaves the original as it was, but a caller who asked to stop is obeyed.
+    pub fn settle(
+        self,
+        decoded: &mut DecodedWindow,
+        halves: Result<[DecodedWindow; 2]>,
+    ) -> Result<()> {
+        decoded.report.recovery = match halves {
+            Ok([left, right]) => {
+                decoded.report.fallbacks += left.report.fallbacks + right.report.fallbacks;
+                self.replace(&mut decoded.segments, left, right)
+            }
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            Err(_) => Recovery::DecodeFailed,
+        };
+        Ok(())
+    }
+
+    fn replace(
+        self,
+        original: &mut Vec<WindowSegment>,
+        left: DecodedWindow,
+        right: DecodedWindow,
+    ) -> Recovery {
+        if !credible(&left, self.left) || !credible(&right, self.right) {
+            return Recovery::UncredibleHalf;
+        }
+        let mut replacement = left.segments;
+        replacement.extend(right.segments.into_iter().map(|s| s.delayed(self.left)));
+        let outcome = recovers(original, &replacement);
+        if outcome == Recovery::Accepted {
+            *original = replacement;
+        }
+        outcome
+    }
 }
 
 /// Look for modulated sound well past the timestamp, allowing a second for timing error.

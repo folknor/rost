@@ -27,7 +27,8 @@ use crate::model::{
     EncoderWeights, FeedForward, Model, SelfAttention,
 };
 
-use file::{ModelFile, TensorType, floats};
+pub(crate) use file::ModelFile;
+use file::{TensorType, floats};
 
 /// The form the weight matrices are kept in. Which one is faster depends on the CPU, and can differ
 /// between encoder and decoder.
@@ -52,21 +53,22 @@ pub fn load(
     encoder_weights: WeightFormat,
     decoder_weights: WeightFormat,
 ) -> Result<Model> {
+    build(open(path)?, compute, encoder_weights, decoder_weights)
+}
+
+/// Opens the file at `path`, reads what comes before the weights and finds each tensor. That needs
+/// no [`Compute`], so the engine starts no threads for a file that is not there or not a model.
+pub(crate) fn open(path: &Path) -> Result<ModelFile<'_, BufReader<File>>> {
     let file = File::open(path).map_err(|source| Error::Io {
         operation: "open".to_owned(),
         path: path.to_owned(),
         source,
     })?;
-    read(
-        BufReader::new(file),
-        path,
-        compute,
-        encoder_weights,
-        decoder_weights,
-    )
+    ModelFile::open(BufReader::new(file), path)
 }
 
 /// Loads a model from `input`. `path` is only for error messages.
+#[cfg(test)]
 fn read(
     input: impl Read + Seek,
     path: &Path,
@@ -74,7 +76,17 @@ fn read(
     encoder_weights: WeightFormat,
     decoder_weights: WeightFormat,
 ) -> Result<Model> {
-    let mut file = ModelFile::open(input, path)?;
+    let file = ModelFile::open(input, path)?;
+    build(file, compute, encoder_weights, decoder_weights)
+}
+
+/// Reads the weights of `file` and packs its matrices for `compute`.
+pub(crate) fn build(
+    mut file: ModelFile<'_, impl Read + Seek>,
+    compute: &Compute,
+    encoder_weights: WeightFormat,
+    decoder_weights: WeightFormat,
+) -> Result<Model> {
     let dims = file.dims;
     let encoder = Weights {
         file: &mut file,

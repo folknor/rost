@@ -1,12 +1,13 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use roest_whisper::mel::Spectrogram;
+use roest_whisper::GrowingClip;
 
 use crate::segmentation::Boundary;
 
 // Keep the piece start for a later final and one rolling preview tail.
 // Each start has its own reflected edge and possibly a different frame grid.
+// The clip also remembers the words of its last preview for the next one.
 #[derive(Default)]
 pub(super) struct Inputs {
     piece: Input,
@@ -14,11 +15,11 @@ pub(super) struct Inputs {
 }
 
 impl Inputs {
-    pub fn piece(&mut self, audio: &[f32], range: &Range<usize>) -> Arc<Spectrogram> {
+    pub fn piece(&mut self, audio: &[f32], range: &Range<usize>) -> Arc<GrowingClip> {
         self.piece.through(audio, range)
     }
 
-    pub fn preview(&mut self, boundary: &Boundary, range: &Range<usize>) -> Arc<Spectrogram> {
+    pub fn preview(&mut self, boundary: &Boundary, range: &Range<usize>) -> Arc<GrowingClip> {
         // A preview can roll or skip leading silence. It can share mel
         // with the final exactly when their absolute starts coincide.
         let input = if range.start == boundary.open() {
@@ -33,11 +34,11 @@ impl Inputs {
 #[derive(Default)]
 struct Input {
     start: usize,
-    clip: Arc<Spectrogram>,
+    clip: Arc<GrowingClip>,
 }
 
 impl Input {
-    fn through(&mut self, audio: &[f32], range: &Range<usize>) -> Arc<Spectrogram> {
+    fn through(&mut self, audio: &[f32], range: &Range<usize>) -> Arc<GrowingClip> {
         let samples = &audio[range.clone()];
         if self.start != range.start {
             self.start = range.start;
@@ -49,7 +50,7 @@ impl Input {
             if let Some(clip) = Arc::get_mut(&mut self.clip) {
                 clip.append(&samples[clip.samples().len()..]);
             } else {
-                let mut clip = Spectrogram::default();
+                let mut clip = GrowingClip::default();
                 clip.append(samples);
                 self.clip = Arc::new(clip);
             }

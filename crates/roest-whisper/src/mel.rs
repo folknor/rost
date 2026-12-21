@@ -15,7 +15,7 @@ mod spectrogram;
 use std::ops::Range;
 
 pub use filters::MelFilters;
-pub use spectrogram::Spectrogram;
+pub(crate) use spectrogram::Spectrogram;
 
 use fft::Spectrum;
 use filters::sparse;
@@ -23,6 +23,7 @@ use filters::sparse;
 use crate::cancel::Cancel;
 use crate::error::Result;
 use crate::kernels::Compute;
+use crate::transcript::MelWork;
 use crate::{Frames, SAMPLES_PER_FRAME, WINDOW_POSITIONS};
 
 /// Samples in the window of one mel frame.
@@ -136,6 +137,31 @@ impl MelSection<'_> {
         let (spoken, after) = out.split_at_mut(self.rows.len().min(out.len()));
         spoken.copy_from_slice(&self.rows[..spoken.len()]);
         after.fill(self.silence);
+    }
+}
+
+/// A clip as the window loop takes it: its spectrogram, what that took, and its samples, which
+/// recovery listens to.
+pub(crate) struct Input<'a> {
+    pub samples: &'a [f32],
+    pub mel: Mel,
+    pub work: MelWork,
+}
+
+impl<'a> Input<'a> {
+    /// A clip with nothing to reuse.
+    pub fn new(
+        filters: &MelFilters,
+        compute: &Compute,
+        samples: &'a [f32],
+        cancel: Cancel<'_>,
+    ) -> Result<Self> {
+        let mel = log_mel(filters, compute, samples, cancel)?;
+        let work = MelWork {
+            computed_frames: mel.stored_frames().get(),
+            ..MelWork::default()
+        };
+        Ok(Self { samples, mel, work })
     }
 }
 

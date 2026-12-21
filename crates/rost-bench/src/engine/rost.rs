@@ -48,18 +48,14 @@ pub fn transcribe(
     };
     for pass in 1..=args.passes.get() {
         let start = Instant::now();
-        let first = engine
-            .transcribe(samples, &options, Cancel::never())?
-            .transcript;
-        let mut text = first.text();
-        let mut work = first.work;
+        let first = engine.transcribe(samples, &options, Cancel::never())?;
+        let mut text = first.transcript.text();
+        let mut work = first.work();
         if let Some(retry) = &retry {
-            let second = engine
-                .transcribe(samples, retry, Cancel::never())?
-                .transcript;
+            let second = engine.transcribe(samples, retry, Cancel::never())?;
             text.push('\n');
-            text.push_str(&second.text());
-            work += second.work;
+            text.push_str(&second.transcript.text());
+            work += second.work();
         }
         outcome.passes.push(start.elapsed());
         ensure!(

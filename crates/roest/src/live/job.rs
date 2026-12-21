@@ -2,9 +2,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use roest_whisper::Result;
-use roest_whisper::mel::Spectrogram;
-use roest_whisper::transcript::Work;
+use roest_whisper::{GrowingClip, Result, Work};
 
 /// The owner keeps this until the answer arrives or the request is revoked.
 /// Identity is the allocation, even for two requests for identical audio.
@@ -35,12 +33,12 @@ impl Drop for Pending {
 #[cfg_attr(test, derive(Clone))]
 pub(super) struct Request {
     pub range: Range<usize>,
-    pub clip: Arc<Spectrogram>,
+    pub clip: Arc<GrowingClip>,
     cancelled: Arc<AtomicBool>,
 }
 
 impl Request {
-    pub fn new(range: Range<usize>, clip: Arc<Spectrogram>) -> (Pending, Self) {
+    pub fn new(range: Range<usize>, clip: Arc<GrowingClip>) -> (Pending, Self) {
         let cancelled = Arc::new(AtomicBool::new(false));
         let pending = Pending(Some(Arc::clone(&cancelled)));
         (
@@ -60,26 +58,20 @@ impl Request {
 
 pub(super) enum Job {
     Final(Request),
-    Preview { request: Request, draft: Vec<u32> },
-}
-
-/// The display text and the tokens to verify on the next preview.
-pub(super) struct Guess {
-    pub text: String,
-    pub tokens: Vec<u32>,
+    Preview(Request),
 }
 
 /// Even a failure goes back to the kind of search that produced it.
 pub(super) enum Reply {
     Final(Request, Result<(String, Work)>),
-    Preview(Request, Result<(Guess, Work)>),
+    Preview(Request, Result<(String, Work)>),
 }
 
 #[cfg(test)]
 impl Job {
     fn request(&self) -> &Request {
         match self {
-            Self::Final(request) | Self::Preview { request, .. } => request,
+            Self::Final(request) | Self::Preview(request) => request,
         }
     }
 
@@ -92,20 +84,18 @@ impl Job {
     }
 
     pub fn is_preview(&self) -> bool {
-        matches!(self, Self::Preview { .. })
+        matches!(self, Self::Preview(_))
     }
 
     pub fn cancelled(&self) -> bool {
         self.request().cancelled()
     }
 
-    pub fn answer(&self, text: String, tokens: Vec<u32>) -> Reply {
+    pub fn answer(&self, text: String) -> Reply {
+        let result = Ok((text, Work::default()));
         match self {
-            Self::Final(request) => Reply::Final(request.clone(), Ok((text, Work::default()))),
-            Self::Preview { request, .. } => Reply::Preview(
-                request.clone(),
-                Ok((Guess { text, tokens }, Work::default())),
-            ),
+            Self::Final(request) => Reply::Final(request.clone(), result),
+            Self::Preview(request) => Reply::Preview(request.clone(), result),
         }
     }
 
@@ -117,7 +107,7 @@ impl Job {
         };
         match self {
             Self::Final(request) => Reply::Final(request.clone(), Err(error)),
-            Self::Preview { request, .. } => Reply::Preview(request.clone(), Err(error)),
+            Self::Preview(request) => Reply::Preview(request.clone(), Err(error)),
         }
     }
 }

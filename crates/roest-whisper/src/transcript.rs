@@ -10,7 +10,8 @@ pub struct Work {
     pub windows: usize,
     /// Real 10 ms frames encoded again by a later ordinary window.
     pub overlap_frames: usize,
-    /// Fallback searches started, including speculative draws and recovery.
+    /// Fallback searches started, including speculative draws and recovery. Those of a recovery
+    /// pair that failed are not known.
     pub fallbacks: usize,
     /// Independent halves decoded, including discarded pairs.
     pub recovery_halves: usize,
@@ -35,13 +36,49 @@ impl std::ops::AddAssign for Work {
 }
 
 /// A transcription and the decisions made while producing it.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TranscriptionReport {
     pub transcript: Transcript,
     /// One entry per ordinary window, in decode order.
     pub windows: Vec<WindowReport>,
-    /// The spectrogram cache could not be locked, so all frames were recomputed.
-    pub mel_cache_bypassed: bool,
+    pub mel: MelWork,
+}
+
+impl TranscriptionReport {
+    /// What the whole transcription took, added up from its stages.
+    pub fn work(&self) -> Work {
+        let mut work = Work {
+            windows: self.windows.len(),
+            reused_frames: self.mel.reused_frames,
+            computed_frames: self.mel.computed_frames,
+            ..Work::default()
+        };
+        for window in &self.windows {
+            work.overlap_frames += window.overlap_frames;
+            work.fallbacks += window.fallbacks;
+            match window.recovery {
+                Recovery::NotAttempted => {}
+                Recovery::DecodeFailed => work.recovery_failures += 1,
+                Recovery::UncredibleHalf
+                | Recovery::InsufficientNewWords
+                | Recovery::RepeatedPassage
+                | Recovery::MissingOriginalWords
+                | Recovery::Accepted => work.recovery_halves += 2,
+            }
+        }
+        work
+    }
+}
+
+/// What the spectrogram of a clip took, in log-mel frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MelWork {
+    /// Transformed for this clip, including the right edge.
+    pub computed_frames: usize,
+    /// Taken from an earlier transcription of a growing clip, before scaling.
+    pub reused_frames: usize,
+    /// Another transcription was using the cache of the growing clip, so nothing was reused.
+    pub cache_bypassed: bool,
 }
 
 /// How the chosen search for an ordinary window ended.
@@ -68,15 +105,20 @@ pub enum Recovery {
     Accepted,
 }
 
-/// Diagnostics for the ordinary window before any replacement by recovery.
+/// Diagnostics for one ordinary window. How the search ended is told of the window's own text,
+/// before any replacement by recovery.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct WindowReport {
     /// From the start of the clip.
     pub start: Duration,
+    /// Real 10 ms frames in this window that an earlier one had encoded already.
+    pub overlap_frames: usize,
     pub dropped_as_silence: bool,
     pub stop: StopReason,
     /// Zero for the initial greedy or beam search.
     pub winning_temperature: f32,
+    /// Fallback searches started, also in the two halves of a recovery that did not fail.
+    pub fallbacks: usize,
     pub recovery: Recovery,
 }
 
@@ -84,10 +126,6 @@ pub struct WindowReport {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Transcript {
     pub segments: Vec<Segment>,
-    pub work: Work,
-    /// Chosen tokens of the first window for [crate::Engine::preview_mel].
-    /// Empty for ordinary transcriptions.
-    pub preview_tokens: Vec<u32>,
 }
 
 impl Transcript {
@@ -163,9 +201,42 @@ mod tests {
         };
         let transcript = Transcript {
             segments: vec![segment(" Hei."), segment(" Ha det.")],
-            ..Transcript::default()
         };
         assert_eq!(transcript.text(), "Hei. Ha det.");
         assert_eq!(Transcript::default().text(), "");
+    }
+
+    #[test]
+    fn work_adds_up_the_windows_and_the_spectrogram() {
+        let window = |overlap_frames, fallbacks, recovery| WindowReport {
+            overlap_frames,
+            fallbacks,
+            recovery,
+            ..WindowReport::default()
+        };
+        let report = TranscriptionReport {
+            transcript: Transcript::default(),
+            windows: vec![
+                window(0, 5, Recovery::NotAttempted),
+                window(40, 2, Recovery::Accepted),
+                window(3, 0, Recovery::UncredibleHalf),
+                window(0, 1, Recovery::DecodeFailed),
+            ],
+            mel: MelWork {
+                computed_frames: 7,
+                reused_frames: 9,
+                cache_bypassed: false,
+            },
+        };
+        let expected = Work {
+            windows: 4,
+            overlap_frames: 43,
+            fallbacks: 8,
+            recovery_halves: 4,
+            recovery_failures: 1,
+            reused_frames: 9,
+            computed_frames: 7,
+        };
+        assert_eq!(report.work(), expected);
     }
 }

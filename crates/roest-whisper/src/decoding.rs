@@ -1,6 +1,7 @@
 //! The search for the text of one window.
 
 mod batch;
+mod draft;
 mod plan;
 mod search;
 mod segments;
@@ -11,7 +12,6 @@ use crate::Frames;
 use crate::cancel::Cancel;
 use crate::error::Result;
 use crate::kernels::Isa;
-pub(crate) use crate::token_model::TOO_SHORT;
 use crate::token_model::TokenModel;
 pub use crate::token_model::Window;
 use crate::token_model::scoring::{InvalidScores, Rules, index};
@@ -20,21 +20,18 @@ use crate::vocab::Vocab;
 #[cfg(test)]
 use crate::{Error, TranscribeOptions};
 use batch::Session;
-pub(crate) use batch::decode_batch;
+pub(crate) use batch::decode_pair;
+pub(crate) use draft::Draft;
 pub(crate) use plan::Plan;
-
-/// Maximum candidate tokens verified in one causal pass.
-const DRAFT_TOKENS: usize = 32;
 
 /// The text of a window.
 #[derive(Clone, Debug, PartialEq)]
-pub struct DecodedWindow {
-    pub(crate) report: crate::WindowReport,
+pub(crate) struct DecodedWindow {
+    pub report: crate::WindowReport,
     /// Empty if the window was judged to be silence.
     pub segments: Vec<WindowSegment>,
     /// Every token of the chosen text, also if it was judged to be silence: text, timestamps and
-    /// the end token if it came. Different tokens can give the same text, so a comparison with
-    /// another engine needs these.
+    /// the end token if it came. A preview makes its next [`Draft`] of them.
     pub tokens: Vec<u32>,
     /// How far to move on before the next window starts.
     ///
@@ -76,30 +73,27 @@ pub(crate) fn decode_window(
     cancel: Cancel<'_>,
 ) -> Result<DecodedWindow> {
     let plan = Plan::for_model(model, vocab, options.clone())?;
-    decode_one(model, vocab, &plan, window, &[], cancel).map(|(text, _)| text)
+    decode_one(model, vocab, &plan, window, &Draft::default(), cancel)
 }
 
+/// Finds the text of one window. Only a preview has a draft that is not empty, since only its
+/// search can verify one. The draft never changes the text, just how many passes it takes.
 pub(crate) fn decode_one(
     model: &mut dyn TokenModel,
     vocab: &Vocab,
     plan: &Plan,
     window: Window,
-    draft: &[u32],
+    draft: &Draft,
     cancel: Cancel<'_>,
-) -> Result<(DecodedWindow, usize)> {
+) -> Result<DecodedWindow> {
     let prompt = &plan.prompt;
     let mut tokens = std::borrow::Cow::Borrowed(prompt.tokens.as_slice());
     let len = prompt.tokens.len();
     let mut want = vec![len - 1, prompt.start];
+    let draft = draft.tokens();
     if !draft.is_empty() {
-        // Only the first window of a preview receives a draft.
-        tokens.to_mut().extend(
-            draft
-                .iter()
-                .copied()
-                .take(plan.draft_tokens)
-                .take_while(|&id| vocab.special().is_text(id)),
-        );
+        let room = draft.len().min(plan.draft_tokens);
+        tokens.to_mut().extend_from_slice(&draft[..room]);
         want.extend(len..tokens.len());
     }
     model.prefill(&tokens, &want, cancel)?;

@@ -104,7 +104,8 @@ pub enum OptionError {
     NoSpeechProb(f32),
     Entropy(f32),
     LanguageUnavailable(crate::Language),
-    SpectrogramRange {
+    /// A range of samples that a growing clip does not have.
+    ClipRange {
         range: std::ops::Range<usize>,
         samples: usize,
     },
@@ -151,10 +152,9 @@ impl fmt::Display for OptionError {
             Self::LanguageUnavailable(language) => {
                 write!(f, "language {language}, which the model does not know")
             }
-            Self::SpectrogramRange { range, samples } => write!(
-                f,
-                "spectrogram sample range {range:?} for {samples} samples"
-            ),
+            Self::ClipRange { range, samples } => {
+                write!(f, "samples {range:?} of a clip of {samples}")
+            }
             Self::PromptLength { tokens, maximum } => write!(
                 f,
                 "a prompt of {tokens} tokens, where the model takes at most {maximum}"

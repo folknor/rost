@@ -71,3 +71,10 @@ code use nothing from whisper.cpp, so a small `roest-eval` crate (or a
 `roest::eval` module behind a feature) would let `brokkr check` run a fast scored
 regression on the committed npsc clips with roest-whisper alone, leaving the
 bench crate only the engine comparison.
+
+## BEN-340 - The bench documentation says `fallbacks` counts every search started
+
+The comment on `[bench.transcribe]` in `brokkr.d/bench.toml` says `fallbacks`
+counts the searches started at fallback temperatures. Those of a recovery pair
+that failed are not known to the engine, and `Work::fallbacks` in roest-whisper
+says so. Add the exception to the comment. (lateral)

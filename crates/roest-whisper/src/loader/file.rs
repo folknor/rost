@@ -81,7 +81,7 @@ struct Record {
 }
 
 /// A model file whose weights have been located but not read.
-pub(super) struct ModelFile<'p, R> {
+pub(crate) struct ModelFile<'p, R> {
     pub dims: Dims,
     mel_filters: MelFilters,
     vocab: Vocab,
@@ -133,7 +133,7 @@ impl<'p, R: Read + Seek> ModelFile<'p, R> {
 
     /// Reads the tensor `name`, which must have these extents, the length of a row first. Each can
     /// be taken once.
-    pub fn take(&mut self, name: &str, extents: &[usize]) -> Result<(TensorType, Vec<u8>)> {
+    pub(super) fn take(&mut self, name: &str, extents: &[usize]) -> Result<(TensorType, Vec<u8>)> {
         let record = self.records.remove(name).ok_or_else(|| {
             self.input
                 .invalid(ModelError::MissingTensor(name.to_owned()))

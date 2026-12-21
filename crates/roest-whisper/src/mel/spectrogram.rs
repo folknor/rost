@@ -3,14 +3,15 @@ use crate::cancel::Cancel;
 use crate::error::{Error, OptionError, Result};
 use crate::kernels::Compute;
 
-use super::{LEAD, Mel, MelFilters, log_energy, log_mel, scaled, stored_frames, transform};
+use super::{Input, LEAD, MelFilters, log_energy, scaled, stored_frames, transform};
+use crate::transcript::MelWork;
 
 /// An append-only recording with reusable, unscaled log-mel frames.
 /// Keep the samples for the boundary frames and the engine's recovery test.
 /// A section is a new clip, with its own reflection, silence and scale.
 /// The cache holds one start offset. Alternating starts recomputes the whole section.
 #[derive(Default)]
-pub struct Spectrogram {
+pub(crate) struct Spectrogram {
     samples: Vec<f32>,
     // Only the worker preparing a section needs the cache. Appending audio
     // never takes the lock. Changing the start changes the frame grid.
@@ -35,16 +36,16 @@ impl Spectrogram {
         &self.samples
     }
 
-    pub(crate) fn section(
+    pub fn section(
         &self,
         range: std::ops::Range<usize>,
         filters: &MelFilters,
         compute: &Compute,
         cancel: Cancel<'_>,
-    ) -> Result<(Mel, usize, &[f32], bool)> {
+    ) -> Result<Input<'_>> {
         cancel.check()?;
         let samples = self.samples.get(range.clone()).ok_or_else(|| {
-            Error::Options(OptionError::SpectrogramRange {
+            Error::Options(OptionError::ClipRange {
                 range: range.clone(),
                 samples: self.samples.len(),
             })
@@ -52,12 +53,9 @@ impl Spectrogram {
         // Concurrent readers, even a caller re-entering from its cancellation
         // check, can always compute independently.
         let Ok(mut cache) = self.cache.try_lock() else {
-            return Ok((
-                log_mel(filters, compute, samples, cancel)?,
-                0,
-                samples,
-                true,
-            ));
+            let mut input = Input::new(filters, compute, samples, cancel)?;
+            input.work.cache_bypassed = true;
+            return Ok(input);
         };
         if !cache
             .as_ref()
@@ -87,6 +85,11 @@ impl Spectrogram {
         data.resize(len, 0.0);
         let fresh = &mut data[reused * bins..];
         transform(filters, compute, samples, reused, fresh, cancel)?;
+        let work = MelWork {
+            computed_frames: fresh.len() / bins,
+            reused_frames: reused,
+            cache_bypassed: false,
+        };
         let mut max = reused
             .checked_sub(1)
             .map_or_else(|| log_energy(0.0), |i| prefix.peaks[i]);
@@ -99,6 +102,6 @@ impl Spectrogram {
         max = edge.iter().copied().fold(max, f32::max);
         drop(cache);
         let mel = scaled(data, samples.len(), bins, max, cancel)?;
-        Ok((mel, reused, samples, false))
+        Ok(Input { samples, mel, work })
     }
 }

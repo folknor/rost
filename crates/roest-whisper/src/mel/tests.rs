@@ -188,10 +188,20 @@ fn every_section_has_its_own_edges_and_peak() {
     let mut stream = Spectrogram::default();
     let cancel = Cancel::never();
     let check = |stream: &Spectrogram, range: std::ops::Range<usize>, filters: &MelFilters| {
-        let (got, reused, _, _) = stream
+        let section = stream
             .section(range.clone(), filters, &compute, cancel)
             .expect("section");
-        let fresh = log_mel(filters, &compute, &audio[range], cancel).expect("fresh");
+        let samples = &audio[range];
+        // By their bits, since one of the samples is not a number.
+        let bits = |samples: &[f32]| samples.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(section.samples), bits(samples));
+        let (got, work) = (section.mel, section.work);
+        let fresh = log_mel(filters, &compute, samples, cancel).expect("fresh");
+        assert!(!work.cache_bypassed);
+        assert_eq!(
+            work.reused_frames + work.computed_frames,
+            fresh.stored_frames().get()
+        );
         assert_eq!(got.audio_frames, fresh.audio_frames);
         assert_eq!(got.silence.to_bits(), fresh.silence.to_bits());
         assert!(
@@ -200,7 +210,7 @@ fn every_section_has_its_own_edges_and_peak() {
                 .map(|x| x.to_bits())
                 .eq(fresh.data.iter().map(|x| x.to_bits()))
         );
-        reused
+        work.reused_frames
     };
     for end in [
         0,
@@ -253,8 +263,8 @@ fn cancelled_growth_does_not_publish_unfinished_frames() {
             section(Cancel::when(&stop)),
             Err(Error::Cancelled)
         ));
-        let (got, _, _, _) = section(Cancel::never()).expect("resumed");
-        assert_eq!(got, mel_of(&samples));
+        let resumed = section(Cancel::never()).expect("resumed");
+        assert_eq!(resumed.mel, mel_of(&samples));
     }
 }
 

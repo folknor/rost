@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use super::inputs::Inputs;
-use super::job::{Guess, Job, Pending, Request};
+use super::job::{Job, Pending, Request};
 use crate::segmentation::Boundary;
 use crate::transcribe::join;
 use crate::vad::Frames;
@@ -22,7 +22,6 @@ pub(super) struct Preview {
     prefix: String,
     prefix_range: Range<usize>,
     tail: String,
-    draft: Vec<u32>,
     visible: String,
     // Coverage includes decodes that returned no text.
     visible_end: usize,
@@ -69,15 +68,14 @@ impl Preview {
         self.pending.as_ref().is_some_and(|p| p.matches(request))
     }
 
-    pub fn complete(&mut self, range: Range<usize>, guess: Option<Guess>) {
+    pub fn complete(&mut self, range: Range<usize>, text: Option<String>) {
         if let Some(mut pending) = self.pending.take() {
             pending.complete();
         }
         // A failed preview leaves the window eligible for another search.
-        let Some(Guess { text, tokens }) = guess else {
+        let Some(text) = text else {
             return;
         };
-        self.draft = tokens;
         let roll = range.start >= self.range.end;
         if roll && !self.tail.is_empty() {
             if self.prefix.is_empty() {
@@ -111,14 +109,8 @@ impl Preview {
         }
         let range = boundary.preview(&self.range)?;
         let clip = inputs.preview(boundary, &range);
-        // Only verify the last accepted preview of this same window.
-        let draft = if range.start == self.range.start {
-            self.draft.clone()
-        } else {
-            Vec::new()
-        };
         let (pending, request) = Request::new(range, clip);
         self.pending = Some(pending);
-        Some(Job::Preview { request, draft })
+        Some(Job::Preview(request))
     }
 }

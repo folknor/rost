@@ -782,16 +782,19 @@ fn sampling_is_independent_of_batch_capacity_and_keeps_ladder_order() {
             _ => vec![(END, 1.0)],
         });
         model.capacity = capacity;
-        let decoded = decode(&mut model, options, whole());
+        let mut decoded = decode(&mut model, options, whole());
         assert_eq!(model.prompts.len(), 1);
-        decoded
+        // How many draws start is about capacity, unlike what is chosen.
+        let started = std::mem::take(&mut decoded.report.fallbacks);
+        (decoded, started)
     };
     // The first draw takes longer to finish than the second.
     opts.thresholds.avg_logprob = AverageLogProb::new(-0.9).expect("threshold");
-    let first = run(1, &opts);
+    let (first, started) = run(1, &opts);
     assert_eq!(first.tokens, [C, C, C, C, C, END]);
+    assert_eq!(started, 1);
     for capacity in [2, 3, 5] {
-        assert_eq!(run(capacity, &opts), first);
+        assert_eq!(run(capacity, &opts), (first.clone(), capacity));
     }
     // No draw passes. Even in the last partial batch the same seed wins.
     opts.thresholds.avg_logprob = AverageLogProb::ALWAYS_SUSPECT;
@@ -809,7 +812,8 @@ fn decode_window_with_draft(
     cancel: Cancel<'_>,
 ) -> Result<DecodedWindow> {
     let plan = Plan::for_model(model, vocab, options.clone().into_options())?;
-    decode_one(model, vocab, &plan, window, draft, cancel).map(|(text, _)| text)
+    let draft = Draft::new(vocab.special(), draft);
+    decode_one(model, vocab, &plan, window, &draft, cancel)
 }
 
 #[test]

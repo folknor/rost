@@ -138,7 +138,7 @@ impl TextState {
                 if let Some(state) = states.find(|state| state.preview.matches(&request)) {
                     state
                         .preview
-                        .complete(request.range, result.ok().map(|(guess, _)| guess));
+                        .complete(request.range, result.ok().map(|(text, _)| text));
                 }
             }
             Reply::Final(request, result) => {

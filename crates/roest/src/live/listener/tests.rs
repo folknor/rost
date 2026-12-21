@@ -113,7 +113,7 @@ impl Script {
             let expected: Vec<f32> = job.range().map(|i| (i / FRAME_SAMPLES) as f32).collect();
             assert_eq!(job.samples(), expected);
             let text = frames(&job.range());
-            self.live.complete(job.answer(text, Vec::new()));
+            self.live.complete(job.answer(text));
         }
     }
 
@@ -215,9 +215,7 @@ fn a_refused_piece_drops_the_dictation_before_the_next_frame() {
     assert_eq!(script.piece_events(), vec![0..410 * FRAME_SAMPLES]);
     assert!(script.live.active().is_none());
     assert!(candidate.cancelled());
-    script
-        .live
-        .complete(candidate.answer("late".into(), Vec::new()));
+    script.live.complete(candidate.answer("late".into()));
     assert!(script.live.snapshot().is_none());
     assert!(script.live.job().is_none());
     // No more audio of it reaches anything, and the next wake starts afresh.
@@ -259,7 +257,7 @@ fn an_outstanding_final_survives_the_end_and_a_new_wake() {
     assert!(!first.cancelled());
     assert!(script.live.pop_finished().is_none());
 
-    script.live.complete(first.answer("one".into(), Vec::new()));
+    script.live.complete(first.answer("one".into()));
     let finished = script.live.pop_finished().expect("the first is done");
     assert_eq!(finished.dictation_id.get(), 1);
     assert_eq!(finished.live.text().as_deref(), Some("one"));
@@ -299,11 +297,9 @@ fn finished_dictations_are_taken_in_the_order_they_ended() {
     }
     let first = script.live.job().expect("first");
     let second = script.live.job().expect("second");
-    script
-        .live
-        .complete(second.answer("two".into(), Vec::new()));
+    script.live.complete(second.answer("two".into()));
     assert!(script.live.pop_finished().is_none());
-    script.live.complete(first.answer("one".into(), Vec::new()));
+    script.live.complete(first.answer("one".into()));
     let ids: Vec<_> = std::iter::from_fn(|| script.live.pop_finished())
         .map(|f| f.dictation_id.get())
         .collect();
@@ -346,7 +342,7 @@ fn abandoning_revokes_every_job_and_rejects_late_results() {
     script.wake();
     script.feed(&[SPEECH; 20]);
     for job in &jobs {
-        script.live.complete(job.answer("late".into(), Vec::new()));
+        script.live.complete(job.answer("late".into()));
     }
     let snapshot = script.live.snapshot().expect("the new dictation");
     assert!(snapshot.committed.is_empty());
@@ -377,7 +373,7 @@ fn a_failed_speculative_final_is_asked_again_whenever_it_fails() {
         assert!(!again.is_preview());
         assert_eq!(again.range(), candidate.range());
         let text = frames(&again.range());
-        script.live.complete(again.answer(text, Vec::new()));
+        script.live.complete(again.answer(text));
         script.lost(0);
         script.run_all();
         let finished = script.live.pop_finished().expect("done");
@@ -418,7 +414,7 @@ fn a_failed_final_leaves_a_gap_and_completes_the_text() {
     let second = script.live.job().expect("the second piece");
     script.live.complete(first.failed());
     assert!(script.live.pop_finished().is_none());
-    script.live.complete(second.answer("b".into(), Vec::new()));
+    script.live.complete(second.answer("b".into()));
     assert!(!first.cancelled());
     assert!(script.live.job().is_none());
     let finished = script
@@ -538,7 +534,7 @@ fn the_public_loop_divides_chunked_audio_and_keeps_the_tail_at_a_loss() {
         let job = live.job().expect("a final");
         assert_eq!(job.range(), range);
         assert_eq!(job.samples(), &recording[range.clone()]);
-        live.complete(job.answer(frames(&range), Vec::new()));
+        live.complete(job.answer(frames(&range)));
     }
     assert!(live.job().is_none());
     let finished = live.pop_finished().expect("done");

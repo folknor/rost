@@ -7,42 +7,35 @@ use super::{DecodedWindow, Plan, Rules, Window, probability, segments};
 use crate::decoder::Decoder;
 use crate::token_model::{Scored, Selection, Step, TokenModel};
 use crate::transcript::WindowSegment;
-use crate::{Cancel, Frames, Result, vocab::Vocab};
+use crate::{BeamWidth, Cancel, Frames, Result, vocab::Vocab};
 
-/// Independent audio with a common model and options. A short search
-/// can start sampling while another is still doing beam search.
-pub(crate) fn decode_batch(
-    models: &mut [Decoder<'_>],
+/// Two windows of independent audio with a common model and options. A short search
+/// can start sampling while the other is still doing beam search.
+pub(crate) fn decode_pair(
+    models: &mut [Decoder<'_>; 2],
     vocab: &Vocab,
     plan: &Plan,
-    windows: &[Window],
+    windows: [Window; 2],
     cancel: Cancel<'_>,
-) -> Result<Vec<(DecodedWindow, usize)>> {
-    assert_eq!(models.len(), windows.len());
+) -> Result<[DecodedWindow; 2]> {
     let prompt = &plan.prompt;
     let len = prompt.tokens.len();
     Decoder::prefill_batch(models, &prompt.tokens, &[len - 1, prompt.start], cancel)?;
-    let mut sessions = models
-        .iter()
-        .zip(windows)
-        .map(|(model, &window)| Session::new(model, vocab, plan, window))
-        .collect::<Result<Vec<_>>>()?;
+    let mut left = Session::new(&models[0], vocab, plan, windows[0])?;
+    let mut right = Session::new(&models[1], vocab, plan, windows[1])?;
     loop {
-        let steps = sessions
-            .iter_mut()
-            .zip(models.iter_mut())
-            .map(|(session, model)| session.next(model, cancel))
-            .collect::<Result<Vec<_>>>()?;
+        let steps = [
+            left.next(&mut models[0], cancel)?,
+            right.next(&mut models[1], cancel)?,
+        ];
         if steps.iter().all(|s| s.tokens.is_empty()) {
             break;
         }
-        let requests: Vec<_> = sessions.iter().flat_map(Session::selections).collect();
+        let requests: Vec<_> = left.selections().chain(right.selections()).collect();
         Decoder::step_batch(models, &steps, &requests, cancel)?;
     }
-    sessions
-        .into_iter()
-        .map(|session| session.finish(vocab))
-        .collect()
+    // A search that failed keeps its error until both are over.
+    Ok([left.finish(vocab)?, right.finish(vocab)?])
 }
 
 pub(super) struct Session<'a> {
@@ -106,6 +99,13 @@ impl<'a> Session<'a> {
         if draft.is_empty() {
             return self.next(model, cancel);
         }
+        let plan = self.search.plan;
+        assert!(
+            plan.beam == BeamWidth::GREEDY
+                && plan.fallback.as_slice().is_empty()
+                && !plan.timestamps,
+            "only the search of a preview can verify a draft"
+        );
         for accepted in 0..=draft.len() {
             cancel.check()?;
             let row = if accepted == 0 { 0 } else { accepted + 1 };
@@ -204,7 +204,7 @@ impl<'a> Session<'a> {
         Ok(step)
     }
 
-    pub fn finish(mut self, vocab: &Vocab) -> Result<(DecodedWindow, usize)> {
+    pub fn finish(mut self, vocab: &Vocab) -> Result<DecodedWindow> {
         let text = self.winner.take().expect("a finished search")?;
         let window = self.search.rules.window;
         let dropped_as_silence = self.silent() && self.unlikely(&text);
@@ -223,20 +223,18 @@ impl<'a> Session<'a> {
                 }
             })
         };
-        Ok((
-            DecodedWindow {
-                report: crate::WindowReport {
-                    start: window.start.duration(),
-                    dropped_as_silence,
-                    stop: text.stop,
-                    winning_temperature: text.temperature,
-                    ..Default::default()
-                },
-                segments,
-                tokens: text.tokens,
-                advance,
+        Ok(DecodedWindow {
+            report: crate::WindowReport {
+                start: window.start.duration(),
+                dropped_as_silence,
+                stop: text.stop,
+                winning_temperature: text.temperature,
+                fallbacks: self.started,
+                ..Default::default()
             },
-            self.started,
-        ))
+            segments,
+            tokens: text.tokens,
+            advance,
+        })
     }
 }

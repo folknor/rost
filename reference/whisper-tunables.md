@@ -10,7 +10,7 @@ Paths in the table are relative to `crates/roest-whisper/src`.
 | Search repetition | Last 32 tokens, repeated phrases up to 8 tokens | `decoding/search.rs`, `TAIL` and `LONGEST_PHRASE` |
 | Latest first timestamp | 50 encoder positions (1 s) | `token_model/scoring/rules.rs`, `LATEST_FIRST_STEP` |
 | Minimum window | 10 frames or fewer produce no text | `token_model/window.rs`, `TOO_SHORT` |
-| Draft verification | Up to 32 candidate tokens per pass | `decoding.rs`, `DRAFT_TOKENS` |
+| Draft verification | Up to 32 candidate tokens per pass | `decoding/draft.rs`, `DRAFT_TOKENS` |
 | Omission recovery | Enabled by default. The selection constants and their rationale are in [Omissions](whisper-omissions.md) | `options.rs`, `Timing::Recover`, and `engine/recovery.rs` |
 | Mel scheduling | 16 frames per task, 3000 per batch | `mel.rs`, `TASK_FRAMES` and `BATCH_FRAMES` |
 | Pool waits | 2 ms idle spin before sleep, 50 us before yielding or waiting on a condition variable, 4096 spins before yielding to a peer within a region | `pool.rs`, `SPIN` and `SPIN_HARD`, and `pool/region.rs`, `YIELD_AFTER_SPINS` |

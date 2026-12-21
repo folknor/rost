@@ -38,7 +38,7 @@ pub mod engine;
 pub mod error;
 pub mod kernels;
 pub mod language;
-mod layers;
+pub mod layers;
 pub mod loader;
 pub mod mel;
 pub mod model;
@@ -50,7 +50,7 @@ pub mod units;
 pub mod vocab;
 
 pub use cancel::Cancel;
-pub use engine::{Engine, EngineOptions, PreparedOptions, PreparedPreview};
+pub use engine::{Engine, EngineOptions, GrowingClip, PreparedOptions, PreparedPreview};
 pub use error::{Error, ModelError, OptionError, Result};
 pub use language::Language;
 pub use loader::WeightFormat;
@@ -59,7 +59,7 @@ pub use options::{
     TranscribeOptions,
 };
 pub use transcript::{
-    Recovery, Segment, StopReason, Transcript, TranscriptionReport, WindowReport,
+    MelWork, Recovery, Segment, StopReason, Transcript, TranscriptionReport, WindowReport, Work,
 };
 pub use units::{ContextLength, Frames, Positions};
 

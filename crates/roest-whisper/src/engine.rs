@@ -5,19 +5,25 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::cancel::Cancel;
 use crate::cpu::{Isa, Level, physical_cores};
-use crate::decoder::{self, Decoder};
-use crate::decoding::{self, DecodedWindow, Plan, TOO_SHORT, Window};
-use crate::encoder::{EncoderState, encode};
-use crate::error::{OptionError, Result};
+use crate::decoding::{Draft, Plan};
+use crate::error::{Error, OptionError, Result};
 use crate::kernels::{CacheFormat, Compute};
 use crate::loader::{self, WeightFormat};
-use crate::mel::{Mel, MelSection, Spectrogram, log_mel};
+use crate::mel::Input;
 use crate::model::Model;
-use crate::options::{AudioContext, PreviewOptions, TranscribeOptions};
-use crate::transcript::Transcript;
-use crate::{ContextLength, Frames};
+use crate::options::{PreviewOptions, TranscribeOptions};
+use crate::transcript::TranscriptionReport;
 
+mod clip;
+mod pass;
 mod recovery;
+#[cfg(test)]
+mod tests;
+mod windows;
+
+pub use clip::GrowingClip;
+use pass::{Pass, Workspace};
+use windows::transcribe_windows;
 
 /// How to load and run a model. The app uses defaults; rost-bench can override
 /// thread count, encoder and decoder weight formats, and audio cache format.
@@ -54,15 +60,6 @@ pub struct Engine {
     spare: Mutex<Vec<Workspace>>,
 }
 
-/// The buffers of one transcription. They hold no result: each window is encoded and projected into
-/// them afresh.
-#[derive(Default)]
-struct Workspace {
-    audio: EncoderState,
-    decoder: decoder::Storage,
-    right: decoder::Storage,
-}
-
 /// Validated options and tokenized prompt for a particular loaded engine.
 pub struct PreparedOptions {
     identity: Arc<()>,
@@ -73,100 +70,18 @@ pub struct PreparedOptions {
 pub struct PreparedPreview(PreparedOptions);
 
 impl Engine {
-    /// Check the language, tokenize the prompt and resolve the search limits once.
-    pub fn prepare_options(&self, options: TranscribeOptions) -> Result<PreparedOptions> {
-        Ok(PreparedOptions {
-            identity: Arc::clone(&self.identity),
-            plan: Plan::new(&self.model.vocab, options, self.model.dims.text_context)?,
-        })
-    }
-
-    fn checked_options<'a>(&self, prepared: &'a PreparedOptions) -> Result<&'a Plan> {
-        if !Arc::ptr_eq(&self.identity, &prepared.identity) {
-            return Err(crate::Error::Options(OptionError::WrongEngine));
-        }
-        Ok(&prepared.plan)
-    }
-
-    /// Transcribes 16 kHz mono audio of any length.
-    ///
-    /// The clip is worked through in windows. Each starts where the one before says, and encodes the
-    /// audio context that [`TranscribeOptions::audio_context`] gives for what is left of the clip.
-    /// What is left counts in complete frames of 10 ms. `TOO_SHORT` or less of them gives no text,
-    /// whether that is a whole clip or its end.
-    ///
-    /// With [`crate::Timing::Recover`], a timed text that ends early with substantial
-    /// sound left may be tried once more in two independent parts. Each uses the configured
-    /// audio context. This does not change where the next window starts.
-    ///
-    /// Prepare options on this engine with [`Self::prepare_options`].
-    pub fn transcribe(
-        &self,
-        samples: &[f32],
-        options: &PreparedOptions,
-        cancel: Cancel<'_>,
-    ) -> Result<crate::TranscriptionReport> {
-        let prepared = self.checked_options(options)?;
-        let mel = log_mel(&self.model.mel_filters, &self.compute, samples, cancel)?;
-        self.transcribe_mel_in_workspace(&mel, samples, prepared, None, cancel)
-    }
-
-    /// Transcribe a sample range of a growing spectrogram as an independent clip.
-    /// The same options, timestamps, recovery and scale apply as in [Self::transcribe]
-    /// on exactly those samples. A different filter bank or start resets reuse.
-    pub fn transcribe_mel(
-        &self,
-        spectrogram: &Spectrogram,
-        range: Range<usize>,
-        options: &PreparedOptions,
-        cancel: Cancel<'_>,
-    ) -> Result<crate::TranscriptionReport> {
-        self.section(
-            spectrogram,
-            range,
-            self.checked_options(options)?,
-            None,
-            cancel,
-        )
-    }
-
-    /// Validate options for repeated speculative previews.
-    pub fn prepare_preview_options(&self, options: PreviewOptions) -> Result<PreparedPreview> {
-        self.prepare_options(options.into_options())
-            .map(PreparedPreview)
-    }
-
-    /// Tentative text from a growing clip. Only the first window can
-    /// use a draft and only its chosen tokens are returned for reuse.
-    /// No token is forced, including words already shown to a reader.
-    pub fn preview_mel(
-        &self,
-        spectrogram: &Spectrogram,
-        range: Range<usize>,
-        options: &PreparedPreview,
-        draft: &[u32],
-        cancel: Cancel<'_>,
-    ) -> Result<crate::TranscriptionReport> {
-        self.section(
-            spectrogram,
-            range,
-            self.checked_options(&options.0)?,
-            Some(draft),
-            cancel,
-        )
-    }
-
     pub fn load(path: &Path, options: &EngineOptions) -> Result<Self> {
         let isa = match options.isa {
             Some(level) => {
-                Isa::new(level).ok_or(crate::Error::Options(OptionError::UnsupportedIsa(level)))?
+                Isa::new(level).ok_or(Error::Options(OptionError::UnsupportedIsa(level)))?
             }
             None => Isa::detect(),
         };
+        let file = loader::open(path)?;
         let threads = options.threads.unwrap_or_else(physical_cores);
         let compute = Compute::new(isa, threads)?;
-        let model = loader::load(
-            path,
+        let model = loader::build(
+            file,
             &compute,
             options.encoder_weights,
             options.decoder_weights,
@@ -188,707 +103,120 @@ impl Engine {
         &self.compute
     }
 
-    fn section(
-        &self,
-        spectrogram: &Spectrogram,
-        range: Range<usize>,
-        prepared: &Plan,
-        draft: Option<&[u32]>,
-        cancel: Cancel<'_>,
-    ) -> Result<crate::TranscriptionReport> {
-        let (mel, reused, samples, cache_bypassed) =
-            spectrogram.section(range, &self.model.mel_filters, &self.compute, cancel)?;
-        let mut transcript =
-            self.transcribe_mel_in_workspace(&mel, samples, prepared, draft, cancel)?;
-        transcript.mel_cache_bypassed = cache_bypassed;
-        transcript.transcript.work.reused_frames = reused;
-        transcript.transcript.work.computed_frames -= reused;
-        Ok(transcript)
+    /// Check the language, tokenize the prompt and resolve the search limits once.
+    pub fn prepare_options(&self, options: TranscribeOptions) -> Result<PreparedOptions> {
+        Ok(PreparedOptions {
+            identity: Arc::clone(&self.identity),
+            plan: Plan::new(&self.model.vocab, options, self.model.dims.text_context)?,
+        })
     }
 
-    fn transcribe_mel_in_workspace(
+    /// Validate options for repeated speculative previews.
+    pub fn prepare_preview_options(&self, options: PreviewOptions) -> Result<PreparedPreview> {
+        self.prepare_options(options.into_options())
+            .map(PreparedPreview)
+    }
+
+    fn checked_options<'a>(&self, prepared: &'a PreparedOptions) -> Result<&'a Plan> {
+        if !Arc::ptr_eq(&self.identity, &prepared.identity) {
+            return Err(Error::Options(OptionError::WrongEngine));
+        }
+        Ok(&prepared.plan)
+    }
+
+    /// Transcribes 16 kHz mono audio of any length.
+    ///
+    /// The clip is worked through in windows. Each starts where the one before says, and encodes the
+    /// audio context that [`TranscribeOptions::audio_context`] gives for what is left of the clip.
+    /// What is left counts in complete frames of 10 ms. Ten or fewer of them give no text,
+    /// whether that is a whole clip or its end.
+    ///
+    /// With [`crate::Timing::Recover`], a timed text that ends early with substantial
+    /// sound left may be tried once more in two independent parts. Each uses the configured
+    /// audio context. This does not change where the next window starts.
+    ///
+    /// Prepare options on this engine with [`Self::prepare_options`].
+    pub fn transcribe(
         &self,
-        mel: &Mel,
         samples: &[f32],
-        prepared: &Plan,
-        draft: Option<&[u32]>,
+        options: &PreparedOptions,
         cancel: Cancel<'_>,
-    ) -> Result<crate::TranscriptionReport> {
+    ) -> Result<TranscriptionReport> {
+        let plan = self.checked_options(options)?;
+        let input = Input::new(&self.model.mel_filters, &self.compute, samples, cancel)?;
+        self.run(&input, plan, None, cancel)
+    }
+
+    /// Transcribe a sample range of a growing clip as an independent clip.
+    /// The same options, timestamps, recovery and scale apply as in [`Self::transcribe`]
+    /// on exactly those samples. A different filter bank or start resets reuse.
+    pub fn transcribe_range(
+        &self,
+        clip: &GrowingClip,
+        range: Range<usize>,
+        options: &PreparedOptions,
+        cancel: Cancel<'_>,
+    ) -> Result<TranscriptionReport> {
+        let plan = self.checked_options(options)?;
+        let input = self.section(clip, range, cancel)?;
+        self.run(&input, plan, None, cancel)
+    }
+
+    /// Tentative text from a sample range of a growing clip. The words that the last preview from
+    /// the same start chose in its first window are checked together on the new audio, which is
+    /// faster than finding them one by one. No word is forced, whether or not a reader has seen it.
+    pub fn preview(
+        &self,
+        clip: &GrowingClip,
+        range: Range<usize>,
+        options: &PreparedPreview,
+        cancel: Cancel<'_>,
+    ) -> Result<TranscriptionReport> {
+        let plan = self.checked_options(&options.0)?;
+        let start = range.start;
+        let input = self.section(clip, range, cancel)?;
+        let mut draft = clip.draft(&self.identity, start);
+        let report = self.run(&input, plan, Some(&mut draft), cancel)?;
+        clip.remember(&self.identity, start, draft);
+        Ok(report)
+    }
+
+    fn section<'a>(
+        &self,
+        clip: &'a GrowingClip,
+        range: Range<usize>,
+        cancel: Cancel<'_>,
+    ) -> Result<Input<'a>> {
+        clip.spectrogram
+            .section(range, &self.model.mel_filters, &self.compute, cancel)
+    }
+
+    /// Only a preview has a draft, and only its first window uses and replaces it.
+    fn run(
+        &self,
+        input: &Input<'_>,
+        plan: &Plan,
+        mut draft: Option<&mut Draft>,
+        cancel: Cancel<'_>,
+    ) -> Result<TranscriptionReport> {
+        let pass = Pass {
+            engine: self,
+            plan,
+            input,
+            cancel,
+        };
         // A panic drops the workspace with it, so a half-written one is never used again.
         let spare = || self.spare.lock().unwrap_or_else(PoisonError::into_inner);
         let mut workspace = spare().pop().unwrap_or_default();
-        let result = self.transcribe_in(&mut workspace, mel, samples, prepared, draft, cancel);
-        spare().push(workspace);
-        let mut transcript = result?;
-        transcript.transcript.work.computed_frames = mel.stored_frames().get();
-        Ok(transcript)
-    }
-
-    fn transcribe_in(
-        &self,
-        workspace: &mut Workspace,
-        mel: &Mel,
-        samples: &[f32],
-        prepared: &Plan,
-        draft: Option<&[u32]>,
-        cancel: Cancel<'_>,
-    ) -> Result<crate::TranscriptionReport> {
-        let model = &self.model;
-        let Workspace {
-            audio,
-            decoder,
-            right,
-        } = workspace;
-        let pass = Pass {
-            engine: self,
-            prepared,
-            cancel,
-        };
-        let mut preview_tokens = Vec::new();
-        let mut windows = Vec::new();
-        let mut transcript = transcribe_windows(
-            mel.audio_frames(),
-            prepared.audio_context,
-            |window, work| {
-                let mut stream =
-                    pass.stream(decoder, audio, mel.after(window.start), window.length)?;
-                let hints = draft.filter(|_| window.start == Frames::ZERO);
-                let (mut decoded, retries) = decoding::decode_one(
-                    &mut stream,
-                    &model.vocab,
-                    prepared,
-                    window,
-                    hints.unwrap_or_default(),
-                    cancel,
-                )?;
-                work.fallbacks += retries;
-                if hints.is_some() {
-                    preview_tokens = std::mem::take(&mut decoded.tokens);
-                }
-                if prepared.recover {
-                    decoded.report.recovery =
-                        recovery::retry(&mut decoded, window, samples, work, |cut| {
-                            let parts = window.split_at(cut);
-                            let [(left, a), (right, b)] =
-                                pass.pair([decoder, right], audio, mel, parts)?;
-                            Ok((left, right, a + b))
-                        })?;
-                }
-                windows.push(decoded.report);
-                Ok(decoded)
-            },
-        )?;
-        transcript.preview_tokens = preview_tokens;
-        Ok(crate::TranscriptionReport {
-            transcript,
-            windows,
-            mel_cache_bypassed: false,
-        })
-    }
-}
-
-struct Pass<'a> {
-    engine: &'a Engine,
-    prepared: &'a Plan,
-    cancel: Cancel<'a>,
-}
-
-impl Pass<'_> {
-    /// The encoder scratch can be reused immediately. The stream has
-    /// its own projected audio, even when it runs beside another.
-    fn stream<'a>(
-        &'a self,
-        storage: &'a mut decoder::Storage,
-        audio: &mut EncoderState,
-        mel: MelSection<'_>,
-        length: ContextLength,
-    ) -> Result<Decoder<'a>> {
-        let engine = self.engine;
-        encode(
-            &engine.model.encoder,
-            &engine.compute,
-            mel,
-            length,
-            audio,
-            self.cancel,
-        )?;
-        Decoder::new(
-            &engine.model.decoder,
-            &engine.compute,
-            storage,
-            audio,
-            self.prepared.capacity,
-            engine.audio_cache,
-            self.cancel,
-        )
-    }
-
-    /// Decodes two parts of a clip side by side, each on its own.
-    fn pair(
-        &self,
-        storage: [&mut decoder::Storage; 2],
-        audio: &mut EncoderState,
-        mel: &Mel,
-        parts: [Range<Frames>; 2],
-    ) -> Result<[(DecodedWindow, usize); 2]> {
-        let windows = parts
-            .each_ref()
-            .map(|p| Window::new(p.start, self.prepared.audio_context, p.end - p.start));
-        let [first, second] = parts.map(|part| mel.section(part));
-        let [left, right] = storage;
-        let mut streams = [
-            self.stream(left, audio, first, windows[0].length)?,
-            self.stream(right, audio, second, windows[1].length)?,
-        ];
-        let results = decoding::decode_batch(
-            &mut streams,
-            &self.engine.model.vocab,
-            self.prepared,
-            &windows,
-            self.cancel,
-        )?;
-        let Ok(pair) = results.try_into() else {
-            unreachable!("one result per half")
-        };
-        Ok(pair)
-    }
-}
-
-/// Goes through a clip of `frames`, and puts the segments of its windows on one clock.
-fn transcribe_windows(
-    frames: Frames,
-    context: AudioContext,
-    mut transcribe: impl FnMut(Window, &mut crate::transcript::Work) -> Result<DecodedWindow>,
-) -> Result<Transcript> {
-    let mut transcript = Transcript::default();
-    let mut first = Frames::ZERO;
-    let mut seen = Frames::ZERO;
-    while frames - first > TOO_SHORT {
-        let window = Window::new(first, context, frames - first);
-        let end = first + window.longest_advance();
-        transcript.work.windows += 1;
-        // An unfinished segment can move the next start back into audio already encoded.
-        // With small and medium q5_0, the transcribe bench's long and npsc-long clips
-        // each took two windows with zero overlap. Advancing farther could drop speech.
-        transcript.work.overlap_frames += seen.min(end).saturating_sub(first).get();
-        seen = seen.max(end);
-        let decoded = transcribe(window, &mut transcript.work)?;
-        // Anything else would repeat audio for ever, skip some, or run past the end.
-        assert!(decoded.advance > Frames::ZERO && decoded.advance <= window.longest_advance());
-        transcript
-            .segments
-            .extend(decoded.segments.into_iter().map(|s| s.on_clip(first)));
-        first += decoded.advance;
-    }
-    Ok(transcript)
-}
-
-#[cfg(test)]
-mod tests {
-    use std::cell::Cell;
-
-    use super::*;
-    use crate::Positions;
-    use crate::error::Error;
-    use crate::language::Language;
-    use crate::loader::tests::sample_model;
-    use crate::options::{AverageLogProb, BeamWidth, NoSpeechProb, TemperatureLadder, Timing};
-    use crate::transcript::WindowSegment;
-
-    fn fixed() -> AudioContext {
-        AudioContext::Fixed(50.try_into().expect("positions"))
-    }
-
-    const FIT: AudioContext = AudioContext::Fit {
-        margin: Positions::new(5),
-        minimum: None,
-    };
-
-    /// What a scripted window gives: its segments in frames from its start, and its advance.
-    type Scripted<'a> = (&'a [(usize, usize, &'a str)], usize);
-
-    /// The windows that were asked for, as first frame, frames encoded and frames remaining, and the
-    /// segments of the clip in frames.
-    type Windows = (Vec<(usize, usize, usize)>, Vec<(u128, u128, String)>);
-
-    fn scripted(frames: usize, context: AudioContext, script: &[Scripted<'_>]) -> Windows {
-        let mut asked = Vec::new();
-        let transcript = transcribe_windows(Frames::new(frames), context, |window, _| {
-            let (segments, advance) = script[asked.len()];
-            asked.push((
-                window.start.get(),
-                window.length.frames().get(),
-                window.remaining.get(),
-            ));
-            let segments = segments.iter().map(|&(start, end, text)| WindowSegment {
-                start: Frames::new(start),
-                end: Frames::new(end),
-                text: text.to_owned(),
-                no_speech_prob: 0.0,
-                avg_logprob: 0.0,
-            });
-            Ok(DecodedWindow {
-                report: Default::default(),
-                segments: segments.collect(),
-                tokens: Vec::new(),
-                advance: Frames::new(advance),
-            })
-        })
-        .expect("it decodes");
-        assert_eq!(asked.len(), script.len(), "windows");
-        let frames = |time: std::time::Duration| time.as_millis() / 10;
-        let segments = transcript.segments.into_iter();
-        let segments = segments.map(|s| (frames(s.start), frames(s.end), s.text));
-        (asked, segments.collect())
-    }
-
-    #[test]
-    fn each_window_starts_where_the_last_one_says() {
-        // One that leaves an unfinished segment to the next, one of silence, and one that starts at
-        // an odd frame and needs less than the full context.
-        let script: [Scripted<'_>; 4] = [
-            (&[(0, 20, " a"), (24, 40, " b")], 40),
-            (&[(20, 60, " c")], 100),
-            (&[], 2971),
-            (&[(2, 30, " d")], 30),
-        ];
-        let (asked, segments) = scripted(3141, FIT, &script);
-        assert_eq!(
-            asked,
-            [
-                (0, 3000, 3141),
-                (40, 3000, 3101),
-                (140, 3000, 3001),
-                (3111, 40, 30)
-            ]
-        );
-        let expected = [
-            (0, 20, " a"),
-            (24, 40, " b"),
-            (60, 100, " c"),
-            (3113, 3141, " d"),
-        ];
-        assert_eq!(segments, expected.map(|(a, b, t)| (a, b, t.to_owned())));
-    }
-
-    #[test]
-    fn ten_frames_are_too_short_for_a_window() {
-        for frames in 0..=10 {
-            assert_eq!(scripted(frames, FIT, &[]), (Vec::new(), Vec::new()));
-            let (asked, _) = scripted(100 + frames, fixed(), &[(&[], 100)]);
-            assert_eq!(asked, [(0, 100, 100 + frames)]);
-        }
-        assert_eq!(scripted(11, FIT, &[(&[], 11)]).0, [(0, 22, 11)]);
-        let two = scripted(111, fixed(), &[(&[], 100), (&[], 11)]).0;
-        assert_eq!(two, [(0, 100, 111), (100, 100, 11)]);
-    }
-
-    #[test]
-    fn a_window_that_fails_ends_the_transcription() {
-        let mut windows = 0;
-        let result = transcribe_windows(Frames::new(300), fixed(), |window, _| {
-            windows += 1;
-            if windows == 2 {
-                return Err(Error::Cancelled);
-            }
-            Ok(DecodedWindow {
-                report: Default::default(),
-                segments: Vec::new(),
-                tokens: Vec::new(),
-                advance: window.longest_advance(),
-            })
+        let windows = transcribe_windows(input.mel.audio_frames(), plan.audio_context, |window| {
+            pass.window(&mut workspace, window, draft.take())
         });
-        assert!(matches!(result, Err(Error::Cancelled)));
-        assert_eq!(windows, 2);
-    }
-
-    fn engine(threads: usize) -> Engine {
-        load(threads, None)
-    }
-
-    fn load(threads: usize, isa: Option<Level>) -> Engine {
-        // Exercise the public loader, including packing the fixture for this engine.
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
-        std::fs::create_dir_all(&dir).expect("test directory");
-        let path = dir.join(format!(
-            "whisper-{}-{:?}.bin",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::write(&path, sample_model()).expect("write test model");
-        let options = EngineOptions {
-            threads: NonZeroUsize::new(threads),
-            isa,
-            ..EngineOptions::default()
-        };
-        let result = Engine::load(&path, &options);
-        std::fs::remove_file(path).expect("remove test model");
-        let loaded = result.expect("load test model");
-        assert_eq!(
-            loaded.compute().isa().level(),
-            isa.unwrap_or_else(|| Isa::detect().level())
-        );
-        loaded
-    }
-
-    #[test]
-    fn the_requested_level_is_checked_before_opening_the_model() {
-        for level in [Level::Scalar, Level::Avx, Level::Avx2] {
-            let options = EngineOptions {
-                isa: Some(level),
-                threads: Some(NonZeroUsize::MIN),
-                ..EngineOptions::default()
-            };
-            let result = Engine::load(Path::new(""), &options);
-            if level <= Isa::detect().level() {
-                assert!(matches!(result, Err(Error::Io { .. })));
-            } else {
-                assert!(matches!(
-                    result,
-                    Err(Error::Options(OptionError::UnsupportedIsa(requested))) if requested == level
-                ));
-            }
-        }
-    }
-
-    #[test]
-    fn prepared_options_are_bound_to_the_loading_engine() {
-        let first = engine(1);
-        let second = engine(1);
-        let prepared = first.prepare_options(options(FIT)).expect("valid options");
-        let report = first
-            .transcribe(&[], &prepared, Cancel::never())
-            .expect("empty clip");
-        assert!(report.transcript.segments.is_empty());
-        assert!(matches!(
-            second.transcribe(&[], &prepared, Cancel::never()),
-            Err(Error::Options(_))
-        ));
-    }
-
-    /// A tone that changes all the time.
-    fn sound(frames: usize) -> Vec<f32> {
-        (0..u16::try_from(Frames::new(frames).samples() / 16).expect("short"))
-            .flat_map(|i| {
-                let pitch = 0.05 + f32::from(i % 997) / 500.0;
-                let loudness = f32::from(i % 613) / 700.0;
-                (0..16u8).map(move |j| loudness * (pitch * f32::from(j)).sin())
-            })
-            .collect()
-    }
-
-    fn options(audio_context: AudioContext) -> TranscribeOptions {
-        TranscribeOptions {
-            beam: BeamWidth::new(2).expect("width"),
-            audio_context,
-            ..TranscribeOptions::new(Language::NORWEGIAN)
-        }
-    }
-
-    /// The same as [`Engine::transcribe`], but nothing is left from one window to the next.
-    fn with_fresh_state(
-        engine: &Engine,
-        samples: &[f32],
-        options: &TranscribeOptions,
-    ) -> Transcript {
-        let Engine {
-            model,
-            compute,
-            audio_cache,
-            ..
-        } = engine;
-        let cancel = Cancel::never();
-        let mel = log_mel(&model.mel_filters, compute, samples, cancel).expect("a spectrogram");
-        let context = options.audio_context;
-        transcribe_windows(mel.audio_frames(), context, |window, _| {
-            let mut audio = EncoderState::default();
-            encode(
-                &model.encoder,
-                compute,
-                mel.after(window.start),
-                window.length,
-                &mut audio,
-                cancel,
-            )?;
-            let mut storage = decoder::Storage::default();
-            let mut decoder = Decoder::new(
-                &model.decoder,
-                compute,
-                &mut storage,
-                &audio,
-                2,
-                *audio_cache,
-                cancel,
-            )?;
-            decoding::decode_window(&mut decoder, &model.vocab, options, window, cancel)
+        spare().push(workspace);
+        let windows = windows?;
+        Ok(TranscriptionReport {
+            transcript: windows.transcript,
+            windows: windows.reports,
+            mel: input.work,
         })
-        .expect("it decodes")
-    }
-
-    #[test]
-    fn windows_leave_nothing_behind_and_threads_change_nothing() {
-        for isa in Isa::all() {
-            // Windows of equal size, and a full one followed by a short one.
-            for (frames, context, windows) in [(350, fixed(), 4), (3200, FIT, 2)] {
-                let (samples, options) = (sound(frames), options(context));
-                let one = load(1, Some(isa.level()));
-                let prepared = one.prepare_options(options.clone()).expect("options");
-                let found = one
-                    .transcribe(&samples, &prepared, Cancel::never())
-                    .expect("a transcript")
-                    .transcript;
-                assert_eq!(
-                    found.segments,
-                    with_fresh_state(&one, &samples, &options).segments
-                );
-                assert_eq!(found.work.windows, windows);
-                // The buffers of a transcription with other options, and of this one, change nothing.
-                let greedy = TranscribeOptions {
-                    beam: BeamWidth::GREEDY,
-                    audio_context: AudioContext::Full,
-                    ..options.clone()
-                };
-                let greedy = one.prepare_options(greedy).expect("greedy");
-                let used = one.transcribe(&sound(frames + 77), &greedy, Cancel::never());
-                assert!(used.is_ok());
-                let again = one
-                    .transcribe(&samples, &prepared, Cancel::never())
-                    .expect("again");
-                assert_eq!(found, again.transcript);
-                let threaded = load(5, Some(isa.level()));
-                let prepared = threaded.prepare_options(options).expect("options");
-                let other = threaded
-                    .transcribe(&samples, &prepared, Cancel::never())
-                    .expect("threaded");
-                assert_eq!(found, other.transcript);
-
-                // The model must hear a difference between the windows, or this shows nothing.
-                let mut heard: Vec<u32> = found
-                    .segments
-                    .iter()
-                    .map(|s| s.avg_logprob.to_bits())
-                    .collect();
-                heard.sort_unstable();
-                heard.dedup();
-                assert_eq!(heard.len(), windows);
-                let end = found.segments.last().expect("not empty").end;
-                assert!(end <= Frames::new(frames).duration());
-            }
-        }
-    }
-
-    #[test]
-    fn a_growing_section_matches_a_fresh_clip_including_temperature_retries() {
-        for isa in Isa::all() {
-            let engine = load(2, Some(isa.level()));
-            let mut options = options(fixed());
-            options.thresholds.avg_logprob = AverageLogProb::ALWAYS_SUSPECT;
-            options.thresholds.no_speech_prob = NoSpeechProb::NEVER_DROP;
-            options.fallback = TemperatureLadder::new(vec![0.3, 0.7]).expect("ladder");
-            options.timing = Timing::Timed {
-                max_tokens: NonZeroUsize::new(5),
-            };
-            let options = engine.prepare_options(options).expect("options");
-            let audio = sound(210);
-            let mut stream = Spectrogram::default();
-            let cancel = Cancel::never();
-            let start = 512;
-            for end in [13000, audio.len(), 23007] {
-                let old = stream.samples().len();
-                if old < end {
-                    stream.append(&audio[old..end]);
-                }
-                let fresh = engine
-                    .transcribe(&audio[start..end], &options, cancel)
-                    .expect("clip")
-                    .transcript;
-                let section = engine
-                    .transcribe_mel(&stream, start..end, &options, cancel)
-                    .expect("section")
-                    .transcript;
-                assert_eq!(section.segments, fresh.segments);
-                let work = section.work;
-                assert!(work.windows > 0);
-                assert_eq!(work.fallbacks, 2 * work.windows);
-                assert_eq!(work.windows, fresh.work.windows);
-                assert_eq!(work.recovery_halves, 0);
-                assert_eq!(
-                    work.reused_frames + work.computed_frames,
-                    fresh.work.computed_frames
-                );
-                assert_eq!(work.reused_frames > 0, old > 0);
-            }
-            assert!(matches!(
-                engine.transcribe_mel(&stream, 0..audio.len() + 1, &options, cancel),
-                Err(Error::Options(_))
-            ));
-        }
-    }
-
-    #[test]
-    fn paired_windows_match_standalone_with_and_without_retries() {
-        for isa in Isa::all() {
-            let engine = load(3, Some(isa.level()));
-            let cancel = Cancel::never();
-            let mel = log_mel(
-                &engine.model.mel_filters,
-                &engine.compute,
-                &sound(105),
-                cancel,
-            )
-            .expect("mel");
-            let cut = Frames::new(37);
-            let parts = [Frames::ZERO..cut, cut..mel.audio_frames()];
-            let mut workspace = Workspace::default();
-            for width in [1, 3] {
-                for fallback in [false, true] {
-                    let mut options = options(FIT);
-                    options.beam = width.try_into().expect("width");
-                    options.timing = Timing::Timed {
-                        max_tokens: NonZeroUsize::new(6),
-                    };
-                    if fallback {
-                        options.thresholds.avg_logprob = AverageLogProb::ALWAYS_SUSPECT;
-                        options.thresholds.no_speech_prob = NoSpeechProb::NEVER_DROP;
-                    } else {
-                        options.fallback = TemperatureLadder::OFF;
-                    }
-                    let prepared = engine.prepare_options(options).expect("options");
-                    let prepared = engine.checked_options(&prepared).expect("same engine");
-                    let pass = Pass {
-                        engine: &engine,
-                        prepared,
-                        cancel,
-                    };
-                    let Workspace {
-                        decoder,
-                        right,
-                        audio,
-                    } = &mut workspace;
-                    let pair = pass
-                        .pair([decoder, right], audio, &mel, parts.clone())
-                        .expect("batch");
-                    for ((text, count), part) in pair.into_iter().zip(&parts) {
-                        let window = Window::new(part.start, FIT, part.end - part.start);
-                        let mut stream = pass
-                            .stream(decoder, audio, mel.section(part.clone()), window.length)
-                            .expect("stream");
-                        let single = decoding::decode_one(
-                            &mut stream,
-                            &engine.model.vocab,
-                            prepared,
-                            window,
-                            &[],
-                            cancel,
-                        )
-                        .expect("single");
-                        assert_eq!((text, count), single);
-                        assert_eq!(count, prepared.fallback.as_slice().len());
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn greedy_previews_recheck_every_token_on_the_new_audio() {
-        for isa in Isa::all() {
-            let engine = load(3, Some(isa.level()));
-            let cancel = Cancel::never();
-            let options = PreviewOptions::from(&options(FIT));
-            let options = engine
-                .prepare_preview_options(options)
-                .expect("preview options");
-            let mut mel = Spectrogram::default();
-            let mut draft = Vec::new();
-            for len in [30, 40, 56, 65] {
-                mel.append(&sound(len));
-                let range = 0..mel.samples().len();
-                let verified = engine
-                    .preview_mel(&mel, range.clone(), &options, &draft, cancel)
-                    .expect("preview")
-                    .transcript;
-                let plain = engine
-                    .preview_mel(&mel, range.clone(), &options, &[], cancel)
-                    .expect("plain")
-                    .transcript;
-                assert_eq!(verified.segments, plain.segments);
-                assert_eq!(verified.preview_tokens, plain.preview_tokens);
-                assert!(!plain.preview_tokens.is_empty());
-                let fresh = engine
-                    .transcribe_mel(&mel, range, &options.0, cancel)
-                    .expect("ordinary")
-                    .transcript;
-                assert_eq!(verified.segments, fresh.segments);
-                assert!(fresh.preview_tokens.is_empty());
-                draft = verified.preview_tokens;
-            }
-        }
-    }
-
-    #[test]
-    fn overlap_counts_real_frames_seen_again_but_never_silence() {
-        let transcript = transcribe_windows(Frames::new(205), fixed(), |window, _| {
-            Ok(DecodedWindow {
-                report: Default::default(),
-                segments: Vec::new(),
-                tokens: Vec::new(),
-                advance: if window.start == Frames::ZERO {
-                    Frames::new(60)
-                } else {
-                    window.longest_advance()
-                },
-            })
-        })
-        .expect("windows");
-        assert_eq!(transcript.work.windows, 3);
-        assert_eq!(transcript.work.overlap_frames, 40);
-    }
-
-    #[test]
-    fn the_caller_can_stop_it_at_any_point() {
-        let (engine, samples) = (engine(2), sound(250));
-        let options = engine.prepare_options(options(fixed())).expect("options");
-        let mut stops = 0;
-        loop {
-            let asked = Cell::new(0);
-            let stop = || asked.replace(asked.get() + 1) == stops;
-            match engine.transcribe(&samples, &options, Cancel::when(&stop)) {
-                Ok(_) => break,
-                Err(error) => assert!(matches!(error, Error::Cancelled)),
-            }
-            stops += 1;
-        }
-        // Three windows with at least two layers each.
-        assert!(stops > 6, "{stops}");
-    }
-
-    #[test]
-    fn options_the_model_cannot_follow_are_refused_without_audio() {
-        let engine = engine(1);
-        let good = options(AudioContext::Full);
-        let prepared = engine.prepare_options(good.clone()).expect("options");
-        let none = engine
-            .transcribe(&[], &prepared, Cancel::never())
-            .expect("empty clip");
-        assert_eq!(none.transcript, Transcript::default());
-        let bad = TranscribeOptions {
-            language: "yue".parse().expect("a language of newer models"),
-            ..good
-        };
-        assert!(matches!(
-            engine.prepare_preview_options(PreviewOptions::from(&bad)),
-            Err(Error::Options(_))
-        ));
-        assert!(matches!(
-            engine.prepare_options(bad),
-            Err(Error::Options(_))
-        ));
-    }
-
-    #[test]
-    fn an_engine_can_be_shared_between_threads() {
-        fn shared<T: Send + Sync>() {}
-        shared::<Engine>();
     }
 }

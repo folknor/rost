@@ -23,12 +23,11 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryR
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use roest_whisper::transcript::Work;
 use roest_whisper::{
-    Cancel, Engine, Error, PreparedOptions, PreparedPreview, Result, TranscribeOptions,
+    Cancel, Engine, Error, PreparedOptions, PreparedPreview, Result, TranscribeOptions, Work,
 };
 
-use super::job::{Guess, Reply};
+use super::job::Reply;
 use crate::audio::SAMPLE_RATE;
 use crate::listen::{DictationId, Dropped, Kept, Listener, Lost};
 use crate::live::{Job, ListenerEvent, LiveListener, Snapshot};
@@ -180,16 +179,14 @@ struct Completion {
 
 impl Completion {
     fn diagnostic(&self) -> Diagnostic {
-        fn outcome<T>(result: &Result<(T, Work)>) -> JobOutcome {
-            match result {
-                Ok((_, work)) => JobOutcome::Done(*work),
-                Err(Error::Cancelled) => JobOutcome::Cancelled,
-                Err(_) => JobOutcome::Failed,
-            }
-        }
-        let (request, preview, outcome) = match &self.reply {
-            Reply::Preview(request, result) => (request, true, outcome(result)),
-            Reply::Final(request, result) => (request, false, outcome(result)),
+        let (request, preview, result) = match &self.reply {
+            Reply::Preview(request, result) => (request, true, result),
+            Reply::Final(request, result) => (request, false, result),
+        };
+        let outcome = match result {
+            Ok((_, work)) => JobOutcome::Done(*work),
+            Err(Error::Cancelled) => JobOutcome::Cancelled,
+            Err(_) => JobOutcome::Failed,
         };
         Diagnostic::Job {
             range: request.range.clone(),
@@ -628,29 +625,24 @@ fn worker(
 
 fn run(decoders: &Decoders, job: Job, shutdown: &AtomicBool, notes: &mut fn(Note<'_>)) -> Reply {
     match job {
-        Job::Preview { request, draft } => {
+        Job::Preview(request) => {
             // Dictation::start enables previews only with these same decoders.
             let options = decoders.preview.as_ref().expect("previews enabled");
             let stop = || request.cancelled() || shutdown.load(Ordering::SeqCst);
             let result = decoders
                 .engine
-                .preview_mel(
+                .preview(
                     &request.clip,
                     0..request.range.len(),
                     options,
-                    &draft,
                     Cancel::when(&stop),
                 )
-                .map(|report| {
-                    let text = preview_text(&report.transcript, notes);
-                    let tokens = report.transcript.preview_tokens;
-                    (Guess { text, tokens }, report.transcript.work)
-                });
+                .map(|report| (preview_text(&report.transcript, notes), report.work()));
             Reply::Preview(request, result)
         }
         Job::Final(request) => {
             let stop = || request.cancelled() || shutdown.load(Ordering::SeqCst);
-            let result = decoders.cleaner.transcribe_mel(
+            let result = decoders.cleaner.transcribe_growing(
                 &decoders.engine,
                 &request.clip,
                 request.range.len(),

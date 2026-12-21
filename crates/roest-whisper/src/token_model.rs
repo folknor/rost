@@ -4,7 +4,6 @@ pub(crate) mod scoring;
 mod window;
 
 pub use scoring::{InvalidScores, RankRequest, Ranked, Selection};
-pub(crate) use window::TOO_SHORT;
 pub use window::Window;
 
 use crate::cancel::Cancel;

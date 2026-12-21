@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use roest_whisper::{Segment, Transcript};
@@ -96,7 +97,7 @@ impl Script {
     fn apply(&mut self, job: &Job, transcript: &Transcript) {
         TextState::complete(
             std::iter::once(&mut self.text),
-            job.answer(transcript.text(), transcript.preview_tokens.clone()),
+            job.answer(transcript.text()),
         );
     }
 
@@ -113,8 +114,6 @@ impl Script {
 /// What a scripted model writes: where the job starts and ends, in frames.
 fn said(range: &Range<usize>) -> Transcript {
     Transcript {
-        work: Default::default(),
-        preview_tokens: Vec::new(),
         segments: vec![Segment {
             start: Duration::ZERO,
             end: Duration::ZERO,
@@ -607,25 +606,28 @@ fn a_fast_revision_waits_for_a_whole_word_and_never_becomes_final() {
 }
 
 #[test]
-fn only_an_accepted_preview_at_the_same_start_supplies_drafts() {
+fn previews_of_one_window_share_the_clip_that_remembers_them() {
+    let clip = |job: Job| {
+        let (Job::Preview(request) | Job::Final(request)) = job;
+        Arc::as_ptr(&request.clip)
+    };
     let mut live = live();
     live.push_frames(&[SPEECH; 8]);
     let first = live.job().expect("preview");
-    let mut result = said(&first.range());
-    result.preview_tokens = vec![1, 2, 3];
-    live.apply(&first, &result);
+    let start = first.range().start;
+    live.apply(&first, &said(&first.range()));
+    // The worker is done with a job before the next one is made.
+    let kept = clip(first);
     live.push_frames(&[SPEECH; 250]);
     let next = live.job().expect("same window");
-    assert!(matches!(&next, Job::Preview { draft, .. } if draft == &[1, 2, 3]));
-    live.apply(&next, &result);
+    assert_eq!(next.range().start, start);
+    live.apply(&next, &said(&next.range()));
+    assert_eq!(clip(next), kept);
     live.push_frames(&[SPEECH; 8]);
     let rolled = live.job().expect("another window");
-    assert_ne!(rolled.range().start, first.range().start);
-    assert!(matches!(&rolled, Job::Preview { draft, .. } if draft.is_empty()));
-    live.apply(&rolled, &result);
-    live.end();
-    let final_job = live.job().expect("final");
-    assert!(matches!(final_job, Job::Final(_)));
+    assert!(rolled.is_preview());
+    assert_ne!(rolled.range().start, start);
+    assert_ne!(clip(rolled), kept);
 }
 
 #[test]

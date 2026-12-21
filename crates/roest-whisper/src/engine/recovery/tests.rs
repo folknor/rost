@@ -15,6 +15,14 @@ fn piece(frames: usize, text: &str) -> DecodedWindow {
     }
 }
 
+/// The text of the whole of [`audio`], which ends at the frame `end`.
+fn original(end: usize, text: &str) -> DecodedWindow {
+    DecodedWindow {
+        advance: Frames::new(1200),
+        ..piece(end, text)
+    }
+}
+
 fn audio() -> Vec<f32> {
     (0..1200)
         .flat_map(|i| {
@@ -30,24 +38,55 @@ fn audio() -> Vec<f32> {
         .collect()
 }
 
+/// A window over 12 s of a clip that begins at the frame `start`.
+fn window(start: usize) -> Window {
+    Window {
+        start: Frames::new(start),
+        length: 600.try_into().expect("length"),
+        remaining: Frames::new(1200),
+    }
+}
+
+const HALVES: Split = Split {
+    left: Frames::new(600),
+    right: Frames::new(600),
+};
+
+#[test]
+fn a_split_covers_what_was_heard_on_the_clock_of_the_clip() {
+    let decoded = original(300, " one two");
+    let samples = [vec![0.0; 70 * SAMPLES_PER_FRAME], audio()].concat();
+    let split = Split::find(&decoded, window(70), &samples).expect("a split");
+    assert_eq!(split, HALVES);
+    let frames = |range: Range<Frames>| range.start.get()..range.end.get();
+    assert_eq!(
+        split.parts(Frames::new(70)).map(frames),
+        [70..670, 670..1270]
+    );
+}
+
 #[test]
 fn keeps_both_pieces_on_one_clock_even_when_the_original_was_the_suffix() {
-    let mut original = piece(300, " six seven").segments;
-    split(&mut original, &audio(), &mut Work::default(), |cut| {
-        assert_eq!(cut, Frames::new(600));
-        Ok((
-            piece(600, " one two three"),
-            piece(600, " four five six seven"),
-            0,
-        ))
-    })
-    .expect("two pieces");
-    assert_eq!(original.len(), 2);
-    assert_eq!(original[0].text, " one two three");
-    assert_eq!(original[0].end, Frames::from_secs(6));
-    assert_eq!(original[1].text, " four five six seven");
-    assert_eq!(original[1].start, Frames::from_secs(6));
-    assert_eq!(original[1].end, Frames::from_secs(12));
+    let mut decoded = original(300, " six seven");
+    decoded.report.fallbacks = 1;
+    let mut left = piece(600, " one two three");
+    left.report.fallbacks = 2;
+    let mut right = piece(600, " four five six seven");
+    right.report.fallbacks = 4;
+    HALVES
+        .settle(&mut decoded, Ok([left, right]))
+        .expect("two pieces");
+    assert_eq!(decoded.report.recovery, Recovery::Accepted);
+    assert_eq!(decoded.report.fallbacks, 7);
+    // Only the text is replaced, not how far the clip moves on.
+    assert_eq!(decoded.advance, Frames::new(1200));
+    let segments = decoded.segments;
+    assert_eq!(segments.len(), 2);
+    assert_eq!(segments[0].text, " one two three");
+    assert_eq!(segments[0].end, Frames::from_secs(6));
+    assert_eq!(segments[1].text, " four five six seven");
+    assert_eq!(segments[1].start, Frames::from_secs(6));
+    assert_eq!(segments[1].end, Frames::from_secs(12));
 }
 
 #[test]
@@ -65,39 +104,35 @@ fn needs_a_long_gap_and_activity_after_the_last_segment() {
         (300, vec![0.01; 1200 * SAMPLES_PER_FRAME]),
         (300, vec![0.; 1200 * SAMPLES_PER_FRAME]),
     ] {
-        split(
-            &mut piece(end, " test").segments,
-            &samples,
-            &mut Work::default(),
-            |_| panic!("unexpected retry"),
-        )
-        .expect("unchanged");
+        let decoded = original(end, " test");
+        assert_eq!(Split::find(&decoded, window(0), &samples), None);
     }
-    split(&mut Vec::new(), &audio(), &mut Work::default(), |_| {
-        panic!("empty window")
-    })
-    .expect("no speech");
+    let mut empty = original(300, " test");
+    empty.segments.clear();
+    assert_eq!(Split::find(&empty, window(0), &audio()), None);
 }
 
 #[test]
 fn rejects_a_partial_uncertain_or_runaway_piece() {
-    let original = piece(300, " one two").segments;
+    let before = original(300, " one two");
     for bad in 0..5 {
-        let mut result = original.clone();
-        split(&mut result, &audio(), &mut Work::default(), |cut| {
-            assert_eq!(cut, Frames::new(600));
-            let mut part = piece(600, " four five six");
-            match bad {
-                0 => part.segments.clear(),
-                1 => part.advance = Frames::new(599),
-                2 => part.segments[0].avg_logprob = -0.6,
-                3 => part.segments[0].end = Frames::from_secs(1),
-                _ => part.segments[0].text = " other".repeat(32),
-            }
-            Ok((piece(600, " one two three"), part, 0))
-        })
-        .expect("original");
-        assert_eq!(result, original);
+        let mut decoded = before.clone();
+        let mut left = piece(600, " one two three");
+        left.report.fallbacks = 3;
+        let mut part = piece(600, " four five six");
+        match bad {
+            0 => part.segments.clear(),
+            1 => part.advance = Frames::new(599),
+            2 => part.segments[0].avg_logprob = -0.6,
+            3 => part.segments[0].end = Frames::from_secs(1),
+            _ => part.segments[0].text = " other".repeat(32),
+        }
+        HALVES
+            .settle(&mut decoded, Ok([left, part]))
+            .expect("original");
+        assert_eq!(decoded.segments, before.segments);
+        assert_eq!(decoded.report.recovery, Recovery::UncredibleHalf);
+        assert_eq!(decoded.report.fallbacks, 3);
     }
 }
 
@@ -125,46 +160,32 @@ fn extra_words_cannot_pay_for_a_lost_phrase() {
 
 #[test]
 fn cancellation_during_recovery_reaches_the_caller() {
-    let mut original = piece(300, " one two").segments;
-    let result = split(&mut original, &audio(), &mut Work::default(), |_| {
-        Err(Error::Cancelled)
-    });
+    let mut decoded = original(300, " one two");
+    let result = HALVES.settle(&mut decoded, Err(Error::Cancelled));
     assert!(matches!(result, Err(Error::Cancelled)));
-    assert_eq!(original, piece(300, " one two").segments);
+    assert_eq!(decoded, original(300, " one two"));
 }
 
 #[test]
-fn failed_recovery_keeps_the_original_and_counts_the_failure() {
-    let before = piece(300, " one two").segments;
-    let mut original = before.clone();
-    let mut work = Work::default();
-    split(&mut original, &audio(), &mut work, |_| {
-        Err(Error::Model("invalid scores".to_owned()))
-    })
-    .expect("original survives");
-    assert_eq!(original, before);
-    assert_eq!(work.recovery_failures, 1);
-    assert_eq!(work.recovery_halves, 0);
+fn failed_recovery_keeps_the_original_and_reports_the_failure() {
+    let before = original(300, " one two");
+    let mut decoded = before.clone();
+    HALVES
+        .settle(&mut decoded, Err(Error::Model("invalid scores".to_owned())))
+        .expect("original survives");
+    assert_eq!(decoded.segments, before.segments);
+    assert_eq!(decoded.report.recovery, Recovery::DecodeFailed);
 }
 
 #[test]
 fn only_a_full_advance_at_the_end_token_can_trigger_recovery() {
-    let window = Window {
-        start: Frames::ZERO,
-        length: 600.try_into().expect("length"),
-        remaining: Frames::new(1200),
-    };
     for (advance, stop) in [
         (1199, crate::StopReason::EndToken),
         (1200, crate::StopReason::ContextLimit),
     ] {
-        let mut decoded = piece(300, " test");
+        let mut decoded = original(300, " test");
         decoded.advance = Frames::new(advance);
         decoded.report.stop = stop;
-        let outcome = retry(&mut decoded, window, &audio(), &mut Work::default(), |_| {
-            panic!("unexpected retry")
-        })
-        .expect("no retry");
-        assert_eq!(outcome, Recovery::NotAttempted);
+        assert_eq!(Split::find(&decoded, window(0), &audio()), None);
     }
 }

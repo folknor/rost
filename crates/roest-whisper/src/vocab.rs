@@ -1,4 +1,8 @@
 //! Token ids, and the text they stand for.
+//!
+//! An id is a plain `u32`, also in the search, where that type means nothing else. A type of its own
+//! would have no rule to hold: any id can index the scores, and what one stands for depends on the
+//! vocabulary, which [`SpecialTokens::classify`] answers. No id crosses the engine's interface.
 
 use std::collections::HashMap;
 

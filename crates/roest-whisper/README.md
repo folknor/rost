@@ -39,8 +39,14 @@ number of tokens, choose `Timing::Timed` or `Timing::Untimed` and supply
 `max_tokens`. Both disable missed-speech recovery. `TemperatureLadder::OFF`
 disables temperature retries independently.
 
-Use `previews` with `Engine::preview_mel` for untimed greedy decoding without
-retries. It can verify a draft from an earlier preview of the same growing clip.
+For audio that is still arriving, append it to a `GrowingClip`. `Engine::transcribe_range`
+gives the same text as `Engine::transcribe` on those samples. `Engine::preview` takes
+`previews` for untimed greedy decoding without retries. The clip remembers its log-mel
+frames and the words of the last preview from the same start, so the next one is faster.
+That never changes the text.
+
+`TranscriptionReport` has the text, a report for each window and what the spectrogram
+took. `TranscriptionReport::work` adds up the counts.
 
 An `Engine` can be shared between threads. `Cancel::when` stops a transcription early.
 

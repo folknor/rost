@@ -5,7 +5,7 @@
 
 use roest_whisper::{
     Cancel, Engine, Error, MAX_LETTERS_PER_SECOND, PreparedOptions, Result, SAMPLE_RATE, Segment,
-    TranscribeOptions, Transcript, TranscriptionReport, WindowReport, transcript::Work,
+    TranscribeOptions, Transcript, TranscriptionReport, WindowReport, Work,
 };
 
 use super::{join, policy};
@@ -78,19 +78,19 @@ impl Cleaner {
         &self.first
     }
 
-    /// Decode a piece from the start of a cached spectrogram. A cut can
-    /// leave samples beyond the end of the piece in the cache.
+    /// Decode a piece from the start of a growing clip. A cut can
+    /// leave samples beyond the end of the piece in the clip.
     #[cfg(feature = "live")]
-    pub(crate) fn transcribe_mel(
+    pub(crate) fn transcribe_growing(
         &self,
         engine: &Engine,
-        clip: &roest_whisper::mel::Spectrogram,
+        clip: &roest_whisper::GrowingClip,
         len: usize,
         cancel: Cancel<'_>,
         observe: &mut dyn FnMut(Note<'_>),
     ) -> Result<(String, Work)> {
         self.clean(
-            |options| engine.transcribe_mel(clip, 0..len, options, cancel),
+            |options| engine.transcribe_range(clip, 0..len, options, cancel),
             len,
             observe,
         )
@@ -123,7 +123,7 @@ impl Cleaner {
         observe: &mut dyn FnMut(Note<'_>),
     ) -> Result<(String, Work)> {
         let first = decode(&self.first)?;
-        let mut work = first.transcript.work;
+        let mut work = first.work();
         let mut text = filtered(&first, observe);
         if is_impossibly_long(&text, n_samples) {
             // Reserve the extra full decode for this symptom. Changing
@@ -131,7 +131,7 @@ impl Cleaner {
             observe(Note::TooLong);
             match decode(&self.full_context) {
                 Ok(report) => {
-                    work += report.transcript.work;
+                    work += report.work();
                     text = better_of(text, filtered(&report, observe), n_samples);
                 }
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
@@ -312,8 +312,6 @@ mod tests {
                 segment(" Takk for at du så på."),
                 segment(" en to tre en to tre en to tre en to tre"),
             ],
-            work: Default::default(),
-            preview_tokens: vec![1, 2],
         };
         assert_eq!(preview_text(&transcript, &mut |_| {}), "en to tre");
     }

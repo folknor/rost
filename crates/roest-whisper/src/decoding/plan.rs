@@ -14,6 +14,7 @@ pub(crate) struct Plan {
     /// Rows shared by the initial beam and subsequent temperature batches.
     pub capacity: usize,
     pub(super) context: usize,
+    /// The most tokens of a draft that this prompt and limit have room to verify.
     pub(super) draft_tokens: usize,
     pub fallback: TemperatureLadder,
     pub thresholds: Thresholds,
@@ -37,7 +38,7 @@ impl Plan {
             capacity,
             context,
             // The last possible output never has to go back into the model.
-            draft_tokens: (limit.count - 1).min(super::DRAFT_TOKENS),
+            draft_tokens: limit.count - 1,
             fallback: options.fallback,
             thresholds: options.thresholds,
             stop_on_repetition: options.stop_on_repetition,
