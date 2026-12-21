@@ -68,9 +68,9 @@ enum Command {
         /// Name of the enrolled word to detect
         #[arg(short, long)]
         name: String,
-        /// Detection threshold (lower = more sensitive)
-        #[arg(short, long, default_value_t = 0.4)]
-        threshold: f32,
+        /// Override the saved DTW distance cutoff (higher accepts more matches)
+        #[arg(short, long)]
+        threshold: Option<f32>,
         /// Path to the wake word models directory (for mel + embedding ONNX)
         #[arg(long, default_value = "./models/wake_word")]
         models_dir: String,

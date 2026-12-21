@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audio::AudioStream;
 use crate::config::{AudioConfig, VadConfig};
+use crate::dtw;
 use crate::embedding::{EMBEDDING_DIM, Embedding, EmbeddingExtractor};
 use crate::vad::SileroVad;
 
@@ -22,7 +23,8 @@ const MAX_SAMPLE_SECONDS: u32 = 5;
 /// 1: 5 mel frames per 80ms, and repeated embeddings at the start of a sample.
 /// 2: 8 mel frames per 80ms, one embedding per 80ms.
 /// 3: the same frames, computed by rost-wake instead of ONNX Runtime, whose rounding differs.
-const ENROLLMENT_FORMAT_VERSION: u32 = 3;
+/// 4: adds a measured DTW distance threshold, with the same embeddings as version 3.
+const ENROLLMENT_FORMAT_VERSION: u32 = 4;
 
 fn default_format_version() -> u32 {
     1
@@ -41,21 +43,40 @@ struct Header {
 pub struct EnrollmentData {
     version: u32,
     pub name: String,
+    pub threshold: f32,
     pub samples: Vec<Vec<Vec<f32>>>,
 }
 
 impl EnrollmentData {
     /// Convert from the typed array format used at runtime.
-    pub fn from_arrays(name: String, samples: Vec<Vec<[f32; EMBEDDING_DIM]>>) -> Self {
+    fn from_arrays(name: String, samples: Vec<Vec<Embedding>>) -> Result<Self> {
+        ensure!(
+            samples.len() >= 2,
+            "At least two recorded samples are needed to measure the threshold"
+        );
+        // Hold each take out in turn. Use the worst nearest-template distance
+        // with 0.05 headroom for new takes and the strict comparison in detect.
+        let mut worst = 0.0_f32;
+        for (index, sample) in samples.iter().enumerate() {
+            let nearest = samples
+                .iter()
+                .enumerate()
+                .filter(|(other, _)| *other != index)
+                .map(|(_, template)| dtw::dtw_distance(sample, template))
+                .fold(f32::INFINITY, f32::min);
+            worst = worst.max(nearest);
+        }
+        let threshold = (worst + 0.05).min(2.0);
         let samples = samples
             .into_iter()
             .map(|seq| seq.into_iter().map(|emb| emb.to_vec()).collect())
             .collect();
-        Self {
+        Ok(Self {
             version: ENROLLMENT_FORMAT_VERSION,
             name,
+            threshold,
             samples,
-        }
+        })
     }
 
     /// Convert to the typed array format for DTW matching.
@@ -89,6 +110,10 @@ impl EnrollmentData {
              {ENROLLMENT_FORMAT_VERSION}. Record the word again with `rost enroll`"
         );
         let data: Self = serde_json::from_str(contents)?;
+        ensure!(
+            (0.0..=2.0).contains(&data.threshold),
+            "DTW threshold must be between 0 and 2"
+        );
         ensure!(
             !data.samples.is_empty() && data.samples.iter().all(|seq| !seq.is_empty()),
             "it has no samples, or an empty one"
@@ -135,6 +160,7 @@ pub fn run(
     vad_model_path: &str,
     audio_config: &AudioConfig,
 ) -> Result<()> {
+    ensure!(num_samples >= 2, "Enrollment requires at least two samples");
     let mut extractor =
         EmbeddingExtractor::new(models_dir).context("Failed to initialize embedding extractor")?;
 
@@ -176,19 +202,16 @@ pub fn run(
         samples.push(embeddings);
     }
 
-    if samples.is_empty() {
-        anyhow::bail!("No samples captured, enrollment failed.");
-    }
-
-    let enrollment = EnrollmentData::from_arrays(name.to_string(), samples);
+    let enrollment = EnrollmentData::from_arrays(name.to_string(), samples)?;
 
     let path = Path::new("enrollments").join(format!("{name}.json"));
     enrollment.save(&path)?;
 
     println!(
-        "\nEnrolled '{}' with {} samples, saved to {}",
+        "\nEnrolled '{}' with {} samples, DTW threshold {:.4}, saved to {}",
         name,
         enrollment.samples.len(),
+        enrollment.threshold,
         path.display()
     );
 
@@ -237,10 +260,12 @@ mod tests {
 
     #[test]
     fn current_version_round_trips() -> Result<()> {
-        let samples = vec![vec![[0.5; EMBEDDING_DIM]; 3]];
-        let data = EnrollmentData::from_arrays("submit".into(), samples.clone());
+        let samples = vec![vec![[0.5; EMBEDDING_DIM]; 3]; 2];
+        let data = EnrollmentData::from_arrays("submit".into(), samples.clone())?;
         let parsed = EnrollmentData::parse(&serde_json::to_string(&data)?)?;
         assert_eq!(parsed.name, "submit");
+        assert_eq!(parsed.threshold, data.threshold);
+        assert!((parsed.threshold - 0.05).abs() < 1e-6);
         assert_eq!(parsed.to_arrays(), samples);
         Ok(())
     }
@@ -251,6 +276,10 @@ mod tests {
         assert!(unversioned.contains("format version 1"), "{unversioned}");
         assert!(unversioned.contains("rost enroll"), "{unversioned}");
 
+        let uncalibrated = parse_error(r#"{"version": 3, "name": "submit", "samples": []}"#);
+        assert!(uncalibrated.contains("format version 3"), "{uncalibrated}");
+        assert!(uncalibrated.contains("rost enroll"), "{uncalibrated}");
+
         let newer = parse_error(r#"{"samples": "a new schema", "version": 99}"#);
         assert!(newer.contains("format version 99"), "{newer}");
     }
@@ -259,7 +288,7 @@ mod tests {
     fn malformed_samples_are_refused() {
         for samples in ["[]", "[[]]", "[[[1.0, 2.0]]]"] {
             let json = format!(
-                r#"{{"version": {ENROLLMENT_FORMAT_VERSION}, "name": "x", "samples": {samples}}}"#
+                r#"{{"version": {ENROLLMENT_FORMAT_VERSION}, "name": "x", "threshold": 0.05, "samples": {samples}}}"#
             );
             assert!(parse_error(&json).contains("it has"), "{samples}");
         }

@@ -1,21 +1,12 @@
 # Findings
 
-## F10. Custom word matching has not been tried since the embeddings changed
+## F10. Calibrated custom word matching still needs a microphone trial
 
-`src/detect.rs`, `src/enroll.rs`. The extractor now gives 12.5 embeddings per second instead of 7.8,
-with different values. The default `detect --threshold` of 0.4 and the length slack of 3 embeddings
-(240 ms) were carried over from the old rate, not measured. Enrollment needs a microphone, so this
-was not run. Enroll a word, run `detect --verbose`, and compare distances for the word and for other
-speech. `README.md` should also say that words enrolled before format version 2 must be recorded
-again; `load` already refuses them with that message.
-
-## F360. Each wake word should carry its own threshold
-
-`config.toml` gives one threshold per configured word, set by hand, and `detect --threshold` one default of 0.4
-for every enrolled word. microWakeWord ships each model with a manifest that holds its own
-`probability_cutoff` and window rule, so a model's threshold travels with it. røst could do the same: store a
-measured threshold in each enrollment file, and read one from a manifest beside a downloaded classifier when
-there is one. From `research/platypush.md`; not measured.
+On plantasjen, enroll at least five takes and run `detect --verbose` with fresh
+takes, similar words and unrelated speech. Check misses and false triggers against
+the saved cutoff and compare with an explicit `--threshold 0.4` run. The cutoff is
+measured from positive takes only. The 3-embedding length slack (240 ms) still
+needs validation at the current embedding rate.
 
 ## F72. Losing and reopening a real microphone is untested
 

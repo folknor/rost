@@ -1,7 +1,8 @@
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use rost_wake::Classifier;
+use serde::Deserialize;
 use tracing::{info, warn};
 
 use crate::config::{Config, WakeWordConfig};
@@ -117,6 +118,30 @@ pub struct WakeWordDetector {
     diag_last_log: std::time::Instant,
 }
 
+#[derive(Deserialize)]
+struct ClassifierManifest {
+    probability_cutoff: Option<f32>,
+}
+
+fn classifier_threshold(classifier_path: &Path, fallback: f32) -> Result<f32> {
+    let path = classifier_path.with_extension("json");
+    let contents = match std::fs::read(&path) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(fallback),
+        Err(err) => return Err(err).with_context(|| format!("Cannot read {}", path.display())),
+    };
+    let manifest: ClassifierManifest = serde_json::from_slice(&contents)
+        .with_context(|| format!("Cannot parse {}", path.display()))?;
+    if let Some(cutoff) = manifest.probability_cutoff {
+        ensure!(
+            (0.0..=1.0).contains(&cutoff),
+            "probability_cutoff in {} must be between 0 and 1",
+            path.display()
+        );
+    }
+    Ok(manifest.probability_cutoff.unwrap_or(fallback))
+}
+
 impl WakeWordDetector {
     pub fn new(config: &WakeWordConfig) -> Result<Self> {
         let classifier_path = Path::new(&config.models_dir).join(format!("{}.onnx", config.model));
@@ -125,10 +150,11 @@ impl WakeWordDetector {
         let classifier = Classifier::read(&file)
             .with_context(|| format!("Cannot load {}", classifier_path.display()))?;
         let classifier_window = classifier.window();
+        let threshold = classifier_threshold(&classifier_path, config.threshold)?;
 
         info!(
             classifier_window,
-            threshold = config.threshold,
+            threshold,
             model = &*config.model,
             "Wake word detector loaded"
         );
@@ -137,7 +163,7 @@ impl WakeWordDetector {
             model: config.model.clone(),
             classifier,
             classifier_window,
-            threshold: config.threshold,
+            threshold,
             embedding_buffer: Vec::with_capacity((classifier_window + 1) * EMBEDDING_DIM),
             edge: RisingEdge::default(),
             diag_max_conf: 0.0,

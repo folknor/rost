@@ -128,7 +128,12 @@ threshold = 0.5
 models_dir = "./models/wake_word"
 ```
 
-The threshold controls sensitivity (0.0-1.0). Lower = more sensitive but more false positives.
+For each wake, submit or cancel classifier, a JSON file beside the ONNX file can
+set its confidence cutoff. For example, place `hey_jarvis.json` beside
+`hey_jarvis.onnx` with `{"probability_cutoff": 0.65}`. The cutoff must be between
+0 and 1. If the file or cutoff is absent, røst uses the configured threshold.
+Lower confidence cutoffs trigger more readily. The ONNX classifier defines its
+input window.
 
 ### End of speech
 
@@ -167,25 +172,31 @@ models_dir = "./models/wake_word"
 
 ### Custom word enrollment
 
-Record your words again if you enrolled them with an older version that used ONNX Runtime.
+Enrollment files before format version 4 must be recorded again.
 
 Instead of training an openWakeWord classifier (requires Python + PyTorch), you can enroll custom words by recording a few samples. This uses DTW on the same neural embeddings the wake word detector already extracts - no training needed.
 
 **Enroll a word** (records 5 samples by default):
 
 ```bash
-cargo run -- enroll --name submit --samples 5
+brokkr run -- enroll --name submit --samples 5
 ```
 
-You'll be prompted to press Enter, then say the word. VAD detects when you stop speaking. Embeddings are saved to `enrollments/submit.json`.
+Press Enter, then say the word. VAD detects when you stop speaking. At least two
+usable takes are required. Røst measures each take's distance to its closest
+other take, adds 0.05 to the highest distance and caps the cutoff at 2. The
+embeddings and cutoff are saved to `enrollments/submit.json`.
 
 **Test detection** in real time:
 
 ```bash
-cargo run -- detect --name submit --threshold 0.4 --verbose
+brokkr run -- detect --name submit --verbose
 ```
 
-Listens on mic and prints detections. Use `--verbose` to see continuous DTW distances - this helps you pick the right threshold. Lower threshold = more sensitive.
+Detection uses the saved cutoff. Use `--verbose` to compare DTW distances for
+fresh takes and unrelated speech. Use `--threshold` to override the cutoff for
+that run. Higher DTW cutoffs accept more matches. Enrolled templates are used
+by `detect`. Live dictation uses ONNX classifiers.
 
 **Tips:**
 - Record in the same environment you'll use (same mic, same room)

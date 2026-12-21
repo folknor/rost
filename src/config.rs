@@ -32,6 +32,7 @@ pub struct AudioConfig {
 #[derive(Debug, Deserialize)]
 pub struct WakeWordConfig {
     pub model: String,
+    /// Confidence cutoff used when the classifier has no manifest cutoff.
     #[serde(default = "default_wakeword_threshold")]
     pub threshold: f32,
     /// Directory holding the classifier. The shared mel and embedding models

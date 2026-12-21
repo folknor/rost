@@ -16,13 +16,14 @@ const LENGTH_SLACK: usize = 3;
 /// Run live detection against enrolled templates.
 pub fn run(
     name: &str,
-    threshold: f32,
+    threshold: Option<f32>,
     models_dir: &Path,
     audio_config: &AudioConfig,
     verbose: bool,
 ) -> Result<()> {
     let path = Path::new("enrollments").join(format!("{name}.json"));
     let enrollment = EnrollmentData::load(&path)?;
+    let threshold = threshold.unwrap_or(enrollment.threshold);
     let templates = enrollment.to_arrays();
 
     let template_lengths: Vec<usize> = templates.iter().map(Vec::len).collect();
