@@ -11,6 +11,11 @@ debug = true
 [test]
 debug = true
 
+# `brokkr run live`: the microphone loop with the text shown live instead of typed.
+[program.live]
+bin = "rost"
+args = ["live-test"]
+
 # The engine is pure Rust down to the last crate, so it has no dependencies at all.
 [[dependency_rule]]
 name = "engine-has-no-dependencies"

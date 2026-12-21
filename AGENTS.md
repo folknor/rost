@@ -76,6 +76,8 @@ When the wake word doesn't fire or STT looks off, work from the bottom of the pi
 
 The main loop also logs a `Wake word diag` line per configured word roughly every 3 seconds of audio at debug level with `max_confidence`, `max_audio_peak`, and `classifications` for the window - quick way to see whether audio is reaching the detector and how close it's getting to threshold.
 
+`brokkr run live` (the `live-test` subcommand) listens on the microphone like røst, but shows instead of types: a green light at the wake word, the live text from `rost-live` while you speak, a ring (terminal bell) when the listener decides you stopped and why, then the final text after an enter mark, and back to waiting. Nothing goes to `ydotool`.
+
 `brokkr run -- probe-dictation recording.wav` feeds a 16 kHz mono PCM-16 WAV through the dictation pipeline. It reports wake-word detections, recording cuts and how dictations end, then prints the text that would be typed. It bypasses the microphone and `ydotool`.
 
 Requires the system package `ydotool`. `crates/rost-bench`, and so `brokkr check`, also needs

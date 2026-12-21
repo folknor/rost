@@ -18,6 +18,7 @@ mod dtw;
 mod embedding;
 mod enroll;
 mod listener;
+mod live_test;
 mod pipeline;
 mod playback;
 mod pulse;
@@ -104,6 +105,8 @@ enum Command {
     /// Run a WAV through everything but the microphone and ydotool, and print
     /// each dictation in it
     ProbeDictation { path: PathBuf },
+    /// Listen on the microphone and show each dictation live instead of typing it
+    LiveTest,
     /// Listen and detect a previously enrolled word in real time
     Detect {
         /// Name of the enrolled word to detect
@@ -209,6 +212,9 @@ fn main() -> Result<()> {
         Some(Command::ProbeDictation { path }) => {
             return run_probe_dictation(&path, &parse_config(&contents)?);
         }
+        Some(Command::LiveTest) => {
+            return live_test::run(&parse_config(&contents)?);
+        }
         Some(Command::Detect {
             name,
             threshold,
@@ -244,20 +250,7 @@ fn main() -> Result<()> {
         config.cancel_word.as_ref(),
     )?;
 
-    let wake_sound = config
-        .audio
-        .wake_sound
-        .as_ref()
-        .map(|path| {
-            let clip = playback::SoundClip::load(path)?;
-            playback::AudioPlayer::new(
-                &clip,
-                &config.audio.output_device,
-                config.audio.sound_volume,
-            )
-        })
-        .transpose()
-        .context("Failed to prepare the wake sound")?;
+    let wake_sound = wake_sound(&config.audio)?;
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let transcriber = stt::Transcriber::new(&config.stt).context("Failed to initialize STT")?;
@@ -278,6 +271,18 @@ fn main() -> Result<()> {
     drop(session.wake_sound.take());
     info!("Røst v2 stopped.");
     Ok(())
+}
+
+fn wake_sound(audio: &config::AudioConfig) -> Result<Option<playback::AudioPlayer>> {
+    audio
+        .wake_sound
+        .as_ref()
+        .map(|path| {
+            let clip = playback::SoundClip::load(path)?;
+            playback::AudioPlayer::new(&clip, &audio.output_device, audio.sound_volume)
+        })
+        .transpose()
+        .context("Failed to prepare the wake sound")
 }
 
 fn run_probe_vad(path: &std::path::Path, config: &config::VadConfig) -> Result<()> {

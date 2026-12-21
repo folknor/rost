@@ -122,7 +122,7 @@ impl Transcriber {
     }
 }
 
-fn options(config: &SttConfig) -> Result<TranscribeOptions> {
+pub fn options(config: &SttConfig) -> Result<TranscribeOptions> {
     let language = config
         .language
         .parse()
