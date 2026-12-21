@@ -106,25 +106,6 @@ derived from it and the rate; a `SampleFormat` with `bytes()`. Enforcement: a
 test that runs the listener at both chunk sizes and compares the events; beyond
 that, review. (app-host 1.4, 1.5, 10.2)
 
-## APP-013 - VAD frame assembly and tail handling are separate across callers
-
-`src/listener.rs` and `src/enroll.rs` each retain a partial frame.
-`Silero::probabilities` pads its final frame with zeros. The live crate and
-the live benchmark split input into frame-sized pushes. Review which callers
-can share streaming frame assembly while keeping the tail policies: the
-listener sends its tail into interrupted dictation, enrollment discards the
-partial VAD frame, and whole-clip classification pads.
-
-## APP-014 - Whisper and bench errors lose their subject
-
-- `rost-whisper` builds `Error::Options` strings ad hoc. "invalid spectrogram
-  range" omits the range and length, and `rules::not_numbers()` omits the
-  window start, step and row. `prompt()` reports a text context too short to
-  start a text as `Error::Model` although options cause it. `Error::Io`
-  displays "cannot read" even for a failed seek, and `Error::Threads` omits the
-  requested count. Use a structured `OptionError` and include the operation and
-  relevant values.
-
 ## APP-015 - Typing failures and a dead worker are told only to the journal
 
 `worker_loop` logs `Failed to type the dictation` at error level and moves on.
@@ -221,10 +202,3 @@ Finished dictations are queued in FIFO order and the app logs when one is
 queued for typing. Window focus can change before or during typing. Decide
 whether the user should be able to withdraw a finished dictation and how to
 identify it. Exercise any new policy with two dictations and a delayed worker.
-
-## APP-151 - Config lookup can report access errors as a missing file
-
-`read_config` checks `Path::exists` before reading. That check returns false
-on metadata errors such as permission denied, triggering the missing-file
-instruction even when the caller needs to fix access. Read once and reserve
-that instruction for `ErrorKind::NotFound`.
