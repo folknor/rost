@@ -15,48 +15,11 @@
 
 Filed from the hygiene hunt. This file covers `crates/rost-vad`, `crates/rost-onnx` and `crates/rost-live`, and the values the library crates share with the binary. The other areas are in `notes/hygiene-app.md`, `notes/hygiene-whisper.md`, `notes/hygiene-vad-live.md` and `notes/hygiene-bench.md`, and the defects in `notes/bugs.md`. Each entry names the scope reports it came from, in parentheses. Unverified: hunters read the code and did not run it.
 
-## VL-001 - The sample rate, the VAD frame, and seconds from samples are spelled everywhere
+## VL-001 - The wake model sample rate is implicit
 
-- Named constants: `audio::SAMPLE_RATE` (`u32`, private) in `src/audio.rs`,
-  `rost_vad::SAMPLE_RATE` and `rost_whisper::SAMPLE_RATE` (both `usize`).
-  `rost-live` imports the rost-vad one and `rost-bench`'s `wav.rs` the
-  rost-whisper one, so one 16 kHz WAV path reads two owners.
-- Bare `16_000`/`16000`/`16000.0` in `src/main.rs` (eight times across the
-  probes and the WAV reader's `sample_rate != 16_000` check), `src/pipeline.rs`,
-  `src/stt.rs` (`is_impossibly_long` writes `letters * 16_000` although the file
-  imports `rost_whisper::SAMPLE_RATE`, plus four times in tests),
-  `src/vad.rs` (`synthetic_probe`), `src/enroll.rs`, `src/pulse/tests.rs`, and
-  `rost-bench/src/live.rs` (`const RATE: f64 = 16_000.0`).
-- Seconds from samples, `x as f32 / 16_000.0`, is written by hand about ten
-  times (six in `main.rs`, plus `pipeline.rs` and `enroll.rs`).
-- The VAD frame: `run_probe_vad` writes `i as f32 * 512.0 / 16_000.0` twice,
-  although `rost_vad::FRAME_SAMPLES` exists. `rost-bench/src/live.rs` advances
-  the unclocked replay by a literal `0.032`, while the clocked replay in the same
-  file uses `FRAME_SAMPLES`. `rost_vad`'s `lib.rs` defines `SAMPLE_RATE`,
-  `FRAME_SAMPLES = 512` and `FRAME_MS = 32` as three independent literals. Prose
-  restates the frame in other units: `attempt.rs` `MAX_GAP` ("0.32 s"),
-  `cut.rs` `MIN_PAUSE` ("96 ms"), `clip.rs`, the `rost-vad` crate doc ("32 ms"),
-  `boundary.rs` `MIN_WORD_GAP` ("320ms"), the `rost-live` doc (256 ms against
-  `8 * FRAME_SAMPLES` in `preview.rs`).
-- `rost-wake` assumes 16 kHz (HOP 80 ms, stride 160) without a constant saying
-  so, and `WakeWords::process` accepts any slice.
-
-None of these has diverged yet. If capture changed rate, the WAV reader would
-still demand 16 kHz and the probes would print wrong times. If `rost-vad` ever
-reported 256-sample frames, the probe's times would silently be off by 2x. The
-duplication between the two library crates is forced, because they may not
-depend on each other. What keeps those copies in step is meant to be a
-`const _: () = assert!(rost_vad::SAMPLE_RATE == rost_whisper::SAMPLE_RATE)` in
-each consumer that sees both (the app and `rost-live`), with the app's
-`audio.rs` copy deleted. Suggested fixes: one app-level constant plus a
-`seconds(samples)` helper; `FRAME_MS` derived from the other two or asserted;
-`Silero::probabilities` returning times so callers have nothing to multiply;
-prose reworded into frames. A `Samples`/`Seconds` newtype or an `Audio16k(&[f32])`
-type was suggested by several hunters to make the rate explicit across crate
-boundaries. Enforcement: the const asserts, plus a brokkr text rule that rejects
-`16000`/`16_000`/`0.032` outside the defining files. (app-host 1.1, 1.2, 1.3;
-app-pipeline 1.1, 1.6; wake 1, 11; vad-onnx 1.1, 1.2; live 1.6, 1.7, 11;
-bench-tooling 1.6)
+The bundled wake models require 16 kHz audio, but rost-wake exposes no
+rate constant. Decide whether to expose the rate, introduce a rate-bearing
+input type, or keep the requirement in the streaming API documentation.
 
 ## VL-006 - rost-live's piece and preview policy are private consts, partly unnamed, and the bench cannot sweep them
 

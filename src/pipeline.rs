@@ -150,7 +150,7 @@ pub fn probe(transcriber: &Transcriber) -> impl FnMut(Event) -> bool {
             let text = transcribe(audio, transcriber, cancel);
             crate::report::line(format_args!(
                 "           {:.2}s: {text:?}",
-                audio.len() as f32 / 16_000.0
+                crate::seconds(audio.len())
             ));
             text
         },
@@ -231,7 +231,7 @@ fn worker(
 
 /// `None` if whisper failed or `cancel` stopped it.
 fn transcribe(audio: &[f32], transcriber: &Transcriber, cancel: Cancel<'_>) -> Option<String> {
-    let duration = audio.len() as f32 / 16000.0;
+    let duration = crate::seconds(audio.len());
     // Measure transcription latency separately from sample-based detector diagnostics.
     let started = std::time::Instant::now();
     match transcriber.transcribe(audio, cancel) {

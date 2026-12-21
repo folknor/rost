@@ -34,6 +34,14 @@ mod report {
     }
 }
 
+const SAMPLE_RATE: usize = rost_vad::SAMPLE_RATE;
+const _: () = assert!(SAMPLE_RATE == rost_whisper::SAMPLE_RATE);
+const _: () = assert!(SAMPLE_RATE == rost_wav::SAMPLE_RATE as usize);
+
+fn seconds(samples: usize) -> f32 {
+    samples as f32 / SAMPLE_RATE as f32
+}
+
 use config::{Config, EnrollmentConfig};
 use listener::{Event, Listener};
 
@@ -44,7 +52,7 @@ struct DiagWindow {
 }
 
 impl DiagWindow {
-    const SAMPLES: usize = 3 * 16_000;
+    const SAMPLES: usize = 3 * SAMPLE_RATE;
 
     fn advance(&mut self, samples: usize) -> bool {
         self.samples += samples;
@@ -297,14 +305,14 @@ fn run_probe_vad(path: &std::path::Path, config: &config::VadConfig) -> Result<(
         .enumerate()
         .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
         .map_or(0, |(i, _)| i);
-    let max_t = max_idx as f32 * 512.0 / 16_000.0;
+    let max_t = seconds(max_idx * rost_vad::FRAME_SAMPLES);
     report::line(format_args!(
         "VAD frames={n} max={max:.4}@t={max_t:.2}s min={min:.4} avg={avg:.4}"
     ));
     // Show ALL high-ish frames
     for (i, &p) in probs.iter().enumerate() {
         if p > 0.05 {
-            let t = i as f32 * 512.0 / 16_000.0;
+            let t = seconds(i * rost_vad::FRAME_SAMPLES);
             report::line(format_args!("  [{i:4}] t={t:.2}s prob={p:.4}"));
         }
     }
@@ -316,7 +324,7 @@ fn run_probe_wakeword(path: &std::path::Path, config: &config::WakeConfig) -> Re
     info!(
         path = ?path,
         samples = samples.len(),
-        seconds = samples.len() as f32 / 16_000.0,
+        seconds = seconds(samples.len()),
         "Loaded WAV"
     );
     let mut words = wakeword::WakeWords::new(
@@ -343,7 +351,7 @@ fn run_probe_wakeword(path: &std::path::Path, config: &config::WakeConfig) -> Re
                 *max = max.max(score.confidence);
             }
             if score.rose || score.confidence > 0.01 {
-                let t = fed as f32 / 16_000.0;
+                let t = seconds(fed);
                 let mark = if score.rose { "  <- rose" } else { "" };
                 report::line(format_args!(
                     "  t={t:6.2}s {word} confidence = {:.4}{mark}",
@@ -367,7 +375,7 @@ fn run_transcribe(path: &std::path::Path, config: &config::SttConfig) -> Result<
     info!(
         path = ?path,
         samples = samples.len(),
-        seconds = samples.len() as f32 / 16_000.0,
+        seconds = seconds(samples.len()),
         "Loaded WAV"
     );
     let transcriber = stt::Transcriber::new(config)?;
@@ -411,10 +419,10 @@ fn run_probe_dictation(path: &std::path::Path, config: &DictationProbeConfig) ->
     let mut fed = 0usize;
     for chunk in samples.chunks(160) {
         fed += chunk.len();
-        listener.process(chunk, |event| report(event, fed as f32 / 16_000.0));
+        listener.process(chunk, |event| report(event, seconds(fed)));
     }
     if let Some(event) = listener.audio_lost("the file ended") {
-        report(event, fed as f32 / 16_000.0);
+        report(event, seconds(fed));
     }
     Ok(())
 }

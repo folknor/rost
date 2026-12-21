@@ -314,7 +314,7 @@ fn record(
             match end {
                 None => {}
                 Some(End::Silence | End::Limit) if endpointer.qualified() => {
-                    return Ok(Some((embeddings, total_samples as f32 / 16000.0)));
+                    return Ok(Some((embeddings, crate::seconds(total_samples))));
                 }
                 Some(_) => return Ok(None),
             }

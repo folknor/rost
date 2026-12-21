@@ -313,17 +313,21 @@ mod tests {
     #[test]
     fn text_that_does_not_fit_in_the_audio_is_impossible() {
         let looped = "Ble godtatt.ble godtatt.ble godtatt.ble godtatt.";
-        assert!(is_impossibly_long(looped, 16_000));
-        assert!(!is_impossibly_long("Ble godtatt.", 16_000));
+        assert!(is_impossibly_long(looped, SAMPLE_RATE));
+        assert!(!is_impossibly_long("Ble godtatt.", SAMPLE_RATE));
         // Really said twice in 3s.
-        assert!(!is_impossibly_long("Hei, Jarvis. Hei, Jarvis.", 3 * 16_000));
+        assert!(!is_impossibly_long(
+            "Hei, Jarvis. Hei, Jarvis.",
+            3 * SAMPLE_RATE
+        ));
         assert!(!is_impossibly_long("", 0));
     }
 
     #[test]
     fn a_second_attempt_must_be_an_improvement() {
         let long = |n: usize| "a".repeat(n);
-        let choose = |first: usize, second: usize| better_of(long(first), long(second), 16_000);
+        let choose =
+            |first: usize, second: usize| better_of(long(first), long(second), SAMPLE_RATE);
         assert_eq!(choose(70, 10).len(), 10);
         assert_eq!(choose(70, 50).len(), 50);
         assert_eq!(choose(50, 70).len(), 50);

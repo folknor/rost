@@ -15,7 +15,7 @@ const _: () = assert!(MIN_PIECE_FRAMES <= PIECE_FRAMES);
 /// with more to go on.
 pub const MIN_PIECE_FRAMES: usize = 10 * SAMPLE_RATE / FRAME_SAMPLES;
 
-/// The fewest quiet frames (320ms) that set the submit word apart from what was
+/// The fewest quiet frames that set the submit word apart from what was
 /// said before it. A phrase like "Hey Jarvis" can have a pause of 260ms inside.
 const MIN_WORD_GAP: usize = 10;
 

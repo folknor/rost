@@ -39,8 +39,11 @@ pub const SAMPLE_RATE: usize = 16_000;
 /// Samples in a frame, the unit that speech is judged in.
 pub const FRAME_SAMPLES: usize = 512;
 
+const _: () = assert!((FRAME_SAMPLES * 1000).is_multiple_of(SAMPLE_RATE));
+
 /// Milliseconds of audio in a frame.
-pub const FRAME_MS: u32 = 32;
+#[allow(clippy::cast_possible_truncation)]
+pub const FRAME_MS: u32 = (FRAME_SAMPLES * 1000 / SAMPLE_RATE) as u32;
 
 /// The whole frames in a time, but at least one.
 const fn frames(ms: u32) -> usize {

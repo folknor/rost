@@ -24,7 +24,7 @@
 //! - Committed: the texts of the pieces already cut off and transcribed. They never change.
 //! - Tentative: previews of the growing piece. The display keeps earlier preview text while
 //!   updating a short tail. Fast guesses may wait for a second reading, up to the
-//!   first result covering another 256 ms. All of it can change at the final decode.
+//!   first result covering another eight frames. All of it can change at the final decode.
 //!   When a cut falls inside that text, the display holds it until the cut and the
 //!   remaining speech have replacement text or the recording ends.
 //! - Nothing is shown before the detector has heard speech. That does not decide the final text.

@@ -1,6 +1,6 @@
 use crate::Threshold;
 
-/// The fewest quiet frames (96 ms) that count as a pause. Shorter ones also
+/// The fewest quiet frames that count as a pause. Shorter ones also
 /// occur inside words, so keep this floor fixed when choosing cut points.
 const MIN_PAUSE: usize = 3;
 

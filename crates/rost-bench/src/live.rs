@@ -56,7 +56,8 @@ pub struct Args {
     passes: NonZeroU32,
 }
 
-const RATE: f64 = 16_000.0;
+const RATE: f64 = rost_vad::SAMPLE_RATE as f64;
+const _: () = assert!(rost_vad::SAMPLE_RATE == rost_whisper::SAMPLE_RATE);
 
 /// What one job left on screen, at a time on the clock.
 struct Update {
@@ -304,7 +305,7 @@ fn replay(
                 break;
             }
             // Wait for the next frame of audio.
-            clock = clock.max(pushed as f64 / RATE) + 0.032;
+            clock = clock.max(pushed as f64 / RATE) + rost_vad::FRAME_SAMPLES as f64 / RATE;
             continue;
         };
         let started = Instant::now();
@@ -593,7 +594,7 @@ mod tests {
         let blank = Snapshot::default();
         let preview = Snapshot {
             tentative: "hei".into(),
-            tentative_range: Some(0..16_000),
+            tentative_range: Some(0..rost_vad::SAMPLE_RATE),
             ..Snapshot::default()
         };
         let mut updates = Vec::new();

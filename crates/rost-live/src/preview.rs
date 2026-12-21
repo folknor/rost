@@ -69,9 +69,9 @@ impl Preview {
                 join(&mut self.prefix, &self.tail);
                 self.prefix_end = self.range.end;
             }
-            // Fast jobs can replace a sentence every 32 ms. Prefer a
+            // Fast jobs can replace a sentence every frame. Prefer a
             // complete guess that survived one more decode. Never hold a
-            // correction beyond the first result 256 ms of audio later,
+            // correction beyond the first result eight frames later,
             // or wait for agreement on a slow worker or across a roll.
             if roll || range.end - self.visible_end >= 8 * FRAME_SAMPLES || text == self.visible {
                 self.visible.clone_from(&text);

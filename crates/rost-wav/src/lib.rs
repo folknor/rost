@@ -1,7 +1,8 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
-const SAMPLE_RATE: u32 = 16_000;
+/// Sample rate accepted by the PCM-16 reader.
+pub const SAMPLE_RATE: u32 = 16_000;
 
 pub const MAX_MONO_SAMPLES: u32 = (u32::MAX - 36) / 2;
 
