@@ -466,3 +466,16 @@ fn only_an_accepted_preview_at_the_same_start_supplies_drafts() {
     assert!(!final_job.is_preview());
     assert!(final_job.draft.is_empty());
 }
+
+#[test]
+fn a_recording_shorter_than_one_frame_has_no_job_without_a_detector() {
+    let mut live = live();
+    let samples = [0.25; FRAME_SAMPLES - 1];
+    live.push(&samples);
+    live.end();
+    assert!(live.job().is_none());
+    let snapshot = live.snapshot();
+    assert_eq!(snapshot.received, samples.len());
+    assert!(snapshot.done);
+    assert!(snapshot.committed.is_empty());
+}

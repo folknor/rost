@@ -103,7 +103,8 @@ pub struct Snapshot {
 
 impl Live {
     /// `detector` hears the audio from its start. Without one, no frame is taken for speech or
-    /// silence, so nothing is left out and nothing is shown before the end.
+    /// silence, so nothing is shown before the end. Recordings shorter than one
+    /// frame do not produce a transcription. Longer recordings keep all samples.
     pub fn new(detector: Option<Stream>, threshold: Threshold) -> Self {
         Self {
             detector,

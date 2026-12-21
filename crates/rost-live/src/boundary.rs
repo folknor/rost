@@ -163,6 +163,7 @@ impl Boundary {
     pub(super) fn finish(&mut self, tail: &[f32]) -> Sealed {
         assert!(!self.ended, "already finished");
         assert!(tail.len() < FRAME_SAMPLES, "tail contains a whole frame");
+        // A tail alone is too short to transcribe. It only extends an audible piece.
         let quiet = self.probabilities.iter().all(|&p| self.is_quiet(p));
         self.audio.extend_from_slice(tail);
         let range = self.open..self.audio.len();

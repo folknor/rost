@@ -259,11 +259,3 @@ identity but takes the range back from the caller. Increasing its end beyond
 the received audio can make the next `Preview::job` index past the scores
 when checking for a pause. Expose the range read-only or keep the original
 range with the pending request.
-
-## VL-042 - A recording shorter than one frame disappears even without a detector
-
-`Live::new` promises that without a detector nothing is left out. If the
-entire recording is less than one frame, there are no scores and the quiet
-test succeeds vacuously. Ending gives no job even for nonzero input.
-Decide whether this case should be explicitly documented as too short to
-transcribe or passed through, and cover it with a model-free test.
