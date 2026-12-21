@@ -335,6 +335,7 @@ pub fn run(args: &Args) -> Result<()> {
             };
             let loaded = Engine::load(model, &options)
                 .with_context(|| format!("cannot load {}", model.display()))?;
+            println!("Whisper compute {}", loaded.compute());
             Some(loaded)
         };
         for prompt in &prompts {

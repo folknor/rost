@@ -51,6 +51,15 @@ pub use job::Job;
 use job::Pending;
 use preview::Preview;
 
+/// A detector or scheduling decision, with offsets in samples from recording start.
+#[derive(Debug)]
+pub enum Event {
+    DetectorFailed { at: usize, error: rost_vad::Error },
+    Cut { range: Range<usize>, forced: bool },
+    QuietDiscarded { range: Range<usize> },
+    JobCancelled { range: Range<usize>, preview: bool },
+}
+
 /// Audio that is arriving, divided into pieces, and the text of each.
 pub struct Live {
     detector: Option<Stream>,
@@ -65,6 +74,7 @@ pub struct Live {
     /// A possible upcoming cut or submit boundary, never published on a guess.
     candidate: Option<Piece>,
     submit: bool,
+    observer: Option<fn(Event)>,
 }
 
 struct Piece {
@@ -119,6 +129,43 @@ impl Live {
             held: None,
             candidate: None,
             submit: false,
+            observer: None,
+        }
+    }
+
+    /// Report detector and scheduling decisions synchronously to the caller.
+    #[must_use]
+    pub fn with_observer(mut self, observer: fn(Event)) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    fn cancel_preview(&mut self) {
+        if let Some(pending) = self.preview.pending.take()
+            && let Some(observer) = self.observer
+        {
+            let range = pending.1.clone();
+            drop(pending);
+            observer(Event::JobCancelled {
+                range,
+                preview: true,
+            });
+        }
+    }
+
+    fn discard_candidate(&self, candidate: Option<Piece>) {
+        if let Some(Piece {
+            pending: Some(pending),
+            range,
+            ..
+        }) = candidate
+            && let Some(observer) = self.observer
+        {
+            drop(pending);
+            observer(Event::JobCancelled {
+                range,
+                preview: false,
+            });
         }
     }
 
@@ -158,7 +205,19 @@ impl Live {
     }
 
     fn frame(&mut self, frame: &[f32; FRAME_SAMPLES]) {
-        let probability = self.detector.as_mut().and_then(|d| d.push(frame).ok());
+        let probability = match self.detector.as_mut().map(|d| d.push(frame)) {
+            Some(Ok(probability)) => Some(probability),
+            Some(Err(error)) => {
+                if let Some(observer) = self.observer {
+                    observer(Event::DetectorFailed {
+                        at: self.boundary.audio().len(),
+                        error,
+                    });
+                }
+                None
+            }
+            None => None,
+        };
         self.judged(frame, probability);
     }
 
@@ -169,10 +228,17 @@ impl Live {
     // One clip cannot justify changing the cut or stitching the texts.
     fn judged(&mut self, frame: &[f32; FRAME_SAMPLES], probability: Option<f32>) {
         if let Some(piece) = self.boundary.cut() {
+            if let Some(observer) = self.observer {
+                observer(Event::Cut {
+                    range: piece.range.clone(),
+                    forced: piece.forced,
+                });
+            }
             self.held = self
                 .preview
                 .shown(piece.range.start)
                 .filter(|(r, _)| r.end > piece.range.end);
+            self.cancel_preview();
             self.preview = Preview::default();
             self.seal(piece);
         }
@@ -207,22 +273,28 @@ impl Live {
             .filter(|&at| frames[..at].iter().any(|&p| !self.boundary.is_quiet(p)))
             .map(|at| open..open + at * FRAME_SAMPLES);
         if self.candidate.as_ref().map(|p| &p.range) != range.as_ref() {
-            self.candidate = range.map(Piece::new);
+            let old = std::mem::replace(&mut self.candidate, range.map(Piece::new));
+            self.discard_candidate(old);
             if self.candidate.is_some() {
-                self.preview.pending = None;
+                self.cancel_preview();
             }
         }
     }
 
     fn seal(&mut self, Sealed { range, quiet, .. }: Sealed) {
         let candidate = self.candidate.take();
-        if !quiet {
-            // Transfer an in-flight request too. Dropping a different
-            // candidate cancels it, even if its answer is on the way.
-            let piece = candidate
-                .filter(|p| p.range == range)
-                .unwrap_or_else(|| Piece::new(range));
-            self.pieces.push(piece);
+        if quiet {
+            self.discard_candidate(candidate);
+            if !range.is_empty()
+                && let Some(observer) = self.observer
+            {
+                observer(Event::QuietDiscarded { range });
+            }
+        } else if candidate.as_ref().is_some_and(|piece| piece.range == range) {
+            self.pieces.extend(candidate);
+        } else {
+            self.discard_candidate(candidate);
+            self.pieces.push(Piece::new(range));
         }
     }
 
@@ -238,6 +310,7 @@ impl Live {
         {
             self.held = Some(shown);
         }
+        self.cancel_preview();
         self.preview = Preview::default();
         self.seal(piece);
     }
@@ -252,6 +325,7 @@ impl Live {
         let removed = self.boundary.remove_last_word();
         if removed {
             self.partial.clear();
+            self.cancel_preview();
             self.preview = Preview::default();
             self.held = None;
         }
@@ -391,9 +465,16 @@ pub fn transcribe(
     let mut live = Live::new(detector, threshold);
     live.push(samples);
     live.end();
-    while let Some(job) = live.job() {
-        let transcript = job.run(engine, options, cancel)?;
-        live.apply(&job, &transcript);
+    let Some(first) = live.job() else {
+        return Ok(String::new());
+    };
+    cancel.check()?;
+    let options = engine.prepare_options(options.clone())?;
+    let mut next = Some(first);
+    while let Some(job) = next {
+        let report = job.run_prepared(engine, &options, cancel)?;
+        live.apply(&job, &report.transcript);
+        next = live.job();
     }
     Ok(live.text().unwrap_or_default())
 }

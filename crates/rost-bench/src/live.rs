@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use rost_live::{Job, Live, Snapshot};
 use rost_vad::{Silero, Threshold};
-use rost_whisper::{Cancel, Engine, EngineOptions, TranscribeOptions};
+use rost_whisper::{Cancel, Engine, EngineOptions, PreparedOptions, TranscriptionReport};
 use serde_json::json;
 
 use crate::digest::digest;
@@ -108,6 +108,34 @@ impl Replay {
     }
 }
 
+struct DecodeOptions {
+    final_decode: PreparedOptions,
+    preview: PreparedOptions,
+}
+
+impl DecodeOptions {
+    fn run(&self, job: &Job, engine: &Engine) -> rost_whisper::Result<TranscriptionReport> {
+        let options = if job.is_preview() {
+            &self.preview
+        } else {
+            &self.final_decode
+        };
+        job.run_prepared(engine, options, Cancel::never())
+    }
+}
+
+fn report_decode(args: &Args, job: &Job, report: &TranscriptionReport) {
+    if args.show_text && !args.json {
+        eprintln!(
+            "decode {:?}, preview {}, mel cache bypassed {}, windows {:?}",
+            job.range(),
+            job.is_preview(),
+            report.mel_cache_bypassed,
+            report.windows
+        );
+    }
+}
+
 pub fn run(args: &Args) -> Result<()> {
     ensure!(
         args.slowdown.is_finite() && args.slowdown >= 1.0,
@@ -125,15 +153,19 @@ pub fn run(args: &Args) -> Result<()> {
         Err(error @ rost_vad::Error::Io { .. }) => return Err(error.into()),
         result => result.with_context(|| format!("cannot load {}", args.silero.display()))?,
     };
-    let options = options(String::new());
+    let raw = options(String::new());
+    let options = DecodeOptions {
+        preview: Job::prepare_preview(&engine, &raw)?,
+        final_decode: engine.prepare_options(raw)?,
+    };
     if args.json {
         return json_report(args, &engine, &silero, &options);
     }
     println!(
-        "model {}, slowdown {}, threads {}",
+        "model {}, slowdown {}, compute {}",
         args.model.display(),
         args.slowdown,
-        engine.compute().threads()
+        engine.compute()
     );
     for path in &args.recording {
         let samples = wav::read(path)?;
@@ -141,7 +173,8 @@ pub fn run(args: &Args) -> Result<()> {
             let replay = replay(args, &engine, &silero, &options, &samples)?;
             let started = Instant::now();
             let whole = engine
-                .transcribe(&samples, &options, Cancel::never())?
+                .transcribe_prepared(&samples, &options.final_decode, Cancel::never())?
+                .transcript
                 .text();
             let whole_took = started.elapsed().as_secs_f64() * args.slowdown;
             report(path, &replay, replay.text == whole, whole_took);
@@ -157,7 +190,7 @@ fn json_report(
     args: &Args,
     engine: &Engine,
     silero: &Silero,
-    options: &TranscribeOptions,
+    options: &DecodeOptions,
 ) -> Result<()> {
     let [path] = args.recording.as_slice() else {
         anyhow::bail!("--json takes one recording");
@@ -209,18 +242,27 @@ fn json_report(
     Ok(())
 }
 
+fn observed_live(args: &Args, silero: &Silero) -> Live {
+    let live = Live::new(Some(silero.stream()), Threshold::default());
+    if args.show_text && !args.json {
+        live.with_observer(|event| eprintln!("{event:?}"))
+    } else {
+        live
+    }
+}
+
 fn replay(
     args: &Args,
     engine: &Engine,
     silero: &Silero,
-    options: &TranscribeOptions,
+    options: &DecodeOptions,
     samples: &[f32],
 ) -> Result<Replay> {
     if args.clocked {
         return clocked(args, engine, silero, options, samples);
     }
     let length = samples.len() as f64 / RATE;
-    let mut live = Live::new(Some(silero.stream()), Threshold::default());
+    let mut live = observed_live(args, silero);
     let mut clock = 0.0f64;
     let mut pushed = 0;
     let mut updates: Vec<Update> = Vec::new();
@@ -252,8 +294,10 @@ fn replay(
             continue;
         };
         let started = Instant::now();
-        let transcript = job.run(engine, options, Cancel::never())?;
+        let report = options.run(&job, engine)?;
         let took = started.elapsed().as_secs_f64();
+        report_decode(args, &job, &report);
+        let transcript = report.transcript;
         work += transcript.work;
         busy += took;
         jobs += 1;
@@ -279,7 +323,7 @@ fn replay(
 
 struct Completion {
     job: Job,
-    result: rost_whisper::Result<rost_whisper::Transcript>,
+    result: rost_whisper::Result<TranscriptionReport>,
     took: Duration,
 }
 
@@ -289,10 +333,10 @@ fn clocked(
     args: &Args,
     engine: &Engine,
     silero: &Silero,
-    options: &TranscribeOptions,
+    options: &DecodeOptions,
     samples: &[f32],
 ) -> Result<Replay> {
-    let mut live = Live::new(Some(silero.stream()), Threshold::default());
+    let mut live = observed_live(args, silero);
     let mut replay = Replay {
         length: samples.len() as f64 / RATE,
         updates: Vec::new(),
@@ -311,7 +355,7 @@ fn clocked(
         scope.spawn(move || {
             for job in work {
                 let start = Instant::now();
-                let result = job.run(engine, options, Cancel::never());
+                let result = options.run(&job, engine);
                 if reply
                     .send(Completion {
                         job,
@@ -343,7 +387,7 @@ fn clocked(
                 live.end();
             }
             if let Some(reply) = completed.take() {
-                replay.complete(&mut live, reply)?;
+                replay.complete(args, &mut live, reply)?;
                 running = false;
             }
             let after = live.snapshot();
@@ -360,7 +404,7 @@ fn clocked(
                 // A candidate may already have supplied the final while
                 // a preview is stopping. Count its work, not its latency.
                 if running {
-                    replay.complete(&mut live, receive.recv()?)?;
+                    replay.complete(args, &mut live, receive.recv()?)?;
                 }
                 break;
             }
@@ -390,13 +434,14 @@ fn clocked(
 }
 
 impl Replay {
-    fn complete(&mut self, live: &mut Live, completion: Completion) -> Result<()> {
+    fn complete(&mut self, args: &Args, live: &mut Live, completion: Completion) -> Result<()> {
         let Completion { job, result, took } = completion;
         self.busy += took.as_secs_f64();
         match result {
-            Ok(text) => {
-                self.work += text.work;
-                live.apply(&job, &text);
+            Ok(report) => {
+                report_decode(args, &job, &report);
+                self.work += report.transcript.work;
+                live.apply(&job, &report.transcript);
             }
             Err(rost_whisper::Error::Cancelled) if job.cancelled() => {
                 self.cancelled += 1;

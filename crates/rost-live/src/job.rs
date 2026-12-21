@@ -3,11 +3,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rost_whisper::mel::Spectrogram;
-use rost_whisper::{AudioContext, Cancel, Engine, Result, Search, TranscribeOptions, Transcript};
+use rost_whisper::{
+    AudioContext, Cancel, Engine, PreparedOptions, Result, Search, TranscribeOptions, Transcript,
+    TranscriptionReport,
+};
 
 /// One request still wanted by Live. Its identity distinguishes even a
 /// tentative and a final for exactly the same samples.
-pub(super) struct Pending(Arc<AtomicBool>);
+pub(super) struct Pending(Arc<AtomicBool>, pub Range<usize>);
 
 impl Pending {
     pub fn matches(&self, job: &Job) -> bool {
@@ -77,7 +80,7 @@ impl Job {
         preview: bool,
     ) -> Self {
         let cancelled = Arc::new(AtomicBool::new(false));
-        *pending = Some(Pending(Arc::clone(&cancelled)));
+        *pending = Some(Pending(Arc::clone(&cancelled), range.clone()));
         Self {
             clip: input.through(audio, &range),
             len: range.len(),
@@ -106,6 +109,30 @@ impl Job {
     /// Live no longer needs this job. It is safe to abandon it.
     pub fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)
+    }
+
+    /// Prepare the shorter search used by preview jobs on their chosen engine.
+    pub fn prepare_preview(
+        engine: &Engine,
+        options: &TranscribeOptions,
+    ) -> Result<PreparedOptions> {
+        engine.prepare_preview_options(preview_options(options))
+    }
+
+    /// Run with options already prepared on this engine for this kind of job.
+    pub fn run_prepared(
+        &self,
+        engine: &Engine,
+        options: &PreparedOptions,
+        cancel: Cancel<'_>,
+    ) -> Result<TranscriptionReport> {
+        let stop = || self.cancelled() || cancel.check().is_err();
+        let cancel = Cancel::when(&stop);
+        if self.preview {
+            engine.preview_mel_prepared(&self.clip, 0..self.len, options, &self.draft, cancel)
+        } else {
+            engine.transcribe_mel_prepared(&self.clip, 0..self.len, options, cancel)
+        }
     }
 
     /// Keep the same final engine and options throughout the recording.

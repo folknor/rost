@@ -13,6 +13,7 @@ fn noise(count: usize, seed: u32) -> Vec<f32> {
             state ^= state >> 17;
             state ^= state << 5;
             let [_, _, low, high] = state.to_le_bytes();
+            // Reference PCM uses a signed 16-bit scale: -32768 maps to -1.0.
             f32::from(i16::from_le_bytes([low, high])) / 32768.0
         })
         .collect()
