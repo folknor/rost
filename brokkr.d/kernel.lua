@@ -3,8 +3,6 @@
 
 local fields = require("report")
 
-local FIELDS = { "isa", "threads", "count", "setup_us", "kernel_us" }
-
 function bench(params, keys)
     local r = binary_with({ measured = true }, "kernel", {
         kernel = keys.kernel,
@@ -12,8 +10,14 @@ function bench(params, keys)
         isa = params.isa,
         threads = params.threads,
     }):ok()
-    local report = fields.decode(r.stdout)
-    fields.copy_required(report, record, FIELDS)
-    if report.output == nil then fail("the harness reported no digest of the output") end
+    local report = fields.decode(r.stdout, "kernel", {
+        -- Kernels are compared with those of commits from before version 2. Its `threads` was the
+        -- number asked for, and it already ran `count` times for each thread that the kernel had.
+        [1] = function(old)
+            old.threads_requested = old.threads
+            old.threads_used = old.count / params.kernel.count
+        end,
+    })
+    fields.copy(report, record, "kernel")
     return report.output
 end

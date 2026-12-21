@@ -19,9 +19,6 @@ mod wav;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-// The kernel harness also uses the common report contract.
-use report::{SCHEMA as REPORT_SCHEMA, micros};
-
 #[derive(Parser)]
 #[command(name = "rost-bench")]
 struct Cli {
@@ -41,7 +38,7 @@ enum Command {
     Kernel(kernel::Args),
     /// Replay recordings as if spoken now, and time the text shown while speaking
     Live(live::Args),
-    /// Print the Lua field manifest for the speech reports
+    /// Print the Lua field manifest for the reports
     Schema,
 }
 

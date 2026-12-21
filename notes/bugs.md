@@ -60,22 +60,27 @@ reaped yet", for a state that never clears. Suggested: a typed
 the failure totals of a window"), so a probe run hides classifier and front-end
 failures that the live main loop reports. (cli-app lateral)
 
-## BUG-140 - Register the encoder attention case in Brokkr
+## BUG-188 - No kernel benchmark runs the encoder's feed-forward block
 
-Add `attention-encoder-v2` to `[data.kernels]` in `brokkr.d/bench.toml`.
-The Rust harness accepts the case, but `brokkr bench kernel` only offers
-registered cases. Keep `attention-encoder` for historical comparisons.
-(whisper-kernels lateral)
+The encoder's product driver, `kernels/gemm/encoder.rs`, can quantize GELU
+output directly for the next matrix. `expand-f32` and `expand-q5_0` run the
+decoder's driver, so a regression in the encoder's shows in neither. It cannot
+be benchmarked from outside: `EncoderScratch::feed_forward` in
+`layers/encoder.rs` is the operation to time, and it is `pub(crate)`.
 
-## BUG-188 - Both expand benchmarks use the decoder product driver
+Expose `EncoderScratch` and that method. Its fields, `Inputs`, `Gemm` and
+`Consumer` stay private. Then add `feed-forward-encoder-f32` and
+`feed-forward-encoder-q5_0` to `rost-bench/src/kernel.rs` and to
+`[data.kernels]`, and leave the two expand cases as they are.
 
-In `rost-bench/src/kernel.rs`, `expand-f32` and `expand-q5_0` use the
-encoder window size but call `Compute::linear`. The encoder runs
-`Window::feed_forward` through `kernels/gemm.rs`, where a task owns a
-strip across all positions and can quantize GELU output directly for
-the next matrix. A regression specific to that path can leave both
-benchmarks unchanged. Give the encoder driver separate case names and
-preserve the two existing cases. (whisper-kernels lateral)
+- The block adds to its input, so copy the same input back before every
+  repeat, within the time as for `gelu`. Otherwise the digest depends on the
+  number of repeats, and so on the threads.
+- Make the scratch before the clock starts.
+- In the q5_0 case both matrices are q5_0. The second one decides whether GELU
+  writes blocks directly.
+- The names say feed-forward since the time covers the norm and both products.
+  It does not compare with that of the expand cases.
 
 ## BUG-189 - Mel test noise claims to use the PCM reference scale
 

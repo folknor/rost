@@ -24,7 +24,7 @@ function M.bench(params)
         slowdown = params.slowdown,
         passes = passes,
     }):ok()
-    local report = fields.decode(r.stdout, "live")
+    local report = fields.decode(r.stdout, "speech")
     fields.copy(report, record, "live")
     if #report.passes ~= passes then
         fail("the harness reported " .. #report.passes .. " replays, not " .. passes)

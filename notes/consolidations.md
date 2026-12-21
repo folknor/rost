@@ -219,15 +219,6 @@ infinities and NaNs, a precondition that lives far from the code that needs it.
 Owner: a `FiniteF16` newtype held by `Packed::scales`, next to `scales`.
 (whisper-kernels 2.8, 2.9)
 
-## CON-045 - The ISA level names are four hand-kept lists
-
-`roest_whisper::kernels::Level` is mirrored by `kernel.rs::IsaLevel` (clap),
-`main.rs::build` (frozen strings), `bench.toml` `choices =
-["scalar","avx","avx2"]`, and `kernel.rs`'s own `match` back to `Level`. Owner:
-`Level::ALL` plus `name()` (or `Display` and `FromStr`) in roest-whisper, with the
-bench deriving `ValueEnum` through one adapter and the frozen display spelling
-in one table. (bench 2.9; whisper-kernels 1.1)
-
 ## CON-049 - Document which listener state survives an audio gap
 
 State the boundary in `Listener::audio_lost_with`: a gap resets wake words and
@@ -256,21 +247,6 @@ built. Once Brokkr supports invoking that harness for untimed validation,
 share the engine restrictions with the Rust CLI while retaining early
 refusal for incompatible benchmark parameters. Tracked in brokkr#283.
 
-## CON-054 - Move the kernel report onto the typed report contract
-
-The kernel still emits a hand-written JSON object in `crates/rost-bench/src/kernel.rs`
-and duplicates its schema version and field names in Lua. Give the kernel a
-typed report, include it in the generated manifest, and distinguish threads
-requested from threads used. The speech reports already use this approach.
-
-## CON-056 - Kernel case names must equal the TOML keys, and nothing checks it
-
-The `Kernel` clap value names must equal the keys of `bench.toml
-[data.kernels]`; a kernel without a count, or a count with no kernel, fails only
-when run. Owner: `kernel.rs` carries each case's count (it already freezes its
-shape there) and brokkr reads it from the binary; meanwhile, a test walking
-`Kernel::value_variants()` against the TOML keys. (bench 2.10)
-
 ## CON-057 - The speech files are pinned by two hashes
 
 `bench.toml` pins each WAV with an xxhash and `fasit.json` pins the same files
@@ -286,3 +262,12 @@ works only because the caller knows which variants are possible. Owner:
 `roest::vad::Error`'s `Display`, or a `Silero::load` whose error already carries
 the path, as roest-whisper's loader does in `Error::Io`. (bench 1.6;
 vad 1.4)
+
+## CON-310 - roest-whisper lists its ISA levels beside `Level::ALL`
+
+`Level::ALL` and `Level::name()` are in `kernels/isa.rs`, away from the enum in
+`cpu.rs`. `Isa::detect`, `Isa::all`, a test in `cpu.rs` and one in `engine.rs`
+still write the levels out. Move the two beside the enum and let the others
+iterate `ALL`, with `detect` going from the last. A level missing from `ALL` is
+then never detected either. The spellings in `rost-bench/src/report.rs::build`
+stay as they are, for stored records. (kernel bench lateral)

@@ -15,3 +15,17 @@ impl Isa {
         }
     }
 }
+
+impl Level {
+    /// From least to most, whether or not this CPU has them.
+    pub const ALL: [Self; 3] = [Self::Scalar, Self::Avx, Self::Avx2];
+
+    /// The name to choose a level by, on a command line or in a config file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Scalar => "scalar",
+            Self::Avx => "avx",
+            Self::Avx2 => "avx2",
+        }
+    }
+}

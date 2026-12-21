@@ -207,12 +207,10 @@ writer CON-052. (live T11, T12, lateral)
 The bench still assembles text separately from the product (CON-034). The live replay and `score --live` now run the product's `Dictation`.
 Rule worth adopting: the bench may choose inputs, clocks and outputs, but every
 transformation of audio to text goes through a library entry point røst itself
-calls. Its tests mirror the
-accident: `report.rs` string-parses Lua and `cli.rs` parses `bench.toml`,
-pairwise tests between copies (CON-035, CON-054) that miss the Lua `FIELDS`
-lists and the kernel names. Once the binary is the source of the schema and
-limits, they become "the binary's manifest is well formed" and the copies go.
-(bench 4.3, 4.5)
+calls. The report manifest is generated from the binary, but the limits, choices
+and kernel names in `bench.toml` are copies that tests in `cli.rs` and
+`kernel.rs` compare with the binary's (CON-035). Once brokkr can ask the binary
+for them, those copies go. (bench 4.3, 4.5)
 
 ### STR-063 - The bench's primitives
 

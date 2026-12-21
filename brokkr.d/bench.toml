@@ -11,8 +11,9 @@
 # changelog entry. Brokkr's comparison shows version changes as annotations, so compare walls
 # only within the same version.
 # With --commit, the current scripts require the selected harness to emit the current
-# report schema. Speech schemas come from rost-bench schema, which regenerates
-# bench_lib/report_schema.lua. Report schemas are independent of timing versions.
+# report schema, and the kernel script also takes the one before it. The schemas come from
+# rost-bench schema, which regenerates bench_lib/report_schema.lua. Report schemas are
+# independent of timing versions.
 #
 # Every bench does enough work that what it measures takes a minute or so on bygg at its defaults,
 # and several times that on kdbrain: a change of a few percent must stand clear of the noise between
@@ -195,13 +196,15 @@ profile = "release"
 # One of the engine's kernels, on made-up input: no model or recording needed. Before and after a
 # change:
 #
-#   brokkr bench --rounds 6 --commit OLD --commit NEW kernel --kernel all --isa avx2
+#   brokkr bench --rounds 6 --commit OLD --commit NEW kernel --kernel gelu,softmax --isa avx2
 #
-# kdbrain has avx but not avx2.
+# `--kernel all` takes every kernel in [data.kernels], so a commit from before one of them was added
+# fails on it. kdbrain has avx but not avx2.
 # The result is the wall of the whole process. `kernel_us` in the record leaves out the setup. A
 # kernel that shares its work between threads runs `count` times per thread, so that more threads
 # still run long enough; `count` in the record is how often it ran. Between thread counts compare
-# `kernel_us / count`, since the work differs. The verdict is a digest of the
+# `kernel_us / count`, since the work differs. `threads_used` is 1 for a kernel that cannot share its
+# work. For the others it is the size of the pool, not all of which need find work. The verdict is a digest of the
 # output, which shows that a change altered the arithmetic, not whether it is right: the engine's
 # tests do that.
 [bench.kernel]
@@ -274,15 +277,19 @@ none = { text = "" }
 words = { text = "Anna, Bjørn, Kari, Ola, Ingrid, Lars, Sigrid, Magnus, Astrid, Torbjørn, Solveig, Halvard, Ragnhild, Eirik, Gunnhild, Stavanger, Sandnes, Bryne, Klepp, Time, Hå, Gjesdal, Sola, Randaberg, Jæren, Ålgård, Nærbø, Varhaug, Vigrestad, Orre, Hålandsvatnet, Sandnesfjorden, Gandsfjorden, kontoret, møterommet, nøkkelkort, flyplassen, togstasjonen, fiskebåten, havnelageret, båtbyggerskolen, værmeldingen, torskeprisen, fiskeplassene, kafeen, regnskapet, budsjettet, prosjektplanen, leveransen" }
 
 # `count` is how many times a process runs the kernel, per thread where it shares its work: a minute
-# or so on bygg with avx2, and several minutes with the scalar kernels or on kdbrain.
-# crates/rost-bench/src/kernel.rs has the rest.
+# or so on bygg with avx2, and several minutes with the scalar kernels or on kdbrain. It is set here
+# and not in the program, so that a comparison between commits gives them all the same count.
+# crates/rost-bench/src/kernel.rs has the rest, and a test there compares the names.
 [data.kernels]
 expand-q5_0 = { count = 2500 }
 expand-f32 = { count = 1300 }
 logits-q5_0 = { count = 40000 }
 logits-f32 = { count = 16000 }
 logits-one-q5_0 = { count = 100000 }
+# The encoder's window through the decoder's attention, from before the encoder had its own.
 attention-encoder = { count = 1000 }
+# The encoder's own attention. Other input and layout, so the verdicts of the two differ.
+attention-encoder-v2 = { count = 1000 }
 attention-text = { count = 4000000 }
 # Five beams, each one step after 400 tokens of text.
 attention-text-long = { count = 420000 }

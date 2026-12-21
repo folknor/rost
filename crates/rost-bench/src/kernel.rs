@@ -9,14 +9,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
+use clap::builder::{PossibleValuesParser, TypedValueParser};
 use roest_whisper::kernels::{
     CacheFormat, CacheShape, Compute, Epilogue, Isa, LayerNorm, Level, Linear, Matrix, Q5_0_BLOCK,
     Q5_0_BLOCK_BYTES, Qkv, Rows, Run, TextCache,
 };
-use serde_json::json;
 
 use crate::digest::digest;
-use crate::micros;
+use crate::report::{self, micros};
 
 // The case names freeze these shapes for comparisons across commits, even
 // when the models used by other benchmarks change.
@@ -55,8 +55,8 @@ pub struct Args {
     #[arg(long)]
     kernel: Kernel,
     /// The instructions to compute with. This fails on a CPU without them
-    #[arg(long)]
-    isa: IsaLevel,
+    #[arg(long, value_parser = level())]
+    isa: Level,
     #[arg(long)]
     threads: NonZeroU16,
     /// How many times to run the kernel per thread, or in all for one that uses one thread
@@ -66,7 +66,8 @@ pub struct Args {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Kernel {
-    /// The first half of the encoder's feed-forward block
+    /// The first product of a feed-forward block over a full window, through the decoder's driver.
+    /// The encoder has a driver of its own, so this says nothing about its speed
     #[value(name = "expand-q5_0")]
     ExpandQ5_0,
     #[value(name = "expand-f32")]
@@ -117,17 +118,27 @@ enum Kernel {
 }
 
 impl Kernel {
-    fn single_threaded(self) -> bool {
-        matches!(self, Self::Gelu | Self::Softmax | Self::LogSumExp)
+    /// The threads that the operation has to itself: all of them, or one for an operation of
+    /// [`Isa`], which has no pool. How many of them find work is up to the engine.
+    ///
+    /// The number of repeats follows from it, so it is part of the work that a case's name
+    /// stands for. A case that gets another team needs a new name.
+    fn team(self, compute: &Compute) -> usize {
+        match self {
+            Self::Gelu | Self::Softmax | Self::LogSumExp => 1,
+            _ => compute.threads(),
+        }
     }
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-// Clap needs a local ValueEnum adapter because the engine has no CLI dependency.
-enum IsaLevel {
-    Scalar,
-    Avx,
-    Avx2,
+/// Reads the name of a level. The engine has the names, and no dependency on clap.
+fn level() -> impl TypedValueParser<Value = Level> {
+    PossibleValuesParser::new(Level::ALL.map(Level::name)).map(|name| {
+        Level::ALL
+            .into_iter()
+            .find(|level| level.name() == name)
+            .expect("one of the possible values")
+    })
 }
 
 struct Timed {
@@ -137,35 +148,26 @@ struct Timed {
 
 pub fn run(args: &Args) -> Result<()> {
     let start = Instant::now();
-    let isa = Isa::new(match args.isa {
-        IsaLevel::Scalar => Level::Scalar,
-        IsaLevel::Avx => Level::Avx,
-        IsaLevel::Avx2 => Level::Avx2,
-    })
-    .context("this CPU does not have the instructions asked for")?;
+    let isa = Isa::new(args.isa).context("this CPU does not have the instructions asked for")?;
     let compute = Compute::new(isa, args.threads.into())?;
+    let team = args.kernel.team(&compute);
     // A kernel that shares its work runs once more per thread, so that every thread count takes
     // about as long and stays long enough to measure.
-    let count = if args.kernel.single_threaded() {
-        args.count.get()
-    } else {
-        args.count
-            .get()
-            .checked_mul(u32::from(args.threads.get()))
-            .context("too many repeats for this many threads")?
-    };
+    let count = u32::try_from(team)
+        .ok()
+        .and_then(|team| args.count.get().checked_mul(team))
+        .context("too many repeats for this many threads")?;
     let timed = measure(args.kernel, count, &compute)?;
-    let report = json!({
-        "report_schema": crate::REPORT_SCHEMA,
-        "isa": args.isa.to_possible_value().map(|v| v.get_name().to_owned()),
-        "threads": compute.threads(),
-        "count": count,
-        "setup_us": micros(start.elapsed().saturating_sub(timed.time)),
-        "kernel_us": micros(timed.time),
-        "output": digest(timed.out.iter().flat_map(|x| x.to_bits().to_le_bytes())),
-    });
-    println!("{report}");
-    Ok(())
+    report::print(&report::Kernel {
+        report_schema: report::KERNEL_SCHEMA,
+        isa: isa.level().name(),
+        threads_requested: usize::from(args.threads.get()),
+        threads_used: team,
+        count,
+        setup_us: micros(start.elapsed().saturating_sub(timed.time)),
+        kernel_us: micros(timed.time),
+        output: digest(timed.out.iter().flat_map(|x| x.to_bits().to_le_bytes())),
+    })
 }
 
 fn measure(kernel: Kernel, count: u32, compute: &Compute) -> Result<Timed> {
@@ -417,7 +419,68 @@ fn random(seed: u32) -> impl Iterator<Item = u32> {
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
+
     use super::*;
+
+    fn parse(kernel: &str, isa: &str, count: &str) -> Args {
+        let words = [
+            "rost-bench",
+            "kernel",
+            "--kernel",
+            kernel,
+            "--isa",
+            isa,
+            "--threads",
+            "1",
+            "--count",
+            count,
+        ];
+        match crate::Cli::try_parse_from(words).map(|cli| cli.command) {
+            Ok(crate::Command::Kernel(args)) => args,
+            Ok(_) => panic!("another command"),
+            Err(why) => panic!("{why}"),
+        }
+    }
+
+    /// brokkr offers what bench.toml lists, and cannot ask this program what it takes.
+    #[test]
+    fn bench_toml_offers_exactly_the_kernels_and_levels_there_are() {
+        let config: toml::Table =
+            toml::from_str(include_str!("../../../brokkr.d/bench.toml")).expect("bench config");
+
+        let levels = config["bench"]["kernel"]["params"]["isa"]["choices"]
+            .as_array()
+            .expect("choices");
+        let levels: Vec<&str> = levels.iter().map(|l| l.as_str().expect("a name")).collect();
+        assert_eq!(levels, Level::ALL.map(Level::name));
+        for level in Level::ALL {
+            assert_eq!(parse("gelu", level.name(), "1").isa, level);
+        }
+
+        let counts = config["data"]["kernels"].as_table().expect("kernels");
+        for (kernel, entry) in counts {
+            let count = entry["count"].to_string();
+            assert_eq!(parse(kernel, "scalar", &count).count.to_string(), count);
+        }
+        let mut offered: Vec<&str> = counts.keys().map(String::as_str).collect();
+        let mut kernels: Vec<String> = Kernel::value_variants()
+            .iter()
+            .filter_map(Kernel::to_possible_value)
+            .map(|value| value.get_name().to_owned())
+            .collect();
+        offered.sort_unstable();
+        kernels.sort_unstable();
+        assert_eq!(offered, kernels);
+    }
+
+    #[test]
+    fn only_kernels_with_a_pool_get_the_threads() {
+        let threads = NonZeroU16::new(3).expect("not zero");
+        let compute = Compute::new(Isa::detect(), threads.into()).expect("threads start");
+        assert_eq!(Kernel::LayerNorm.team(&compute), 3);
+        assert_eq!(Kernel::Gelu.team(&compute), 1);
+    }
 
     #[test]
     fn encoder_attention_crosses_a_tile_boundary() {
