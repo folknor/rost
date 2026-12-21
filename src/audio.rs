@@ -354,10 +354,10 @@ impl WavDump {
     }
 
     fn create(path: &Path) -> std::io::Result<Self> {
-        let mut writer = BufWriter::new(File::create(path)?);
-        writer.write_all(&wav_header(0, SAMPLE_RATE))?;
+        let mut file = File::create(path)?;
+        file.write_all(&wav_header(0, SAMPLE_RATE))?;
         Ok(Self {
-            writer: Some(writer),
+            writer: Some(BufWriter::new(file)),
             samples_written: 0,
             path: path.into(),
         })
@@ -378,30 +378,30 @@ impl WavDump {
                     "Disabled WAV dump {:?} after a write failure: {e}",
                     self.path
                 );
-                // Discard the buffer without retrying the partial write on drop.
-                if let Some(writer) = self.writer.take() {
-                    drop(writer.into_parts());
-                }
+                self.finalize(true);
                 return;
             }
         }
         self.samples_written += u32::try_from(count).expect("count fits in RIFF");
         if self.samples_written == MAX_MONO_SAMPLES {
             warn!("Reached the RIFF size limit for WAV dump {:?}", self.path);
-            self.finish();
+            self.finalize(false);
         }
     }
 
-    fn finish(&mut self) {
+    fn finalize(&mut self, write_failed: bool) {
         let Some(mut writer) = self.writer.take() else {
             return;
         };
-        let header = wav_header(self.samples_written, SAMPLE_RATE);
-        // Rewinding writes out what is buffered first.
-        let written = writer
-            .rewind()
-            .and_then(|()| writer.write_all(&header))
-            .and_then(|()| writer.flush());
+        let recover = write_failed || writer.flush().is_err();
+        // Drop buffered PCM after an error. Retrying it could extend the file
+        // beyond the complete samples that reached disk.
+        let (mut file, _) = writer.into_parts();
+        let written = if recover {
+            self.recover(&mut file)
+        } else {
+            self.write_header(&mut file)
+        };
         match written {
             Ok(()) => info!(
                 "Closed WAV dump {:?} ({} samples)",
@@ -410,11 +410,25 @@ impl WavDump {
             Err(e) => warn!("Failed to finish WAV dump {:?}: {e}", self.path),
         }
     }
+
+    fn recover(&mut self, file: &mut File) -> std::io::Result<()> {
+        let header_len = wav_header(0, SAMPLE_RATE).len() as u64;
+        let samples = file.metadata()?.len().saturating_sub(header_len) / 2;
+        self.samples_written = u32::try_from(samples.min(u64::from(MAX_MONO_SAMPLES)))
+            .map_err(std::io::Error::other)?;
+        file.set_len(header_len + 2 * u64::from(self.samples_written))?;
+        self.write_header(file)
+    }
+
+    fn write_header(&self, file: &mut File) -> std::io::Result<()> {
+        file.rewind()?;
+        file.write_all(&wav_header(self.samples_written, SAMPLE_RATE))
+    }
 }
 
 impl Drop for WavDump {
     fn drop(&mut self) {
-        self.finish();
+        self.finalize(false);
     }
 }
 

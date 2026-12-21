@@ -178,6 +178,23 @@ fn dump_finalizes_at_the_riff_limit() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn dump_recovers_complete_samples_after_a_partial_write() -> Result<()> {
+    let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+    let path = folder.path().join("partial.wav");
+    let mut dump = WavDump::create(&path)?;
+    let writer = dump.writer.as_mut().expect("dump is open");
+    writer.get_mut().write_all(&[0xff, 0x7f, 0xaa])?;
+    dump.write_samples(&[-1.0]);
+    dump.finalize(true);
+
+    let bytes = std::fs::read(&path)?;
+    assert_eq!(bytes.len(), 46);
+    assert_eq!(bytes[..44], wav_header(1, SAMPLE_RATE));
+    assert_eq!(bytes[44..], i16::MAX.to_le_bytes());
+    Ok(())
+}
+
 /// Against a real sound server, for example one started for the purpose and
 /// named in `PULSE_SERVER`. `ROST_TEST_INPUT` and `ROST_TEST_OUTPUT` choose the
 /// devices. `ROST_TEST_SECONDS` is how long to listen. Gaps are printed and the

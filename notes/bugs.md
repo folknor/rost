@@ -26,14 +26,6 @@ hard-codes `margin: 100` whatever the caller passes. If that is intended it is
 undocumented. If not, `preview_options` should keep the caller's
 `audio_context`. (bench-tooling lateral, live 2.3)
 
-## BUG-115 - A WAV dump write failure leaves the header at zero samples
-
-When a dump write fails, `src/audio.rs` discards the buffer and removes the
-writer. The drop path then skips header finalization, even if earlier PCM
-already reached the file. Preserve the complete samples already written
-where possible, and truncate any incomplete sample before rewriting the
-header.
-
 ## BUG-125 - Enrollment can keep embeddings from after the VAD endpoint
 
 `src/enroll.rs` passes the whole received chunk through the extractor before
