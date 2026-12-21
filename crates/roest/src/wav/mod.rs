@@ -1,9 +1,12 @@
+mod writer;
+pub use writer::Writer;
+
 use std::path::Path;
 
 use crate::error::{Context, bail, ensure};
 pub use crate::error::{Error, Result};
 
-/// Sample rate accepted by the PCM-16 reader.
+/// Sample rate of mono PCM-16 recordings.
 pub const SAMPLE_RATE: u32 = 16_000;
 
 pub const MAX_MONO_SAMPLES: u32 = (u32::MAX - 36) / 2;
@@ -66,9 +69,9 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<f32>> {
     bail!("missing data chunk")
 }
 
-/// Builds the PCM-16 mono header for a recording at the supplied sample rate.
-pub fn wav_header(num_samples: u32, sample_rate: u32) -> [u8; 44] {
-    pcm16_header(num_samples, sample_rate, 1)
+/// Builds the header for a recording in the format accepted by the reader.
+pub fn wav_header(num_samples: u32) -> [u8; 44] {
+    pcm16_header(num_samples, SAMPLE_RATE, 1)
 }
 
 /// Builds a PCM-16 header. The sample count includes all channels.

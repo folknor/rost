@@ -1,22 +1,23 @@
 use super::*;
 use crate::pulse::tests::{Event, FakeServer, recording};
+use crate::{CHUNK_SAMPLES, env};
+use roest::wav::wav_header;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A stream from a microphone that the test plays.
-fn stream(config: &AudioConfig) -> Result<(AudioStream<'_>, FakeServer)> {
-    stream_with(config, CaptureTiming::DEFAULT, capture_time)
+fn stream() -> Result<(AudioStream, FakeServer)> {
+    stream_with(CaptureTiming::DEFAULT, capture_time)
 }
 
 fn stream_with(
-    config: &AudioConfig,
     timing: CaptureTiming,
     clock: impl Fn() -> Result<Duration> + Send + 'static,
-) -> Result<(AudioStream<'_>, FakeServer)> {
+) -> Result<(AudioStream, FakeServer)> {
     let (connection, server) = recording()?;
     let stream = AudioStream {
-        config,
+        input: DeviceChoice::default(),
         capture: Ok(Capture::read(connection, timing, clock)?),
-        device: None,
+        device: Target::Default,
         dump: None,
     };
     Ok((stream, server))
@@ -31,10 +32,6 @@ fn open_error_context_renders_each_message_once() {
         format!("{error:#}"),
         "Failed to open the microphone: Device disappeared"
     );
-}
-
-fn config() -> Result<AudioConfig> {
-    Ok(toml::from_str("")?)
 }
 
 fn error(stream: &mut AudioStream) -> String {
@@ -56,8 +53,7 @@ fn rest(stream: &mut AudioStream) -> (Vec<f32>, String) {
 
 #[test]
 fn audio_comes_whole_whatever_the_server_cuts_it_into() -> Result<()> {
-    let config = config()?;
-    let (mut stream, mut server) = stream(&config)?;
+    let (mut stream, mut server) = stream()?;
     let sent: Vec<f32> = (0..2000).map(|i| i as f32).collect();
     let bytes: Vec<u8> = sent.iter().flat_map(|s| s.to_le_bytes()).collect();
     for part in bytes.chunks(777) {
@@ -74,13 +70,12 @@ fn audio_comes_whole_whatever_the_server_cuts_it_into() -> Result<()> {
 
 #[test]
 fn a_microphone_that_stops_without_a_word_is_lost() -> Result<()> {
-    let config = config()?;
     let idle = Duration::from_millis(200);
     let timing = CaptureTiming {
         idle,
         ..CaptureTiming::DEFAULT
     };
-    let (mut stream, mut server) = stream_with(&config, timing, capture_time)?;
+    let (mut stream, mut server) = stream_with(timing, capture_time)?;
     server.send_audio(&[0.5; CHUNK_SAMPLES])?;
     assert_eq!(stream.recv()?, [0.5; CHUNK_SAMPLES]);
     let started = Instant::now();
@@ -96,9 +91,8 @@ fn a_microphone_that_stops_without_a_word_is_lost() -> Result<()> {
 
 #[test]
 fn a_packet_queued_across_suspend_is_rejected() -> Result<()> {
-    let config = config()?;
     let first_read = AtomicBool::new(true);
-    let (mut stream, mut server) = stream_with(&config, CaptureTiming::DEFAULT, move || {
+    let (mut stream, mut server) = stream_with(CaptureTiming::DEFAULT, move || {
         if first_read.swap(false, Ordering::Relaxed) {
             Ok(Duration::ZERO)
         } else {
@@ -113,8 +107,7 @@ fn a_packet_queued_across_suspend_is_rejected() -> Result<()> {
 /// The audio before a loss is still heard, and none of what follows it.
 #[test]
 fn audio_lost_under_load_ends_the_capture() -> Result<()> {
-    let config = config()?;
-    let (mut stream, mut server) = stream(&config)?;
+    let (mut stream, mut server) = stream()?;
     for i in 0..CHANNEL_CHUNKS + 20 {
         // Fails once the capture has ended and closed the connection.
         if server.send_audio(&[i as f32; CHUNK_SAMPLES]).is_err() {
@@ -139,8 +132,7 @@ fn audio_lost_under_load_ends_the_capture() -> Result<()> {
 
 #[test]
 fn dropping_a_silent_capture_does_not_hang() -> Result<()> {
-    let config = config()?;
-    let (stream, server) = stream(&config)?;
+    let (stream, server) = stream()?;
     let started = Instant::now();
     drop(stream);
     assert!(started.elapsed() < NO_AUDIO_TIMEOUT);
@@ -155,8 +147,7 @@ fn the_dump_is_a_wav_file_of_what_was_heard() -> Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     std::fs::write(&path, b"old dump")?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
-    let config = config()?;
-    let (mut stream, mut server) = stream(&config)?;
+    let (mut stream, mut server) = stream()?;
     stream.enable_dump(&path);
     server.send_audio(&[1.0; CHUNK_SAMPLES])?;
     server.send_audio(&[-0.5; 10])?;
@@ -168,48 +159,10 @@ fn the_dump_is_a_wav_file_of_what_was_heard() -> Result<()> {
     let file = std::fs::read(&path)?;
     let samples = CHUNK_SAMPLES + 10;
     assert_eq!(file.len(), 44 + 2 * samples);
-    assert_eq!(
-        file[..44],
-        wav_header(u32::try_from(samples)?, roest::wav::SAMPLE_RATE)
-    );
+    assert_eq!(file[..44], wav_header(u32::try_from(samples)?));
     assert_eq!(roest::wav::parse(&file)?.len(), samples);
     assert_eq!(file[44..46], i16::MAX.to_le_bytes());
     assert_eq!(file[file.len() - 2..], (-16384i16).to_le_bytes());
-    Ok(())
-}
-
-#[test]
-fn dump_finalizes_at_the_riff_limit() -> Result<()> {
-    let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
-    let path = folder.path().join("limit.wav");
-    let mut dump = WavDump::create(&path)?;
-    // Simulate the preceding samples without writing a multi-gigabyte fixture.
-    dump.samples_written = MAX_MONO_SAMPLES - 1;
-    dump.write_samples(&[1.0, -1.0]);
-    assert!(dump.writer.is_none());
-    dump.write_samples(&[0.0]);
-    let bytes = std::fs::read(&path)?;
-    assert_eq!(bytes.len(), 46);
-    assert_eq!(bytes[4..8], (u32::MAX - 1).to_le_bytes());
-    assert_eq!(bytes[40..44], (MAX_MONO_SAMPLES * 2).to_le_bytes());
-    assert_eq!(bytes[44..], i16::MAX.to_le_bytes());
-    Ok(())
-}
-
-#[test]
-fn dump_recovers_complete_samples_after_a_partial_write() -> Result<()> {
-    let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
-    let path = folder.path().join("partial.wav");
-    let mut dump = WavDump::create(&path)?;
-    let writer = dump.writer.as_mut().expect("dump is open");
-    writer.get_mut().write_all(&[0xff, 0x7f, 0xaa])?;
-    dump.write_samples(&[-1.0]);
-    dump.finalize(true);
-
-    let bytes = std::fs::read(&path)?;
-    assert_eq!(bytes.len(), 46);
-    assert_eq!(bytes[..44], wav_header(1, roest::wav::SAMPLE_RATE));
-    assert_eq!(bytes[44..], i16::MAX.to_le_bytes());
     Ok(())
 }
 
@@ -222,16 +175,15 @@ fn dump_recovers_complete_samples_after_a_partial_write() -> Result<()> {
 fn a_real_server_is_heard() -> Result<()> {
     tracing_subscriber::fmt().init();
     let env = |name: &str| env::var(name).and_then(|value| value.into_string().ok());
-    let mut config = config()?;
-    if let Some(input) = env("ROST_TEST_INPUT") {
-        config.input_device = input.into();
-    }
-    for device in list_devices()? {
+    let input = env("ROST_TEST_INPUT")
+        .map(DeviceChoice::from)
+        .unwrap_or_default();
+    for device in devices::list_devices()? {
         eprintln!("{device}");
     }
     let seconds = env("ROST_TEST_SECONDS").map_or(Ok(3), |s| s.parse())?;
     let started = Instant::now();
-    let mut stream = AudioStream::start(&config)?;
+    let mut stream = AudioStream::start(input)?;
     println!("opened in {:?}", started.elapsed());
     let mut heard = 0;
     let mut peak = 0.0f32;
@@ -256,7 +208,7 @@ fn a_real_server_is_heard() -> Result<()> {
     }
     println!(
         "heard {:.2}s in {:?}, peak {peak:.3}",
-        heard as f32 / roest::wav::SAMPLE_RATE as f32,
+        heard as f32 / crate::SAMPLE_RATE as f32,
         started.elapsed()
     );
     assert!(heard > 0);

@@ -120,11 +120,22 @@ pub struct SttConfig {
 fn default_volume() -> f32 {
     1.0
 }
-#[derive(Debug, Default)]
+
+/// User text can match a description as well as a server name.
+#[derive(Debug, Clone)]
+pub struct DevicePattern(String);
+
+impl DevicePattern {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Default, Clone)]
 pub enum DeviceChoice {
     #[default]
     ServerDefault,
-    Named(String),
+    Named(DevicePattern),
 }
 
 impl From<String> for DeviceChoice {
@@ -133,7 +144,7 @@ impl From<String> for DeviceChoice {
         if name == "default" {
             Self::ServerDefault
         } else {
-            Self::Named(name)
+            Self::Named(DevicePattern(name))
         }
     }
 }

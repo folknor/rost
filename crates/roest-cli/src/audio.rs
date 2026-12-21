@@ -1,46 +1,26 @@
 use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender, TrySendError};
-use roest::wav::{MAX_MONO_SAMPLES, PCM_FULL_SCALE, wav_header};
-use std::fs::File;
-use std::io::{BufWriter, Seek, Write};
+use roest::vad::FrameBuffer;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
-use crate::config::{AudioConfig, DeviceChoice};
-pub mod env;
-use crate::pulse::{self, Connection, Device, Direction};
+use crate::config::DeviceChoice;
+use crate::devices::{self, OpenError};
+use crate::pulse::{self, Connection, Device, Direction, Recording, Target};
 
-#[derive(Clone, Debug)]
-pub(crate) struct SharedError(Arc<anyhow::Error>);
-
-impl From<anyhow::Error> for SharedError {
-    fn from(error: anyhow::Error) -> Self {
-        Self(Arc::new(error))
-    }
-}
-
-impl std::fmt::Display for SharedError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.0, f)
-    }
-}
-
-impl std::error::Error for SharedError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.0.source()
-    }
-}
+mod dump;
+use dump::WavDump;
 
 #[derive(Clone, Debug)]
 pub(crate) enum AudioError {
     NotOpen,
     Open(OpenError),
-    Lost(SharedError),
+    Lost(Arc<anyhow::Error>),
     TimedOut(Duration),
     TooSlow,
     Ended,
@@ -65,57 +45,8 @@ impl std::error::Error for AudioError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Open(error) => error.source(),
-            Self::Lost(error) => error.source(),
+            Self::Lost(error) => error.as_ref().source(),
             _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) enum OpenError {
-    NotFound { wanted: String, available: String },
-    Setup(Arc<pulse::SetupError>),
-}
-
-impl From<pulse::SetupError> for OpenError {
-    fn from(error: pulse::SetupError) -> Self {
-        Self::Setup(Arc::new(error))
-    }
-}
-
-impl std::fmt::Display for OpenError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotFound { wanted, available } => {
-                write!(f, "No device matches {wanted:?}. There are: {available}")
-            }
-            Self::Setup(error) => std::fmt::Display::fmt(error, f),
-        }
-    }
-}
-
-impl std::error::Error for OpenError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::NotFound { .. } => None,
-            Self::Setup(error) => error.source(),
-        }
-    }
-}
-
-impl OpenError {
-    pub fn same_cause(&self, previous: &Self) -> bool {
-        use pulse::{Refusal, SetupCause};
-        match (self, previous) {
-            (Self::NotFound { .. }, Self::NotFound { .. }) => true,
-            // The server can report the same missing device after local selection.
-            (Self::NotFound { .. }, Self::Setup(error))
-            | (Self::Setup(error), Self::NotFound { .. }) => {
-                error.cause == Some(SetupCause::Refused(Refusal::NoSuchEntity))
-            }
-            (Self::Setup(current), Self::Setup(previous)) => {
-                current.cause.is_some() && current.cause == previous.cause
-            }
         }
     }
 }
@@ -144,91 +75,42 @@ impl CaptureTiming {
     };
 }
 
-/// Samples in a chunk (32ms).
-const CHUNK_SAMPLES: usize = 512;
-
-/// How many chunks (8s) can wait for the pipeline.
-const CHANNEL_CHUNKS: usize = 256;
-
-/// List microphones and speakers for choosing input and output devices.
-pub fn list_devices() -> Result<Vec<String>> {
-    let mut connection = Connection::open()?;
-    let mut listing = Vec::new();
-    for device in connection.devices(Direction::Capture)? {
-        if !device.monitor {
-            listing.push(format!("Microphone: {device}"));
-        }
-    }
-    for device in connection.devices(Direction::Playback)? {
-        listing.push(format!("Speaker: {device}"));
-    }
-    Ok(listing)
-}
-
-/// The internal name of the device that the configuration asks for, or `None`
-/// for the server's default.
-pub fn choose_device(
-    connection: &mut Connection,
-    direction: Direction,
-    wanted: &DeviceChoice,
-    previous: Option<&str>,
-) -> Result<Option<String>, OpenError> {
-    let DeviceChoice::Named(wanted) = wanted else {
-        return Ok(None);
-    };
-    let devices = connection.devices(direction)?;
-    let found = pulse::matching(&devices, wanted, previous);
-    let names = |devices: &[&Device]| {
-        let names: Vec<String> = devices.iter().map(ToString::to_string).collect();
-        names.join(", ")
-    };
-    let Some(device) = found.first() else {
-        let all: Vec<&Device> = devices.iter().filter(|d| !d.monitor).collect();
-        return Err(OpenError::NotFound {
-            wanted: wanted.clone(),
-            available: names(&all),
-        });
-    };
-    if found.len() > 1 && previous != Some(device.name.as_str()) {
-        warn!(
-            "Several devices match {wanted:?}: {}. Using the first",
-            names(&found)
-        );
-    }
-    Ok(Some(device.name.clone()))
-}
+/// At least eight seconds of complete detector frames can wait for the pipeline.
+const CHANNEL_CHUNKS: usize = (8 * crate::SAMPLE_RATE)
+    .div_ceil(crate::CHUNK_SAMPLES)
+    .next_power_of_two();
 
 /// Captures from the microphone and provides 16kHz mono f32 chunks.
 ///
 /// Between errors or calls to `reopen`, `recv` delivers contiguous audio.
 /// An interruption is reported before any audio from after the gap.
-pub struct AudioStream<'a> {
-    config: &'a AudioConfig,
+pub struct AudioStream {
+    input: DeviceChoice,
     /// Why there is none, when the last attempt to open the microphone failed.
     capture: Result<Capture, AudioError>,
     /// Internal name of the last microphone, to find the same one again.
-    device: Option<String>,
+    device: Target,
     /// Holds what `recv` has returned. Audio from before and after a gap ends
     /// up back to back in the file.
     dump: Option<WavDump>,
 }
 
-impl<'a> AudioStream<'a> {
+impl AudioStream {
     /// Open the configured microphone once and report startup failures to the caller.
     /// After capture starts, callers decide how to recover from interruptions.
-    pub fn start(config: &'a AudioConfig) -> Result<Self, OpenError> {
+    pub fn start(input: DeviceChoice) -> Result<Self, OpenError> {
         let mut stream = Self {
-            config,
+            input,
             capture: Err(AudioError::NotOpen),
-            device: None,
+            device: Target::Default,
             dump: None,
         };
         stream.reopen()?;
         Ok(stream)
     }
 
-    pub fn device_name(&self) -> Option<&str> {
-        self.device.as_deref()
+    pub fn device_name(&self) -> &Target {
+        &self.device
     }
 
     pub fn enable_dump(&mut self, path: &Path) {
@@ -253,14 +135,14 @@ impl<'a> AudioStream<'a> {
             &mut self.capture,
             Err(AudioError::NotOpen),
         ));
-        let previous = self.device.as_deref();
-        let opened = Capture::start(self.config, previous);
+        let previous = self.device.name();
+        let opened = Capture::start(&self.input, previous);
         match opened {
             Ok((capture, device)) => {
-                if previous != Some(device.name.as_str()) {
+                if previous != Some(&device.name) {
                     info!("Listening to {device}");
                 }
-                self.device = Some(device.name);
+                self.device = Target::Named(device.name);
                 self.capture = Ok(capture);
                 Ok(())
             }
@@ -304,38 +186,36 @@ impl Drop for Capture {
 }
 
 impl Capture {
-    fn start(config: &AudioConfig, previous: Option<&str>) -> Result<(Self, Device), OpenError> {
+    fn start(
+        input: &DeviceChoice,
+        previous: Option<&pulse::DeviceName>,
+    ) -> Result<(Self, Device), OpenError> {
         let mut connection = Connection::open()?;
-        let source = choose_device(
-            &mut connection,
-            Direction::Capture,
-            &config.input_device,
-            previous,
-        )?;
-        let device = connection
-            .record(source.as_deref(), roest::wav::SAMPLE_RATE)
+        let source = devices::choose(&mut connection, Direction::Capture, input, previous)?;
+        let (recording, device) = connection
+            .record(&source)
             .map_err(|e| e.context("Failed to open the microphone"))?;
         Ok((
-            Self::read(connection, CaptureTiming::DEFAULT, capture_time)
+            Self::read(recording, CaptureTiming::DEFAULT, capture_time)
                 .map_err(pulse::SetupError::from)?,
             device,
         ))
     }
 
-    /// Read the stream that `connection` records.
+    /// Read the verified recording until it is interrupted.
     fn read(
-        mut connection: Connection,
+        mut recording: Recording,
         timing: CaptureTiming,
         clock: impl Fn() -> Result<Duration> + Send + 'static,
     ) -> Result<Self> {
-        let socket = connection.socket()?;
+        let socket = recording.socket()?;
         let (sender, receiver) = crossbeam_channel::bounded(CHANNEL_CHUNKS);
         let ended = Arc::new(OnceLock::new());
         let reason = Arc::clone(&ended);
         let thread = std::thread::Builder::new()
             .name("audio-capture".into())
             .spawn(move || {
-                if let Err(e) = read_audio(&mut connection, &sender, timing, clock) {
+                if let Err(e) = read_audio(&mut recording, &sender, timing, clock) {
                     // Nobody else sets it.
                     reason.set(e).ok();
                 }
@@ -374,161 +254,66 @@ fn capture_time() -> Result<Duration> {
     ))
 }
 
+/// The socket uses Instant, which pauses during suspend. The capture clock
+/// also catches a gap when audio is already queued by the time we resume.
+struct Watchdog {
+    socket: Instant,
+    capture: Duration,
+    timeout: Duration,
+}
+
+impl Watchdog {
+    fn arm(now: Duration, timeout: Duration) -> Self {
+        Self {
+            socket: Instant::now() + timeout,
+            capture: now + timeout,
+            timeout,
+        }
+    }
+
+    fn expired(&self, now: Duration) -> bool {
+        now > self.capture || Instant::now() > self.socket
+    }
+}
+
 /// Pass audio on until there is a gap in it, which is the error, or until
 /// nobody wants it.
 fn read_audio(
-    connection: &mut Connection,
+    recording: &mut Recording,
     sender: &Sender<Vec<f32>>,
     timing: CaptureTiming,
     clock: impl Fn() -> Result<Duration>,
 ) -> Result<(), AudioError> {
-    let mut bytes = Vec::new();
-    let mut timeout = timing.first;
-    let lost = |error: anyhow::Error| AudioError::Lost(error.into());
-    let mut capture_deadline = clock().map_err(lost)? + timeout;
-    let mut socket_deadline = Instant::now() + timeout;
+    let mut frames = FrameBuffer::default();
+    let lost = |error: anyhow::Error| AudioError::Lost(Arc::new(error));
+    let mut watchdog = Watchdog::arm(clock().map_err(lost)?, timing.first);
     let gap = loop {
-        let audio = match connection.recorded(socket_deadline) {
+        let audio = match recording.next(watchdog.socket) {
             Ok(Some(audio)) => audio,
-            Ok(None) => break AudioError::TimedOut(timeout),
+            Ok(None) => break AudioError::TimedOut(watchdog.timeout),
             Err(e) => break lost(e),
         };
-        // Socket waits use Instant, which stops during system suspend on Linux.
-        // Check the capture clock before accepting even a packet already queued.
         let now = match clock() {
             Ok(now) => now,
             Err(e) => break lost(e),
         };
-        if now > capture_deadline {
-            break AudioError::TimedOut(timeout);
+        if watchdog.expired(now) {
+            break AudioError::TimedOut(watchdog.timeout);
         }
-        if !audio.is_empty() {
-            bytes.extend(audio);
-            timeout = timing.idle;
-            capture_deadline = now + timeout;
-            socket_deadline = Instant::now() + timeout;
-        }
-        while bytes.len() >= CHUNK_SAMPLES * size_of::<f32>() {
-            match sender.try_send(pulse::take_samples(&mut bytes, CHUNK_SAMPLES)) {
+        watchdog = Watchdog::arm(now, timing.idle);
+        let mut rest = audio.as_slice();
+        while let Some(frame) = frames.next(&mut rest) {
+            match sender.try_send(frame.to_vec()) {
                 Ok(()) => {}
                 Err(TrySendError::Disconnected(_)) => return Ok(()),
-                Err(TrySendError::Full(_)) => {
-                    return Err(AudioError::TooSlow);
-                }
+                Err(TrySendError::Full(_)) => return Err(AudioError::TooSlow),
             }
         }
     };
-    let rest = pulse::take_samples(&mut bytes, CHUNK_SAMPLES);
-    if !rest.is_empty() {
-        // Less than 32ms, so it is no great loss if there is no room for it.
-        sender.try_send(rest).ok();
+    if !frames.tail().is_empty() {
+        sender.try_send(frames.tail().to_vec()).ok();
     }
     Err(gap)
-}
-
-/// A WAV file (16kHz, mono, PCM-16) of what røst hears. The sizes in its header
-/// are filled in on drop.
-struct WavDump {
-    writer: Option<BufWriter<File>>,
-    samples_written: u32,
-    path: PathBuf,
-}
-
-impl WavDump {
-    fn open(path: &Path) -> Option<Self> {
-        match Self::create(path) {
-            Ok(dump) => {
-                info!("Dumping captured audio to {path:?}");
-                Some(dump)
-            }
-            Err(e) => {
-                warn!("ROST_DUMP_WAV set but could not open {path:?}: {e}");
-                None
-            }
-        }
-    }
-
-    fn create(path: &Path) -> std::io::Result<Self> {
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty());
-        let mut private = tempfile::NamedTempFile::new_in(parent.unwrap_or(Path::new(".")))?;
-        private.write_all(&wav_header(0, roest::wav::SAMPLE_RATE))?;
-        let file = private.persist(path)?;
-        Ok(Self {
-            writer: Some(BufWriter::new(file)),
-            samples_written: 0,
-            path: path.into(),
-        })
-    }
-
-    fn write_samples(&mut self, samples: &[f32]) {
-        let Some(writer) = &mut self.writer else {
-            return;
-        };
-        let remaining = (MAX_MONO_SAMPLES - self.samples_written) as usize;
-        let count = remaining.min(samples.len());
-        for &s in &samples[..count] {
-            let scaled = (s.clamp(-1.0, 1.0) * PCM_FULL_SCALE).round();
-            #[allow(clippy::cast_possible_truncation)]
-            let pcm = scaled.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
-            if let Err(e) = writer.write_all(&pcm.to_le_bytes()) {
-                warn!(
-                    "Disabled WAV dump {:?} after a write failure: {e}",
-                    self.path
-                );
-                self.finalize(true);
-                return;
-            }
-        }
-        self.samples_written += u32::try_from(count).expect("count fits in RIFF");
-        if self.samples_written == MAX_MONO_SAMPLES {
-            warn!("Reached the RIFF size limit for WAV dump {:?}", self.path);
-            self.finalize(false);
-        }
-    }
-
-    fn finalize(&mut self, write_failed: bool) {
-        let Some(mut writer) = self.writer.take() else {
-            return;
-        };
-        let recover = write_failed || writer.flush().is_err();
-        // Drop buffered PCM after an error. Retrying it could extend the file
-        // beyond the complete samples that reached disk.
-        let (mut file, _) = writer.into_parts();
-        let written = if recover {
-            self.recover(&mut file)
-        } else {
-            self.write_header(&mut file)
-        };
-        match written {
-            Ok(()) => info!(
-                "Closed WAV dump {:?} ({} samples)",
-                self.path, self.samples_written
-            ),
-            Err(e) => warn!("Failed to finish WAV dump {:?}: {e}", self.path),
-        }
-    }
-
-    fn recover(&mut self, file: &mut File) -> std::io::Result<()> {
-        let header_len = wav_header(0, roest::wav::SAMPLE_RATE).len() as u64;
-        let samples = file.metadata()?.len().saturating_sub(header_len) / 2;
-        self.samples_written = u32::try_from(samples.min(u64::from(MAX_MONO_SAMPLES)))
-            .map_err(std::io::Error::other)?;
-        file.set_len(header_len + 2 * u64::from(self.samples_written))?;
-        self.write_header(file)
-    }
-
-    fn write_header(&self, file: &mut File) -> std::io::Result<()> {
-        file.rewind()?;
-        file.write_all(&wav_header(self.samples_written, roest::wav::SAMPLE_RATE))
-    }
-}
-
-impl Drop for WavDump {
-    fn drop(&mut self) {
-        self.finalize(false);
-    }
 }
 
 #[cfg(test)]

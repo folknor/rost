@@ -67,7 +67,9 @@ pub fn run_file(
     // Read the updates while the file goes in, so that they never pile up.
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            dictation.feed(samples);
+            for chunk in samples.chunks(crate::CHUNK_SAMPLES) {
+                dictation.feed(chunk);
+            }
             dictation.end_of_input();
         });
         for update in &updates {

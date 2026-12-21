@@ -1,5 +1,5 @@
 disallowed-methods = [
     { path = "std::process::exit", reason = "Return from main so resources can be finalized" },
-    { path = "std::env::var", reason = "Use audio::env::var for consistent empty and non-UTF-8 handling" },
-    { path = "std::env::var_os", reason = "Use audio::env::var for consistent empty and non-UTF-8 handling" },
+    { path = "std::env::var", reason = "Use crate::env::var for consistent empty and non-UTF-8 handling" },
+    { path = "std::env::var_os", reason = "Use crate::env::var for consistent empty and non-UTF-8 handling" },
 ]

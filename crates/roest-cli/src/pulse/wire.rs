@@ -25,35 +25,97 @@ pub const UNSET: u32 = u32::MAX;
 const FLOAT32_LE: u8 = 5;
 const FULL_VOLUME: u32 = 0x10000;
 
-pub mod command {
-    pub const ERROR: u32 = 0;
-    pub const REPLY: u32 = 2;
-    pub const CREATE_PLAYBACK_STREAM: u32 = 3;
-    pub const CREATE_RECORD_STREAM: u32 = 5;
-    pub const AUTH: u32 = 8;
-    pub const SET_CLIENT_NAME: u32 = 9;
-    pub const DRAIN_PLAYBACK_STREAM: u32 = 12;
-    pub const GET_SINK_INFO_LIST: u32 = 22;
-    pub const GET_SOURCE_INFO_LIST: u32 = 24;
-    pub const CORK_RECORD_STREAM: u32 = 58;
-    pub const REQUEST: u32 = 61;
-    pub const PLAYBACK_STREAM_KILLED: u32 = 64;
-    pub const RECORD_STREAM_KILLED: u32 = 65;
-    pub const RECORD_STREAM_SUSPENDED: u32 = 77;
-    pub const RECORD_STREAM_MOVED: u32 = 79;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sequence(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Channel(pub u32);
+
+// Keep the two directions of the wire mapping in one table.
+macro_rules! commands {
+    ($($name:ident = $code:literal),* $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum Command {
+            $($name,)*
+            Unknown(u32),
+        }
+
+        impl Command {
+            fn decode(code: u32) -> Self {
+                match code {
+                    $($code => Self::$name,)*
+                    other => Self::Unknown(other),
+                }
+            }
+
+            fn code(self) -> u32 {
+                match self {
+                    $(Self::$name => $code,)*
+                    Self::Unknown(other) => other,
+                }
+            }
+        }
+    };
+}
+
+commands! {
+    Error = 0,
+    Reply = 2,
+    CreatePlaybackStream = 3,
+    CreateRecordStream = 5,
+    Auth = 8,
+    SetClientName = 9,
+    DrainPlaybackStream = 12,
+    GetSinkInfoList = 22,
+    GetSourceInfoList = 24,
+    CorkRecordStream = 58,
+    Request = 61,
+    PlaybackStreamKilled = 64,
+    RecordStreamKilled = 65,
+    RecordStreamSuspended = 77,
+    RecordStreamMoved = 79,
+}
+
+pub const SAMPLE_BYTES: usize = size_of::<f32>();
+
+/// Device lists can contain any server format. For streams we request and
+/// verify mono little-endian f32 before interpreting the first sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SampleSpec {
+    format: u8,
+    channels: u8,
+    rate: u32,
+}
+
+impl SampleSpec {
+    pub fn mono_float(rate: u32) -> Self {
+        Self {
+            format: FLOAT32_LE,
+            channels: 1,
+            rate,
+        }
+    }
+
+    /// Round down to whole sample frames, even at rates like 22050 Hz.
+    pub fn bytes_in(self, milliseconds: u32) -> Result<u32> {
+        let frames = u64::from(self.rate) * u64::from(milliseconds) / 1000;
+        Ok(u32::try_from(
+            frames * u64::from(self.channels) * SAMPLE_BYTES as u64,
+        )?)
+    }
 }
 
 /// What one frame holds.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Message {
     Command {
-        command: u32,
-        sequence: u32,
+        command: Command,
+        sequence: Sequence,
         /// The rest of the values.
         body: Vec<u8>,
     },
     Audio {
-        channel: u32,
+        channel: Channel,
         bytes: Vec<u8>,
     },
 }
@@ -75,13 +137,13 @@ pub fn take_frame(buffer: &mut Vec<u8>) -> Result<Option<Message>> {
     let message = if channel == CONTROL {
         let mut values = Reader(payload);
         Message::Command {
-            command: values.u32()?,
-            sequence: values.u32()?,
+            command: Command::decode(values.u32()?),
+            sequence: Sequence(values.u32()?),
             body: values.0.to_vec(),
         }
     } else {
         Message::Audio {
-            channel,
+            channel: Channel(channel),
             bytes: payload.to_vec(),
         }
     };
@@ -100,16 +162,16 @@ fn frame(channel: u32, payload: &[u8]) -> Result<Vec<u8>> {
     Ok(frame)
 }
 
-pub fn audio_frame(channel: u32, bytes: &[u8]) -> Result<Vec<u8>> {
-    frame(channel, bytes)
+pub fn audio_frame(channel: Channel, bytes: &[u8]) -> Result<Vec<u8>> {
+    frame(channel.0, bytes)
 }
 
 /// Builds a command and its values.
 pub struct Writer(Vec<u8>);
 
 impl Writer {
-    pub fn new(command: u32, sequence: u32) -> Self {
-        Self(Vec::new()).u32(command).u32(sequence)
+    pub fn new(command: Command, sequence: Sequence) -> Self {
+        Self(Vec::new()).u32(command.code()).u32(sequence.0)
     }
 
     pub fn into_frame(self) -> Result<Vec<u8>> {
@@ -124,6 +186,14 @@ impl Writer {
 
     pub fn u32(self, value: u32) -> Self {
         self.tagged(b'L', &value.to_be_bytes())
+    }
+
+    pub fn unset(self) -> Self {
+        self.u32(UNSET)
+    }
+
+    pub fn channel(self, channel: Channel) -> Self {
+        self.u32(channel.0)
     }
 
     pub fn bool(self, value: bool) -> Self {
@@ -164,11 +234,11 @@ impl Writer {
         Ok(writer.string(None))
     }
 
-    /// Mono float samples at `rate`, and that the one channel is a mono one.
-    pub fn mono_float(self, rate: u32) -> Self {
-        let mut spec = vec![FLOAT32_LE, 1];
-        spec.extend(rate.to_be_bytes());
-        self.tagged(b'a', &spec).tagged(b'm', &[1, 0])
+    pub fn format(self, spec: SampleSpec) -> Self {
+        let mut bytes = vec![spec.format, spec.channels];
+        bytes.extend(spec.rate.to_be_bytes());
+        // The one channel in a stream is mono.
+        self.tagged(b'a', &bytes).tagged(b'm', &[1, 0])
     }
 
     #[cfg(test)]
@@ -226,6 +296,10 @@ impl<'a> Reader<'a> {
         self.raw_u32()
     }
 
+    pub fn channel(&mut self) -> Result<Channel> {
+        self.u32().map(Channel)
+    }
+
     pub fn index(&mut self) -> Result<Option<u32>> {
         Ok(Some(self.u32()?).filter(|&i| i != UNSET))
     }
@@ -278,19 +352,27 @@ impl<'a> Reader<'a> {
     }
 
     /// The sample format as number, channels and rate, and the channel map.
-    pub fn format(&mut self) -> Result<(u8, u8, u32)> {
+    pub fn skip_format(&mut self) -> Result<()> {
+        self.format().map(drop)
+    }
+
+    fn format(&mut self) -> Result<SampleSpec> {
         self.tag(b'a')?;
-        let format = (self.byte()?, self.byte()?, self.raw_u32()?);
+        let format = SampleSpec {
+            format: self.byte()?,
+            channels: self.byte()?,
+            rate: self.raw_u32()?,
+        };
         self.tag(b'm')?;
         let channels = usize::from(self.byte()?);
         self.take(channels)?;
         Ok(format)
     }
 
-    pub fn expect_mono_float(&mut self, rate: u32) -> Result<()> {
+    pub fn expect_format(&mut self, expected: SampleSpec) -> Result<()> {
         let format = self.format()?;
         ensure!(
-            format == (FLOAT32_LE, 1, rate),
+            format == expected,
             "The sound server chose another sample format than it was asked for: {format:?}"
         );
         Ok(())
@@ -309,12 +391,12 @@ mod tests {
 
     #[test]
     fn values_have_the_bytes_of_the_protocol() -> Result<()> {
-        let frame = Writer::new(command::AUTH, 7)
+        let frame = Writer::new(Command::Auth, Sequence(7))
             .string(Some("ø"))
             .string(None)
             .bools(&[true, false])
             .properties(&[("k", "v")])?
-            .mono_float(16_000)
+            .format(SampleSpec::mono_float(16_000))
             .full_volume()
             .into_frame()?;
         let mut expected = vec![0, 0, 0, 50, 255, 255, 255, 255];
@@ -328,8 +410,12 @@ mod tests {
 
     #[test]
     fn frames_are_taken_only_when_whole() -> Result<()> {
-        let mut sent = audio_frame(3, &[1, 2, 3, 4])?;
-        sent.extend(Writer::new(command::REPLY, 9).u32(5).into_frame()?);
+        let mut sent = audio_frame(Channel(3), &[1, 2, 3, 4])?;
+        sent.extend(
+            Writer::new(Command::Reply, Sequence(9))
+                .u32(5)
+                .into_frame()?,
+        );
         let mut buffer = Vec::new();
         let mut messages = Vec::new();
         for byte in sent {
@@ -341,16 +427,38 @@ mod tests {
             messages,
             [
                 Message::Audio {
-                    channel: 3,
+                    channel: Channel(3),
                     bytes: vec![1, 2, 3, 4]
                 },
                 Message::Command {
-                    command: command::REPLY,
-                    sequence: 9,
+                    command: Command::Reply,
+                    sequence: Sequence(9),
                     body: vec![b'L', 0, 0, 0, 5]
                 },
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn durations_count_complete_samples_at_the_requested_rate() -> Result<()> {
+        assert_eq!(SampleSpec::mono_float(22_050).bytes_in(50)?, 1102 * 4);
+        assert_eq!(SampleSpec::mono_float(800).bytes_in(50)?, 40 * 4);
+        assert_eq!(SampleSpec::mono_float(16_000).bytes_in(32)?, 2048);
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_commands_keep_their_number() -> Result<()> {
+        let mut frame = Writer::new(Command::Unknown(1234), Sequence(8)).into_frame()?;
+        assert!(matches!(
+            take_frame(&mut frame)?,
+            Some(Message::Command {
+                command: Command::Unknown(1234),
+                sequence: Sequence(8),
+                ..
+            })
+        ));
         Ok(())
     }
 

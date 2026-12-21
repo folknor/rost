@@ -14,12 +14,12 @@ https://github.com/colinmarc/pulseaudio-rs, version 0.3.2
 
     Copyright 2023 Colin Marc <hi@colinmarc.com>
 
-- The encoding of the PulseAudio protocol in `src/pulse/wire.rs` and `src/pulse.rs`: the frame
+- The encoding of the PulseAudio protocol in `src/pulse/` and `src/pulse.rs`: the frame
   header, the tags of the values, the numbers of the commands and errors, and the order of the fields
   of the commands and answers that røst uses. Adapted from `src/protocol.rs`, `src/protocol/serde.rs`
   and the files under `src/protocol/command/` and `src/protocol/serde/`.
 - Where to look for the server's socket and the cookie, in `socket_paths` and `cookie` in
-  `src/pulse.rs`, adapted from `socket_path_from_env` and `cookie_path_from_env` in `src/lib.rs`.
+  `src/pulse/discover.rs`, adapted from `socket_path_from_env` and `cookie_path_from_env` in `src/lib.rs`.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

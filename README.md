@@ -105,7 +105,7 @@ input_device = "default"   # microphone
 output_device = "default"  # speaker (used only for the optional wake sound)
 ```
 
-Set to `"default"` to use the sound server's default, or the internal name of a device, or a **substring** of its name or description. Run `brokkr run -- devices` to list microphones and speakers. If several match, the first is used and a warning names them all. A microphone that records what the speakers play (a "Monitor of") is never used, also not as the default.
+Set to `"default"` to use the sound server's default, or the internal name of a device, or a **substring** of its name or description. Run `brokkr run -- devices` to list microphones and speakers. An exact internal name wins. If several devices match a substring, røst keeps the previous match if available. Otherwise it uses the first and warns with the list of matches. A microphone that records what the speakers play (a "Monitor of") is never used, also not as the default.
 
 The sound server converts the audio to what røst needs (16 kHz mono). When the microphone is lost, or the audio is interrupted for another reason, røst types what it heard, opens the microphone again as soon as it can, and logs why.
 
@@ -120,9 +120,10 @@ sound_volume = 1.0
 Supported formats: WAV, MP3, OGG (Vorbis), FLAC, MP4/AAC. Files are decoded at startup and held in memory. A clip can contain up to 10 seconds of audio and 1,920,000 sample frames.
 
 The wake sound plays **non-blocking** so it doesn't delay speech capture.
-A named `output_device` is selected at startup. If it disappears, playback
-can resume when that sink returns. With `output_device = "default"`, each
-sound uses the server's current default.
+Each wake selects the speaker again, so you can connect it after startup.
+If no speaker matches `output_device`, røst logs a warning and skips that
+sound. With `output_device = "default"`, each sound uses the server's current
+default.
 
 Configuration tables reject unknown keys. Sound volume and explicit word
 thresholds must be between 0 and 1 inclusive.

@@ -221,8 +221,8 @@ fn join(committed: &str, tentative: &str) -> String {
 }
 
 pub fn run(config: &Config) -> Result<()> {
-    let mut audio_stream =
-        crate::audio::AudioStream::start(&config.audio).context("Failed to start audio capture")?;
+    let mut audio_stream = crate::audio::AudioStream::start(config.audio.input_device.clone())
+        .context("Failed to start audio capture")?;
     let listener = crate::listener::new(
         &config.vad,
         &config.wake_word,

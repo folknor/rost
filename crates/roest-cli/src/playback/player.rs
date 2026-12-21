@@ -2,15 +2,14 @@ use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
 
-use anyhow::{Result, ensure};
+use anyhow::ensure;
 use tracing::{debug, info, warn};
 
 use super::clip::SoundClip;
-use crate::audio::choose_device;
 use crate::config::DeviceChoice;
-use crate::pulse::{Connection, Direction, SERVER_LIMIT};
+use crate::devices;
+use crate::pulse::{Connection, Direction, Target};
 
 /// Plays a clip on the configured speaker.
 ///
@@ -19,10 +18,9 @@ use crate::pulse::{Connection, Direction, SERVER_LIMIT};
 pub struct AudioPlayer {
     audio: Arc<[f32]>,
     rate: u32,
-    limit: Duration,
-    sink: Option<String>,
+    output: DeviceChoice,
     /// The last sound, which may be playing still.
-    thread: Option<JoinHandle<()>>,
+    thread: Option<JoinHandle<Target>>,
     stop: Arc<Mutex<PlaybackStop>>,
 }
 
@@ -33,23 +31,15 @@ struct PlaybackStop {
 }
 
 impl AudioPlayer {
-    /// Fails if the sound server cannot be reached or has no such speaker.
-    pub fn new(clip: &SoundClip, output_device: &DeviceChoice, volume: f32) -> Result<Self> {
-        let mut connection = Connection::open()?;
-        let sink = choose_device(&mut connection, Direction::Playback, output_device, None)?;
-        info!(
-            device = ?sink,
-            volume, "Audio playback ready"
-        );
-        Ok(Self {
+    pub fn new(clip: &SoundClip, output: DeviceChoice, volume: f32) -> Self {
+        info!(?output, volume, "Audio playback ready");
+        Self {
             audio: clip.samples.iter().map(|s| s * volume).collect(),
             rate: clip.sample_rate,
-            limit: Duration::from_secs_f64(clip.samples.len() as f64 / f64::from(clip.sample_rate))
-                + SERVER_LIMIT,
-            sink,
+            output,
             thread: None,
             stop: Arc::default(),
-        })
+        }
     }
 
     /// Play the clip without waiting for it. Does nothing if the last one is
@@ -61,12 +51,18 @@ impl AudioPlayer {
         }
         let audio = Arc::clone(&self.audio);
         let rate = self.rate;
-        let limit = self.limit;
-        let sink = self.sink.clone();
+        let previous = self.thread.take().map_or(Target::Default, |thread| {
+            thread.join().unwrap_or_else(|_| {
+                warn!("Wake sound thread panicked");
+                Target::Default
+            })
+        });
+        let output = self.output.clone();
         let stop = Arc::clone(&self.stop);
         let spawned = std::thread::Builder::new()
             .name("wake-sound".into())
             .spawn(move || {
+                let mut selected = None;
                 let mut routed_sink = None;
                 let result = Connection::open_with(|socket| {
                     let mut stop = stop
@@ -77,8 +73,8 @@ impl AudioPlayer {
                     Ok(())
                 })
                 .and_then(|mut connection| {
-                    connection.set_deadline(limit);
-                    connection.play(sink.as_deref(), &audio, rate, &mut routed_sink)
+                    let sink = devices::choose(&mut connection, Direction::Playback, &output, previous.name())?;
+                    connection.play(selected.insert(sink), &audio, rate, &mut routed_sink)
                 });
                 let mut stop = stop
                     .lock()
@@ -87,14 +83,18 @@ impl AudioPlayer {
                 if let Err(e) = result
                     && !stop.stopping
                 {
-                    let sink = routed_sink.as_deref().or(sink.as_deref());
-                    warn!(sink = sink.unwrap_or("server default"), error = %format_args!("{e:#}"), "Could not play the sound");
+                    if let Some(sink) = routed_sink.map(Target::Named).as_ref().or(selected.as_ref()) {
+                        warn!(%sink, error = %format_args!("{e:#}"), "Could not play the sound");
+                    } else {
+                        warn!(?output, error = %format_args!("{e:#}"), "Could not select a speaker");
+                    }
                 }
+                selected.unwrap_or(previous)
             });
         match spawned {
             Ok(thread) => self.thread = Some(thread),
             Err(e) => {
-                warn!(sink = self.sink.as_deref().unwrap_or("server default"), error = %e, "Could not start playing the sound");
+                warn!(output = ?self.output, error = %e, "Could not start playing the sound");
             }
         }
     }
@@ -125,17 +125,16 @@ impl Drop for AudioPlayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Result;
 
     /// Against a real sound server, like the one in `audio::tests`.
     #[test]
     #[ignore = "needs a sound server"]
     fn a_real_server_plays() -> Result<()> {
-        let output = crate::audio::env::var("ROST_TEST_OUTPUT")
+        let output = crate::env::var("ROST_TEST_OUTPUT")
             .and_then(|value| value.into_string().ok())
             .map(DeviceChoice::from)
             .unwrap_or_default();
-        let mut connection = Connection::open()?;
-        let sink = choose_device(&mut connection, Direction::Playback, &output, None)?;
         let tone: Vec<f32> = (0..66_150)
             .map(|i| 0.5 * (i as f32 * std::f32::consts::TAU / 50.0).sin())
             .collect();
@@ -144,8 +143,8 @@ mod tests {
         for samples in [&tone[..500], &tone] {
             let started = std::time::Instant::now();
             let mut connection = Connection::open()?;
-            connection.set_deadline(Duration::from_secs(10));
-            connection.play(sink.as_deref(), samples, 22_050, &mut None)?;
+            let sink = devices::choose(&mut connection, Direction::Playback, &output, None)?;
+            connection.play(&sink, samples, 22_050, &mut None)?;
             let sound = samples.len() as f32 / 22_050.0;
             println!("{sound:.2}s of sound took {:?}", started.elapsed());
             assert!(started.elapsed().as_secs_f32() >= sound * 0.9);

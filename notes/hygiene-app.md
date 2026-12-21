@@ -47,41 +47,6 @@ The design hunt (cli-app 1.5; cli-io 1.7) adds that the paths are `String` in
 `Path` with an `.as_ref()` dance, and that `wake_sound` goes through
 `SoundClip::load(&str)` to `Path::new`: `PathBuf` from config down.
 
-## APP-007 - Sizes and formats inside the audio host layer have more than one spelling
-
-- Chunk sizes: `CHUNK_SAMPLES = 512` (32 ms) in `audio.rs`, `FRAGMENT_MS = 32`
-  in `pulse.rs` (chosen to match, not derived), and `chunks(160)` (10 ms) in
-  both `run_probe_wakeword` and `run_probe_dictation`. The probes feed the
-  listener 160-sample calls, while live capture feeds it 512-sample calls. So
-  `probe-dictation` is not "everything but the microphone", and if the listener
-  is sensitive to chunk size, the probe hides it (see APP-013 for frame assembly).
-- Bytes per sample: `BYTES_PER_SAMPLE = size_of::<f32>()` and `const BYTES: u32 = 4`
-  inside `bytes_in` in `pulse.rs`, plus `size_of::<f32>()` in `audio.rs`
-  `read_audio`, all depending on `wire::FLOAT32_LE`.
-- `wav_header(num_samples, sample_rate)` takes a rate, but every caller passes
-  `SAMPLE_RATE`.
-
-Suggested: one `CHUNK_SAMPLES` used by capture and probes, with `FRAGMENT_MS`
-derived from it and the rate; a `SampleFormat` with `bytes()`. Enforcement: a
-test that runs the listener at both chunk sizes and compares the events; beyond
-that, review. (app-host 1.4, 1.5, 10.2)
-
-The design hunt (cli-io 1.2, 2.3, 2.4; vad 2.7) found the same sizes and more
-spellings of the format: `playback::AudioPlayer::new` encodes `f32` to LE bytes
-itself (`to_le_bytes`), `wire::FLOAT32_LE`, `mono_float` and
-`expect_mono_float` decide it in the wire layer, `pulse::take_samples` is a
-byte-level helper exported for `read_audio`'s one use, and `Reader::format`
-returns a bare `(u8, u8, u32)`. `audio::CHANNEL_CHUNKS = 256` says "8s", true
-only with the 32 ms chunk, and `CHUNK_SAMPLES = 512` says "32ms", true only at
-16 kHz. Its proposal: a `SampleSpec { format, channels, rate }` in `wire`, a
-`pulse` API that takes and yields `&[f32]` / `Vec<f32>` with the byte buffer
-and partial-sample carry inside the recording handle rather than in
-`audio.rs`, and one `CaptureSpec { rate, chunk: Duration }` taken from the
-consumer's requirement (`roest::vad::SAMPLE_RATE`), with chunk samples, fragment
-bytes and channel depth derived from it. Whether `CHUNK_SAMPLES` equals
-`FRAME_SAMPLES` on purpose is not said in the code. The `bytes_in` defect is
-BUG-108 in `notes/bugs.md`.
-
 ## APP-015 - Typing failures and a dead worker are told only to the journal
 
 The typist thread in `output.rs` logs `Failed to type the dictation` at error
