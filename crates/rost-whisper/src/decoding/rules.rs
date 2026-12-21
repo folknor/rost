@@ -1,8 +1,8 @@
 //! Which tokens may follow a text.
 
 use super::{TOO_SHORT, Window};
+use crate::Error;
 use crate::FRAMES_PER_POSITION;
-use crate::error::{Error, Result};
 use crate::kernels::Isa;
 use crate::options::TranscribeOptions;
 use crate::vocab::{SpecialTokens, Vocab};
@@ -60,6 +60,7 @@ pub(super) struct Rules<'a> {
     latest_step: Option<usize>,
     /// Frames to the end of the clip.
     remaining: usize,
+    pub window_start: usize,
 }
 
 impl<'a> Rules<'a> {
@@ -70,6 +71,7 @@ impl<'a> Rules<'a> {
             blank: vocab.blank(),
             latest_step: options.timestamps.then_some(window.positions()),
             remaining: window.remaining,
+            window_start: window.start,
         }
     }
 
@@ -95,12 +97,17 @@ impl<'a> Rules<'a> {
     /// Timestamps compete with words as a group: if their probabilities add up to more than that of
     /// the likeliest other token, only they are left. That rule does not count in the result, as
     /// the choice it makes says nothing about how sure the model is of one of them.
-    pub fn restrict(&self, isa: Isa, scores: &mut [f32], progress: &Progress) -> Result<f32> {
+    pub fn restrict(
+        &self,
+        isa: Isa,
+        scores: &mut [f32],
+        progress: &Progress,
+    ) -> Result<f32, InvalidScores> {
         let (words, times) = self.mask_suffix(0, scores, progress);
         let all_times = isa.log_sum_exp(times);
         let total = isa.log_sum_exp(&[isa.log_sum_exp(words), all_times]);
         if !total.is_finite() {
-            return Err(not_numbers());
+            return Err(InvalidScores);
         }
         let likeliest = words.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         if all_times > likeliest {
@@ -193,8 +200,17 @@ impl<'a> Rules<'a> {
     }
 }
 
-pub(super) fn not_numbers() -> Error {
-    Error::Model("it gives scores that are not numbers".to_owned())
+#[derive(Debug)]
+pub(super) struct InvalidScores;
+
+impl InvalidScores {
+    pub fn at(self, window_start: usize, step: usize, row: usize) -> Error {
+        Error::Scores {
+            window_start,
+            step,
+            row,
+        }
+    }
 }
 
 /// Token ids index the scores.

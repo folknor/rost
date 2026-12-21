@@ -6,7 +6,7 @@ use crate::cancel::Cancel;
 use crate::decoder::{self, Decoder};
 use crate::decoding::{self, DecodedWindow, Prepared, Prompt, TOO_SHORT, Window};
 use crate::encoder::{EncoderState, encode};
-use crate::error::Result;
+use crate::error::{OptionError, Result};
 use crate::frame_time;
 use crate::kernels::{Compute, Format, Isa};
 use crate::loader;
@@ -95,9 +95,7 @@ impl Engine {
 
     fn checked_options<'a>(&self, prepared: &'a PreparedOptions) -> Result<Prepared<'a>> {
         if !Arc::ptr_eq(&self.identity, &prepared.identity) {
-            return Err(crate::Error::Options(
-                "options belong to another engine".into(),
-            ));
+            return Err(crate::Error::Options(OptionError::WrongEngine));
         }
         Ok(Prepared {
             options: &prepared.options,
@@ -202,9 +200,11 @@ impl Engine {
             || options.timestamps
             || !options.fallback_temperatures.is_empty()
         {
-            return Err(crate::Error::Options(
-                "a preview requires untimed greedy decoding without fallback".into(),
-            ));
+            return Err(crate::Error::Options(OptionError::Preview {
+                width: options.search.width(),
+                timestamps: options.timestamps,
+                fallback_count: options.fallback_temperatures.len(),
+            }));
         }
         Ok(())
     }
@@ -304,8 +304,13 @@ impl Engine {
                         |cut, remaining| {
                             let parts =
                                 [mel.section(first, cut), mel.section(first + cut, remaining)];
-                            let pair =
-                                pass.pair([decoder, right], audio, &parts, [cut, remaining])?;
+                            let pair = pass.pair(
+                                [decoder, right],
+                                audio,
+                                &parts,
+                                [first, first + cut],
+                                [cut, remaining],
+                            )?;
                             let [(left, a), (right, b)] = pair;
                             Ok((left, right, a + b))
                         },
@@ -377,12 +382,17 @@ impl Pass<'_> {
         storage: [&mut decoder::Storage; 2],
         audio: &mut EncoderState,
         parts: &[Mel; 2],
+        starts: [usize; 2],
         lengths: [usize; 2],
     ) -> Result<[(DecodedWindow, usize); 2]> {
         let full = self.engine.model.dims.audio_context;
-        let window =
-            |remaining| Window::for_remaining(self.prepared.options.audio_context, remaining, full);
-        let windows = [window(lengths[0])?, window(lengths[1])?];
+        let window = |start, remaining| {
+            Window::for_remaining(start, self.prepared.options.audio_context, remaining, full)
+        };
+        let windows = [
+            window(starts[0], lengths[0])?,
+            window(starts[1], lengths[1])?,
+        ];
         let [left, right] = storage;
         let mut streams = [
             self.stream(left, audio, &parts[0], 0, windows[0])?,
@@ -418,7 +428,7 @@ fn transcribe_windows(
     let mut seen = 0usize;
     while frames - first > TOO_SHORT {
         let remaining = frames - first;
-        let window = Window::for_remaining(context, remaining, full)?;
+        let window = Window::for_remaining(first, context, remaining, full)?;
         let end = first + window.longest_advance();
         transcript.work.windows += 1;
         // An unfinished segment can move the next start back into audio already encoded.
@@ -779,11 +789,12 @@ mod tests {
                     audio,
                 } = &mut workspace;
                 let pair = pass
-                    .pair([decoder, right], audio, &parts, lengths)
+                    .pair([decoder, right], audio, &parts, [0, lengths[0]], lengths)
                     .expect("batch");
                 for ((text, count), part) in pair.into_iter().zip(&parts) {
                     let remaining = part.audio_frames();
                     let window = Window {
+                        start: 0,
                         remaining,
                         encoded: 2 * FIT.positions(remaining, 1500).expect("context"),
                     };

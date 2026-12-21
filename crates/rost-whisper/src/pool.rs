@@ -259,7 +259,11 @@ impl Pool {
             let worker = thread::Builder::new()
                 .name(format!("whisper-{i}"))
                 .spawn(move || shared.worker())
-                .map_err(Error::Threads)?;
+                .map_err(|source| Error::Threads {
+                    requested: threads.get(),
+                    worker: i,
+                    source,
+                })?;
             pool.workers.push(worker);
         }
         Ok(pool)

@@ -43,7 +43,7 @@ pub mod vocab;
 
 pub use cancel::Cancel;
 pub use engine::{Engine, EngineOptions, PreparedOptions, PreparedPreview, WeightFormat};
-pub use error::{Error, Result};
+pub use error::{Error, OptionError, Result};
 pub use language::Language;
 pub use options::{AudioContext, Search, Thresholds, TranscribeOptions};
 pub use transcript::{

@@ -72,10 +72,10 @@ impl<'a> Session<'a> {
         assert!(window.longest_advance() > 0);
         let width = options.search.width();
         if !(1..=model.max_beams()).contains(&width) {
-            return Err(crate::Error::Options(format!(
-                "beam width {width} exceeds model capacity or is zero (capacity {})",
-                model.max_beams()
-            )));
+            return Err(crate::Error::Options(crate::OptionError::BeamWidth {
+                width,
+                capacity: model.max_beams(),
+            }));
         }
         let first = if options.fallback_temperatures.is_empty() {
             Vec::new()
@@ -92,7 +92,8 @@ impl<'a> Session<'a> {
             window,
             // Row one scores the start-of-transcript position, after
             // the static vocabulary prompt and before any draft.
-            no_speech_prob: probability(isa, model.logits(1), vocab.special().no_speech)?,
+            no_speech_prob: probability(isa, model.logits(1), vocab.special().no_speech)
+                .map_err(|error| error.at(window.start, 0, 1))?,
             prompt,
             first,
             scores: Vec::new(),
@@ -120,6 +121,7 @@ impl<'a> Session<'a> {
             let mut step = Step::default();
             if let Some(text) = self.active[0].pick(
                 &self.search,
+                row,
                 |_| model.logits(row),
                 &mut self.scores,
                 &mut step,
@@ -168,7 +170,13 @@ impl<'a> Session<'a> {
                         model.logits(row + parent)
                     }
                 };
-                match attempt.pick(&self.search, scores, &mut self.scores, &mut step) {
+                match attempt.pick(
+                    &self.search,
+                    if restarting { 0 } else { row },
+                    scores,
+                    &mut self.scores,
+                    &mut step,
+                ) {
                     Ok(None) => self.active.push(attempt),
                     Ok(Some(text)) => {
                         let last = attempts.len() == 0

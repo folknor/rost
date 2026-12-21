@@ -11,7 +11,7 @@ mod segments;
 mod tests;
 
 use crate::cancel::Cancel;
-use crate::error::{Error, Result};
+use crate::error::{Error, OptionError, Result};
 use crate::kernels::Isa;
 use crate::options::TranscribeOptions;
 use crate::token_model::TokenModel;
@@ -19,7 +19,7 @@ use crate::transcript::Segment;
 use crate::vocab::Vocab;
 use batch::Session;
 pub(crate) use batch::decode_batch;
-use rules::{Rules, index, not_numbers};
+use rules::{InvalidScores, Rules, index};
 
 /// This many frames or fewer are too short to hold speech. A timestamp that leaves no more of the clip
 /// ends the text, and [`crate::Engine::transcribe`] starts no window for so little.
@@ -34,6 +34,8 @@ const DRAFT_TOKENS: usize = 32;
 /// supply frame counts directly to exercise timestamp boundaries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Window {
+    /// Start of the window, in clip-relative mel frames.
+    pub start: usize,
     /// Frames the encoder saw.
     pub encoded: usize,
     /// Frames of audio from the start of the window to the end of the clip. More than `encoded` if
@@ -43,11 +45,13 @@ pub struct Window {
 
 impl Window {
     pub(crate) fn for_remaining(
+        start: usize,
         context: crate::AudioContext,
         remaining: usize,
         full: usize,
     ) -> Result<Self> {
         Ok(Self {
+            start,
             encoded: crate::FRAMES_PER_POSITION * context.positions(remaining, full)?,
             remaining,
         })
@@ -206,10 +210,10 @@ pub(crate) fn prompt(vocab: &Vocab, options: &TranscribeOptions, limit: usize) -
         let tokens = vocab.encode(&format!(" {text}"))?;
         let most = (limit / 2).saturating_sub(1);
         if tokens.len() > most {
-            return Err(Error::Options(format!(
-                "a prompt of {} tokens, where the model takes at most {most}",
-                tokens.len()
-            )));
+            return Err(Error::Options(OptionError::PromptLength {
+                tokens: tokens.len(),
+                maximum: most,
+            }));
         }
         prompt.push(special.previous_text);
         prompt.extend(tokens);
@@ -223,9 +227,10 @@ pub(crate) fn prompt(vocab: &Vocab, options: &TranscribeOptions, limit: usize) -
         prompt.push(special.no_timestamps);
     }
     if prompt.len() > limit {
-        return Err(Error::Model(format!(
-            "a text context of {limit}, too short to start a text"
-        )));
+        return Err(Error::Options(OptionError::TextContext {
+            required: prompt.len(),
+            available: limit,
+        }));
     }
     Ok(Prompt {
         tokens: prompt,
@@ -234,11 +239,11 @@ pub(crate) fn prompt(vocab: &Vocab, options: &TranscribeOptions, limit: usize) -
 }
 
 /// The probability of `token`, out of all tokens.
-fn probability(isa: Isa, scores: &[f32], token: u32) -> Result<f32> {
+fn probability(isa: Isa, scores: &[f32], token: u32) -> std::result::Result<f32, InvalidScores> {
     let total = isa.log_sum_exp(scores);
     if total.is_finite() {
         Ok((scores[index(token)] - total).exp())
     } else {
-        Err(not_numbers())
+        Err(InvalidScores)
     }
 }

@@ -105,7 +105,7 @@ struct Path {
     last: Option<usize>,
     sum: f64,
     progress: Progress,
-    ranked: Option<Result<Ranked>>,
+    ranked: Option<std::result::Result<Ranked, super::rules::InvalidScores>>,
 }
 
 impl Path {
@@ -177,6 +177,7 @@ impl Attempt {
     pub fn pick<'a>(
         &mut self,
         search: &Search<'_>,
+        first_row: usize,
         logits: impl Fn(usize) -> &'a [f32],
         scores: &mut Vec<f32>,
         step: &mut Step,
@@ -187,8 +188,11 @@ impl Attempt {
         };
         let mut candidates = Vec::new();
         for (parent, text) in self.live.iter_mut().enumerate() {
+            let locate = |error: super::rules::InvalidScores| {
+                error.at(search.rules.window_start, self.depth, first_row + parent)
+            };
             if let Some(ranked) = text.ranked.take() {
-                let Ranked { total, best } = ranked?;
+                let Ranked { total, best } = ranked.map_err(locate)?;
                 candidates.extend(best.into_iter().map(|(score, token)| Candidate {
                     parent,
                     token,
@@ -198,7 +202,10 @@ impl Attempt {
             }
             scores.clear();
             scores.extend_from_slice(logits(parent));
-            let total = search.rules.restrict(search.isa, scores, &text.progress)?;
+            let total = search
+                .rules
+                .restrict(search.isa, scores, &text.progress)
+                .map_err(locate)?;
             let picked = match &mut self.choice {
                 Choice::Likeliest { width: 1 } => likeliest(scores, 1),
                 Choice::Likeliest { width } => {
@@ -209,7 +216,7 @@ impl Attempt {
                 Choice::Draw {
                     temperature,
                     random,
-                } => vec![draw(search.isa, scores, *temperature, random)?],
+                } => vec![draw(search.isa, scores, *temperature, random).map_err(locate)?],
             };
             candidates.extend(picked.into_iter().map(|token| Candidate {
                 parent,
@@ -382,7 +389,12 @@ pub(super) fn extend_best(
 }
 
 /// A random token, as likely as its score at `temperature` makes it.
-fn draw(isa: Isa, scores: &[f32], temperature: f32, random: &mut Random) -> Result<u32> {
+fn draw(
+    isa: Isa,
+    scores: &[f32],
+    temperature: f32,
+    random: &mut Random,
+) -> std::result::Result<u32, super::rules::InvalidScores> {
     let highest = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     // The difference first, so that a low temperature cannot overflow the highest score.
     let mut weights: Vec<f32> = scores
@@ -399,7 +411,7 @@ fn draw(isa: Isa, scores: &[f32], temperature: f32, random: &mut Random) -> Resu
             break;
         }
     }
-    token.ok_or_else(super::rules::not_numbers)
+    token.ok_or(super::rules::InvalidScores)
 }
 
 /// Random numbers that are the same every time: the splitmix64 generator.

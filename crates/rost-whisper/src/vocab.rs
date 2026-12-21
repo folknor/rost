@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::error::{Error, Result};
+use crate::error::{Error, OptionError, Result};
 use crate::language::Language;
 
 /// The ids of the tokens that are not text. Every id from `end_of_text` up is special, and every id
@@ -68,9 +68,7 @@ impl SpecialTokens {
         if language.index() < self.languages {
             return Ok(Some(self.start_of_transcript + 1 + language.index()));
         }
-        Err(Error::Options(format!(
-            "language {language}, which the model does not know"
-        )))
+        Err(Error::Options(OptionError::LanguageUnavailable(language)))
     }
 }
 

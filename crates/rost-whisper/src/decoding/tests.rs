@@ -169,6 +169,7 @@ fn beam(width: usize) -> TranscribeOptions {
 }
 
 const WINDOW: Window = Window {
+    start: 0,
     encoded: 300,
     remaining: 300,
 };
@@ -200,6 +201,7 @@ fn pieces(decoded: &DecodedWindow) -> Vec<(u128, u128, &str)> {
 #[test]
 fn finished_segments_and_where_the_next_window_starts() {
     let wide = Window {
+        start: 0,
         encoded: 100,
         remaining: 240,
     };
@@ -234,6 +236,7 @@ fn finished_segments_and_where_the_next_window_starts() {
 #[test]
 fn a_timestamp_at_the_end_of_the_clip_ends_the_text() {
     let window = Window {
+        start: 0,
         encoded: 300,
         remaining: 61,
     };
@@ -275,6 +278,7 @@ fn rules_overrule_the_model() {
     assert_eq!(first(vec![(t(102), 0.5), (A, 0.1)], &usual, WINDOW), A);
     assert_eq!(first(vec![(t(100), 0.5), (A, 0.1)], &usual, WINDOW), t(100));
     let short = Window {
+        start: 0,
         encoded: 80,
         remaining: 300,
     };
@@ -482,6 +486,7 @@ fn saying_nothing_does_not_win_by_being_short() {
 #[test]
 fn times_at_the_end_of_the_clip_do_not_fill_the_beam() {
     let window = Window {
+        start: 0,
         encoded: 300,
         remaining: 61,
     };
@@ -548,6 +553,7 @@ fn at_a_limit_the_best_text_wins_and_not_the_likeliest() {
 #[test]
 fn an_ending_that_finishes_the_segment_stays_next_to_one_that_does_not() {
     let window = Window {
+        start: 0,
         encoded: 100,
         remaining: 100,
     };
@@ -675,19 +681,37 @@ fn a_beam_prefers_a_less_likely_text_to_a_loop() {
 
 #[test]
 fn broken_scores_are_an_error() {
+    let window = Window {
+        start: 120,
+        ..WINDOW
+    };
     for bad in [f32::NAN, f32::INFINITY] {
         let script = |text: &[u32]| vec![(A, if text.len() == 1 { bad } else { 0.9 })];
         let mut model = Scripted::new(script);
         let isa = Isa::detect();
         let cancel = Cancel::never();
-        let result = decode_window(&mut model, &vocab(), isa, &options(), WINDOW, cancel);
-        assert!(matches!(result, Err(Error::Model(_))));
+        let result = decode_window(&mut model, &vocab(), isa, &options(), window, cancel);
+        assert!(matches!(
+            result,
+            Err(Error::Scores {
+                window_start: 120,
+                step: 1,
+                row: 0
+            })
+        ));
     }
     let mut model = Scripted::new(says(&[A]));
     model.no_speech = f32::NAN;
     let (isa, cancel) = (Isa::detect(), Cancel::never());
-    let result = decode_window(&mut model, &vocab(), isa, &options(), WINDOW, cancel);
-    assert!(matches!(result, Err(Error::Model(_))));
+    let result = decode_window(&mut model, &vocab(), isa, &options(), window, cancel);
+    assert!(matches!(
+        result,
+        Err(Error::Scores {
+            window_start: 120,
+            step: 0,
+            row: 1
+        })
+    ));
 }
 
 #[test]
@@ -696,7 +720,13 @@ fn a_context_without_room_for_the_prompt_is_an_error() {
     model.context = 2;
     let (isa, cancel) = (Isa::detect(), Cancel::never());
     let result = decode_window(&mut model, &vocab(), isa, &options(), WINDOW, cancel);
-    assert!(matches!(result, Err(Error::Model(_))));
+    assert!(matches!(
+        result,
+        Err(Error::Options(crate::OptionError::TextContext {
+            required: 3,
+            available: 2
+        }))
+    ));
 }
 
 #[test]

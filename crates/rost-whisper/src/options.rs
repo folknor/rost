@@ -1,5 +1,5 @@
 use crate::FRAMES_PER_POSITION;
-use crate::error::{Error, Result};
+use crate::error::{Error, OptionError, Result};
 use crate::language::Language;
 
 /// Maximum beam width accepted by the engine, to bound its decoder cache.
@@ -69,28 +69,36 @@ impl TranscribeOptions {
     pub fn validate(&self) -> Result<()> {
         let width = self.search.width();
         if !(1..=MAX_BEAM_WIDTH).contains(&width) {
-            return Err(Error::Options(format!(
-                "a beam width of {width}, expected 1 to {MAX_BEAM_WIDTH}"
-            )));
+            return Err(Error::Options(OptionError::BeamWidth {
+                width,
+                capacity: MAX_BEAM_WIDTH,
+            }));
         }
         if self.max_tokens == Some(0) {
-            return Err(Error::Options("a token limit of 0".to_owned()));
+            return Err(Error::Options(OptionError::ZeroTokenLimit));
         }
         if self.audio_context == AudioContext::Positions(0) {
-            return Err(Error::Options("an audio context of 0".to_owned()));
+            return Err(Error::Options(OptionError::AudioContext {
+                positions: 0,
+                full: None,
+            }));
         }
         if let Some(t) = self
             .fallback_temperatures
             .iter()
             .find(|t| !(t.is_finite() && **t > 0.0))
         {
-            return Err(Error::Options(format!("a fallback temperature of {t}")));
+            return Err(Error::Options(OptionError::FallbackTemperature(*t)));
         }
         let t = &self.thresholds;
-        if t.avg_logprob.is_nan() || t.no_speech_prob.is_nan() || t.entropy.is_nan() {
-            return Err(Error::Options(
-                "a threshold that is not a number".to_owned(),
-            ));
+        for (name, value) in [
+            ("avg_logprob", t.avg_logprob),
+            ("no_speech_prob", t.no_speech_prob),
+            ("entropy", t.entropy),
+        ] {
+            if value.is_nan() {
+                return Err(Error::Options(OptionError::Threshold(name)));
+            }
         }
         Ok(())
     }
@@ -137,7 +145,7 @@ impl AudioContext {
     /// context is `full`.
     pub fn positions(self, frames: usize, full: usize) -> Result<usize> {
         if full == 0 {
-            return Err(Error::Options("a full audio context of 0".to_owned()));
+            return Err(Error::Options(OptionError::ZeroFullAudioContext));
         }
         match self {
             Self::Full => Ok(full),
@@ -147,9 +155,10 @@ impl AudioContext {
                 .max(minimum)
                 .clamp(1, full)),
             Self::Positions(n) if (1..=full).contains(&n) => Ok(n),
-            Self::Positions(n) => Err(Error::Options(format!(
-                "an audio context of {n}, where the model takes 1 to {full}"
-            ))),
+            Self::Positions(n) => Err(Error::Options(OptionError::AudioContext {
+                positions: n,
+                full: Some(full),
+            })),
         }
     }
 }

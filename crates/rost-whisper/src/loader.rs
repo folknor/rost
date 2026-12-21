@@ -41,6 +41,7 @@ pub fn load(
     decoder_weights: WeightFormat,
 ) -> Result<Model> {
     let file = File::open(path).map_err(|source| Error::Io {
+        operation: "open".to_owned(),
         path: path.to_owned(),
         source,
     })?;

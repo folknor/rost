@@ -1,8 +1,7 @@
 //! Fixed vocabulary tiles for greedy and beam search.
 
-use super::rules::{Last, Progress, Rules, index, not_numbers};
+use super::rules::{InvalidScores, Last, Progress, Rules, index};
 use super::search::extend_best;
-use crate::Result;
 use crate::kernels::{Compute, Isa, Linear, Rows, accumulate, relative, with_floats};
 
 pub(super) struct Ranked {
@@ -17,7 +16,7 @@ pub struct Selection<'a> {
     pub(crate) isa: Isa,
     pub(super) progress: Progress,
     pub(super) width: usize,
-    pub(super) answer: &'a mut Option<Result<Ranked>>,
+    pub(super) answer: &'a mut Option<Result<Ranked, InvalidScores>>,
 }
 
 const WORDS: usize = 1024;
@@ -177,7 +176,7 @@ impl Selection<'_> {
         row: &Summary,
         offset: usize,
         suffix: &[f32],
-    ) -> Result<Ranked> {
+    ) -> Result<Ranked, InvalidScores> {
         let times = self.rules.timestamps() - offset;
         let mut best = Vec::with_capacity(self.count() + 1);
         let stamps_only = row.times > row.max;
@@ -202,7 +201,7 @@ impl Selection<'_> {
         };
         let total = isa.log_sum_exp(&[words, row.times]);
         if !total.is_finite() {
-            return Err(not_numbers());
+            return Err(InvalidScores);
         }
         with_floats(suffix.len(), |tail| {
             tail.copy_from_slice(suffix);
@@ -240,6 +239,7 @@ mod tests {
         pieces[1024] = b" ".to_vec();
         let vocab = Vocab::new(pieces, special);
         let window = Window {
+            start: 0,
             encoded: 2600,
             remaining: 2181,
         };

@@ -358,6 +358,7 @@ impl<'p, R: Read + Seek> Input<'p, R> {
             .seek(SeekFrom::End(0))
             .and_then(|len| inner.rewind().map(|()| len))
             .map_err(|source| Error::Io {
+                operation: "seek to measure and rewind".to_owned(),
                 path: path.to_owned(),
                 source,
             })?;
@@ -386,6 +387,7 @@ impl<'p, R: Read + Seek> Input<'p, R> {
                 // It has become shorter since it was opened.
                 ErrorKind::UnexpectedEof => ends_inside(what),
                 _ => Error::Io {
+                    operation: format!("read {what} from"),
                     path: self.path.to_owned(),
                     source,
                 },
@@ -442,6 +444,7 @@ impl<'p, R: Read + Seek> Input<'p, R> {
         self.inner
             .seek(SeekFrom::Start(position))
             .map_err(|source| Error::Io {
+                operation: format!("seek to byte {position} in"),
                 path: self.path.to_owned(),
                 source,
             })?;

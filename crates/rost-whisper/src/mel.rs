@@ -11,7 +11,7 @@
 use std::f64::consts::PI;
 
 use crate::cancel::Cancel;
-use crate::error::{Error, Result};
+use crate::error::{Error, OptionError, Result};
 use crate::kernels::Compute;
 use crate::{FRAMES_PER_POSITION, SAMPLES_PER_FRAME, WINDOW_POSITIONS};
 
@@ -175,10 +175,12 @@ impl Spectrogram {
         cancel: Cancel<'_>,
     ) -> Result<(Mel, usize, &[f32], bool)> {
         cancel.check()?;
-        let samples = self
-            .samples
-            .get(range.clone())
-            .ok_or_else(|| Error::Options("invalid spectrogram range".into()))?;
+        let samples = self.samples.get(range.clone()).ok_or_else(|| {
+            Error::Options(OptionError::SpectrogramRange {
+                range: range.clone(),
+                samples: self.samples.len(),
+            })
+        })?;
         // Concurrent readers, even a caller re-entering from its cancellation
         // check, can always compute independently.
         let Ok(mut cache) = self.cache.try_lock() else {
