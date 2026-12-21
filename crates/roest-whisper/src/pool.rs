@@ -270,6 +270,7 @@ impl Pool {
     /// returned. Inside a task, a nested loop runs on the current thread.
     pub fn run(&self, count: usize, task: &Task<'_>) {
         if self.workers.is_empty() || IN_TASK.get() || (count <= 1 && !self.in_region()) {
+            let _task = enter_task();
             (0..count).for_each(task);
             return;
         }
@@ -531,19 +532,23 @@ mod tests {
 
     #[test]
     fn nested_loops_run_in_place() {
-        let outer = pool(3);
         let inner = pool(3);
-        let total = AtomicUsize::new(0);
-        outer.run(10, &|_| {
-            for pool in [&outer, &inner] {
-                let here = thread::current().id();
-                pool.run(10, &|_| {
-                    assert_eq!(thread::current().id(), here);
-                    total.fetch_add(1, Ordering::Relaxed);
-                });
-            }
-        });
-        assert_eq!(total.load(Ordering::Relaxed), 200);
+        for (threads, count) in [(3, 10), (3, 1), (1, 10)] {
+            let outer = pool(threads);
+            let total = AtomicUsize::new(0);
+            outer.run(count, &|_| {
+                assert!(IN_TASK.get());
+                for pool in [&outer, &inner] {
+                    let here = thread::current().id();
+                    pool.run(10, &|_| {
+                        assert_eq!(thread::current().id(), here);
+                        total.fetch_add(1, Ordering::Relaxed);
+                    });
+                }
+            });
+            assert_eq!(total.load(Ordering::Relaxed), count * 20);
+            assert!(!IN_TASK.get());
+        }
     }
 
     #[test]

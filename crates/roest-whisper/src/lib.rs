@@ -51,8 +51,8 @@ pub use cancel::Cancel;
 pub use engine::{Engine, EngineOptions, PreparedOptions, PreparedPreview};
 pub use error::{Error, ModelError, OptionError, Result};
 pub use language::Language;
-pub use options::{AudioContext, Search, Thresholds, TranscribeOptions};
 pub use loader::WeightFormat;
+pub use options::{AudioContext, Search, Thresholds, TranscribeOptions};
 pub use transcript::{
     Recovery, Segment, StopReason, Transcript, TranscriptionReport, WindowReport,
 };
