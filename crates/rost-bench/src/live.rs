@@ -121,8 +121,10 @@ pub fn run(args: &Args) -> Result<()> {
         },
     )
     .with_context(|| format!("cannot load {}", args.model.display()))?;
-    let silero = Silero::load(&args.silero)
-        .with_context(|| format!("cannot load {}", args.silero.display()))?;
+    let silero = match Silero::load(&args.silero) {
+        Err(error @ rost_vad::Error::Io { .. }) => return Err(error.into()),
+        result => result.with_context(|| format!("cannot load {}", args.silero.display()))?,
+    };
     let options = options(String::new());
     if args.json {
         return json_report(args, &engine, &silero, &options);

@@ -45,12 +45,6 @@ five-second first audio timeout to shutdown. Check shutdown before entering
 the next receive as well as after it. Exercise a successful reopen with
 shutdown requested before it returns and no first packet.
 
-## BUG-090 - The live benchmark repeats the VAD path on read errors
-
-`crates/rost-bench/src/live.rs` adds the Silero path to every load error.
-`rost_vad::Error::Io` already names that path, so a missing or unreadable
-file reports it twice. Add path context only to errors that lack it.
-
 ## BUG-100 - A blank rolling preview can age visible text from newer audio
 
 In `crates/rost-live/src/preview.rs`, rolling into a new window keeps the
