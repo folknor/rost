@@ -18,6 +18,9 @@ use crate::pulse::{self, Connection, Device, Direction};
 /// Sample rate of the entire pipeline (VAD, wake word and STT all require 16kHz).
 const SAMPLE_RATE: u32 = 16_000;
 
+// Keep capture watchdogs internal until hardware needs different budgets.
+// Capture::read already accepts timing and a clock for deterministic tests.
+
 /// How long a device that has just been opened has to deliver audio. A
 /// Bluetooth headset first has to switch its microphone on.
 const FIRST_AUDIO_TIMEOUT: Duration = Duration::from_secs(5);

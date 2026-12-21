@@ -48,12 +48,10 @@ cwd-relative. Enforcement: config fields typed `PathBuf` and resolved in one
 against `"./` path literals. (app-host 1.9, 6.3, 11.1, 11.2; app-pipeline 1.5,
 6.2, 11.1; wake 1, 6, 11; vad-onnx 1.4, 11.1; live 11; bench-tooling 1.8, 11.2)
 
-## APP-003 - Capture timeout settings and reopen timing remain fixed
+## APP-003 - The daemon reopen delay has no test injection point
 
-Expose first-audio and idle timeouts through the audio configuration if users
-need to tune them for their hardware. The capture reader already accepts these
-timeouts and a boot-time clock internally. The daemon reopen interval is still
-a fixed two seconds and has no injection point for testing retries.
+The daemon retry loop in `src/main.rs` parks for two seconds after a failed
+reopen. Tests cannot drive that wait deterministically.
 
 ## APP-004 - The dictation's tunables have no index, and several cannot be injected
 
