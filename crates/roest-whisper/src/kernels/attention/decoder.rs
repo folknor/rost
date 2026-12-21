@@ -245,14 +245,8 @@ fn attention_in<S: Simd, U: Unit>(
     // The last panel can have positions that are not seen. They get scores, which nothing reads.
     let lines = len.div_ceil(LINE);
     let tile = &mut sums[..count];
-    for line in 0..seen.div_ceil(LINE) {
-        tile.fill([0.0; LINE]);
-        let keys = &lines_of[source.key_lines(head, line * LINE)];
-        float_tiles(s, queries, Panel::dense(keys), tile);
-        for (scores, tile) in scores[line..].iter_mut().step_by(lines).zip(&*tile) {
-            *scores = *tile;
-        }
-    }
+    let keys = (0..seen.div_ceil(LINE)).map(|line| &lines_of[source.key_lines(head, line * LINE)]);
+    score_keys(s, queries, keys, lines, scores, tile);
     let scores = scores.as_flattened_mut();
     let stride = lines * LINE;
     let recent = if let Some(branches) = suffix {
@@ -317,6 +311,41 @@ fn attention_in<S: Simd, U: Unit>(
                         *sum = s.mul_add_scalar(weight, x, *sum);
                     }
                 }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn score_keys<'a, S: Simd, U: Unit + 'a>(
+    s: S,
+    queries: Rows<'_>,
+    keys: impl ExactSizeIterator<Item = &'a [U]>,
+    lines: usize,
+    scores: &mut [[f32; LINE]],
+    tile: &mut [[f32; LINE]],
+) {
+    // Pack the usual five beams once per piece. Fixed row offsets keep the query
+    // stride out of the key product, and one tile covers all five scores.
+    if queries.count() == 5 && queries.width() == 64 && keys.len() > 1 {
+        let mut packed = [[0.0; 64]; 5];
+        for (i, row) in packed.iter_mut().enumerate() {
+            row.copy_from_slice(queries.row(i));
+        }
+        let queries = Rows::dense(packed.as_flattened(), 64);
+        for (line, keys) in keys.enumerate() {
+            let mut dots = [[0.0; LINE]; 5];
+            float_tile::<S, U, 5>(s, queries, 0, Panel::dense(keys), &mut dots);
+            for (i, dot) in dots.into_iter().enumerate() {
+                scores[i * lines + line] = dot;
+            }
+        }
+    } else {
+        for (line, keys) in keys.enumerate() {
+            tile.fill([0.0; LINE]);
+            float_tiles(s, queries, Panel::dense(keys), tile);
+            for (scores, tile) in scores[line..].iter_mut().step_by(lines).zip(&*tile) {
+                *scores = *tile;
             }
         }
     }

@@ -8,8 +8,8 @@ brokkr lock, so the user decides when they run. Times are for bygg, without buil
 - Encoder kernels, about 4 minutes each:
   `brokkr bench --rounds 2 --commit fdfbecc --commit 2d6a8b9 kernel --kernel attention-encoder --isa avx2`,
   and the same with `--kernel expand-q5_0`.
-- Audio attention, about 5 minutes, once a fix for its slowdown exists: the same command with
-  `--kernel attention-audio-small-beam5-f32`, the commit of the fix in place of 2d6a8b9. See below.
+- Audio attention, about 5 minutes, to test the packed queries: the same command with
+  `--kernel attention-audio-small-beam5-f32`, the commit packing five queries in place of 2d6a8b9. See below.
 - Score the local recordings with both versions. `.plans/score/score.py convert` has made copies
   that the scorer accepts, and `score.py compare OLD NEW` compares two saved outputs without
   printing text. Time not known.
@@ -34,8 +34,46 @@ has the runs. Other work was running on the machine, but the rounds agree.
 
 - Most of it, 4 to 5 seconds, came between fdfbecc and 7adee00. Of the commits in between, only
   7adee00 changed `roest-whisper`. 9336b23 added about 3 more, and 818ac0e took back about 2.
-- The cause is not known. The parts of 7adee00 read so far (attention, cache, dispatch and SIMD
-  tokens) leave the arithmetic of the inner loops alone. That could mean the compiler now inlines or
-  arranges the loops differently, but nobody has checked the generated code.
 - `logits-q5_0` and `attention-text-long` did not become slower beyond noise. How much this costs in a
   whole transcription has not been measured.
+
+### What changed at 7adee00 on a Ryzen 5900X
+
+In `kernels/key_values.rs`, `Shape` went from storing the lane count as a `usize` to deriving
+it from `Layout`. That changed register allocation inside `decoder::attention::avx2`. In the
+five-query F32 key product (`float_tile` with T = 5), the loop over two key columns grew from
+42 to 52 instructions. It loads the same query row stride from the stack ten times per trip.
+Callgrind counted 252,672 trips in seven single-layer steps. The extra loads account for
+2,526,720 of the 2,713,536 extra instructions in that function. The FMA count stayed the same.
+
+Local probe with rustc 1.102.0-nightly (61893d563), `-O -Zthreads=8 -Ctarget-cpu=native`.
+Used the benchmark's seeds, shape and AVX2 path with one layer to keep the cache on chip.
+Medians of five rounds on one pinned core, 900 steps per round after five warmups. All output
+checksums matched.
+
+| Build | Microseconds per step |
+|---|---:|
+| fdfbecc | 295 |
+| fdfbecc with a panel flag in place of the lane count | 304 |
+| 7adee00 | 302 |
+| 7adee00 with the lane count restored | 293 |
+| 7adee00 with only the compiled loop changed to load the stride once before it | 296 |
+| 2324c7c | 299 |
+
+The 12-layer case reads about 111 MB per step and showed no clear separation here. The
+repeated loads were already gone at b729b3c on this CPU. Adding a stored lane count to
+2324c7c gave 305 us, so carrying that change forward is unwarranted.
+
+The local compiler targeting `znver5` did not reproduce the ten loads in the F32 loop at
+7adee00. To pin down bygg's remaining slowdown, compare the actual benchmark binaries there
+with `objdump -dC -Mintel` and sample `decoder::attention::avx2` during the run. Check which
+five-query loops execute for dense F32 keys and strided values. The same function contains
+other copies for BF16 and beam ancestry.
+
+### Candidate for bygg
+
+For five queries of width 64 and more than one key panel, pack the queries once per piece
+and use a single five-row tile per panel. Both native and znver5 builds now use fixed offsets
+for all five rows. On the 5900X the same local probe against 2324c7c gave 302 to 289 us for
+one layer (750 steps per round) and 8381 to 8228 us for twelve (60 steps per round). These
+are medians of five rounds with matching output checksums. The full run on bygg is pending.

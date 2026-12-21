@@ -97,6 +97,7 @@ fn attention_of_any_shape_matches_the_scalar_kernels() {
         for (count, len) in [
             (1, 1),
             (5, 16),
+            (5, 281),
             (7, 17),
             (30, 150),
             (200, 33),
@@ -247,7 +248,7 @@ fn attention_to_bf16_matches_rounded_floats() {
     use super::buffer::Bf16;
     for (heads, width) in [(3, 20), (2, 64), (1, 1)] {
         let state = heads * width;
-        for (count, len) in [(1, 1), (5, 16), (7, 17), (3, 150), (6, 280)] {
+        for (count, len) in [(1, 1), (5, 16), (7, 17), (3, 150), (5, 281), (6, 280)] {
             let queries = noise(count * state, 19);
             let queries = Rows::dense(&queries, state);
             let rows = noise(2 * state * len, 20);
