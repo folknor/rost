@@ -48,45 +48,6 @@ cwd-relative. Enforcement: config fields typed `PathBuf` and resolved in one
 against `"./` path literals. (app-host 1.9, 6.3, 11.1, 11.2; app-pipeline 1.5,
 6.2, 11.1; wake 1, 6, 11; vad-onnx 1.4, 11.1; live 11; bench-tooling 1.8, 11.2)
 
-## APP-004 - The dictation's tunables have no index, and several cannot be injected
-
-- `src/dictation.rs`: `MAX_SECONDS = 300` is hard-coded into
-  `config.endpoint(MAX_SECONDS)`, so no test can reach `End::Limit` without
-  feeding 9375 frames. `dictation.rs` has no such test, and `listener.rs` has no
-  tests at all.
-- `boundary.rs` (in another crate, see VL-003): `PIECE_FRAMES`,
-  `MIN_PIECE_FRAMES`, `MIN_WORD_GAP`, `MAX_WORD_FRAMES`.
-- `src/stt.rs`: `CONTEXT_MARGIN`, `NGRAM_SIZE`, `MAX_REPETITIONS`,
-  `MAX_LETTERS_PER_SECOND`, the hallucination list, the unnamed `.min(10)`
-  n-gram cap, and the unnamed `trimmed.len() < 30` (bytes) of the bracket rule.
-- `src/pipeline.rs`: `QUEUE_LEN = 64` and `GAP_MARK = "[...]"`. `GAP_MARK` is a
-  fixed string typed into the user's window when a piece fails, in a program
-  whose output is otherwise only the user's words.
-- `src/ydotool.rs`: `BASE_LIMIT`, `LIMIT_PER_BYTE`, `POLL_INTERVAL`.
-- The VAD thresholds in `config.toml`.
-- The wake word and enrollment tunables, which are scattered as well:
-  `MAX_SAMPLE_SECONDS = 5`, headroom `0.05` and cap `2.0` inline in `enroll.rs`;
-  `LENGTH_SLACK = 3` and the verbose cadence `6` in
-  `detect.rs`, the latter inline; the enrollment VAD values (600 ms silence,
-  200 ms minimum speech) in `VadConfig::for_enrollment` in `config.rs`, away
-  from `enroll.rs`; the default classifier threshold `0.5`; the `> 0.01` print
-  cutoff in `run_probe_wakeword`, which AGENTS.md restates; and the openWakeWord
-  constants (normalisation `x / 10.0 + 2.0`, skipping 4 frames), which are
-  inline literals with no name.
-
-The pipeline hunter calls the placement defensible, since each const sits by
-the code it explains and its doc comment is good. What is missing is an answer
-to "what are the tunables". `QUEUE_LEN`'s comment reasons from a minimum piece
-of 10 s that lives in another crate. With `MAX_SECONDS = 300`, a dictation has
-at most 30 pieces, so the comment can go stale. Its worst case is about 115 MB
-of f32 queued. Suggested: inject the limit (`DictationLimits`, or a field of
-`VadConfig`); derive `QUEUE_LEN` from `MAX_SECONDS / MIN_PIECE_SECONDS + 1` with
-a const assert; keep the detection and enrollment tunables in one struct owned
-by config; name the model constants next to `rost-wake`'s third-party notice;
-and add a `reference/tunables.md` or a re-exporting module. Enforcement: partial.
-A test can compare the const names with the doc, and a const assert can hold
-`QUEUE_LEN`. (app-pipeline 2.1, 2.2, 3.5, 8.2, 12; wake 2)
-
 ## APP-007 - Sizes and formats inside the audio host layer have more than one spelling
 
 - Chunk sizes: `CHUNK_SAMPLES = 512` (32 ms) in `audio.rs`, `FRAGMENT_MS = 32`

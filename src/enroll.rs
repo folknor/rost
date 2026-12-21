@@ -14,6 +14,7 @@ use crate::vad::SileroVad;
 
 /// The longest recording of one word, in seconds.
 const MAX_SAMPLE_SECONDS: u32 = 5;
+const THRESHOLD_HEADROOM: f32 = 0.05;
 
 const MAX_ATTEMPTS: usize = 3;
 
@@ -94,7 +95,7 @@ impl EnrollmentData {
             "At least two recorded samples are needed to measure the threshold"
         );
         // Hold each take out in turn and score it at every frame as live
-        // detection would. Use the worst held-out score plus 0.05 headroom.
+        // detection would. Use the worst held-out score plus headroom.
         let mut worst = 0.0_f32;
         for (index, sample) in samples.iter().enumerate() {
             let templates = samples
@@ -113,7 +114,7 @@ impl EnrollmentData {
             );
             worst = worst.max(nearest);
         }
-        let threshold = (worst + 0.05).min(dtw::MAX_DISTANCE);
+        let threshold = (worst + THRESHOLD_HEADROOM).min(dtw::MAX_DISTANCE);
         let samples = samples
             .into_iter()
             .map(|seq| seq.into_iter().map(|emb| emb.to_vec()).collect())

@@ -10,9 +10,15 @@ use crate::listener::Event;
 use crate::stt::Transcriber;
 use crate::ydotool;
 
-/// Room for more pieces than the longest dictation has, since each is cut
-/// after 10s or more. It fills up only if the worker falls far behind.
+/// Shared backlog budget across dictations. It must fit every job from one
+/// maximum-length dictation, including its terminal job.
 const QUEUE_LEN: usize = 64;
+const _: () = assert!(
+    QUEUE_LEN
+        > crate::dictation::MAX_SECONDS as usize * crate::SAMPLE_RATE
+            / rost_vad::FRAME_SAMPLES
+            / rost_live::MIN_PIECE_FRAMES
+);
 
 /// Typed where a piece of a dictation could not be transcribed, so that the
 /// gap is visible in the text.

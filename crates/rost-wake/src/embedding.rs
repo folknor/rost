@@ -6,6 +6,11 @@ use crate::{BINS, DIM, Embedding, FRAMES, accumulate, file};
 use anyhow::{Context, Result, ensure};
 use rost_onnx::{Graph, Node, Value};
 
+// Input normalization and initial padding from openWakeWord. See THIRD-PARTY-NOTICES.md.
+const MEL_SCALE_DIVISOR: f32 = 10.0;
+const MEL_OFFSET: f32 = 2.0;
+const INITIAL_MEL_FRAMES_TO_SKIP: usize = 4;
+
 pub struct Encoder {
     layers: Vec<Layer>,
     first_hop: bool,
@@ -65,11 +70,15 @@ impl Encoder {
     /// The first window covers frames 4 through 79. From then
     /// on the stride produces one result per complete hop.
     pub fn push_hop(&mut self, frames: &[[f32; BINS]; FRAMES]) -> Result<Option<Embedding>> {
-        let skip = if self.first_hop { 4 } else { 0 };
+        let skip = if self.first_hop {
+            INITIAL_MEL_FRAMES_TO_SKIP
+        } else {
+            0
+        };
         self.first_hop = false;
         let mut result = None;
         for frame in &frames[skip..] {
-            result = self.push(&frame.map(|x| x / 10.0 + 2.0))?;
+            result = self.push(&frame.map(|x| x / MEL_SCALE_DIVISOR + MEL_OFFSET))?;
         }
         Ok(result)
     }

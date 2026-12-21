@@ -10,6 +10,8 @@ use tracing::{debug, info, warn};
 
 use crate::config::SttConfig;
 
+const BRACKETED_SEGMENT_LIMIT_BYTES: usize = 30;
+
 /// Known Whisper hallucination phrases that appear in silent or noisy audio.
 const HALLUCINATION_PHRASES: &[&str] = &[
     "thank you.",
@@ -202,7 +204,7 @@ fn is_hallucination(text: &str) -> bool {
 
 // Decoder suppression masks specific tokens. This checks complete rendered segments.
 fn is_short_sound_label(text: &str) -> bool {
-    text.len() < 30
+    text.len() < BRACKETED_SEGMENT_LIMIT_BYTES
         && ((text.starts_with('[') && text.ends_with(']'))
             || (text.starts_with('(') && text.ends_with(')')))
 }

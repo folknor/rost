@@ -6,7 +6,7 @@ use crate::config::VadConfig;
 
 /// The longest dictation, in seconds. Without a limit, a noise that the VAD
 /// takes for speech would keep røst from ever hearing the wake word again.
-const MAX_SECONDS: u32 = 300;
+pub(crate) const MAX_SECONDS: u32 = 300;
 
 /// The recording between the wake word and the end of the dictation.
 ///
@@ -18,9 +18,9 @@ pub struct Dictation {
 }
 
 impl Dictation {
-    pub fn new(config: &VadConfig) -> Self {
+    pub fn new(config: &VadConfig, max_seconds: u32) -> Self {
         Self {
-            endpointer: Endpointer::new(&config.endpoint(MAX_SECONDS)),
+            endpointer: Endpointer::new(&config.endpoint(max_seconds)),
             boundary: Boundary::new(config.speech_threshold),
         }
     }
@@ -72,13 +72,20 @@ mod tests {
     const QUIET: Option<f32> = Some(0.1);
 
     fn dictation() -> Dictation {
-        Dictation::new(&VadConfig {
-            model_path: String::new(),
-            speech_threshold: Threshold::default(),
-            silence_duration_ms: 2000,
-            min_speech_duration_ms: 250,
-            no_speech_timeout_ms: 5000,
-        })
+        limited_dictation(MAX_SECONDS)
+    }
+
+    fn limited_dictation(max_seconds: u32) -> Dictation {
+        Dictation::new(
+            &VadConfig {
+                model_path: String::new(),
+                speech_threshold: Threshold::default(),
+                silence_duration_ms: 2000,
+                min_speech_duration_ms: 250,
+                no_speech_timeout_ms: 5000,
+            },
+            max_seconds,
+        )
     }
 
     /// Feed one probability per frame. Every sample holds its frame's number.
@@ -199,19 +206,33 @@ mod tests {
 
     #[test]
     fn quiet_cuts_are_discarded_while_waiting_for_speech() {
-        let mut dictation = Dictation::new(&VadConfig {
-            model_path: String::new(),
-            speech_threshold: Threshold::default(),
-            silence_duration_ms: 2000,
-            min_speech_duration_ms: 250,
-            no_speech_timeout_ms: 90_000,
-        });
+        let mut dictation = Dictation::new(
+            &VadConfig {
+                model_path: String::new(),
+                speech_threshold: Threshold::default(),
+                silence_duration_ms: 2000,
+                min_speech_duration_ms: 250,
+                no_speech_timeout_ms: 90_000,
+            },
+            MAX_SECONDS,
+        );
         assert!(feed(&mut dictation, &[QUIET; PIECE_FRAMES * 2]).is_empty());
         assert!(dictation.boundary.frames() < PIECE_FRAMES);
         assert!(!dictation.has_speech());
         assert!(feed(&mut dictation, &[SPEECH; 10]).is_empty());
         assert!(dictation.has_speech());
         assert!(!dictation.finish(&[]).is_empty());
+    }
+
+    #[test]
+    fn continuous_speech_ends_at_the_injected_limit() {
+        let mut dictation = limited_dictation(1);
+        let frame = [0.0; FRAME_SAMPLES];
+        let frames = rost_vad::SAMPLE_RATE / FRAME_SAMPLES;
+        for _ in 1..frames {
+            assert_eq!(dictation.push(&frame, SPEECH), None);
+        }
+        assert_eq!(dictation.push(&frame, SPEECH), Some(End::Limit));
     }
 
     #[test]

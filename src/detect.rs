@@ -8,7 +8,9 @@ use crate::dtw;
 use crate::embedding::{EMBEDDING_DIM, EmbeddingExtractor};
 use crate::enroll::WordName;
 
-const REFRACTORY_EMBEDDINGS: usize = (1500_usize * 16).div_ceil(rost_wake::HOP);
+const VERBOSE_EVERY_EMBEDDINGS: usize = 6;
+
+const REFRACTORY_EMBEDDINGS: usize = (1500 * crate::SAMPLE_RATE / 1000).div_ceil(rost_wake::HOP);
 
 pub(crate) fn parse_threshold(text: &str) -> Result<f32, String> {
     text.parse::<f32>()
@@ -75,7 +77,7 @@ pub fn run(
                 window.remove(0);
             }
 
-            verbose_phase = (verbose_phase + 1) % 6;
+            verbose_phase = (verbose_phase + 1) % VERBOSE_EVERY_EMBEDDINGS;
 
             if let Some(best_dist) = matcher.distance(&window) {
                 if verbose && verbose_phase == 0 {

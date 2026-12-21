@@ -112,7 +112,7 @@ impl<'a> Listener<'a> {
             }
             self.vad.reset();
             self.vad_failures = 0;
-            self.dictation = Some(Dictation::new(self.config));
+            self.dictation = Some(Dictation::new(self.config, crate::dictation::MAX_SECONDS));
             self.dictation_id += 1;
             return Some(Event::Started {
                 dictation_id: self.dictation_id,

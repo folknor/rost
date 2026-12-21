@@ -34,6 +34,8 @@ mod report {
     }
 }
 
+const WAKE_PROBE_PRINT_THRESHOLD: f32 = 0.01;
+
 const SAMPLE_RATE: usize = rost_vad::SAMPLE_RATE;
 const _: () = assert!(SAMPLE_RATE == rost_whisper::SAMPLE_RATE);
 const _: () = assert!(SAMPLE_RATE == rost_wav::SAMPLE_RATE as usize);
@@ -350,7 +352,7 @@ fn run_probe_wakeword(path: &std::path::Path, config: &config::WakeConfig) -> Re
                 *rises += usize::from(score.rose);
                 *max = max.max(score.confidence);
             }
-            if score.rose || score.confidence > 0.01 {
+            if score.rose || score.confidence > WAKE_PROBE_PRINT_THRESHOLD {
                 let t = seconds(fed);
                 let mark = if score.rose { "  <- rose" } else { "" };
                 report::line(format_args!(
