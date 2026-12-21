@@ -157,27 +157,28 @@ impl EnrollmentData {
         Ok(data)
     }
 
-    /// Save enrollment data to a JSON file. Writes atomically via a `.tmp`
-    /// sibling + rename so a crash mid-write can't corrupt the existing file.
+    /// Save enrollment data by atomically replacing the destination.
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create directory: {parent:?}"))?;
-        }
+        ensure!(
+            path.file_name().is_some(),
+            "enrollment path has no filename: {path:?}"
+        );
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create directory: {parent:?}"))?;
         let json =
             serde_json::to_string_pretty(self).context("Failed to serialize enrollment data")?;
-        let tmp = match path.file_name() {
-            Some(name) => {
-                let mut tmp_name = name.to_os_string();
-                tmp_name.push(".tmp");
-                path.with_file_name(tmp_name)
-            }
-            None => anyhow::bail!("enrollment path has no filename: {path:?}"),
-        };
-        std::fs::write(&tmp, json)
-            .with_context(|| format!("Failed to write enrollment tmp file: {tmp:?}"))?;
-        std::fs::rename(&tmp, path)
-            .with_context(|| format!("Failed to rename enrollment file into place: {path:?}"))
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)
+            .with_context(|| format!("Failed to create enrollment tmp file in {parent:?}"))?;
+        tmp.write_all(json.as_bytes())
+            .with_context(|| format!("Failed to write enrollment tmp file: {:?}", tmp.path()))?;
+        tmp.persist(path)
+            .map_err(|error| error.error)
+            .with_context(|| format!("Failed to rename enrollment file into place: {path:?}"))?;
+        Ok(())
     }
 }
 
@@ -371,6 +372,37 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(attempts, MAX_ATTEMPTS);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_saves_leave_one_complete_enrollment() -> Result<()> {
+        let dir = tempfile::tempdir_in(".")?;
+        let path = dir.path().join("word.json");
+        let first =
+            EnrollmentData::from_arrays("word".into(), vec![vec![[0.5; EMBEDDING_DIM]; 3]; 2])?;
+        let second =
+            EnrollmentData::from_arrays("word".into(), vec![vec![[0.25; EMBEDDING_DIM]; 16]; 2])?;
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| -> Result<()> {
+            let (start_ref, path_ref, first_ref) = (&start, &path, &first);
+            let writer = scope.spawn(move || {
+                start_ref.wait();
+                first_ref.save(path_ref)
+            });
+            start.wait();
+            let result = second.save(&path);
+            writer
+                .join()
+                .map_err(|_| anyhow::anyhow!("Enrollment writer panicked"))??;
+            result
+        })?;
+        let saved = std::fs::read_to_string(&path)?;
+        assert!(
+            saved == serde_json::to_string_pretty(&first)?
+                || saved == serde_json::to_string_pretty(&second)?
+        );
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
         Ok(())
     }
 
