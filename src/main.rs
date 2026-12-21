@@ -402,7 +402,11 @@ fn run_main_loop(
                 if let Some(event) = listener.audio_lost("the audio was interrupted") {
                     session.handle(event);
                 }
-                reopen(audio_stream, shutdown);
+                reopen_until_shutdown(
+                    shutdown,
+                    || audio_stream.reopen(),
+                    || std::thread::park_timeout(REOPEN_INTERVAL),
+                );
             }
         },
     );
@@ -427,10 +431,14 @@ fn receive_until_shutdown<S, T>(
 }
 
 /// Keep trying to open the microphone until it works or røst is stopped.
-fn reopen(audio_stream: &mut audio::AudioStream, shutdown: &AtomicBool) {
+fn reopen_until_shutdown(
+    shutdown: &AtomicBool,
+    mut reopen: impl FnMut() -> Result<()>,
+    mut wait: impl FnMut(),
+) {
     let mut last_reason = String::new();
     while !shutdown.load(Ordering::SeqCst) {
-        match audio_stream.reopen() {
+        match reopen() {
             Ok(()) => {
                 info!("The microphone is open again");
                 return;
@@ -445,7 +453,7 @@ fn reopen(audio_stream: &mut audio::AudioStream, shutdown: &AtomicBool) {
                 }
             }
         }
-        std::thread::park_timeout(REOPEN_INTERVAL);
+        wait();
     }
 }
 
@@ -527,3 +535,18 @@ mod cli_tests {
         Ok(())
     }
 }
+    #[test]
+    fn failed_reopen_waits_once_and_can_be_interrupted() {
+        let shutdown = AtomicBool::new(false);
+        let mut attempts = 0;
+        reopen_until_shutdown(
+            &shutdown,
+            || {
+                attempts += 1;
+                anyhow::bail!("microphone unavailable");
+            },
+            || shutdown.store(true, Ordering::SeqCst),
+        );
+        assert_eq!(attempts, 1);
+    }
+
