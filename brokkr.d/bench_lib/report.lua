@@ -1,7 +1,7 @@
 local M = {}
 
 local work_fields = { "windows", "overlap_frames", "fallbacks", "recovery_halves",
-    "computed_frames", "reused_frames" }
+    "recovery_failures", "computed_frames", "reused_frames" }
 
 function M.copy_required(source, target, fields)
     for _, field in ipairs(fields) do

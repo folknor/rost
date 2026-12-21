@@ -62,7 +62,8 @@ vad = { from = "data.vad", default_only = true, help = "the speech detector" }
 # For rost, threads is the engine count. For whisper.cpp, it is the configured count.
 # The harness verifies the counts repeat. `windows` excludes recovery, `overlap_frames`
 # counts real 10 ms frames encoded again in later windows, and `recovery_halves`
-# counts halves actually tried, even if discarded. `fallbacks` counts searches
+# counts halves actually tried, even if discarded. `recovery_failures` counts pairs
+# abandoned after a decode error. `fallbacks` counts searches
 # started at fallback temperatures, including speculative ones. `computed_frames`
 # and `reused_frames` count mel transforms and unscaled frames reused respectively.
 # These fields are absent on older builds and whisper.cpp.

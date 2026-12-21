@@ -71,13 +71,11 @@ AGENTS.md next to "Its BLAS include path is set in `.cargo/config.toml`".
 Enforcement: the feature split is structural, and a brokkr check could verify
 the configured path exists before building. (bench-tooling 11.1)
 
-## BEN-113 - Benchmark work reports omit failed recovery attempts
+## BEN-118 - Current benchmark scripts require fields from historical harnesses
 
-`rost_whisper::transcript::Work` counts `recovery_failures` when decoding a
-recovery pair fails and the engine retains the original result. The transcribe
-and live benchmarks collect that counter, but `rost-bench/src/main.rs` drops
-it when serializing work. Its test compares only the emitted keys with
-`brokkr.d/bench_lib/report.lua`, so both can omit the same counter and pass.
-Decide whether stored runs should distinguish these failures from recovery
-attempts discarded on quality grounds. If so, update the report, Lua fields
-and fixtures together.
+`brokkr bench --commit` runs a historical harness with the working tree's
+scripts. `bench_lib/report.lua` requires every listed work counter whenever
+the harness emits work. Adding a required counter therefore prevents a
+comparison with any older harness that reported work without that counter.
+For example, historical harness reports lack `recovery_failures`. Decide
+which report versions can be compared and how the scripts should detect them.

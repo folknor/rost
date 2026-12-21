@@ -119,11 +119,13 @@ end)
 
 test("rost work counts are stored without other fields", function()
     local work = { windows = 2, overlap_frames = 7, recovery_halves = 1,
+        recovery_failures = 1,
         fallbacks = 4, computed_frames = 3001, reused_frames = 0, text = "secret" }
     local all = report({ engine = "rost", work = work })
     local r = transcribe({ stdout = json.encode(all) }, {}, "rost")
     assert(r.outcome == "completed", r.reason)
     assert(r.record.work.overlap_frames == 7 and r.record.work.recovery_halves == 1)
+    assert(r.record.work.recovery_failures == 1)
     assert(r.record.work.text == nil)
     work.fallbacks = nil
     expect_failure(transcribe({ stdout = json.encode(all) }, {}, "rost"), "missing count")

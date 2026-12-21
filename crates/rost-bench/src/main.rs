@@ -60,15 +60,16 @@ fn work(counts: rost_whisper::transcript::Work) -> serde_json::Value {
         overlap_frames,
         fallbacks,
         recovery_halves,
+        recovery_failures,
         reused_frames,
         computed_frames,
-        ..
     } = counts;
     serde_json::json!({
         "windows": windows,
         "overlap_frames": overlap_frames,
         "fallbacks": fallbacks,
         "recovery_halves": recovery_halves,
+        "recovery_failures": recovery_failures,
         "reused_frames": reused_frames,
         "computed_frames": computed_frames,
     })

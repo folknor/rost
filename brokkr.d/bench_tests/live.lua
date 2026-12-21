@@ -69,7 +69,7 @@ end)
 test("only counts of work and changed words are stored, per replay", function()
     local all = report(2)
     all.passes[2].work = { windows = 3, overlap_frames = 1, recovery_halves = 2,
-        fallbacks = 5, computed_frames = 10, reused_frames = 32, text = "secret" }
+        fallbacks = 5, recovery_failures = 1, computed_frames = 10, reused_frames = 32, text = "secret" }
     all.passes[2].words_erased = 8
     all.passes[2].max_erased = 3
     all.passes[2].revisions = 4
@@ -77,6 +77,7 @@ test("only counts of work and changed words are stored, per replay", function()
     assert(r.outcome == "completed", r.reason)
     local second = r.record.passes[2]
     assert(second.work.fallbacks == 5 and second.work.reused_frames == 32)
+    assert(second.work.recovery_failures == 1)
     assert(second.words_erased == 8 and second.max_erased == 3 and second.revisions == 4)
     assert(second.work.text == nil and r.record.passes[1].work == nil)
     all.passes[2].work.windows = nil
