@@ -105,12 +105,25 @@ enum Head<'a> {
 impl Head<'_> {
     #[inline(always)]
     fn write(&mut self, shape: Shape, lane: usize, col: usize, key: bool, row: &[f32]) {
-        let at = if key {
-            shape.key(lane, col)
+        if key {
+            self.put(shape.key(lane, col), shape.lanes(), row);
+        } else if shape.layout == Layout::Rows {
+            self.put(shape.value(lane, col), 1, row);
         } else {
-            shape.value(lane, col)
-        };
-        let step = if key { shape.lanes() } else { 1 };
+            // A projection can start or end partway through a strip.
+            let mut col = col;
+            let mut rest = row;
+            while !rest.is_empty() {
+                let n = rest.len().min(LINE - col % LINE);
+                self.put(shape.value(lane, col), 1, &rest[..n]);
+                col += n;
+                rest = &rest[n..];
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn put(&mut self, at: usize, step: usize, row: &[f32]) {
         match self {
             Self::Floats(data) if step == 1 => {
                 data[at..][..row.len()].copy_from_slice(row);

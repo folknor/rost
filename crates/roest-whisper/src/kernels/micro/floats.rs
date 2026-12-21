@@ -25,13 +25,11 @@ impl Unit for Bf16Line {
     }
 }
 
-/// Lines in memory: `segments` times `depth` of them, `step` from one to the next and `stride` from
-/// one segment to the next.
+/// Each segment holds `depth` contiguous lines, with `stride` lines between segment starts.
 #[derive(Clone, Copy)]
 pub(in crate::kernels) struct Panel<'a, U = Line> {
     pub(in crate::kernels) data: &'a [U],
     pub(in crate::kernels) depth: usize,
-    pub(in crate::kernels) step: Lines,
     pub(in crate::kernels) segments: usize,
     pub(in crate::kernels) stride: Lines,
 }
@@ -41,7 +39,6 @@ impl<'a, U> Panel<'a, U> {
         Self {
             data,
             depth: data.len(),
-            step: Lines(1),
             segments: 1,
             stride: Lines(0),
         }
@@ -50,12 +47,13 @@ impl<'a, U> Panel<'a, U> {
     /// Whether it has `rows` lines, all of them inside `data`.
     #[inline(always)]
     fn fits(&self, rows: usize) -> bool {
-        let last = |count: usize, step: Lines| count.checked_sub(1)?.checked_mul(step.0);
         self.depth.checked_mul(self.segments) == Some(rows)
-            && last(self.segments, self.stride)
-                .zip(last(self.depth, self.step))
-                .and_then(|(a, b)| a.checked_add(b))
-                .is_some_and(|last| last < self.data.len())
+            && self
+                .segments
+                .checked_sub(1)
+                .and_then(|last| last.checked_mul(self.stride.0))
+                .and_then(|start| start.checked_add(self.depth))
+                .is_some_and(|end| end <= self.data.len())
     }
 }
 
@@ -107,11 +105,7 @@ pub(in crate::kernels) fn float_tile<S: Simd, U: Unit, const T: usize>(
     for segment in 0..panel.segments {
         for row in 0..panel.depth {
             // SAFETY: `fits` says that this line is inside the data.
-            let line = unsafe {
-                panel
-                    .data
-                    .get_unchecked(segment * panel.stride.0 + row * panel.step.0)
-            };
+            let line = unsafe { panel.data.get_unchecked(segment * panel.stride.0 + row) };
             let [a, b] = line.load(s);
             for t in 0..T {
                 // SAFETY: `k` counts the lines of the panel, as many as an input has values.

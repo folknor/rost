@@ -109,7 +109,6 @@ fn sum_values<S: Simd, U: Unit>(
     const TOGETHER: usize = 4 * LINE;
 
     let count = scores.len() / stride;
-    let step = source.value_stride();
     for first in (0..seen).step_by(TOGETHER) {
         let some = (seen - first).min(TOGETHER);
         let whole = some / LINE;
@@ -132,7 +131,6 @@ fn sum_values<S: Simd, U: Unit>(
                 let panel = Panel {
                     data: &lines_of[source.value_line(head, at, strip)..],
                     depth,
-                    step,
                     segments,
                     stride: source.chunk_lines(),
                 };

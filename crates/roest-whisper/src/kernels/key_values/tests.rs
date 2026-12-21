@@ -203,7 +203,7 @@ fn gaps_are_refused() {
 
 #[test]
 fn audio_strips_can_start_inside_a_line_and_leave_padding() {
-    const WIDTH: usize = 19;
+    const WIDTH: usize = 51;
     const HEADS: usize = 2;
     const STATE: usize = HEADS * WIDTH;
     const COUNT: usize = LINE + 1;
@@ -252,6 +252,7 @@ fn audio_strips_can_start_inside_a_line_and_leave_padding() {
                     let keys = run.shape.key_lines(h, position - lane);
                     for col in 0..WIDTH {
                         let value = run.shape.value_line(h, position, col / LINE);
+                        assert_eq!(value, keys.end + (col / LINE) * LINE + lane);
                         assert_eq!(
                             get(keys.start + col, lane).to_bits(),
                             row[h * WIDTH + col].to_bits()

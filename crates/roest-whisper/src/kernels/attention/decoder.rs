@@ -365,7 +365,6 @@ fn causal_values<S: Simd, U: Unit>(
     // Never multiply a masked weight by a future value, even by zero.
     // Continue the same dot product over the short triangular fringe.
 
-    let step = source.value_stride();
     for i in 1..count {
         let mut at = common;
         let end = scores.width().min(common + i);
@@ -378,7 +377,6 @@ fn causal_values<S: Simd, U: Unit>(
                 let panel = Panel {
                     data: &lines_of[base..],
                     depth,
-                    step,
                     segments: 1,
                     stride: Lines(0),
                 };
@@ -483,12 +481,10 @@ fn sum_panels<S: Simd>(
             let weights = scores
                 .slice(first, end - first)
                 .columns(branches.prefix_len + block * LINE + lo - start, hi - lo);
-            let step = panel.shape().value_stride();
             for (strip, out) in sums.chunks_exact_mut(count).enumerate() {
                 let values = Panel {
                     data: &data[panel.shape().value_line(head, lo, strip)..],
                     depth: hi - lo,
-                    step,
                     segments: 1,
                     stride: Lines(0),
                 };

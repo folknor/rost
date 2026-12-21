@@ -8,8 +8,8 @@ brokkr lock, so the user decides when they run. Times are for bygg, without buil
 - Encoder kernels, about 4 minutes each:
   `brokkr bench --rounds 2 --commit fdfbecc --commit 2d6a8b9 kernel --kernel attention-encoder --isa avx2`,
   and the same with `--kernel expand-q5_0`.
-- Audio attention, about 5 minutes, to test the packed queries: the same command with
-  `--kernel attention-audio-small-beam5-f32`, the commit packing five queries in place of 2d6a8b9. See below.
+- Audio attention, about 5 minutes, to test contiguous value strips: the same command with
+  `--kernel attention-audio-small-beam5-f32`, the commit changing value layout in place of 2d6a8b9. See below.
 - Score the local recordings with both versions. `.plans/score/score.py convert` has made copies
   that the scorer accepts, and `score.py compare OLD NEW` compares two saved outputs without
   printing text. Time not known.
@@ -65,15 +65,36 @@ repeated loads were already gone at b729b3c on this CPU. Adding a stored lane co
 2324c7c gave 305 us, so carrying that change forward is unwarranted.
 
 The local compiler targeting `znver5` did not reproduce the ten loads in the F32 loop at
-7adee00. To pin down bygg's remaining slowdown, compare the actual benchmark binaries there
-with `objdump -dC -Mintel` and sample `decoder::attention::avx2` during the run. Check which
-five-query loops execute for dense F32 keys and strided values. The same function contains
-other copies for BF16 and beam ancestry.
+7adee00.
 
-### Candidate for bygg
+### Packed queries at 6c839ee
 
 For five queries of width 64 and more than one key panel, pack the queries once per piece
 and use a single five-row tile per panel. Both native and znver5 builds now use fixed offsets
 for all five rows. On the 5900X the same local probe against 2324c7c gave 302 to 289 us for
 one layer (750 steps per round) and 8381 to 8228 us for twelve (60 steps per round). These
-are medians of five rounds with matching output checksums. The full run on bygg is pending.
+are medians of five rounds with matching output checksums.
+
+On bygg the median was 71.301 s against 68.419 s for fdfbecc, still 4.2% slower.
+Both rounds matched the baseline checksum. See invocation 3b5c33484fb14d28a8892dde535f2166.
+
+### Contiguous value strips
+
+On bygg, sampling the saved binaries with perf on core 13 for 400 steps each put most of the
+extra cycles in the weighted value sum. At fdfbecc and 7adee00 the five-query inner loop there
+has the same instructions. Moving the code by multiples of 16 bytes in a separate probe of
+6c839ee did not explain the gap. The exact reason for the historical change is still open.
+
+For a head of width 64 the sum used to read a 64-byte line every 256 bytes, four passes
+over the same F32 panel. Grouping each strip across positions makes those reads contiguous.
+The layout is shared with text and encoder attention and with BF16.
+
+Short standalone AVX2 probes on bygg, one thread pinned to core 13, 12 layers, 200 steps per
+round after five warmups, three rounds. Median us per step for the five-beam F32 case:
+
+| fdfbecc | 6c839ee | Contiguous strips |
+|---|---|---|
+| 3594 | 3506 | 3140 |
+
+All three checksums matched. These probes were linked separately from rost-bench and did
+not reproduce the historical ranking. Run the full comparison on bygg before closing this.

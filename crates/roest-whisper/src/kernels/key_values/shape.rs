@@ -20,8 +20,9 @@ pub(super) struct Slot {
 }
 
 /// One head in a chunk holds keys as `[head_width][lanes]`, then values as
-/// `[lanes][padded]`. Offsets within a head count elements, regardless of
-/// precision. A packed key column and a value strip each occupy one line.
+/// `[strip][lane][column within strip]`. Attention reads a strip across
+/// successive positions, so those lines are adjacent. The scalar layout
+/// has one lane and keeps the unpadded value contiguous.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::kernels) struct Shape {
     pub heads: usize,
@@ -112,7 +113,8 @@ impl Shape {
     }
 
     pub(super) fn value(self, lane: usize, col: usize) -> usize {
-        self.head_width * self.lanes() + lane * self.padded + col
+        let line = col / LINE * self.lanes() + lane;
+        self.head_width * self.lanes() + line * LINE + col % LINE
     }
 
     pub(super) fn row(self, data: &[f32], head: usize, position: usize) -> (&[f32], &[f32]) {
@@ -123,10 +125,6 @@ impl Shape {
 
     pub(in crate::kernels) fn chunk_lines(self) -> Lines {
         self.chunk().lines()
-    }
-
-    pub(in crate::kernels) fn value_stride(self) -> Lines {
-        Elements(self.padded).lines()
     }
 
     pub(in crate::kernels) fn chunk_line(self, position: usize) -> usize {
