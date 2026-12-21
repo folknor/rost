@@ -42,7 +42,7 @@ pub mod transcript;
 pub mod vocab;
 
 pub use cancel::Cancel;
-pub use engine::{Engine, EngineOptions, PreparedOptions, WeightFormat};
+pub use engine::{Engine, EngineOptions, PreparedOptions, PreparedPreview, WeightFormat};
 pub use error::{Error, Result};
 pub use language::Language;
 pub use options::{AudioContext, Search, Thresholds, TranscribeOptions};
@@ -59,6 +59,14 @@ pub const SAMPLES_PER_FRAME: usize = 160;
 /// Mel frames per encoder position, so a position covers 20 ms. The unit of a model's audio
 /// context is positions, not frames.
 pub const FRAMES_PER_POSITION: usize = 2;
+
+/// Samples covered by one encoder position.
+pub const SAMPLES_PER_POSITION: usize = SAMPLES_PER_FRAME * FRAMES_PER_POSITION;
+
+const WINDOW_SECONDS: usize = 30;
+
+/// Encoder positions in the full audio window of every supported model.
+pub const WINDOW_POSITIONS: usize = WINDOW_SECONDS * SAMPLE_RATE / SAMPLES_PER_POSITION;
 
 /// Plausibility ceiling for alphanumeric characters per second of speech.
 pub const MAX_LETTERS_PER_SECOND: usize = 20;

@@ -10,10 +10,10 @@
 
 use std::f64::consts::PI;
 
-use crate::SAMPLES_PER_FRAME;
 use crate::cancel::Cancel;
 use crate::error::{Error, Result};
 use crate::kernels::Compute;
+use crate::{FRAMES_PER_POSITION, SAMPLES_PER_FRAME, WINDOW_POSITIONS};
 
 /// Samples in the window of one mel frame.
 pub const FFT_SIZE: usize = 400;
@@ -33,8 +33,8 @@ const RANGE: f32 = 8.0;
 /// Frames that one task computes.
 const TASK_FRAMES: usize = 16;
 
-/// Frames between two questions to the caller whether to stop: 30 s of audio.
-const BATCH_FRAMES: usize = 3000;
+/// Frames between two questions to the caller whether to stop, one audio window.
+const BATCH_FRAMES: usize = WINDOW_POSITIONS * FRAMES_PER_POSITION;
 
 /// The filter bank that comes with a model.
 #[derive(Clone, Debug, PartialEq)]

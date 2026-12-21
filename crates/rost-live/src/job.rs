@@ -4,9 +4,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use rost_whisper::mel::Spectrogram;
 use rost_whisper::{
-    AudioContext, Cancel, Engine, PreparedOptions, Result, Search, TranscribeOptions, Transcript,
+    Cancel, Engine, PreparedOptions, PreparedPreview, Result, Search, TranscribeOptions,
     TranscriptionReport,
 };
+
+use crate::policy;
 
 /// One request still wanted by Live. Its identity distinguishes even a
 /// tentative and a final for exactly the same samples.
@@ -115,48 +117,36 @@ impl Job {
     pub fn prepare_preview(
         engine: &Engine,
         options: &TranscribeOptions,
-    ) -> Result<PreparedOptions> {
+    ) -> Result<PreparedPreview> {
         engine.prepare_preview_options(preview_options(options))
     }
 
-    /// Run with options already prepared on this engine for this kind of job.
-    pub fn run_prepared(
+    /// Keep the same final engine and options throughout the recording.
+    /// A preview can use a smaller engine and never becomes final.
+    /// Either the caller or Live can stop the job.
+    pub fn run(
+        &self,
+        final_decode: (&Engine, &PreparedOptions),
+        preview: (&Engine, &PreparedPreview),
+        cancel: Cancel<'_>,
+    ) -> Result<TranscriptionReport> {
+        let stop = || self.cancelled() || cancel.check().is_err();
+        let cancel = Cancel::when(&stop);
+        if !self.preview {
+            return self.run_final(final_decode.0, final_decode.1, cancel);
+        }
+        let (engine, options) = preview;
+        engine.preview_mel(&self.clip, 0..self.len, options, &self.draft, cancel)
+    }
+
+    pub(super) fn run_final(
         &self,
         engine: &Engine,
         options: &PreparedOptions,
         cancel: Cancel<'_>,
     ) -> Result<TranscriptionReport> {
-        let stop = || self.cancelled() || cancel.check().is_err();
-        let cancel = Cancel::when(&stop);
-        if self.preview {
-            engine.preview_mel_prepared(&self.clip, 0..self.len, options, &self.draft, cancel)
-        } else {
-            engine.transcribe_mel_prepared(&self.clip, 0..self.len, options, cancel)
-        }
-    }
-
-    /// Keep the same final engine and options throughout the recording.
-    /// Previews use a shorter search and never become final, even on an
-    /// exact range match. Both the caller and Live can stop a job.
-    pub fn run(
-        &self,
-        engine: &Engine,
-        options: &TranscribeOptions,
-        cancel: Cancel<'_>,
-    ) -> Result<Transcript> {
-        let stop = || self.cancelled() || cancel.check().is_err();
-        let cancel = Cancel::when(&stop);
-        if self.preview {
-            engine.preview_mel(
-                &self.clip,
-                0..self.len,
-                &preview_options(options),
-                &self.draft,
-                cancel,
-            )
-        } else {
-            engine.transcribe_mel(&self.clip, 0..self.len, options, cancel)
-        }
+        debug_assert!(!self.preview);
+        engine.transcribe_mel(&self.clip, 0..self.len, options, cancel)
     }
 }
 
@@ -167,10 +157,10 @@ fn preview_options(options: &TranscribeOptions) -> TranscribeOptions {
         search: Search::Greedy,
         timestamps: false,
         fallback_temperatures: Vec::new(),
-        audio_context: AudioContext::Fit {
-            margin: 100,
-            minimum: 0,
-        },
+        // Bound preview cost with the usual fitted context even when a
+        // caller requests full context or a different margin for finals.
+        // Whole-recording transcription never schedules previews.
+        audio_context: policy::fit(policy::CONTEXT_MARGIN),
         ..options.clone()
     }
 }
@@ -178,7 +168,6 @@ fn preview_options(options: &TranscribeOptions) -> TranscribeOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rost_whisper::Language;
 
     #[test]
     fn requests_share_a_growing_clip_without_changing_an_outstanding_job() {
@@ -199,11 +188,11 @@ mod tests {
 
     #[test]
     fn only_previews_change_the_search() {
-        let mut options = TranscribeOptions::new(Language::NORWEGIAN);
-        options.search = Search::Beam { width: 5 };
-        options.prompt = "Bergen".to_owned();
+        let mut options = policy::options(policy::LANGUAGE, policy::BEAM, "Bergen".into());
+        options.audio_context = rost_whisper::AudioContext::Full;
         let preview = preview_options(&options);
         assert_eq!(preview.search, Search::Greedy);
+        assert_eq!(preview.audio_context, policy::fit(policy::CONTEXT_MARGIN));
         assert!(!preview.timestamps);
         assert!(preview.fallback_temperatures.is_empty());
         assert_eq!(preview.prompt, options.prompt);

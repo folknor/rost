@@ -7,7 +7,7 @@ cutting, silence detection or any cleanup in the application.
 
 ## Greedy decoding
 
-With the bench settings, four threads and 1286 audio positions, the first eight
+At four threads and 1286 audio positions, the first eight
 tokens agree. Token nine ends the first segment. These are natural log
 probabilities at the same prefix. Higher wins.
 
@@ -96,6 +96,13 @@ At widths 1 and 5 the Rust texts were unchanged at 1, 4 and 12 threads.
 Keep 100 positions (2 s). For each window, count the complete 10 ms frames
 left, round up to pairs, add the margin and cap at 1500 positions. A 3 s
 clip uses 250 positions. A 28 s clip still gets the whole margin.
+
+The loader enforces the full window size exported by `rost-whisper`.
+`rost_live::policy` reserves the margin and `Boundary` takes as many whole
+detector frames as fit in the remaining positions. Live can append a final
+partial frame, using a little of the margin. Whole-recording scoring with
+`--live` runs only final jobs and applies the requested margin to each
+decode. Streaming previews use the default margin independently.
 
 On bygg with the engine at 51590b2, run `brokkr run rost-bench -- score`
 with each `--folder` below, `--model models/stt/nb-whisper-small-q5_0.bin`

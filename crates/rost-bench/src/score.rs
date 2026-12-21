@@ -1,15 +1,14 @@
-use std::num::NonZeroU16;
+use std::num::NonZeroU8;
 use std::path::{Component, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
-use rost_whisper::kernels::Format;
-use rost_whisper::{Cancel, Engine, EngineOptions, Language, Search, TranscribeOptions};
+use rost_live::policy;
+use rost_whisper::{Cancel, Engine, EngineOptions, Language, TranscribeOptions};
 use serde::Deserialize;
 
-use crate::{transcribe::fit, wav};
-
-const DEFAULT_MARGIN: u16 = 100;
+use crate::settings::{self, Cache, Switch};
+use crate::wav;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -28,10 +27,10 @@ pub struct Args {
     #[arg(long)]
     live: Option<PathBuf>,
     /// Beams to search with. 1 is greedy decoding
-    #[arg(long, default_value = "5")]
-    beam: NonZeroU16,
+    #[arg(long, default_value_t = policy::BEAM, value_parser = settings::beam)]
+    beam: NonZeroU8,
     /// Extra 20 ms positions after the remaining audio, capped by the 30 s window
-    #[arg(long, default_value_t = DEFAULT_MARGIN)]
+    #[arg(long, default_value_t = policy::CONTEXT_MARGIN)]
     margin: u16,
     /// Whether to decode a bad window again at higher temperatures, as røst does
     #[arg(long, default_value = "on")]
@@ -39,18 +38,6 @@ pub struct Args {
     /// The storage of the audio's keys and values
     #[arg(long, default_value = "f32")]
     audio_cache: Cache,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum Switch {
-    On,
-    Off,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum Cache {
-    F32,
-    Bf16,
 }
 
 fn name(value: &impl ValueEnum) -> String {
@@ -61,42 +48,13 @@ fn name(value: &impl ValueEnum) -> String {
 
 /// The options of one prompt's run, from the command line.
 fn run_options(args: &Args, prompt: String, language: Language) -> TranscribeOptions {
-    let search = match args.beam.get() {
-        1 => Search::Greedy,
-        beams => Search::Beam {
-            width: beams.into(),
-        },
-    };
-    let mut options = with_search(prompt, search, args.margin, language);
-    if args.fallback == Switch::Off {
-        options.fallback_temperatures.clear();
-    }
-    options
-}
-
-/// How every clip is transcribed in `live`, and here at the defaults: beam 5 with fallback.
-pub fn options(prompt: String) -> TranscribeOptions {
-    with_search(
+    settings::options(
+        language,
+        args.beam,
         prompt,
-        Search::Beam { width: 5 },
-        DEFAULT_MARGIN,
-        Language::NORWEGIAN,
+        args.fallback,
+        policy::fit(args.margin),
     )
-}
-
-fn with_search(
-    prompt: String,
-    search: Search,
-    margin: u16,
-    language: Language,
-) -> TranscribeOptions {
-    TranscribeOptions {
-        search,
-        audio_context: fit(margin),
-        suppress_non_speech: true,
-        prompt,
-        ..TranscribeOptions::new(language)
-    }
 }
 
 #[derive(Deserialize)]
@@ -327,10 +285,7 @@ pub fn run(args: &Args) -> Result<()> {
             None
         } else {
             let options = EngineOptions {
-                audio_cache: match args.audio_cache {
-                    Cache::F32 => Format::F32,
-                    Cache::Bf16 => Format::Bf16,
-                },
+                audio_cache: args.audio_cache.into(),
                 ..EngineOptions::default()
             };
             let loaded = Engine::load(model, &options)
@@ -340,12 +295,13 @@ pub fn run(args: &Args) -> Result<()> {
         };
         for prompt in &prompts {
             println!("\nPrompt: {prompt:?}");
-            let options = run_options(args, prompt.clone(), language);
             let mut total = Counts::default();
-            for (engine, (clip, samples, reference)) in engine
-                .iter()
-                .flat_map(|e| clips.iter().map(move |clip| (e, clip)))
-            {
+            let Some(engine) = &engine else {
+                total.print("Total (0 clips)");
+                continue;
+            };
+            let options = engine.prepare_options(run_options(args, prompt.clone(), language))?;
+            for (clip, samples, reference) in &clips {
                 let transcript = match &silero {
                     Some(silero) => rost_live::transcribe(
                         engine,
@@ -357,7 +313,7 @@ pub fn run(args: &Args) -> Result<()> {
                     ),
                     None => engine
                         .transcribe(samples, &options, Cancel::never())
-                        .map(|t| t.text()),
+                        .map(|report| report.transcript.text()),
                 }
                 .with_context(|| format!("cannot transcribe {}", clip.file.display()))?;
                 let counts = compare(reference, &transcript, &clip.ignore);
@@ -387,13 +343,14 @@ mod tests {
             let crate::Command::Score(args) = cli.command else {
                 panic!("expected score");
             };
-            run_options(&args, String::new(), Language::NORWEGIAN)
+            run_options(&args, String::new(), policy::LANGUAGE)
         };
         let defaults = parse(&[]);
-        assert_eq!(defaults, options(String::new()));
-        assert_eq!(defaults.audio_context, fit(100));
-        let shorter = parse(&["--margin", "50"]);
-        assert_eq!(shorter.audio_context, fit(50));
+        assert_eq!(defaults, settings::live_options());
+        let shorter = parse(&["--margin", "50", "--beam", "1", "--fallback", "off"]);
+        assert!(shorter.fallback_temperatures.is_empty());
+        assert_eq!(shorter.search, rost_whisper::Search::Greedy);
+        assert_eq!(shorter.audio_context, policy::fit(50));
     }
 
     fn score(json: &str, transcript: &str) -> Counts {

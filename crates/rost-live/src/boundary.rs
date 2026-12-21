@@ -4,8 +4,12 @@ use std::ops::Range;
 
 use rost_vad::{Cut, FRAME_SAMPLES, SAMPLE_RATE, Threshold, cut_point};
 
-/// Whole frames that fit in Whisper's 30 s window with 2 s left for silence.
-pub const PIECE_FRAMES: usize = (28 * SAMPLE_RATE) / FRAME_SAMPLES;
+/// Whole detector frames that fit with the default Whisper margin. A final
+/// incomplete frame can follow them and use a little of the margin.
+pub const PIECE_FRAMES: usize = crate::policy::LONGEST_CLIP / FRAME_SAMPLES;
+
+const _: () = assert!(SAMPLE_RATE == rost_whisper::SAMPLE_RATE);
+const _: () = assert!(MIN_PIECE_FRAMES <= PIECE_FRAMES);
 
 /// No cut comes earlier than this in a piece (10s), since whisper does better
 /// with more to go on.

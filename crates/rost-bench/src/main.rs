@@ -9,6 +9,7 @@ mod encode;
 mod kernel;
 mod live;
 mod score;
+mod settings;
 mod transcribe;
 mod wav;
 

@@ -8,13 +8,14 @@
 //!
 //! What the final text is:
 //!
-//! - The recording is divided into pieces only when what is not divided yet reaches 28 s, at the
-//!   longest pause that leaves at least 10 s before it, or else after the frame least like speech.
+//! - Once a piece reaches [`PIECE_FRAMES`], the next whole frame triggers a cut at the
+//!   longest pause leaving at least [`MIN_PIECE_FRAMES`] before it, or after the frame
+//!   least like speech.
 //!   That is the rule røst types by. Pieces do not overlap and are transcribed on their own, with no
 //!   text from another piece, and their texts are joined.
-//! - For a recording of up to 28 s, a final decode, if needed, uses a single call on the audio
-//!   eligible for transcription. A clearly quiet recording can skip the call, and removing a
-//!   submit word can shorten the audio sent to it.
+//! - A recording of up to [`PIECE_FRAMES`] whole frames needs at most one final call.
+//!   A clearly quiet recording can skip the call, and removing a submit word can shorten
+//!   the audio sent to it.
 //! - A piece is left out if every whole frame of it is clearly quiet. A frame the detector failed on
 //!   is not quiet. Less than a frame at the very end goes with the last piece.
 //!
@@ -28,8 +29,9 @@
 //!   remaining speech have replacement text or the recording ends.
 //! - Nothing is shown before the detector has heard speech. That does not decide the final text.
 //!
-//! Use the same engine and options for all final jobs. Only [`Job::is_preview`] jobs may use a
-//! smaller model. Pushing audio or ending can cancel a job. Pass interrupted jobs back with
+//! Prepare final options once with [`Engine::prepare_options`] and previews with
+//! [`Job::prepare_preview`]. Pass both to [`Job::run`]. Use the same engine and options
+//! for all final jobs. Only previews may use a smaller model. Pushing audio or ending can cancel a job. Pass interrupted jobs back with
 //! [`Live::abandon`]. A completed preview never counts as final.
 //!
 //! Text is passed on as the model wrote it, repetitions and all.
@@ -37,10 +39,11 @@
 use std::ops::Range;
 
 use rost_vad::{FRAME_SAMPLES, SAMPLE_RATE, Stream, Threshold};
-use rost_whisper::{Cancel, Engine, Result, TranscribeOptions, Transcript};
+use rost_whisper::{Cancel, Engine, PreparedOptions, Result, Transcript};
 
 mod boundary;
 mod job;
+pub mod policy;
 mod preview;
 #[cfg(test)]
 mod tests;
@@ -178,7 +181,7 @@ impl Live {
     }
 
     /// Adds audio. A full piece stays open until the next whole frame,
-    /// so a recording ending at exactly 28 s is still one piece.
+    /// so ending at exactly [`PIECE_FRAMES`] still gives one piece.
     /// Audio that arrives after the recording has ended is ignored.
     pub fn push(&mut self, mut samples: &[f32]) {
         if self.boundary.ended() {
@@ -248,7 +251,7 @@ impl Live {
 
     /// Only an already known sample can be a candidate end. Ordinary silence
     /// adds real samples right up to end(), so trimming or predicting a silent
-    /// tail would change the transcription. Near 28 s, get a head start on the
+    /// tail would change the transcription. Near the piece limit, get a head start on the
     /// likely cut. A longer pause can still move it.
     fn prepare(&mut self) {
         let frames = self.boundary.probabilities();
@@ -456,7 +459,7 @@ fn join(text: &mut String, more: &str) {
 /// Transcribes a whole recording as [`Live`] would in the end, one piece after the other.
 pub fn transcribe(
     engine: &Engine,
-    options: &TranscribeOptions,
+    options: &PreparedOptions,
     detector: Option<Stream>,
     threshold: Threshold,
     samples: &[f32],
@@ -464,17 +467,13 @@ pub fn transcribe(
 ) -> Result<String> {
     let mut live = Live::new(detector, threshold);
     live.push(samples);
+    // End before requesting any jobs. Whole-recording callers such as score
+    // only run finals, so their chosen margin applies to every decode.
     live.end();
-    let Some(first) = live.job() else {
-        return Ok(String::new());
-    };
-    cancel.check()?;
-    let options = engine.prepare_options(options.clone())?;
-    let mut next = Some(first);
-    while let Some(job) = next {
-        let report = job.run_prepared(engine, &options, cancel)?;
+    while let Some(job) = live.job() {
+        cancel.check()?;
+        let report = job.run_final(engine, options, cancel)?;
         live.apply(&job, &report.transcript);
-        next = live.job();
     }
     Ok(live.text().unwrap_or_default())
 }

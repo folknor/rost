@@ -1,10 +1,10 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use rost_live::policy;
 use rost_whisper::{
-    AudioContext, Cancel, Engine, EngineOptions, Error, FRAMES_PER_POSITION,
-    MAX_LETTERS_PER_SECOND, PreparedOptions, SAMPLE_RATE, SAMPLES_PER_FRAME, Search, Segment,
-    TranscribeOptions,
+    Cancel, Engine, EngineOptions, Error, MAX_LETTERS_PER_SECOND, PreparedOptions, SAMPLE_RATE,
+    Segment, TranscribeOptions,
 };
 use tracing::{debug, info, warn};
 
@@ -28,36 +28,6 @@ const HALLUCINATION_PHRASES: &[&str] = &[
     "...",
     "you",
 ];
-
-/// Samples covered by one encoder position (20 ms).
-const SAMPLES_PER_POSITION: usize = SAMPLES_PER_FRAME * FRAMES_PER_POSITION;
-
-/// Encoder positions in whisper's full 30 s window.
-const FULL_CONTEXT: usize = 1500;
-
-/// Encoder positions of silence (up to 2 s) given to whisper after the audio.
-///
-/// With none, nb-whisper-small q5_0 at beam 5 often typed a phrase twice or
-/// looped. This was chosen by comparing margins on one speaker's recording and
-/// a few Norwegian FLEURS clips: complete phrases of about 1 to 6 s, with and
-/// without 2 s of room noise after them, and longer clips. Loops became rarer
-/// up to about 75 and no rarer beyond this, while larger margins changed more
-/// of the text of long clips. Text that differs from the full 30 s context is
-/// not necessarily worse, since the full context sometimes skipped speech.
-///
-/// With rost-whisper at beam 5, 50 lost seven extra words on small in one
-/// clip. At 75 the totals improved, but medium missed more words on both
-/// short and long NPSC cuts. Even restricting the saving to clips up to
-/// 6 s would include the short losses. See reference/whisper-omissions.md.
-const CONTEXT_MARGIN: usize = 100;
-
-/// The most samples (28 s) that still leave room for `CONTEXT_MARGIN`.
-///
-/// Longer audio is accepted. Between 28 and 30 s the margin shrinks. Beyond
-/// 30 s whisper needs several windows, divided where its own timestamps say.
-/// From 8 FLEURS clips in a row (69 s) it missed half a sentence that it got
-/// right from the clip alone.
-pub const LONGEST_CLIP: usize = (FULL_CONTEXT - CONTEXT_MARGIN) * SAMPLES_PER_POSITION;
 
 /// Minimum N-gram size for repetition detection.
 const NGRAM_SIZE: usize = 3;
@@ -89,10 +59,7 @@ impl Transcriber {
             .context("Failed to load whisper model")?;
         info!(compute = %engine.compute(), "Whisper compute");
         let full_context_options = engine
-            .prepare_options(TranscribeOptions {
-                audio_context: AudioContext::Full,
-                ..options.clone()
-            })
+            .prepare_options(policy::full_context_retry(&options))
             .context("Cannot prepare full-context whisper retry")?;
         let options = engine
             .prepare_options(options)
@@ -145,7 +112,7 @@ impl Transcriber {
         options: &PreparedOptions,
         cancel: Cancel<'_>,
     ) -> rost_whisper::Result<String> {
-        let report = self.engine.transcribe_prepared(audio, options, cancel)?;
+        let report = self.engine.transcribe(audio, options, cancel)?;
         for window in report.windows {
             debug!(?window, "Whisper window");
         }
@@ -153,27 +120,13 @@ impl Transcriber {
     }
 }
 
-/// How røst wants its audio transcribed.
-///
-/// Nobody reads the timestamps, and nb-whisper would rather not write them. But
-/// without them it lost and repeated more, here and with whisper.cpp.
 fn options(config: &SttConfig) -> Result<TranscribeOptions> {
     let language = config
         .language
         .parse()
         .context("Cannot use the language in [stt]")?;
-    let options = TranscribeOptions {
-        search: Search::Beam {
-            width: config.beam_size.get().into(),
-        },
-        audio_context: AudioContext::Fit {
-            margin: CONTEXT_MARGIN,
-            minimum: 0,
-        },
-        suppress_non_speech: true,
-        prompt: prompt(&config.vocabulary),
-        ..TranscribeOptions::new(language)
-    };
+    let options = policy::options(language, config.beam_size, prompt(&config.vocabulary));
+    // Reject invalid configuration before loading the model.
     options
         .validate()
         .context("Cannot use the options in [stt]")?;
@@ -218,7 +171,8 @@ fn join_and_filter(segments: &[Segment]) -> String {
     texts.join(" ")
 }
 
-/// Whether a text has more letters and digits than can be said in a clip.
+/// Only the app retries based on length, after removing hallucinated segments.
+/// Measure the letters and digits that survived that filter.
 fn is_impossibly_long(text: &str, n_samples: usize) -> bool {
     letters(text) * SAMPLE_RATE > MAX_LETTERS_PER_SECOND * n_samples
 }
@@ -332,27 +286,14 @@ mod tests {
     }
 
     #[test]
-    fn the_longest_clip_keeps_its_margin() {
-        let context = options(&config("no", 5)).expect("options").audio_context;
-        let positions = |samples: usize| {
-            // Like Mel::audio_frames, count only complete 10 ms frames.
-            let frames = samples / SAMPLES_PER_FRAME;
-            context.positions(frames, FULL_CONTEXT).expect("a context")
-        };
-        assert_eq!(LONGEST_CLIP, 28 * SAMPLE_RATE);
-        assert_eq!(positions(LONGEST_CLIP), FULL_CONTEXT);
-        assert_eq!(positions(5 * SAMPLE_RATE), 250 + CONTEXT_MARGIN);
-        assert_eq!(positions(5 * SAMPLE_RATE + 1), 250 + CONTEXT_MARGIN);
-        // An odd last frame needs a 20 ms position of its own.
+    fn config_is_checked_before_loading_a_model() {
+        let default: SttConfig = toml::from_str("model_path = 'model'").expect("config");
         assert_eq!(
-            positions(5 * SAMPLE_RATE + SAMPLES_PER_FRAME),
-            251 + CONTEXT_MARGIN
+            options(&default).expect("options"),
+            policy::options(policy::LANGUAGE, policy::BEAM, String::new())
         );
-    }
-
-    #[test]
-    fn unknown_languages_are_refused() {
-        assert!(options(&config("nb", 5)).is_err());
+        assert!(options(&config("nb", 1)).is_err());
+        assert!(options(&config("no", u8::MAX)).is_err());
     }
 
     #[test]

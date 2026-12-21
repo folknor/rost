@@ -1,5 +1,6 @@
 use std::num::NonZeroU8;
 
+use rost_live::policy;
 use rost_vad::{EndpointOptions, Threshold};
 use serde::de::Error;
 use serde::{Deserialize, Deserializer};
@@ -176,10 +177,10 @@ fn default_no_speech_timeout_ms() -> u32 {
     5000
 }
 fn default_language() -> String {
-    "no".into()
+    policy::LANGUAGE.code().into()
 }
 fn default_beam_size() -> NonZeroU8 {
-    const { NonZeroU8::new(5).expect("not zero") }
+    policy::BEAM
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

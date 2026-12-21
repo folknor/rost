@@ -10,7 +10,7 @@ end
 
 local function report(changes)
     local all = {
-        engine = "whisper.cpp", build = "whisper.cpp 1", threads = 4, beam = 5, fallback = true,
+        engine = "whisper.cpp", build = "whisper.cpp 1", threads = 6, beam = 5, fallback = true,
         audio_context = 1447, samples = 430960, load_us = 100, best_pass_us = 900,
         pass_us = pass_list(PASSES), text = "00112233445566ff",
     }
@@ -35,14 +35,14 @@ local function expect_failure(r, reason)
     assert(string.find(r.reason, reason, 1, true), r.reason)
 end
 
-test("the defaults are what røst runs, on warm files, and the process is what counts", function()
+test("the benchmark defaults reach the harness, on warm files, and the process is what counts", function()
     local r = transcribe({ stdout = json.encode(report()) })
     assert(r.outcome == "completed", r.reason)
     local call = r.calls[1]
     assert(call.argv[1] == "transcribe", call.argv[1])
     local expected = {
         ["--engine"] = "whisper.cpp", ["--model"] = model, ["--recording"] = recording,
-        ["--beam"] = "5", ["--threads"] = "4", ["--fallback"] = "on", ["--passes"] = "50",
+        ["--beam"] = "5", ["--threads"] = "6", ["--fallback"] = "on", ["--passes"] = "50",
         ["--context"] = "fit", ["--margin"] = "100", ["--encoder-weights"] = "as-stored", ["--prompt"] = "",
     }
     for i = 2, #call.argv, 2 do

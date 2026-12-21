@@ -26,6 +26,22 @@ bench_tests = "bench_tests"
 # OpenBLAS and ggml read these, and they change how fast whisper.cpp is.
 capture_env = ["OPENBLAS*", "GGML*", "WHISPER*"]
 
+# Use the same thread count as the pass calibration below. The app uses
+# one thread per physical core. Compare walls at equal thread counts.
+[bench_params.speech]
+model = { from = "data.models", default = "nb-whisper-small-q5_0", help = "the model" }
+recording = { from = "data.recordings", default = "window", help = "the speech recording" }
+threads = { integer = "u16", min = 1, default = "6", help = "threads to compute with" }
+
+[bench_params.window]
+beam = { integer = "u8", min = 1, max = 8, default = "5", help = "decoder beams, 1 for greedy decoding" }
+margin = { integer = "u16", default = "100", help = "encoder positions of silence after the audio when fitting" }
+encoder-weights = { choices = ["as-stored", "f32"], default = "as-stored", help = "the form of the encoder weights, only for rost" }
+
+[bench_params.replay]
+slowdown = { number = true, min = 1, default = "1", help = "how many times longer each job takes on the clock" }
+vad = { from = "data.vad", default_only = true, help = "the speech detector" }
+
 # One engine on one recording. `rost` is crates/rost-whisper. Engine against engine:
 #
 #   brokkr bench --rounds 6 --versus engine transcribe --engine whisper.cpp,rost
@@ -56,10 +72,11 @@ capture_env = ["OPENBLAS*", "GGML*", "WHISPER*"]
 # engine, so it is decoded again at higher temperatures: it shows what a bad window costs, and
 # `--fallback on` against `off` shows how much of it is the retries. `--prompt words` gives the model
 # a long list of words to read first, shared across retries in a window.
-# `--context full` encodes 30 s for any clip, and `fit-then-full` transcribes the clip
-# once as røst does and then again at the full context, as røst does with a text too long for its
-# audio. `--margin` is røst's silence after the audio, in positions; compare margins with
-# `--versus margin`.
+# `--context full` encodes the whole model window. Fit uses the recording length plus
+# `--margin` positions of silence, capped at the window size. Both engines keep that
+# size for every window. The app fits each remaining window separately. Compare
+# margins with `--versus margin`. For rost, `fit-then-full` always times both calls.
+# The app retries only when its filtered text is too long for the recording.
 #
 # The `npsc-` recordings are the same three uses in real Norwegian, each from one speaker:
 # `npsc-short` one sentence, `npsc-window` short enough for one window and `npsc-long` too long for
@@ -85,26 +102,22 @@ capture_env = ["OPENBLAS*", "GGML*", "WHISPER*"]
 # takes each of them a single window: whisper.cpp gives a later window the text of the one before, even
 # with `no_context`, and can place it elsewhere. How many tokens each decodes can still differ.
 [bench.transcribe]
+uses = ["speech", "window"]
 script_file = "transcribe.lua"
 description = "Load a speech-to-text model and transcribe a recording many times"
-version = 4
+version = 5
 changelog = [
   { version = 2, note = "Committed made-up speech instead of dump.wav, passes per recording, and the context, margin, prompt and encoder weights as params" },
   { version = 3, note = "More passes for recordings that ran below 30 seconds on bygg" },
   { version = 4, note = "Actual rost thread count and whisper.cpp parameter setup outside pass timing" },
+  { version = 5, note = "Prepare rost options and tokenize prompts once outside pass timing" },
 ]
 target = "rost-bench"
 profile = "release"
 params.engine = { choices = ["whisper.cpp", "rost", "rost-bf16"], required = true, help = "the engine to run" }
-params.model = { from = "data.models", default = "nb-whisper-small-q5_0", help = "the model" }
-params.recording = { from = "data.recordings", default = "window", help = "the speech to transcribe" }
-params.beam = { integer = "u16", min = 1, default = "5", help = "beams to search with; 1 is greedy decoding" }
-params.threads = { integer = "u16", min = 1, default = "4", help = "threads to compute with" }
 params.fallback = { choices = ["on", "off"], default = "on", help = "on: decode a bad window again at higher temperatures, as røst does" }
 params.context = { choices = ["fit", "full", "fit-then-full"], default = "fit", help = "the audio context of a window" }
-params.margin = { integer = "u16", default = "100", help = "positions of silence after the audio with --context fit" }
 params.prompt = { from = "data.prompts", default = "none", help = "text the model reads first; only rost" }
-params.encoder-weights = { choices = ["as-stored", "f32"], default = "as-stored", help = "the form of the encoder's weights; only rost" }
 
 # The engine from a recording to the moment it could decode the first token of the first window: the
 # spectrogram, the encoder, and the audio's keys and values for every decoder layer. Nothing is
@@ -117,19 +130,14 @@ params.encoder-weights = { choices = ["as-stored", "f32"], default = "as-stored"
 # times. `pass_us` has each pass, and `mel_us` the spectrogram's part of it. There is no verdict:
 # the transcribe bench and the engine's tests say whether the result is right.
 [bench.encode]
+uses = ["speech", "window"]
 script_file = "encode.lua"
 description = "Load a speech-to-text model and make it ready for the first token of a recording many times"
 version = 2
 changelog = [{ version = 2, note = "More passes for recordings that ran below 30 seconds on bygg" }]
 target = "rost-bench"
 profile = "release"
-params.model = { from = "data.models", default = "nb-whisper-small-q5_0", help = "the model" }
-params.recording = { from = "data.recordings", default = "window", help = "the speech to encode" }
 params.context = { choices = ["fit", "full"], default = "fit", help = "fit: what the audio covers plus the margin; full: 30 s" }
-params.margin = { integer = "u16", default = "100", help = "positions of silence after the audio with --context fit" }
-params.beam = { integer = "u16", min = 1, default = "5", help = "beams the decoder is made ready for" }
-params.threads = { integer = "u16", min = 1, default = "4", help = "threads to compute with" }
-params.encoder-weights = { choices = ["as-stored", "f32"], default = "as-stored", help = "the form of the encoder's weights" }
 params.audio-cache = { choices = ["f32", "bf16"], default = "f32", help = "the storage of the audio's keys and values" }
 
 # Text while someone speaks: crates/rost-live on a recording replayed as if spoken now, on a clock of
@@ -158,17 +166,13 @@ params.audio-cache = { choices = ["f32", "bf16"], default = "f32", help = "the s
 # change and `revisions` counts changes that erased at least one word. Read them
 # alongside ages and gaps. The displayed text and the counts never guide decoding.
 [bench.live]
+uses = ["speech", "replay"]
 script_file = "live.lua"
 description = "Replay a recording through live text many times"
 version = 2
 changelog = [{ version = 2, note = "Shared screen observation and nullable timings" }]
 target = "rost-bench"
 profile = "release"
-params.model = { from = "data.models", default = "nb-whisper-small-q5_0", help = "the model" }
-params.recording = { from = "data.recordings", default = "window", help = "the speech to replay" }
-params.threads = { integer = "u16", min = 1, default = "4", help = "threads to compute with" }
-params.slowdown = { number = true, min = 1, default = "1", help = "how many times longer each job takes on the clock" }
-params.vad = { from = "data.vad", default_only = true, help = "the speech detector" }
 
 # The same inputs and metrics as live, with a separate audio clock. Frames and the end
 # reach Live while a job runs. Read cancelled alongside jobs and final_after_end_us.
@@ -177,17 +181,13 @@ params.vad = { from = "data.vad", default_only = true, help = "the speech detect
 #   brokkr bench --rounds 1 --versus model live-clock --threads 6 --recording npsc-window \
 #     --model nb-whisper-small-q5_0,nb-whisper-medium-q5_0
 [bench.live-clock]
+uses = ["speech", "replay"]
 script_file = "live-clock.lua"
 description = "Replay a recording through live text with a worker and a separate audio clock"
 version = 2
 changelog = [{ version = 2, note = "Shared screen observation and nullable timings" }]
 target = "rost-bench"
 profile = "release"
-params.model = { from = "data.models", default = "nb-whisper-small-q5_0", help = "the model" }
-params.recording = { from = "data.recordings", default = "window", help = "the speech to replay" }
-params.threads = { integer = "u16", min = 1, default = "4", help = "threads to compute with" }
-params.slowdown = { number = true, min = 1, default = "1", help = "how many times longer each job takes on the clock" }
-params.vad = { from = "data.vad", default_only = true, help = "the speech detector" }
 
 # One of the engine's kernels, on made-up input: no model or recording needed. Before and after a
 # change:
@@ -228,7 +228,7 @@ file = "models/vad/silero_vad.onnx"
 xxhash = "fc0f0c9f559c25fd91107915b1b08d12"
 
 # `passes` is how many times each bench goes through the recording in one process: at least 30 s,
-# and up to a minute or so, on bygg with the small model at 6 threads.
+# and up to a minute or so, on bygg with the small model at the bench_params.speech thread count.
 [data.recordings.short]
 file = "brokkr.d/speech/short.wav"
 xxhash = "bb9123e0dd5643210770c02d9d36d6ff"

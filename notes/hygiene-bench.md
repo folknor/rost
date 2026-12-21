@@ -15,52 +15,6 @@
 
 Filed from the hygiene hunt. This file covers `crates/rost-bench`, `brokkr.d/`, `brokkr.toml` and `.cargo/config.toml`. The other areas are in `notes/hygiene-app.md`, `notes/hygiene-whisper.md`, `notes/hygiene-vad-live.md` and `notes/hygiene-bench.md`, and the defects in `notes/bugs.md`. Each entry names the scope reports it came from, in parentheses. Unverified: hunters read the code and did not run it.
 
-## BEN-001 - The bench restates røst's settings in many spellings, and the claim that they are røst's has diverged
-
-- Beam: `src/config.rs` `default_beam_size`, `bench.toml` `params.beam` default
-  "5" (transcribe, encode), `score.rs` `default_value = "5"`, and the hard-coded
-  `Search::Beam { width: 5 }` in `score::options()`, which `live` also uses
-  (`live` has no `--beam`).
-- Language: `transcribe.rs` has `const LANGUAGE: &str = "no"`, parsed at run
-  time. Score reads its language from fasit.json, and live uses Norwegian.
-  whisper.cpp gets the string, and rost a typed constant from a parse.
-- Threads: `transcribe.rs` says every engine gets røst's settings, but røst
-  loads with one thread per physical core and every bench defaults to
-  `--threads 4`. `bench.toml` says the pass counts were calibrated "on bygg with
-  the small model at 6 threads", while its header says "a minute or so on bygg
-  at its defaults", and the defaults are 4. So three thread counts describe one
-  calibration.
-- The retry: røst's full-context retry depends on `is_impossibly_long`, while
-  `--context fit-then-full` always retries. That is documented, but the "røst's
-  settings" sentence is not true of it.
-- Fit: `transcribe.rs::audio_context` and `encode.rs` compute one fixed position
-  count for all windows, while `score` and røst use `AudioContext::Fit` per
-  window. `bench.toml` documents that. The rule is written three times
-  (`audio_context` in transcribe, an inline `match` in encode, `fit()` in score),
-  and encode does not share transcribe's tested function. The
-  `transcribe::fit` doc mentions `frames` that it does not take.
-- Ownership follows whichever module came first. `live.rs` imports
-  `crate::score::options`, whose doc says "How every clip is transcribed in
-  `live`", so `score`'s `DEFAULT_MARGIN` is live's margin. `encode` and `score`
-  import `fit` from `transcribe`.
-- Inside rost-bench: `Switch { On, Off }` is defined in `transcribe.rs` and
-  `score.rs`. `Cache { F32, Bf16 }` in `encode.rs` and `score.rs` each have a
-  `match` to `Format`, and transcribe does the same through the engine names
-  `rost` and `rost-bf16`. The beam to `Search` match (`1 => Greedy, n => Beam`)
-  is in `transcribe.rs` and `score.rs`. The build string `"rost-whisper, {:?}"`
-  is formatted in three files. `micros` exists as `main.rs::micros` (u64,
-  saturating) and as a closure in `live.rs` (f64 round, NaN-propagating, see
-  BUG-017).
-
-Suggested: the policy item of VL-002, read by all four subcommands through one
-`settings.rs`; the whisper.cpp side takes `Language::NORWEGIAN.code()`; the
-calibration thread count recorded once next to `passes` and made the default;
-encode calls `transcribe::audio_context`; a `cli.rs` with shared `ValueEnum`s
-that implement `From` into engine types, one `search(beam)`, one
-`micros`. Enforcement: the policy-object test from
-VL-002. The prose claim needs a human. (bench-tooling 1.2, 1.3, 1.11, 1.12,
-5.1, 10.6)
-
 ## BEN-002 - Bench contract tests duplicate pass counts
 
 The transcribe and encode fixtures still duplicate the pass counts from
@@ -116,3 +70,14 @@ so the feature split is the real answer; at the least, document the override in
 AGENTS.md next to "Its BLAS include path is set in `.cargo/config.toml`".
 Enforcement: the feature split is structural, and a brokkr check could verify
 the configured path exists before building. (bench-tooling 11.1)
+
+## BEN-113 - Benchmark work reports omit failed recovery attempts
+
+`rost_whisper::transcript::Work` counts `recovery_failures` when decoding a
+recovery pair fails and the engine retains the original result. The transcribe
+and live benchmarks collect that counter, but `rost-bench/src/main.rs` drops
+it when serializing work. Its test compares only the emitted keys with
+`brokkr.d/bench_lib/report.lua`, so both can omit the same counter and pass.
+Decide whether stored runs should distinguish these failures from recovery
+attempts discarded on quality grounds. If so, update the report, Lua fields
+and fixtures together.

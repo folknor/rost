@@ -5,13 +5,12 @@ use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use crate::FRAMES_PER_POSITION;
 use crate::error::{Error, Result};
 use crate::kernels::{Q5_0_BLOCK, Q5_0_BLOCK_BYTES, f16_to_f32};
 use crate::mel::{FFT_SIZE, MelFilters};
 use crate::model::Dims;
 use crate::vocab::{SpecialTokens, Vocab};
-use crate::{SAMPLE_RATE, SAMPLES_PER_FRAME};
+use crate::{WINDOW_POSITIONS, WINDOW_SECONDS};
 
 /// `ggml` as a number, so the bytes are in the opposite order.
 const MAGIC: [u8; 4] = *b"lmgg";
@@ -23,9 +22,6 @@ const VERSION_FACTOR: u32 = 1000;
 /// ggml raises its version whenever the layout of a quantized format changes. q5_0 blocks of any
 /// other version would load without an error and give nonsense.
 const QUANTIZATION_VERSION: u32 = 2;
-
-/// Seconds in a full window.
-const WINDOW_SECONDS: usize = 30;
 
 /// No real piece or tensor name comes near these. They keep a damaged length from allocating
 /// gigabytes.
@@ -250,7 +246,9 @@ fn read_header(input: &mut Input<'_, impl Read + Seek>) -> Result<(Dims, u32)> {
 }
 
 fn check_contexts(dims: &Dims, special: &SpecialTokens) -> Result<()> {
-    let full = WINDOW_SECONDS * SAMPLE_RATE / SAMPLES_PER_FRAME / FRAMES_PER_POSITION;
+    // Live piece sizing relies on this guarantee. Supporting other contexts
+    // would require sizing pieces from the loaded model at run time.
+    let full = WINDOW_POSITIONS;
     if dims.audio_context != full {
         return Err(Error::Model(format!(
             "an audio context of {} positions instead of the {full} in {WINDOW_SECONDS} s",

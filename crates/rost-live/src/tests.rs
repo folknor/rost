@@ -119,7 +119,14 @@ fn a_late_preview_cannot_complete_or_requeue_the_same_range() {
 }
 
 #[test]
-fn twenty_eight_seconds_ending_there_are_one_piece() {
+fn piece_uses_every_whole_frame_that_leaves_the_margin() {
+    let limit = policy::LONGEST_CLIP;
+    assert!(PIECE_FRAMES * FRAME_SAMPLES <= limit);
+    assert!((PIECE_FRAMES + 1) * FRAME_SAMPLES > limit);
+}
+
+#[test]
+fn ending_at_the_piece_limit_gives_one_piece() {
     let mut live = live();
     live.push_frames(&vec![SPEECH; PIECE_FRAMES]);
     live.end();

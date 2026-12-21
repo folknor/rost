@@ -7,19 +7,18 @@
 //! the same as long as the next step could be the first token of a fresh transcription. Nothing is
 //! decoded, so there is no text to compare; the transcribe bench does that.
 
-use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
+use std::num::{NonZeroU8, NonZeroU16, NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
 use rost_whisper::decoder::{Decoder, Storage};
 use rost_whisper::encoder::{EncoderState, encode};
-use rost_whisper::kernels::Format;
 use rost_whisper::mel::log_mel;
-use rost_whisper::{Cancel, EngineOptions, FRAMES_PER_POSITION, SAMPLES_PER_FRAME};
+use rost_whisper::{Cancel, EngineOptions, FRAMES_PER_POSITION};
 use serde_json::json;
 
-use crate::transcribe::{Weights, fit};
+use crate::settings::{self, Cache, Weights, Window};
 use crate::{micros, wav};
 
 #[derive(clap::Args)]
@@ -30,15 +29,15 @@ pub struct Args {
     #[arg(long)]
     recording: PathBuf,
     /// Beams the decoder is made ready for
-    #[arg(long)]
-    beam: NonZeroU16,
+    #[arg(long, value_parser = settings::beam)]
+    beam: NonZeroU8,
     #[arg(long)]
     threads: NonZeroU16,
     #[arg(long)]
     passes: NonZeroU32,
-    /// fit: what the audio covers plus the margin, as røst does; full: 30 s
+    /// Fit the recording plus the margin or use the full model window
     #[arg(long)]
-    context: Context,
+    context: Window,
     /// Positions of silence after the audio with `--context fit`
     #[arg(long)]
     margin: u16,
@@ -49,39 +48,20 @@ pub struct Args {
     audio_cache: Cache,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-enum Context {
-    Fit,
-    Full,
-}
-
-#[derive(Clone, Copy, clap::ValueEnum)]
-enum Cache {
-    F32,
-    Bf16,
-}
-
 pub fn run(args: &Args) -> Result<()> {
     let samples = wav::read(&args.recording)?;
     let start = Instant::now();
     let options = EngineOptions {
         threads: Some(NonZeroUsize::from(args.threads)),
-        encoder_weights: args.encoder_weights.format(),
+        encoder_weights: args.encoder_weights.into(),
         ..EngineOptions::default()
     };
     let engine = rost_whisper::Engine::load(&args.model, &options)?;
     let load = start.elapsed();
     let (model, compute) = (engine.model(), engine.compute());
     let full = model.dims.audio_context;
-    let frames = samples.len() / SAMPLES_PER_FRAME;
-    let positions = match args.context {
-        Context::Full => full,
-        Context::Fit => fit(args.margin).positions(frames, full)?,
-    };
-    let format = match args.audio_cache {
-        Cache::F32 => Format::F32,
-        Cache::Bf16 => Format::Bf16,
-    };
+    let positions = settings::positions(args.context.context(args.margin), samples.len(), full)?;
+    let format = args.audio_cache.into();
     let cancel = Cancel::never();
     let mut mel_times: Vec<Duration> = Vec::new();
     let mut passes: Vec<Duration> = Vec::new();

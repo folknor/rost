@@ -75,14 +75,21 @@ pub struct PreparedOptions {
     prompt: Arc<Prompt>,
 }
 
+/// Engine-bound options checked for untimed greedy preview decoding.
+pub struct PreparedPreview(PreparedOptions);
+
 impl Engine {
     /// Validate options and tokenize the prompt for repeated transcription.
     pub fn prepare_options(&self, options: TranscribeOptions) -> Result<PreparedOptions> {
-        let prompt = self.prepare(&options, Cancel::never())?.prompt;
+        options.validate()?;
+        options
+            .audio_context
+            .positions(0, self.model.dims.audio_context)?;
+        let prompt = decoding::prompt(&self.model.vocab, &options, self.model.dims.text_context)?;
         Ok(PreparedOptions {
             identity: Arc::clone(&self.identity),
             options,
-            prompt,
+            prompt: Arc::new(prompt),
         })
     }
 
@@ -98,18 +105,35 @@ impl Engine {
         })
     }
 
-    /// Transcribe 16 kHz mono samples with previously validated options.
-    pub fn transcribe_prepared(
+    /// Transcribes 16 kHz mono audio of any length.
+    ///
+    /// The clip is worked through in windows. Each starts where the one before says, and encodes the
+    /// audio context that [`TranscribeOptions::audio_context`] gives for what is left of the clip.
+    /// What is left counts in complete frames of 10 ms, and the minimum window length is set by `TOO_SHORT`:
+    /// they give no text, whether they are a whole clip or its end.
+    ///
+    /// If a timed text ends early with substantial sound left, the engine may try the window
+    /// once more in two independent parts. Each uses the configured audio context. This does
+    /// not change where the next window starts. Disabling timestamps or setting an
+    /// explicit token limit disables this retry. It can also be disabled with
+    /// [`TranscribeOptions::recover_missed_speech`].
+    ///
+    /// Prepare options on this engine with [`Self::prepare_options`].
+    pub fn transcribe(
         &self,
         samples: &[f32],
         options: &PreparedOptions,
         cancel: Cancel<'_>,
     ) -> Result<crate::TranscriptionReport> {
-        self.decode_audio(samples, &self.checked_options(options)?, cancel)
+        let prepared = self.checked_options(options)?;
+        let mel = log_mel(&self.model.mel_filters, &self.compute, samples, cancel)?;
+        self.transcribe_mel_in_workspace(&mel, samples, &prepared, None, cancel)
     }
 
-    /// Transcribe a spectrogram range with previously validated options.
-    pub fn transcribe_mel_prepared(
+    /// Transcribe a sample range of a growing spectrogram as an independent clip.
+    /// The same options, timestamps, recovery and scale apply as in [Self::transcribe]
+    /// on exactly those samples. A different filter bank or start resets reuse.
+    pub fn transcribe_mel(
         &self,
         spectrogram: &Spectrogram,
         range: std::ops::Range<usize>,
@@ -126,25 +150,26 @@ impl Engine {
     }
 
     /// Validate options for repeated speculative previews.
-    pub fn prepare_preview_options(&self, options: TranscribeOptions) -> Result<PreparedOptions> {
+    pub fn prepare_preview_options(&self, options: TranscribeOptions) -> Result<PreparedPreview> {
         Self::check_preview(&options)?;
-        self.prepare_options(options)
+        self.prepare_options(options).map(PreparedPreview)
     }
 
-    /// Preview a spectrogram range with previously validated options.
-    pub fn preview_mel_prepared(
+    /// Tentative text from a growing clip. Only the first window can
+    /// use a draft and only its chosen tokens are returned for reuse.
+    /// No token is forced, including words already shown to a reader.
+    pub fn preview_mel(
         &self,
         spectrogram: &Spectrogram,
         range: std::ops::Range<usize>,
-        options: &PreparedOptions,
+        options: &PreparedPreview,
         draft: &[u32],
         cancel: Cancel<'_>,
     ) -> Result<crate::TranscriptionReport> {
-        Self::check_preview(&options.options)?;
         self.section(
             spectrogram,
             range,
-            &self.checked_options(options)?,
+            &self.checked_options(&options.0)?,
             Some(draft),
             cancel,
         )
@@ -170,83 +195,6 @@ impl Engine {
 
     pub fn compute(&self) -> &Compute {
         &self.compute
-    }
-
-    /// Transcribes 16 kHz mono audio of any length.
-    ///
-    /// The clip is worked through in windows. Each starts where the one before says, and encodes the
-    /// audio context that [`TranscribeOptions::audio_context`] gives for what is left of the clip.
-    /// What is left counts in complete frames of 10 ms, and the minimum window length is set by `TOO_SHORT`:
-    /// they give no text, whether they are a whole clip or its end.
-    ///
-    /// If a timed text ends early with substantial sound left, the engine may try the window
-    /// once more in two independent parts. Each uses the configured audio context. This does
-    /// not change where the next window starts. Disabling timestamps or setting an
-    /// explicit token limit disables this retry. It can also be disabled with
-    /// [`TranscribeOptions::recover_missed_speech`].
-    ///
-    /// Options that the model cannot follow are refused whatever the length of the clip.
-    pub fn transcribe(
-        &self,
-        samples: &[f32],
-        options: &TranscribeOptions,
-        cancel: Cancel<'_>,
-    ) -> Result<Transcript> {
-        let prepared = self.prepare(options, cancel)?;
-        self.decode_audio(samples, &prepared, cancel)
-            .map(|report| report.transcript)
-    }
-
-    fn decode_audio(
-        &self,
-        samples: &[f32],
-        prepared: &Prepared<'_>,
-        cancel: Cancel<'_>,
-    ) -> Result<crate::TranscriptionReport> {
-        let mel = log_mel(&self.model.mel_filters, &self.compute, samples, cancel)?;
-        self.transcribe_mel_in_workspace(&mel, samples, prepared, None, cancel)
-    }
-
-    /// Transcribe a sample range of a growing spectrogram as an independent clip.
-    /// The same options, timestamps, recovery and scale apply as in [Self::transcribe]
-    /// on exactly those samples. A different filter bank or start resets reuse.
-    pub fn transcribe_mel(
-        &self,
-        spectrogram: &Spectrogram,
-        range: std::ops::Range<usize>,
-        options: &TranscribeOptions,
-        cancel: Cancel<'_>,
-    ) -> Result<Transcript> {
-        self.section(
-            spectrogram,
-            range,
-            &self.prepare(options, cancel)?,
-            None,
-            cancel,
-        )
-        .map(|report| report.transcript)
-    }
-
-    /// Tentative text from a growing clip. Only the first window can
-    /// use a draft and only its chosen tokens are returned for reuse.
-    /// No token is forced, including words already shown to a reader.
-    pub fn preview_mel(
-        &self,
-        spectrogram: &Spectrogram,
-        range: std::ops::Range<usize>,
-        options: &TranscribeOptions,
-        draft: &[u32],
-        cancel: Cancel<'_>,
-    ) -> Result<Transcript> {
-        Self::check_preview(options)?;
-        self.section(
-            spectrogram,
-            range,
-            &self.prepare(options, cancel)?,
-            Some(draft),
-            cancel,
-        )
-        .map(|report| report.transcript)
     }
 
     fn check_preview(options: &TranscribeOptions) -> Result<()> {
@@ -277,23 +225,6 @@ impl Engine {
         transcript.transcript.work.reused_frames = reused;
         transcript.transcript.work.computed_frames -= reused;
         Ok(transcript)
-    }
-
-    fn prepare<'a>(
-        &self,
-        options: &'a TranscribeOptions,
-        cancel: Cancel<'_>,
-    ) -> Result<Prepared<'a>> {
-        options.validate()?;
-        cancel.check()?;
-        options
-            .audio_context
-            .positions(0, self.model.dims.audio_context)?;
-        let prompt = decoding::prompt(&self.model.vocab, options, self.model.dims.text_context)?;
-        Ok(Prepared {
-            options,
-            prompt: Arc::new(prompt),
-        })
     }
 
     fn transcribe_mel_in_workspace(
@@ -639,11 +570,11 @@ mod tests {
         let second = engine(1);
         let prepared = first.prepare_options(options(FIT)).expect("valid options");
         let report = first
-            .transcribe_prepared(&[], &prepared, Cancel::never())
+            .transcribe(&[], &prepared, Cancel::never())
             .expect("empty clip");
         assert!(report.transcript.segments.is_empty());
         assert!(matches!(
-            second.transcribe_prepared(&[], &prepared, Cancel::never()),
+            second.transcribe(&[], &prepared, Cancel::never()),
             Err(Error::Options(_))
         ));
         assert!(matches!(
@@ -721,9 +652,11 @@ mod tests {
         for (frames, context, windows) in [(350, AudioContext::Positions(50), 4), (3200, FIT, 2)] {
             let (samples, options) = (sound(frames), options(context));
             let one = engine(1);
+            let prepared = one.prepare_options(options.clone()).expect("options");
             let found = one
-                .transcribe(&samples, &options, Cancel::never())
-                .expect("a transcript");
+                .transcribe(&samples, &prepared, Cancel::never())
+                .expect("a transcript")
+                .transcript;
             assert_eq!(
                 found.segments,
                 with_fresh_state(&one, &samples, &options).segments
@@ -735,12 +668,19 @@ mod tests {
                 audio_context: AudioContext::Full,
                 ..options.clone()
             };
-            let used = &one.transcribe(&sound(frames + 77), &greedy, Cancel::never());
+            let greedy = one.prepare_options(greedy).expect("greedy");
+            let used = one.transcribe(&sound(frames + 77), &greedy, Cancel::never());
             assert!(used.is_ok());
-            let again = one.transcribe(&samples, &options, Cancel::never());
-            assert_eq!(Some(&found), again.ok().as_ref());
-            let threaded = engine(5).transcribe(&samples, &options, Cancel::never());
-            assert_eq!(Some(&found), threaded.ok().as_ref());
+            let again = one
+                .transcribe(&samples, &prepared, Cancel::never())
+                .expect("again");
+            assert_eq!(found, again.transcript);
+            let threaded = engine(5);
+            let prepared = threaded.prepare_options(options).expect("options");
+            let other = threaded
+                .transcribe(&samples, &prepared, Cancel::never())
+                .expect("threaded");
+            assert_eq!(found, other.transcript);
 
             // The model must hear a difference between the windows, or this shows nothing.
             let mut heard: Vec<u32> = found
@@ -764,6 +704,7 @@ mod tests {
         options.thresholds.no_speech_prob = 1.0;
         options.fallback_temperatures = vec![0.3, 0.7];
         options.max_tokens = Some(5);
+        let options = engine.prepare_options(options).expect("options");
         let audio = sound(210);
         let mut stream = Spectrogram::default();
         let cancel = Cancel::never();
@@ -775,10 +716,12 @@ mod tests {
             }
             let fresh = engine
                 .transcribe(&audio[start..end], &options, cancel)
-                .expect("clip");
+                .expect("clip")
+                .transcript;
             let section = engine
                 .transcribe_mel(&stream, start..end, &options, cancel)
-                .expect("section");
+                .expect("section")
+                .transcript;
             assert_eq!(section.segments, fresh.segments);
             let work = section.work;
             assert!(work.windows > 0);
@@ -823,7 +766,8 @@ mod tests {
                 } else {
                     options.fallback_temperatures.clear();
                 }
-                let prepared = engine.prepare(&options, cancel).expect("options");
+                let options = engine.prepare_options(options).expect("options");
+                let prepared = engine.checked_options(&options).expect("same engine");
                 let pass = Pass {
                     engine: &engine,
                     prepared: &prepared,
@@ -850,13 +794,13 @@ mod tests {
                         &mut stream,
                         &engine.model.vocab,
                         engine.compute.isa(),
-                        &options,
+                        prepared.options,
                         window,
                         cancel,
                     )
                     .expect("single");
                     assert_eq!(text, one);
-                    assert_eq!(count, options.fallback_temperatures.len());
+                    assert_eq!(count, prepared.options.fallback_temperatures.len());
                 }
             }
         }
@@ -870,6 +814,9 @@ mod tests {
         options.search = Search::Greedy;
         options.timestamps = false;
         options.fallback_temperatures.clear();
+        let options = engine
+            .prepare_preview_options(options)
+            .expect("preview options");
         let mut mel = Spectrogram::default();
         let mut draft = Vec::new();
         for len in [30, 40, 56, 65] {
@@ -877,16 +824,19 @@ mod tests {
             let range = 0..mel.samples().len();
             let verified = engine
                 .preview_mel(&mel, range.clone(), &options, &draft, cancel)
-                .expect("preview");
+                .expect("preview")
+                .transcript;
             let plain = engine
                 .preview_mel(&mel, range.clone(), &options, &[], cancel)
-                .expect("plain");
+                .expect("plain")
+                .transcript;
             assert_eq!(verified.segments, plain.segments);
             assert_eq!(verified.preview_tokens, plain.preview_tokens);
             assert!(!plain.preview_tokens.is_empty());
             let fresh = engine
-                .transcribe_mel(&mel, range, &options, cancel)
-                .expect("ordinary");
+                .transcribe_mel(&mel, range, &options.0, cancel)
+                .expect("ordinary")
+                .transcript;
             assert_eq!(verified.segments, fresh.segments);
             assert!(fresh.preview_tokens.is_empty());
             draft = verified.preview_tokens;
@@ -915,7 +865,9 @@ mod tests {
     #[test]
     fn the_caller_can_stop_it_at_any_point() {
         let (engine, samples) = (engine(2), sound(250));
-        let options = options(AudioContext::Positions(50));
+        let options = engine
+            .prepare_options(options(AudioContext::Positions(50)))
+            .expect("options");
         let mut stops = 0;
         loop {
             let asked = Cell::new(0);
@@ -934,8 +886,12 @@ mod tests {
     fn options_the_model_cannot_follow_are_refused_without_audio() {
         let engine = engine(1);
         let good = options(AudioContext::Full);
-        let none = engine.transcribe(&[], &good, Cancel::never());
-        assert_eq!(none.ok(), Some(Transcript::default()));
+        let prepared = engine.prepare_options(good.clone()).expect("options");
+        let none = engine
+            .transcribe(&[], &prepared, Cancel::never())
+            .expect("empty clip");
+        assert_eq!(none.transcript, Transcript::default());
+        assert!(engine.prepare_preview_options(good.clone()).is_err());
         let bad = [
             options(AudioContext::Positions(1501)),
             TranscribeOptions {
@@ -948,7 +904,7 @@ mod tests {
             },
         ];
         for options in bad {
-            let result = engine.transcribe(&[], &options, Cancel::never());
+            let result = engine.prepare_options(options);
             assert!(matches!(result, Err(Error::Options(_))));
         }
     }

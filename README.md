@@ -231,7 +231,7 @@ comma.
 [stt]
 model_path = "./models/stt/nb-whisper-small-q5_0.bin"
 language = "no"   # Whisper's code: "no" is Bokmål, "nn" Nynorsk
-beam_size = 5     # texts the search keeps at a time (1-255); 1 is fastest
+beam_size = 5     # texts the search keeps at a time (1-8), with 1 for greedy decoding
 ```
 
 ## Architecture

@@ -1,11 +1,8 @@
 pub use rost_live::AudioPiece as Piece;
-use rost_live::{Boundary, PIECE_FRAMES};
+use rost_live::Boundary;
 use rost_vad::{End, Endpointer, FRAME_SAMPLES};
 
 use crate::config::VadConfig;
-use crate::stt::LONGEST_CLIP;
-
-const _: () = assert!(PIECE_FRAMES * FRAME_SAMPLES == LONGEST_CLIP);
 
 /// The longest dictation, in seconds. Without a limit, a noise that the VAD
 /// takes for speech would keep røst from ever hearing the wake word again.
@@ -68,6 +65,7 @@ impl Dictation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rost_live::PIECE_FRAMES;
     use rost_vad::Threshold;
 
     const SPEECH: Option<f32> = Some(0.9);
@@ -91,12 +89,6 @@ mod tests {
             pieces.extend(dictation.cut());
         }
         pieces
-    }
-
-    #[test]
-    fn a_piece_is_as_long_as_whisper_takes() {
-        assert_eq!(PIECE_FRAMES, 875);
-        assert_eq!(PIECE_FRAMES * FRAME_SAMPLES, LONGEST_CLIP);
     }
 
     #[test]

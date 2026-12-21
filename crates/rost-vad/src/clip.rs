@@ -25,16 +25,16 @@ pub struct ClipOptions {
     pub max_ms: u32,
 }
 
-impl Default for ClipOptions {
-    /// For giving the ranges to Whisper, which loses speech when it gets more
-    /// than its window of 30 s at once, less what it needs after the audio.
-    fn default() -> Self {
+impl ClipOptions {
+    /// Use the usual speech, silence and padding thresholds. The caller
+    /// supplies the longest clip its recognizer should receive, in milliseconds.
+    pub fn new(max_ms: u32) -> Self {
         Self {
             threshold: Threshold::default(),
             min_speech_ms: 100,
             min_silence_ms: 1000,
             padding_ms: 300,
-            max_ms: 28_000,
+            max_ms,
         }
     }
 }
@@ -178,13 +178,7 @@ mod tests {
     /// Three frames of speech are enough, 31 without divide it, 9 are kept on
     /// each side, and 99 are the most in a range.
     fn options() -> ClipOptions {
-        ClipOptions {
-            threshold: Threshold::default(),
-            min_speech_ms: 100,
-            min_silence_ms: 1000,
-            padding_ms: 300,
-            max_ms: 99 * 32,
-        }
+        ClipOptions::new(99 * 32)
     }
 
     /// The ranges in frames, for a clip that is a whole number of them.

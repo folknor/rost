@@ -5,7 +5,7 @@ local function report(passes)
     local list = {}
     for i = 1, passes do list[i] = 500 + i end
     return {
-        build = "rost-whisper, Avx2", threads = 4, positions = 1447, frames = 2894,
+        build = "rost-whisper, Avx2", threads = 6, positions = 1447, frames = 2894,
         samples = 430960, load_us = 80, best_pass_us = 501, pass_us = list, mel_us = list,
     }
 end
@@ -16,7 +16,7 @@ test("the defaults reach the harness on warm files, and there is no verdict", fu
     local call = r.calls[1]
     assert(call.argv[1] == "encode" and call.measured, "not the measured encode")
     local expected = {
-        ["--model"] = model, ["--recording"] = recording, ["--beam"] = "5", ["--threads"] = "4",
+        ["--model"] = model, ["--recording"] = recording, ["--beam"] = "5", ["--threads"] = "6",
         ["--passes"] = "130", ["--context"] = "fit", ["--margin"] = "100",
         ["--encoder-weights"] = "as-stored", ["--audio-cache"] = "f32",
     }

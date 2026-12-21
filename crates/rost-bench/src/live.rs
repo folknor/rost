@@ -17,11 +17,13 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use rost_live::{Job, Live, Snapshot};
 use rost_vad::{Silero, Threshold};
-use rost_whisper::{Cancel, Engine, EngineOptions, PreparedOptions, TranscriptionReport};
+use rost_whisper::{
+    Cancel, Engine, EngineOptions, PreparedOptions, PreparedPreview, TranscriptionReport,
+};
 use serde_json::json;
 
 use crate::digest::digest;
-use crate::score::options;
+use crate::settings;
 use crate::wav;
 
 #[derive(clap::Args)]
@@ -110,17 +112,16 @@ impl Replay {
 
 struct DecodeOptions {
     final_decode: PreparedOptions,
-    preview: PreparedOptions,
+    preview: PreparedPreview,
 }
 
 impl DecodeOptions {
     fn run(&self, job: &Job, engine: &Engine) -> rost_whisper::Result<TranscriptionReport> {
-        let options = if job.is_preview() {
-            &self.preview
-        } else {
-            &self.final_decode
-        };
-        job.run_prepared(engine, options, Cancel::never())
+        job.run(
+            (engine, &self.final_decode),
+            (engine, &self.preview),
+            Cancel::never(),
+        )
     }
 }
 
@@ -153,7 +154,7 @@ pub fn run(args: &Args) -> Result<()> {
         Err(error @ rost_vad::Error::Io { .. }) => return Err(error.into()),
         result => result.with_context(|| format!("cannot load {}", args.silero.display()))?,
     };
-    let raw = options(String::new());
+    let raw = settings::live_options();
     let options = DecodeOptions {
         preview: Job::prepare_preview(&engine, &raw)?,
         final_decode: engine.prepare_options(raw)?,
@@ -173,7 +174,7 @@ pub fn run(args: &Args) -> Result<()> {
             let replay = replay(args, &engine, &silero, &options, &samples)?;
             let started = Instant::now();
             let whole = engine
-                .transcribe_prepared(&samples, &options.final_decode, Cancel::never())?
+                .transcribe(&samples, &options.final_decode, Cancel::never())?
                 .transcript
                 .text();
             let whole_took = started.elapsed().as_secs_f64() * args.slowdown;
@@ -196,6 +197,8 @@ fn json_report(
         anyhow::bail!("--json takes one recording");
     };
     let samples = wav::read(path)?;
+    // The simulated clock can land between microseconds. Round these
+    // observations, while crate::micros counts whole ticks of a Duration.
     let micros = |seconds: f64| (seconds * 1e6).round();
     let mut passes = Vec::new();
     let mut text: Option<String> = None;
