@@ -12,8 +12,9 @@
 //!   longest pause that leaves at least 10 s before it, or else after the frame least like speech.
 //!   That is the rule røst types by. Pieces do not overlap and are transcribed on their own, with no
 //!   text from another piece, and their texts are joined.
-//! - So a recording of up to 28 s is transcribed in one call on all of it, and its final text is
-//!   exactly what that call gives, with the same options.
+//! - For a recording of up to 28 s, a final decode, if needed, uses a single call on the audio
+//!   eligible for transcription. A clearly quiet recording can skip the call, and removing a
+//!   submit word can shorten the audio sent to it.
 //! - A piece is left out if every whole frame of it is clearly quiet. A frame the detector failed on
 //!   is not quiet. Less than a frame at the very end goes with the last piece.
 //!
@@ -131,11 +132,11 @@ impl Live {
 
     /// Adds audio. A full piece stays open until the next whole frame,
     /// so a recording ending at exactly 28 s is still one piece.
+    /// Audio that arrives after the recording has ended is ignored.
     pub fn push(&mut self, mut samples: &[f32]) {
-        assert!(
-            samples.is_empty() || !self.boundary.ended(),
-            "audio after the end"
-        );
+        if self.boundary.ended() {
+            return;
+        }
         if !self.partial.is_empty() {
             let need = FRAME_SAMPLES - self.partial.len();
             if samples.len() < need {

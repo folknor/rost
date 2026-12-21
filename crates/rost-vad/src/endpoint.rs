@@ -20,6 +20,7 @@ pub enum End {
 /// When a recording is over.
 ///
 /// Times are counted in whole frames, rounded down, but at least one.
+/// Each duration is converted independently so a short recording cap remains valid.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EndpointOptions {
     pub threshold: Threshold,

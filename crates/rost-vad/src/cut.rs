@@ -1,7 +1,7 @@
 use crate::Threshold;
 
 /// The fewest quiet frames (96 ms) that count as a pause. Shorter ones also
-/// occur inside words.
+/// occur inside words, so keep this floor fixed when choosing cut points.
 const MIN_PAUSE: usize = 3;
 
 /// Where to divide a recording that is too long.
@@ -17,10 +17,17 @@ pub struct Cut {
 /// its frames, `None` where the detector failed.
 ///
 /// That is the middle of its longest pause, or else just after the frame that is
-/// least like speech. No cut comes before `earliest`, which must be less than
-/// the number of frames.
+/// least like speech. No cut comes before `earliest` unless it is past the end.
+/// If no frames remain at or after `earliest`, returns the end without a pause.
 pub fn cut_point(probabilities: &[Option<f32>], threshold: Threshold, earliest: usize) -> Cut {
-    assert!(earliest < probabilities.len());
+    cut_scored(probabilities, threshold, earliest)
+}
+
+pub(crate) fn cut_scored<P: Copy + Into<Option<f32>>>(
+    probabilities: &[P],
+    threshold: Threshold,
+    earliest: usize,
+) -> Cut {
     match longest_pause(probabilities, threshold, earliest) {
         Some(at) => Cut { at, in_pause: true },
         None => Cut {
@@ -31,12 +38,12 @@ pub fn cut_point(probabilities: &[Option<f32>], threshold: Threshold, earliest: 
 }
 
 /// The middle of the longest pause that is not too early, the last of equals.
-fn longest_pause(
-    probabilities: &[Option<f32>],
+fn longest_pause<P: Copy + Into<Option<f32>>>(
+    probabilities: &[P],
     threshold: Threshold,
     earliest: usize,
 ) -> Option<usize> {
-    let is_quiet = |p: Option<f32>| p.is_some_and(|p| threshold.is_quiet(p));
+    let is_quiet = |p: P| threshold.is_known_quiet(p.into());
     let mut best: Option<(usize, usize)> = None;
     let mut start = 0;
     for run in probabilities.chunk_by(|&a, &b| is_quiet(a) == is_quiet(b)) {
@@ -56,12 +63,12 @@ fn longest_pause(
 
 /// Just after the frame least like speech, or the end if the detector failed on
 /// all of them.
-fn least_speechlike(probabilities: &[Option<f32>], earliest: usize) -> usize {
+fn least_speechlike<P: Copy + Into<Option<f32>>>(probabilities: &[P], earliest: usize) -> usize {
     probabilities
         .iter()
         .enumerate()
         .skip(earliest)
-        .filter_map(|(i, p)| p.map(|p| (i, p)))
+        .filter_map(|(i, &p)| p.into().map(|p| (i, p)))
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map_or(probabilities.len(), |(i, _)| i + 1)
 }
@@ -76,6 +83,13 @@ mod tests {
     fn cut(probabilities: &[Option<f32>], earliest: usize) -> (usize, bool) {
         let cut = cut_point(probabilities, Threshold::default(), earliest);
         (cut.at, cut.in_pause)
+    }
+
+    #[test]
+    fn no_frames_at_or_after_earliest_means_cut_at_the_end() {
+        assert_eq!(cut(&[], 0), (0, false));
+        assert_eq!(cut(&[QUIET; 3], 3), (3, false));
+        assert_eq!(cut(&[QUIET; 3], usize::MAX), (3, false));
     }
 
     #[test]

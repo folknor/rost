@@ -112,15 +112,6 @@ policy. A grep rule can ban `1500` and `3000` outside `rost-whisper`'s
 `lib.rs`. (app-pipeline 1.2; vad-onnx 1.3; live 1.2, 1.3; whisper-engine 1.2;
 bench-tooling 1.1)
 
-## VL-005 - VAD tuning and option validation need a consumer API decision
-
-Decide whether to expose the attempt gap, minimum cutting pause and quiet
-threshold hysteresis as tunables. The sample magnitude limit is a detector
-input guard. Consider validated frame-based options for clipping and live
-endpointing with a migration path for callers using public struct literals.
-A hard recording cap shorter than the no-speech timeout is meaningful and
-should stay supported.
-
 ## VL-006 - rost-live's piece and preview policy are private consts, partly unnamed, and the bench cannot sweep them
 
 - `boundary.rs`: `PIECE_FRAMES`, `MIN_PIECE_FRAMES`, `MIN_WORD_GAP` (a raw 10
@@ -148,15 +139,10 @@ to `Live::new`, and bench flags or a TOML for it. `PIECE_FRAMES` and
 `first.saturating_sub(LEAD_IN)`, or a const assert `LEAD_IN < ROLL / FRAME_SAMPLES`.
 Enforcement: the struct, the const assert. (live 1.4, 1.7, 2.1, 2.2, 2.3)
 
-## VL-009 - Share cut scoring with rost-live and verify clip API usage
+## VL-009 - Verify whole-clip API usage
 
-Both cutting paths interpret an absent probability as unknown, never quiet.
-Share that rule between rost-vad and rost-live. Endpointer intentionally uses
-the speech threshold for silence so background noise cannot hold it open.
-
-Confirm whether the second program uses the whole-clip API before changing
-it. speech_ranges currently copies the scores into a Vec<Option<f32>> to
-call cut_point. Consider sharing the cut algorithm without the copy.
+Confirm whether the second program calls `speech_ranges`, uses `ClipOptions`
+or calls `Silero::speech` before changing the whole-clip API.
 
 ## VL-010 - rost-live leaves the job-completion protocol to every caller, and its second final-text path is untested against the first
 
@@ -195,10 +181,9 @@ applied and abandoned; a test that a candidate-sourced final equals
 Enforcement: the single entry point. (live 4.4, 5.1, 5.2, 7.2, 10.1 to 10.4, 11,
 lateral)
 
-## VL-066 - The live module overstates its single-decode guarantee
+## VL-096 - Clip grouping can scan all attempts for each short burst
 
-The module docs in `crates/rost-live/src/lib.rs` promise that a recording of
-up to 28 s is transcribed in one call over all its audio. A quiet recording
-with a detector can produce no final job, and submit-word removal can reduce
-the samples sent to the final job. Qualify the guarantee to cover the audio
-eligible for final decode.
+`rost-vad/src/clip.rs` checks each speech attempt against every attempt when
+looking for nearby qualifying speech. A long clip of isolated bursts below
+the minimum speech duration can make the number of checks quadratic. Use
+the closest qualifying attempts on either side to bound the grouping work.

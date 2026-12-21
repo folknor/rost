@@ -1,11 +1,13 @@
 use std::ops::Range;
 
 use crate::attempt::Attempt;
-use crate::{Error, FRAME_SAMPLES, Result, Threshold, cut_point, frames, whole_frames};
+use crate::cut::cut_scored;
+use crate::{Error, FRAME_SAMPLES, Result, Threshold, frames, whole_frames};
 
 /// What counts as speech in a clip, and how to divide it.
 ///
 /// Times are counted in whole frames, rounded down, with a minimum of one except for padding.
+/// The cutting algorithm requires a maximum of at least three frames.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClipOptions {
     pub threshold: Threshold,
@@ -66,7 +68,13 @@ pub fn speech_ranges(
     samples: usize,
     options: &ClipOptions,
 ) -> Result<Vec<Range<usize>>> {
-    assert_eq!(probabilities.len(), samples.div_ceil(FRAME_SAMPLES));
+    let expected = samples.div_ceil(FRAME_SAMPLES);
+    if probabilities.len() != expected {
+        return Err(Error::Options(format!(
+            "{samples} samples need {expected} frame probabilities, got {}",
+            probabilities.len()
+        )));
+    }
     let longest = frames(options.max_ms);
     let shortest = longest / 3;
     if shortest == 0 {
@@ -78,7 +86,8 @@ pub fn speech_ranges(
 
     let stretches = stretches(probabilities, options);
     let padding = whole_frames(options.padding_ms);
-    let scored: Vec<Option<f32>> = probabilities.iter().copied().map(Some).collect();
+    // Stretches are built from ordered, disjoint attempts and only merged
+    // with their immediate predecessor, so adjacent gaps cannot underflow.
     let mut ranges = Vec::new();
     for (i, stretch) in stretches.iter().enumerate() {
         // Neighbours share a gap that is too short for the padding of both.
@@ -95,7 +104,7 @@ pub fn speech_ranges(
         while end - start > longest {
             // Leaves enough for another part.
             let latest = start + longest.min(end - start - shortest);
-            let cut = cut_point(&scored[start..latest], options.threshold, shortest).at;
+            let cut = cut_scored(&probabilities[start..latest], options.threshold, shortest).at;
             ranges.push(start..start + cut);
             start += cut;
         }
@@ -190,6 +199,12 @@ mod tests {
             .into_iter()
             .map(|r| (r.start / FRAME_SAMPLES, r.end / FRAME_SAMPLES))
             .collect()
+    }
+
+    #[test]
+    fn mismatched_score_count_returns_an_error() {
+        assert!(speech_ranges(&[], FRAME_SAMPLES, &options()).is_err());
+        assert!(speech_ranges(&[SPEECH], 0, &options()).is_err());
     }
 
     #[test]

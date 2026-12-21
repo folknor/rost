@@ -23,8 +23,14 @@ impl Threshold {
     /// Whether it is clear that nobody speaks. A probability can be neither this nor speech: soft
     /// beginnings and ends of words are often in between.
     pub fn is_quiet(self, probability: f32) -> bool {
+        // Keep this margin tied to the speech threshold so low thresholds still admit quiet.
         // Silero's own code also ends speech 0.15 below where it starts.
         probability < (self.0 - 0.15).max(self.0 / 2.0)
+    }
+
+    /// Whether the detector reported a clearly quiet frame. Missing scores are unknown.
+    pub fn is_known_quiet(self, probability: Option<f32>) -> bool {
+        probability.is_some_and(|p| self.is_quiet(p))
     }
 }
 

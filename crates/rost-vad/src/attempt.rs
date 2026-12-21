@@ -1,5 +1,6 @@
 /// Frames without speech (0.32 s) that are still part of one attempt to speak. After a longer gap the
 /// evidence starts over, so that separate clicks do not add up to speech.
+/// Use the same gap for clip grouping and live speech qualification.
 const MAX_GAP: usize = 10;
 
 /// Counts the speech in one attempt to speak.

@@ -19,9 +19,11 @@ const LIMIT: usize = 10 * SAMPLE_RATE;
 #[derive(Default)]
 pub(super) struct Preview {
     prefix: String,
+    prefix_end: usize,
     tail: String,
     draft: Vec<u32>,
     visible: String,
+    // Coverage includes decodes that returned no text.
     visible_end: usize,
     range: Range<usize>,
     pub pending: Option<Pending>,
@@ -33,6 +35,8 @@ impl Preview {
     pub fn missing(&self, through: usize, boundary: &Boundary) -> bool {
         let open = boundary.open();
         let start = self.visible_end.max(open);
+        // The held display comes from accepted jobs over whole frames
+        // already received. Its end remains within the recorded audio.
         start < through
             && boundary.probabilities()
                 [(start - open) / FRAME_SAMPLES..(through - open) / FRAME_SAMPLES]
@@ -41,12 +45,17 @@ impl Preview {
     }
 
     pub fn shown(&self, open: usize) -> Option<(Range<usize>, String)> {
-        if self.range.is_empty() {
+        if self.prefix.is_empty() && self.visible.is_empty() {
             return None;
         }
         let mut text = self.prefix.clone();
         join(&mut text, &self.visible);
-        Some((open..self.visible_end, text))
+        let end = if self.visible.is_empty() {
+            self.prefix_end
+        } else {
+            self.visible_end
+        };
+        Some((open..end, text))
     }
 
     pub fn apply(&mut self, job: &Job, transcript: &rost_whisper::Transcript) {
@@ -56,8 +65,9 @@ impl Preview {
             self.draft.clone_from(&transcript.preview_tokens);
             let range = job.range();
             let roll = range.start >= self.range.end;
-            if roll {
+            if roll && !self.tail.is_empty() {
                 join(&mut self.prefix, &self.tail);
+                self.prefix_end = self.range.end;
             }
             // Fast jobs can replace a sentence every 32 ms. Prefer a
             // complete guess that survived one more decode. Never hold a

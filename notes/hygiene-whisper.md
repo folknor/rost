@@ -59,26 +59,6 @@ nothing flags `.ok()`). That the load line exists cannot be enforced
 mechanically. (whisper-engine 3.1, 11.1; whisper-kernels 3.1; live 3.1, 4.1,
 lateral; vad-onnx 3.2)
 
-## WSP-004 - VAD and live transcription abort on caller-controlled input
-
-- `rost-vad`: `speech_ranges` does
-  `assert_eq!(probabilities.len(), samples.div_ceil(FRAME_SAMPLES))`, although
-  it is public and already returns `Result`. `cut_point` does
-  `assert!(earliest < probabilities.len())`, and rost-live calls it with
-  computed windows (`ROLL / FRAME_SAMPLES` against a slice of
-  `LIMIT / FRAME_SAMPLES`), so correctness rests on rost-live's constant
-  arithmetic. The subtractions in `speech_ranges` rely on stretches being
-  ordered and disjoint, which holds by construction but is not checked.
-- `rost-live`: `push` asserts `samples.is_empty() || !self.ended` ("audio after
-  the end"). In the second program, an audio callback that arrives after the
-  user stops would bring the process down, while `end()` tolerates being called
-  twice. The `expect("a whole frame")` in `frame_done` is an internal invariant
-  and fine. `Preview::missing` indexes
-  `boundary.probabilities[(start - open)/F..(through - open)/F]`, relying on
-  `through <= arrived`.
-Suggested: return errors or clamp caller-controlled ranges and handle audio
-arriving after the stream ends. Keep assertions for internal invariants.
-
 ## WSP-005 - The AVX kernel tested on the dev host is not the AVX kernel that ships, and other arches do not build
 
 `lib.rs` says "Each machine builds its own binary and may use `target-cpu=native`".

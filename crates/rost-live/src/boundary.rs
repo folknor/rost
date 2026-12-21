@@ -103,7 +103,7 @@ impl Boundary {
     }
 
     pub(super) fn is_quiet(&self, probability: Option<f32>) -> bool {
-        probability.is_some_and(|p| self.threshold.is_quiet(p))
+        self.threshold.is_known_quiet(probability)
     }
 
     pub(super) fn is_speech(&self, probability: Option<f32>) -> bool {

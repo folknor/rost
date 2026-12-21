@@ -220,6 +220,36 @@ fn previews_cover_speech_in_order_with_bounded_work() {
 }
 
 #[test]
+fn a_blank_roll_keeps_the_prefix_timestamp() {
+    let mut live = live();
+    live.push_frames(&[SPEECH; 260]);
+    run_all(&mut live);
+    let before = live.snapshot();
+    assert!(!before.tentative.is_empty());
+
+    live.push_frames(&[SPEECH; 16]);
+    let job = live.job().expect("rolled preview");
+    assert_eq!(job.range().start, 260 * FRAME_SAMPLES);
+    let mut blank = said(&job.range());
+    blank.segments.clear();
+    live.apply(&job, &blank);
+
+    let after = live.snapshot();
+    assert_eq!(after.tentative, before.tentative);
+    assert_eq!(after.tentative_range, before.tentative_range);
+}
+
+#[test]
+fn audio_callbacks_after_end_are_ignored() {
+    let mut live = live();
+    live.push(&[0.0; 4]);
+    live.end();
+    let before = live.snapshot();
+    live.push(&[0.0; FRAME_SAMPLES]);
+    assert_eq!(live.snapshot(), before);
+}
+
+#[test]
 fn silence_longer_than_a_preview_does_not_hide_new_speech() {
     let mut live = live();
     live.push_frames(&[QUIET; 500]);
