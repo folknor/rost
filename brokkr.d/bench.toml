@@ -8,7 +8,8 @@
 #
 # A bench, recording or kernel keeps its name only as long as its work stays the same, since stored
 # runs are compared by name. Work that changes gets a new name, or the bench a new version with a
-# changelog entry.
+# changelog entry. Brokkr's comparison shows version changes as annotations, so compare walls
+# only within the same version.
 #
 # Every bench does enough work that what it measures takes a minute or so on bygg at its defaults,
 # and several times that on kdbrain: a change of a few percent must stand clear of the noise between
@@ -85,9 +86,10 @@ capture_env = ["OPENBLAS*", "GGML*", "WHISPER*"]
 [bench.transcribe]
 script_file = "transcribe.lua"
 description = "Load a speech-to-text model and transcribe a recording many times"
-version = 2
+version = 3
 changelog = [
   { version = 2, note = "Committed made-up speech instead of dump.wav, passes per recording, and the context, margin, prompt and encoder weights as params" },
+  { version = 3, note = "More passes for recordings that ran below 30 seconds on bygg" },
 ]
 target = "rost-bench"
 profile = "release"
@@ -115,7 +117,8 @@ params.encoder-weights = { choices = ["as-stored", "f32"], default = "as-stored"
 [bench.encode]
 script_file = "encode.lua"
 description = "Load a speech-to-text model and make it ready for the first token of a recording many times"
-version = 1
+version = 2
+changelog = [{ version = 2, note = "More passes for recordings that ran below 30 seconds on bygg" }]
 target = "rost-bench"
 profile = "release"
 params.model = { from = "data.models", default = "nb-whisper-small-q5_0", help = "the model" }
@@ -221,11 +224,11 @@ file = "models/vad/silero_vad.onnx"
 xxhash = "fc0f0c9f559c25fd91107915b1b08d12"
 
 # `passes` is how many times each bench goes through the recording in one process: at least 30 s,
-# and up to a minute or so, on bygg with the small model at 4 threads.
+# and up to a minute or so, on bygg with the small model at 6 threads.
 [data.recordings.short]
 file = "brokkr.d/speech/short.wav"
 xxhash = "bb9123e0dd5643210770c02d9d36d6ff"
-passes = { transcribe = 360, encode = 650, live = 16 }
+passes = { transcribe = 800, encode = 1300, live = 16 }
 
 [data.recordings.window]
 file = "brokkr.d/speech/window.wav"
@@ -235,27 +238,27 @@ passes = { transcribe = 50, encode = 130, live = 2 }
 [data.recordings.long]
 file = "brokkr.d/speech/long.wav"
 xxhash = "be199e167925bcdaf8ddd77b5c1d27cd"
-passes = { transcribe = 18, encode = 120, live = 2 }
+passes = { transcribe = 36, encode = 120, live = 2 }
 
 [data.recordings.repeat]
 file = "brokkr.d/speech/repeat.wav"
 xxhash = "9db9b5f51048f15798ae370e2cee54bf"
-passes = { transcribe = 120, encode = 240, live = 6 }
+passes = { transcribe = 200, encode = 240, live = 6 }
 
 [data.recordings.npsc-short]
 file = "brokkr.d/speech/npsc-short.wav"
 xxhash = "5bdd313aa0e1dd6647e24732412b4b0a"
-passes = { transcribe = 300, encode = 550, live = 14 }
+passes = { transcribe = 700, encode = 1200, live = 14 }
 
 [data.recordings.npsc-window]
 file = "brokkr.d/speech/npsc-window.wav"
 xxhash = "77a6ba32b6cc8213bbb6f385be2a30aa"
-passes = { transcribe = 50, encode = 135, live = 2 }
+passes = { transcribe = 80, encode = 135, live = 2 }
 
 [data.recordings.npsc-long]
 file = "brokkr.d/speech/npsc-long.wav"
 xxhash = "711b3ea0aa78fde27f783a50a0f73bc9"
-passes = { transcribe = 20, encode = 100, live = 1 }
+passes = { transcribe = 36, encode = 155, live = 1 }
 
 # Text the model reads before the speech. `words` is a made-up list of names and words to listen for,
 # close to the longest prompt the model takes.

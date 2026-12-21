@@ -102,15 +102,6 @@ and must be at the same path on every machine, but they are not in git, and noth
 user's decision: write a download tool that fetches each model and checks its digest. Not now, there is
 more important work first.
 
-## F460. Five of six small Norwegian transcription cases finish in under 30 seconds at six threads
-
-On bygg at cea85de, with the committed pass counts in `brokkr.d/bench.toml`,
-`brokkr bench --iterations 1 transcribe --engine rost --threads 6 --beam 1 --recording npsc-short`
-took 19.4 s (run 6694a306). Greedy npsc-window and npsc-long took 27.3 and 23.4 s.
-Beam 5 took 26.1, 31.9 and 27.4 s respectively for short, window and long.
-Check the pass counts against the 30 s minimum on the fastest intended configuration.
-Changing the work needs a new bench version so old walls stay comparable.
-
 ## F480. The transcribe bench can fit one position more than the engine
 
 `crates/rost-bench/src/transcribe.rs` rounds the sample count up to 10 ms frames

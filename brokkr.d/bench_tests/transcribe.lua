@@ -55,13 +55,13 @@ test("the defaults are what røst runs, on warm files, and the process is what c
 end)
 
 test("params reach the harness, and the recording decides the passes", function()
-    local r = transcribe({ stdout = json.encode(report({ pass_us = pass_list(360) })) },
+    local r = transcribe({ stdout = json.encode(report({ pass_us = pass_list(800) })) },
         { "--threads", "12", "--beam", "1", "--fallback", "off", "--recording", "short",
           "--context", "full", "--margin", "50" })
     assert(r.outcome == "completed", r.reason)
     local argv = r.calls[1].argv
     assert(value_of(argv, "--threads") == "12" and value_of(argv, "--beam") == "1")
-    assert(value_of(argv, "--fallback") == "off" and value_of(argv, "--passes") == "360")
+    assert(value_of(argv, "--fallback") == "off" and value_of(argv, "--passes") == "800")
     assert(value_of(argv, "--context") == "full" and value_of(argv, "--margin") == "50")
 end)
 
