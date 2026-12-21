@@ -106,6 +106,7 @@ impl Pipeline {
         }
         if last {
             self.recording = None;
+            info!("Dictation queued for typing");
         }
         true
     }
