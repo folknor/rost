@@ -356,9 +356,107 @@ fn products_of_any_shape_match_the_scalar_kernels() {
 }
 
 #[test]
+fn packed_scales_widen_exactly() {
+    use super::matrix::{Group, Packed};
+    for isa in vectors() {
+        let mut group = Group::default();
+        for base in (0..=u16::MAX).step_by(8) {
+            if base & 0x7c00 == 0x7c00 {
+                continue;
+            }
+            let scales = std::array::from_fn(|i| base + u16::try_from(i).expect("lane"));
+            let packed = Packed {
+                scales,
+                ..Packed::default()
+            };
+            vector::unpack(isa, &[packed], std::slice::from_mut(&mut group));
+            assert_eq!(
+                group.scales.map(f32::to_bits),
+                scales.map(f16_to_f32).map(f32::to_bits)
+            );
+        }
+    }
+}
+
+#[test]
+fn packed_and_scratch_tiles_agree_at_the_integer_limits() {
+    let mut bytes = vec![0; 9 * Q5_0_BLOCK_BYTES];
+    for (i, block) in bytes
+        .as_chunks_mut::<Q5_0_BLOCK_BYTES>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        block[..2].copy_from_slice(&0x3c00u16.to_le_bytes());
+        block[2..].fill(if i % 2 == 0 { 0 } else { 255 });
+    }
+    let mut data = [127.0; 8 * Q5_0_BLOCK];
+    data[32..64].fill(-127.0);
+    for pair in data[64..96].as_chunks_mut::<4>().0 {
+        pair[..2].fill(-127.0);
+    }
+    let input = Rows::dense(&data, Q5_0_BLOCK);
+    for isa in Isa::all() {
+        let layer = Linear {
+            weight: Matrix::from_q5_0(isa, 9, Q5_0_BLOCK, &bytes).expect("valid"),
+            bias: None,
+        };
+        let compute = compute(isa, 3);
+        let mut all = [0.0; 72];
+        compute.linear(&layer, input, &mut all, Epilogue::Store);
+        assert_eq!(bits(&all[..2]), bits(&[-65024.0, 60960.0]));
+        assert_eq!(bits(&all[9..11]), bits(&[65024.0, -60960.0]));
+        assert_eq!(bits(&all[18..20]), bits(&[0.0; 2]));
+        for n in 1..=5 {
+            let mut few = vec![0.0; 9 * n];
+            compute.linear(&layer, input.slice(0, n), &mut few, Epilogue::Store);
+            assert_eq!(bits(&few), bits(&all[..9 * n]));
+        }
+    }
+}
+
+#[test]
+fn a_short_neighbour_does_not_change_a_split_softmax() {
+    // An uneven number of heads, clipped final panel and peaks far
+    // apart. Only one position should contribute to the long query.
+    let mut data = vec![0.0; 401 * 4];
+    for row in data.as_chunks_mut::<4>().0 {
+        row[2..].fill(0.25);
+    }
+    for peak in [10, 170, 400] {
+        data[4 * peak..][..4].copy_from_slice(&[100., 100., 3., -2.]);
+        for isa in Isa::all() {
+            let mut cache = KeyValues::new(isa, 2, 2, 401);
+            cache.store(0, Rows::dense(&data, 4));
+            let run = |n| Run {
+                source: &cache,
+                queries: 1,
+                seen: Seen::First(n),
+            };
+            let queries = Rows::dense(&[1.0; 4], 2);
+            let mut out = [0.; 4];
+            compute(isa, 3).attention(queries, &[run(10), run(401)], &mut out);
+            assert_close(&out, &[0.25, 0.25, 3., -2.], 1e-6);
+            let mut alone = [0.; 2];
+            compute(isa, 1).attention(queries.slice(0, 1), &[run(10)], &mut alone);
+            assert_eq!(bits(&out[..2]), bits(&alone));
+        }
+        data[4 * peak..][..4].copy_from_slice(&[0., 0., 0.25, 0.25]);
+    }
+}
+
+#[test]
 fn attention_of_any_shape_matches_the_scalar_kernels() {
     for (heads, width) in [(3, 20), (2, 64), (1, 1)] {
-        for (count, len) in [(1, 1), (5, 16), (7, 17), (30, 150), (200, 33), (3, 280)] {
+        for (count, len) in [
+            (1, 1),
+            (5, 16),
+            (7, 17),
+            (30, 150),
+            (200, 33),
+            (3, 280),
+            (13, 265),
+        ] {
             check_attention(heads, heads * width, count, len);
         }
     }
@@ -420,6 +518,10 @@ fn shared_histories_match_independent_caches_bit_for_bit() {
         let many = compute(isa, 4);
         for (heads, width, beams, shared, depth) in [
             (2, 64, 5, 399, 1),
+            // Both boundaries inside ancestry panels, then one in
+            // the prefix and one in a panel. Neither prefix is aligned.
+            (2, 19, 5, 113, 287),
+            (2, 19, 5, 177, 223),
             (3, 19, 5, 15, 18),
             (2, 64, 5, 64, 3),
             (1, 1, 2, 1, 1),
@@ -706,8 +808,24 @@ fn every_kernel_quantizes_activations_alike() {
         for (block, expected) in out.iter().zip(scalar::quantize(&row)) {
             assert_eq!(*block.values.as_flattened(), expected.weights);
             assert_eq!(block.scale.to_bits(), expected.scale.to_bits());
-            let sum: i32 = expected.weights.iter().map(|&x| i32::from(x)).sum();
-            assert_eq!(block.offset, 16 * sum);
+            let [a, b, c, d] = block.correction.to_le_bytes();
+            for (lane, got) in [i16::from_le_bytes([a, b]), i16::from_le_bytes([c, d])]
+                .into_iter()
+                .enumerate()
+            {
+                let sum: i16 = expected
+                    .weights
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .skip(lane)
+                    .step_by(2)
+                    .flatten()
+                    .copied()
+                    .map(i16::from)
+                    .sum();
+                assert_eq!(got, -16 * sum);
+            }
         }
         assert_eq!(out[0].values[0], [-127, -14, -14, -12]);
         assert_eq!(out[3].scale.to_bits(), 0);

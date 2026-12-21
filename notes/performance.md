@@ -18,18 +18,6 @@ with live text. The hunters' numbers are worked out from the code, not measured.
    and they are never deduplicated through git history. Carry the context
    inline instead.
 
-## PERF-008 - Cross-attention and the decoder's attention are split by head only
-
-Reported by the kernels hunter (high conviction, with the cache format of F120) and the decoder hunter (medium,
-local).
-
-**Bottleneck.** `attend` makes one task per head (`for_each_tile(out, state, (rows, width))`). Small has 12
-heads on 6 threads, even; medium 16 heads leaves the last round two thirds busy, 89 %; large 20 heads, 83 %.
-
-**Redesign.** Split-K, flash-decoding: cut positions into chunks whose size is a function of P only, say 256;
-each (head, chunk) task makes a partial max, sum and weighted V, merged in fixed order. The result must be the
-same at every thread count. **Payoff** about 10 % of attention wall time.
-
 ## PERF-009 - About ten pool hand-offs per decoder layer: one parallel region per step
 
 Reported by the kernels hunter (high conviction) and the decoder hunter (medium, the pool sibling's change).
@@ -76,27 +64,6 @@ tile's top w + 1 word and timestamp candidates; tiles merge in index order. Logi
 token and timestamp rows can be chosen, about 1,500 of 51,865 rows for that beam; timestamps past `latest` are
 never needed. **Risk.** Reproducing `restrict`, the timestamps-beat-the-likeliest-word switch and
 `merge_endings` exactly in streaming form; all are max and sum reductions, and `decoding/tests.rs` is the oracle.
-
-## PERF-011 - The q5_0 decoder kernel on AVX unpacks through L1 and serves five rows in three passes
-
-Reported by the kernels hunter, medium-high.
-
-**Bottleneck.** The decoder streams about 0.75 B per weight; at 1.5 to 2 B per cycle per core a core must sustain
-about 10 MACs per cycle on 5 rows to keep up, and Sandy Bridge's integer path is close to that, so ALU overhead
-per weight byte matters. `integers` unpacks 32 `Packed` groups into L1 scratch, then `integer_products` reloads
-them for each input tile; with `INTEGER_INPUTS = 2`, 5 rows take three passes (2, 2, 1), the last at half
-efficiency. The offset subtraction (`sub_32(wide, offset)`, 2 ops per input block on AVX, plus `join`) runs in
-the inner loop. Scales are f32 in `Packed`: 192 B per group against 176 B in the file, 9 % more stream. `Group`
-is 288 B aligned to 32, so every other group straddles a line in the scratch.
-
-**Redesign.** For decoder-sized inputs (5 rows or fewer) unpack in registers inside the tile loop, a quad at a
-time, all 5 inputs against it; to fit 16 xmm registers, drop the separate `wide` accumulators and widen each half
-into i32 or convert and FMA per half. Keep the scratch path for many-row calls. Hoist the offset:
-`sum_b sw*sx*(dot - 16 sum x) = sum_b sw*sx*dot - 16 * sum_b sw[row,b] * (sx*sum x)[b]`, the second term a tiny
-f32 product once per weight row (changes rounding, which is allowed). Store scales as f16 and convert 8 at a
-time with integer shifts and a multiply by 2^112, no F16C needed (zero and subnormals handled by the multiply;
-q5_0 scales are never inf or NaN in practice, which should be stated): 8 % less decoder weight traffic,
-exactly the same result. The logits matrix benefits most.
 
 ## PERF-013 - The context margin is a direct multiplier on the encoder
 

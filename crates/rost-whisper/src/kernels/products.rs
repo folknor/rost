@@ -18,9 +18,8 @@ const INTEGER_DEPTH: usize = 32;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct InputBlock {
     pub scale: f32,
-    /// What storing the weights as 0 to 31 instead of -16 to 15 adds to every product: 16 times the
-    /// sum of the values.
-    pub offset: i32,
+    /// Corrections for the two 16-bit pair sums, ready to broadcast together.
+    pub correction: i32,
     pub values: [[i8; 4]; BLOCK / 4],
 }
 
@@ -115,6 +114,11 @@ fn integers(groups: &[Packed], inputs: &[InputBlock], per_row: usize, mut to: Fi
         let (sums, _) = sums.as_chunks_mut::<GROUP>();
         for at in to.panels(GROUP) {
             let panel = &groups[at / GROUP * per_row..][..per_row];
+            if sums.len() <= 5 {
+                vector::packed_products(to.isa, inputs, panel, sums);
+                to.panel(at, sums);
+                continue;
+            }
             sums.fill([0.0; GROUP]);
             for (i, packed) in panel.chunks(INTEGER_DEPTH).enumerate() {
                 let skip = i * INTEGER_DEPTH;

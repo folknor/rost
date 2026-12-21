@@ -27,6 +27,8 @@ pub trait Simd: Copy {
     fn load_line(self, x: &Line) -> [Self::F; 2];
     /// The same for a line in 16 bits, widened exactly.
     fn load_half(self, x: &Half) -> [Self::F; 2];
+    /// Widen eight finite IEEE binary16 scales, including signed zeros and subnormals.
+    fn scales(self, bits: &[u16; 8]) -> Self::F;
     fn store(self, x: Self::F, out: &mut [f32; 8]);
     fn add(self, a: Self::F, b: Self::F) -> Self::F;
     fn sub(self, a: Self::F, b: Self::F) -> Self::F;
@@ -62,8 +64,6 @@ pub trait Simd: Copy {
     fn add_16(self, a: Self::I, b: Self::I) -> Self::I;
     /// Adds neighbours: 16 numbers of 16 bits become 8 of 32.
     fn widen(self, x: Self::I) -> Self::I;
-    fn add_32(self, a: Self::I, b: Self::I) -> Self::I;
-    fn sub_32(self, a: Self::I, b: Self::I) -> Self::I;
     fn to_floats(self, x: Self::I) -> Self::F;
 }
 
@@ -124,6 +124,30 @@ mod x86 {
                 let x = x.0.as_ptr();
                 // A line is aligned to 64 bytes, and these loads need 32.
                 cpu!([_mm256_load_ps(x), _mm256_load_ps(x.add(8))])
+            }
+
+            #[inline(always)]
+            fn scales(self, bits: &[u16; 8]) -> __m256 {
+                // Put each sign in bit 31 and move the exponent and fraction
+                // down three places. Multiplying by 2^(127-15) fixes the bias
+                // and normalizes subnormals exactly. No F16C on Sandy Bridge.
+                let h = cpu!(_mm_loadu_si128(bits.as_ptr().cast()));
+                let zero = cpu!(_mm_setzero_si128());
+                let lo = cpu!(_mm_unpacklo_epi16(zero, h));
+                let hi = cpu!(_mm_unpackhi_epi16(zero, h));
+                let signs = cpu!(_mm256_and_ps(
+                    _mm256_castsi256_ps(join(lo, hi)),
+                    _mm256_set1_ps(-0.0)
+                ));
+                let mag = join(cpu!(_mm_srli_epi32::<3>(lo)), cpu!(_mm_srli_epi32::<3>(hi)));
+                let mag = cpu!(_mm256_and_ps(
+                    _mm256_castsi256_ps(mag),
+                    _mm256_set1_ps(f32::from_bits(0x0fff_ffff))
+                ));
+                self.mul(
+                    cpu!(_mm256_or_ps(signs, mag)),
+                    self.splat(f32::from_bits(239 << 23)),
+                )
             }
 
             #[inline(always)]
@@ -216,8 +240,9 @@ mod x86 {
 
         floats!();
 
-        /// The low and the high half, since AVX has no integer arithmetic on 256 bits.
-        type I = (__m128i, __m128i);
+        /// Keep the whole register for loads, masks and conversion. Only
+        /// integer operations need to work on the two halves separately.
+        type I = __m256i;
 
         #[inline(always)]
         fn load_half(self, x: &Half) -> [__m256; 2] {
@@ -250,37 +275,40 @@ mod x86 {
 
         #[inline(always)]
         fn bytes(self, x: &[u8; 32]) -> Self::I {
-            let x = x.as_ptr().cast::<__m128i>();
-            cpu!((_mm_loadu_si128(x), _mm_loadu_si128(x.add(1))))
+            cpu!(_mm256_loadu_si256(x.as_ptr().cast()))
         }
 
         #[inline(always)]
         fn store_bytes(self, x: Self::I, out: &mut [u8; 32]) {
-            let out = out.as_mut_ptr().cast::<__m128i>();
-            cpu!({
-                _mm_storeu_si128(out, x.0);
-                _mm_storeu_si128(out.add(1), x.1);
-            });
+            cpu!(_mm256_storeu_si256(out.as_mut_ptr().cast(), x));
         }
 
         #[inline(always)]
         fn and(self, a: Self::I, b: Self::I) -> Self::I {
-            cpu!((_mm_and_si128(a.0, b.0), _mm_and_si128(a.1, b.1)))
+            cpu!(_mm256_castps_si256(_mm256_and_ps(
+                _mm256_castsi256_ps(a),
+                _mm256_castsi256_ps(b)
+            )))
         }
 
         #[inline(always)]
         fn or(self, a: Self::I, b: Self::I) -> Self::I {
-            cpu!((_mm_or_si128(a.0, b.0), _mm_or_si128(a.1, b.1)))
+            cpu!(_mm256_castps_si256(_mm256_or_ps(
+                _mm256_castsi256_ps(a),
+                _mm256_castsi256_ps(b)
+            )))
         }
 
         #[inline(always)]
         fn double_bytes(self, x: Self::I) -> Self::I {
-            cpu!((_mm_add_epi8(x.0, x.0), _mm_add_epi8(x.1, x.1)))
+            let (a, b) = halves(x);
+            cpu!(join(_mm_add_epi8(a, a), _mm_add_epi8(b, b)))
         }
 
         #[inline(always)]
         fn shift_right_16<const N: i32>(self, x: Self::I) -> Self::I {
-            cpu!((_mm_srli_epi16::<N>(x.0), _mm_srli_epi16::<N>(x.1)))
+            let (a, b) = halves(x);
+            cpu!(join(_mm_srli_epi16::<N>(a), _mm_srli_epi16::<N>(b)))
         }
 
         #[inline(always)]
@@ -290,42 +318,41 @@ mod x86 {
 
         #[inline(always)]
         fn integers(self, x: i32) -> Self::I {
-            let x = cpu!(_mm_set1_epi32(x));
-            (x, x)
+            cpu!(_mm256_set1_epi32(x))
         }
 
         #[inline(always)]
         fn dot_pairs(self, unsigned: Self::I, signed: Self::I) -> Self::I {
-            cpu!((
-                _mm_maddubs_epi16(unsigned.0, signed.0),
-                _mm_maddubs_epi16(unsigned.1, signed.1)
-            ))
+            let (a, b) = halves(unsigned);
+            let (x, y) = halves(signed);
+            cpu!(join(_mm_maddubs_epi16(a, x), _mm_maddubs_epi16(b, y)))
         }
 
         #[inline(always)]
         fn add_16(self, a: Self::I, b: Self::I) -> Self::I {
-            cpu!((_mm_add_epi16(a.0, b.0), _mm_add_epi16(a.1, b.1)))
+            let (lo, hi) = halves(a);
+            let (x, y) = halves(b);
+            // Every prefix fits (see quantize_body). On AVX, saturating
+            // adds keep LLVM from building a tree of partials that spill.
+            // When the build itself targets AVX2, ordinary adds let LLVM
+            // combine both halves into a single wide dot and add.
+            if cfg!(target_feature = "avx2") {
+                cpu!(join(_mm_add_epi16(lo, x), _mm_add_epi16(hi, y)))
+            } else {
+                cpu!(join(_mm_adds_epi16(lo, x), _mm_adds_epi16(hi, y)))
+            }
         }
 
         #[inline(always)]
         fn widen(self, x: Self::I) -> Self::I {
             let ones = cpu!(_mm_set1_epi16(1));
-            cpu!((_mm_madd_epi16(x.0, ones), _mm_madd_epi16(x.1, ones)))
-        }
-
-        #[inline(always)]
-        fn add_32(self, a: Self::I, b: Self::I) -> Self::I {
-            cpu!((_mm_add_epi32(a.0, b.0), _mm_add_epi32(a.1, b.1)))
-        }
-
-        #[inline(always)]
-        fn sub_32(self, a: Self::I, b: Self::I) -> Self::I {
-            cpu!((_mm_sub_epi32(a.0, b.0), _mm_sub_epi32(a.1, b.1)))
+            let (a, b) = halves(x);
+            cpu!(join(_mm_madd_epi16(a, ones), _mm_madd_epi16(b, ones)))
         }
 
         #[inline(always)]
         fn to_floats(self, x: Self::I) -> __m256 {
-            cpu!(_mm256_cvtepi32_ps(join(x.0, x.1)))
+            cpu!(_mm256_cvtepi32_ps(x))
         }
     }
 
@@ -416,16 +443,6 @@ mod x86 {
         #[inline(always)]
         fn widen(self, x: __m256i) -> __m256i {
             cpu!(_mm256_madd_epi16(x, _mm256_set1_epi16(1)))
-        }
-
-        #[inline(always)]
-        fn add_32(self, a: __m256i, b: __m256i) -> __m256i {
-            cpu!(_mm256_add_epi32(a, b))
-        }
-
-        #[inline(always)]
-        fn sub_32(self, a: __m256i, b: __m256i) -> __m256i {
-            cpu!(_mm256_sub_epi32(a, b))
         }
 
         #[inline(always)]

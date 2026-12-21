@@ -45,7 +45,9 @@ macro_rules! entry {
     };
 }
 
+mod decoder;
 pub(super) mod flash;
+pub(super) use decoder::{attention, merge};
 
 entry! {
     /// Adds to `sums`, one for each input, the products of the input with the weights in `panel`, a
@@ -58,6 +60,12 @@ entry! {
     /// `skip` on.
     integer_products => integer_products_body(
         inputs: &[InputBlock], stride: usize, skip: usize, groups: &[Group], sums: &mut [[f32; 8]]
+    )
+}
+entry! {
+    /// A whole panel for up to five decoder rows, without writing unpacked weights.
+    packed_products => packed_products_body(
+        inputs: &[InputBlock], panel: &[Packed], sums: &mut [[f32; 8]]
     )
 }
 entry! {
@@ -75,20 +83,6 @@ entry! {
 entry! {
     /// Adds the bias to `sums` and combines them with `out`.
     finish => finish_body(sums: &[f32], bias: Option<&[f32]>, epilogue: Epilogue, out: &mut [f32])
-}
-entry! {
-    /// Attention of every query, `[queries][width]`, to the first `seen` positions in one head of
-    /// `source`. Writes `[lines of a value][queries]` to the end of `scratch`, which has the size that
-    /// [`attention_scratch`] gives.
-    attention => attention_body(
-        queries: Rows<'_>, source: &KeyValues, head: usize, seen: usize, scratch: &mut [[f32; LINE]]
-    )
-}
-entry! {
-    /// As for `attention`, with one suffix path per query after a common prefix.
-    branches => branches_body(
-        queries: Rows<'_>, branches: Branches<'_>, current: &KeyValues, head: usize, scratch: &mut [[f32; LINE]]
-    )
 }
 entry! {
     layer_norm => layer_norm_body(norm: &LayerNorm, x: &[f32], out: &mut [f32])
@@ -271,25 +265,21 @@ fn integer_tile<S: Simd, const T: usize>(
         totals[t] = s.load(&sums[t]);
     }
     for (b, group) in groups.iter().enumerate() {
-        let mut wide = [s.integers(0); T];
-        for half in 0..2 {
-            // Each sum of a pair is at most 2 * 31 * 127, so four of them fit in 16 bits.
-            let mut narrow = [s.integers(0); T];
-            for quad in half * 4..half * 4 + 4 {
-                let weights = s.bytes(&group.weights[quad]);
-                for t in 0..T {
-                    let x = s.repeat(input[t][b].values[quad]);
-                    narrow[t] = s.add_16(narrow[t], s.dot_pairs(weights, x));
-                }
-            }
+        let mut narrow = [s.integers(0); T];
+        for t in 0..T {
+            narrow[t] = s.integers(input[t][b].correction);
+        }
+        for quad in 0..8 {
+            let weights = s.bytes(&group.weights[quad]);
             for t in 0..T {
-                wide[t] = s.add_32(wide[t], s.widen(narrow[t]));
+                let x = s.repeat(input[t][b].values[quad]);
+                narrow[t] = s.add_16(narrow[t], s.dot_pairs(weights, x));
             }
         }
         let scales = s.load(&group.scales);
         for t in 0..T {
             let x = &input[t][b];
-            let exact = s.to_floats(s.sub_32(wide[t], s.integers(x.offset)));
+            let exact = s.to_floats(s.widen(narrow[t]));
             totals[t] = s.mul_add(exact, s.mul(scales, s.splat(x.scale)), totals[t]);
         }
     }
@@ -299,29 +289,103 @@ fn integer_tile<S: Simd, const T: usize>(
 }
 
 #[inline(always)]
-fn unpack_body<S: Simd>(s: S, packed: &[Packed], groups: &mut [Group]) {
-    let (low_bits, fifth) = (s.integers(0x0f0f_0f0f), s.integers(0x1010_1010));
-    for (packed, group) in packed.iter().zip(groups) {
-        group.scales = packed.scales;
-        // The fifth bits of `weights[4]` down to `weights[0]` come to bit 4 one after the other by
-        // doubling, and from a copy moved down by 3 those of `weights[7]` to `weights[5]`.
-        let high = s.bytes(&packed.high);
-        let mut planes = [high; 8];
-        planes[7] = s.shift_right_16::<3>(high);
-        for i in [3, 2, 1, 0] {
-            planes[i] = s.double_bytes(planes[i + 1]);
+fn packed_products_body<S: Simd>(
+    s: S,
+    inputs: &[InputBlock],
+    panel: &[Packed],
+    sums: &mut [[f32; 8]],
+) {
+    match sums.len() {
+        1 => packed_tile::<S, 1>(s, inputs, panel, sums),
+        2 => packed_tile::<S, 2>(s, inputs, panel, sums),
+        3 => packed_tile::<S, 3>(s, inputs, panel, sums),
+        4 => packed_tile::<S, 4>(s, inputs, panel, sums),
+        5 => packed_tile::<S, 5>(s, inputs, panel, sums),
+        _ => unreachable!(),
+    }
+}
+
+#[inline(always)]
+fn packed_tile<S: Simd, const T: usize>(
+    s: S,
+    inputs: &[InputBlock],
+    panel: &[Packed],
+    sums: &mut [[f32; 8]],
+) {
+    let mut rows = [inputs; T];
+    for t in 0..T {
+        rows[t] = &inputs[t * panel.len()..][..panel.len()];
+    }
+    let mut totals = [s.splat(0.0); T];
+    for (b, packed) in panel.iter().enumerate() {
+        let mut narrow = [s.integers(0); T];
+        for t in 0..T {
+            narrow[t] = s.integers(rows[t][b].correction);
         }
-        for i in [6, 5] {
-            planes[i] = s.double_bytes(planes[i + 1]);
-        }
-        for (i, low) in packed.low.iter().enumerate() {
-            let low = s.bytes(low);
-            for (i, low) in [(2 * i, low), (2 * i + 1, s.shift_right_16::<4>(low))] {
-                let x = s.or(s.and(low, low_bits), s.and(planes[i], fifth));
-                s.store_bytes(x, &mut group.weights[i]);
-            }
+        quads(
+            s,
+            packed,
+            #[inline(always)]
+            |quad, weights| {
+                for t in 0..T {
+                    let x = s.repeat(rows[t][b].values[quad]);
+                    narrow[t] = s.add_16(narrow[t], s.dot_pairs(weights, x));
+                }
+            },
+        );
+        let scales = s.scales(&packed.scales);
+        for t in 0..T {
+            let exact = s.to_floats(s.widen(narrow[t]));
+            let scale = s.mul(scales, s.splat(rows[t][b].scale));
+            totals[t] = s.mul_add(exact, scale, totals[t]);
         }
     }
+    for t in 0..T {
+        s.store(totals[t], &mut sums[t]);
+    }
+}
+
+#[inline(always)]
+fn unpack_body<S: Simd>(s: S, packed: &[Packed], groups: &mut [Group]) {
+    for (packed, group) in packed.iter().zip(groups) {
+        s.store(s.scales(&packed.scales), &mut group.scales);
+        quads(
+            s,
+            packed,
+            #[inline(always)]
+            |i, weights| {
+                s.store_bytes(weights, &mut group.weights[i]);
+            },
+        );
+    }
+}
+
+/// Take the quads backwards so only one plane of fifth bits has to be live.
+/// Integer sums are exact in either order. Floating point still follows K.
+#[inline(always)]
+fn quads<S: Simd>(s: S, packed: &Packed, mut take: impl FnMut(usize, S::I)) {
+    let low_bits = s.integers(0x0f0f_0f0f);
+    let fifth = s.integers(0x1010_1010);
+    let high = s.bytes(&packed.high);
+    // Spell out the four pairs. With five inputs a loop here can
+    // leave the two AVX halves being split and joined every iteration.
+    macro_rules! pair {
+        ($i:literal, $odd:expr, $even:expr) => {{
+            let low = s.bytes(&packed.low[$i]);
+            let odd = s.and(s.shift_right_16::<4>(low), low_bits);
+            take(2 * $i + 1, s.or(odd, s.and($odd, fifth)));
+            take(2 * $i, s.or(s.and(low, low_bits), s.and($even, fifth)));
+        }};
+    }
+    let p7 = s.shift_right_16::<3>(high);
+    let p6 = s.double_bytes(p7);
+    pair!(3, p7, p6);
+    pair!(2, s.double_bytes(p6), high);
+    let p3 = s.double_bytes(high);
+    let p2 = s.double_bytes(p3);
+    pair!(1, p3, p2);
+    let p1 = s.double_bytes(p2);
+    pair!(0, p1, s.double_bytes(p1));
 }
 
 #[inline(always)]
@@ -346,10 +410,19 @@ fn quantize_body<S: Simd>(s: S, row: &[f32], out: &mut [InputBlock]) {
             *x = s.mul(*x, inverse);
         }
         let bytes = s.to_bytes(x);
-        let sum: i32 = bytes.iter().map(|&x| i32::from(x)).sum();
         out.scale = largest / 127.0;
-        out.offset = 16 * sum;
         out.values.copy_from_slice(bytes.as_chunks().0);
+        // Each lane starts with -16 times its 16 inputs. Each dot replaces
+        // two coefficients of -16 by weights in -16..=15. Even intermediate
+        // sums fit i16: 16 * 16 * 127 = 32512. The pair dot itself is at
+        // most 2 * 31 * 127, so it never saturates. Widen just once at the end.
+        let mut a = 0i16;
+        let mut b = 0i16;
+        for [x, y, z, w] in out.values {
+            a -= 16 * (i16::from(x) + i16::from(y));
+            b -= 16 * (i16::from(z) + i16::from(w));
+        }
+        out.correction = i32::from(a.cast_unsigned()) | (i32::from(b) << 16);
     }
 }
 
@@ -589,211 +662,6 @@ fn padded<const N: usize>(x: &[f32], rest: f32) -> [f32; N] {
 #[inline(always)]
 fn total_of_four<S: Simd>(s: S, [a, b, c, d]: [S::F; 4]) -> f32 {
     total(s, s.add(s.add(a, b), s.add(c, d)))
-}
-
-/// Lines that [`attention`] needs for the scores of `count` queries, and after them for its result.
-pub fn attention_scratch(source: &KeyValues, count: usize, seen: usize) -> (usize, usize) {
-    let result = source.padded_width() / LINE;
-    (count * seen.div_ceil(LINE), count * result)
-}
-
-#[inline(always)]
-fn attention_body<S: Simd>(
-    s: S,
-    queries: Rows<'_>,
-    source: &KeyValues,
-    head: usize,
-    seen: usize,
-    scratch: &mut [[f32; LINE]],
-) {
-    // The format is settled here, so the loops below have no choice to make.
-    match source.lines() {
-        Lines::Floats(lines) => attention_in(s, queries, source, lines, head, seen, None, scratch),
-        Lines::Halves(lines) => attention_in(s, queries, source, lines, head, seen, None, scratch),
-    }
-}
-
-#[inline(always)]
-fn branches_body<S: Simd>(
-    s: S,
-    queries: Rows<'_>,
-    branches: Branches<'_>,
-    current: &KeyValues,
-    head: usize,
-    scratch: &mut [[f32; LINE]],
-) {
-    let prefix = branches.prefix;
-    let Lines::Floats(lines) = prefix.lines() else {
-        unreachable!("text caches use f32")
-    };
-    attention_in(
-        s,
-        queries,
-        prefix,
-        lines,
-        head,
-        prefix.len(),
-        Some((branches, current)),
-        scratch,
-    );
-}
-
-/// Score the packed positions together. Fill the remaining scores from each path
-/// before softmax, then continue the weighted sum in position order. A separate
-/// normalization for each piece would make rounding depend on the other beams.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn attention_in<S: Simd, U: Unit>(
-    s: S,
-    queries: Rows<'_>,
-    source: &KeyValues,
-    lines_of: &[U],
-    head: usize,
-    seen: usize,
-    suffix: Option<(Branches<'_>, &KeyValues)>,
-    scratch: &mut [[f32; LINE]],
-) {
-    let total = match suffix {
-        Some((branches, _)) => branches.len(),
-        None => seen,
-    };
-    let count = queries.count();
-    assert!((1..=source.len()).contains(&seen));
-    let (scores, sums) = scratch.split_at_mut(attention_scratch(source, count, total).0);
-    // At most a few thousand, so the conversion is exact.
-    #[allow(clippy::cast_precision_loss)]
-    let scale = 1.0 / (queries.width() as f32).sqrt();
-    // The last panel can have positions that are not seen. They get scores, which nothing reads.
-    let lines = total.div_ceil(LINE);
-    let tile = &mut sums[..count];
-    for line in 0..seen.div_ceil(LINE) {
-        tile.fill([0.0; LINE]);
-        let keys = &lines_of[source.line(head, line * LINE)..][..source.width()];
-        float_tiles(s, queries, Panel::dense(keys), tile);
-        for (scores, tile) in scores[line..].iter_mut().step_by(lines).zip(&*tile) {
-            *scores = *tile;
-        }
-    }
-    let scores = scores.as_flattened_mut();
-    let stride = lines * LINE;
-    let mut recent = seen;
-    if let Some((branches, _)) = suffix {
-        for block in 0..branches.panels.len() {
-            let mut first = 0;
-            while first < count {
-                let (panel, end) = panel_group(branches, block, first, count);
-                let Lines::Floats(data) = panel.lines() else {
-                    unreachable!()
-                };
-                let keys = &data[panel.line(head, 0)..][..source.width()];
-                let local = &mut tile[..end - first];
-                local.fill([0.; LINE]);
-                float_tiles(
-                    s,
-                    queries.slice(first, end - first),
-                    Panel::dense(keys),
-                    local,
-                );
-                for (i, t) in local.iter().enumerate() {
-                    let at = (first + i) * stride + recent;
-                    scores[at..][..LINE].copy_from_slice(t);
-                }
-                first = end;
-            }
-            recent += LINE;
-        }
-    }
-    for (i, scores) in scores.chunks_exact_mut(stride).enumerate() {
-        if let Some((branches, current)) = suffix {
-            let query = queries.row(i);
-            for (j, score) in scores[recent..total].iter_mut().enumerate() {
-                let (key, _) = branches.row(current, head, i, recent - seen + j);
-                let mut dot = 0.0;
-                for (&q, &k) in query.iter().zip(key) {
-                    dot = s.mul_add_scalar(q, k, dot);
-                }
-                *score = dot;
-            }
-        }
-        softmax_body(s, &mut scores[..total], scale);
-    }
-    sums.fill([0.0; LINE]);
-    sum_values(s, scores, stride, source, lines_of, head, seen, sums);
-    if let Some((branches, current)) = suffix {
-        sum_panels(
-            s,
-            branches,
-            head,
-            Rows::new(scores, count, total, stride),
-            sums,
-        );
-        for (i, scores) in scores.chunks_exact(stride).enumerate() {
-            for (j, &weight) in scores[recent..total].iter().enumerate() {
-                let (_, value) = branches.row(current, head, i, recent - seen + j);
-                for (sum, value) in sums[i..].iter_mut().step_by(count).zip(value.chunks(LINE)) {
-                    let (chunks, tail) = value.as_chunks::<8>();
-                    for (sum, chunk) in sum.as_chunks_mut().0.iter_mut().zip(chunks) {
-                        s.store(s.mul_add(s.splat(weight), s.load(chunk), s.load(sum)), sum);
-                    }
-                    for (sum, &x) in sum[chunks.len() * 8..].iter_mut().zip(tail) {
-                        *sum = s.mul_add_scalar(weight, x, *sum);
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Continue the sums in order, one packed block per ancestry group.
-#[inline(always)]
-fn sum_panels<S: Simd>(
-    s: S,
-    branches: Branches<'_>,
-    head: usize,
-    scores: Rows<'_>,
-    sums: &mut [[f32; LINE]],
-) {
-    let count = scores.count();
-    for block in 0..branches.panels.len() {
-        let mut first = 0;
-        while first < count {
-            let (panel, end) = panel_group(branches, block, first, count);
-            let Lines::Floats(data) = panel.lines() else {
-                unreachable!()
-            };
-            let weights = scores
-                .slice(first, end - first)
-                .columns(branches.prefix.len() + block * LINE, LINE);
-            let step = panel.padded_width() / LINE;
-            for (strip, out) in sums.chunks_exact_mut(count).enumerate() {
-                let values = Panel {
-                    data: &data[panel.line(head, 0) + panel.width() + strip..],
-                    depth: LINE,
-                    step,
-                    segments: 1,
-                    stride: 0,
-                };
-                float_tiles(s, weights, values, &mut out[first..end]);
-            }
-            first = end;
-        }
-    }
-}
-
-/// Adjacent paths through this panel can use one product tile.
-#[inline(always)]
-fn panel_group(
-    branches: Branches<'_>,
-    block: usize,
-    first: usize,
-    count: usize,
-) -> (&KeyValues, usize) {
-    let panel = branches.panel(first, block);
-    let mut end = first + 1;
-    while end < count && std::ptr::eq(branches.panel(end, block), panel) {
-        end += 1;
-    }
-    (panel, end)
 }
 
 /// The sums of the values of `seen` positions, weighted with `scores`, which has `stride` of them for

@@ -55,17 +55,19 @@ pub(super) struct Group {
     pub weights: [[u8; 4 * GROUP]; BLOCK / 4],
 }
 
-/// A [`Group`] in two thirds of the memory. The decoder reads all its weights from memory at every
-/// step, which takes longer than unpacking them. With many rows of input the unpacking does not count.
+/// Eight file blocks, transposed without expanding even the half-precision scales.
+/// Alignment above 16 would pad each 176-byte group back to 192 bytes.
 #[derive(Clone, Debug, Default)]
-#[repr(C, align(64))]
+#[repr(C, align(16))]
 pub(super) struct Packed {
-    pub scales: [f32; GROUP],
+    pub scales: [u16; GROUP],
     /// Bit `i` is the fifth bit of the same byte in `weights[i]` of the group.
     pub high: [u8; 4 * GROUP],
     /// The other bits: of `weights[2 * i]` in the low half of a byte, of the next one in the high half.
     pub low: [[u8; 4 * GROUP]; BLOCK / 8],
 }
+
+const _: () = assert!(size_of::<Packed>() == GROUP * BLOCK_BYTES);
 
 impl Matrix {
     /// See the note on q5_0 above.
@@ -98,7 +100,7 @@ impl Matrix {
     }
 
     /// From `rows` rows of q5_0 blocks, as they are in a file. Matrices with equal `cols` can be
-    /// stacked by joining their bytes.
+    /// stacked by joining their bytes. All scales must be finite.
     pub fn from_q5_0(isa: Isa, rows: usize, cols: usize, blocks: &[u8]) -> Result<Self> {
         if !cols.is_multiple_of(BLOCK) {
             return Err(Error::Model(format!(
@@ -110,6 +112,10 @@ impl Matrix {
             .and_then(|n| n.checked_mul(BLOCK_BYTES));
         check(rows, cols, blocks.len(), bytes)?;
         let (blocks, _) = blocks.as_chunks::<BLOCK_BYTES>();
+        // The vector conversion uses the exponent range of finite halves.
+        if blocks.iter().any(|b| b[1] & 0x7c == 0x7c) {
+            return Err(Error::Model("nonfinite q5_0 scale".into()));
+        }
         let weights = if isa.level() == Level::Scalar {
             Weights::Q5_0(
                 blocks
@@ -196,7 +202,7 @@ impl Block {
 impl Packed {
     fn set_file_block(&mut self, row: usize, block: &[u8; BLOCK_BYTES]) {
         let [low_scale, high_scale, h0, h1, h2, h3, low @ ..] = *block;
-        self.scales[row] = q5_0::f16_to_f32(u16::from_le_bytes([low_scale, high_scale]));
+        self.scales[row] = u16::from_le_bytes([low_scale, high_scale]);
         let high = u32::from_le_bytes([h0, h1, h2, h3]);
         for lane in 0..4 {
             let at = 4 * row + lane;
@@ -217,7 +223,6 @@ impl Packed {
 
     #[cfg(test)]
     fn set(&mut self, row: usize, block: &Block) {
-        self.scales[row] = block.scale;
         for (i, weight) in block.weights.iter().enumerate() {
             let (quad, at) = (i / 4, 4 * row + i % 4);
             let weight = (weight + 16).cast_unsigned();
@@ -234,7 +239,7 @@ impl Packed {
             *weight = (low | (self.high[at] >> quad & 1) << 4).cast_signed() - 16;
         }
         Block {
-            scale: self.scales[row],
+            scale: q5_0::f16_to_f32(self.scales[row]),
             weights,
         }
     }
@@ -266,6 +271,17 @@ mod tests {
     }
 
     #[test]
+    fn nonfinite_scales_are_refused_in_every_layout() {
+        for isa in Isa::all() {
+            for bits in [0x7c00u16, 0xfc00, 0xfe01] {
+                let mut block = [0; BLOCK_BYTES];
+                block[..2].copy_from_slice(&bits.to_le_bytes());
+                assert!(Matrix::from_q5_0(isa, 1, BLOCK, &block).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn packed_file_blocks_match_unpack_then_pack_bit_for_bit() {
         for scale in 0..=u16::MAX {
             let mut group = Packed::default();
@@ -285,10 +301,7 @@ mod tests {
                 group.set_file_block(row, &bytes);
                 let (scale, weights) = q5_0::unpack(&bytes);
                 expected.set(row, &Block { scale, weights });
-                assert_eq!(
-                    group.scales.map(f32::to_bits),
-                    expected.scales.map(f32::to_bits)
-                );
+                assert_eq!(group.get(row).scale.to_bits(), scale.to_bits());
                 assert_eq!(group.high, expected.high);
                 assert_eq!(group.low, expected.low);
             }

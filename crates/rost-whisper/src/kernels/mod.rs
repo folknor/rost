@@ -11,10 +11,11 @@
 //!
 //! In the encoder a task owns a strip of a matrix for the whole window.
 //! The decoder usually has only a few input rows. Its threads divide each
-//! product by weight rows and attention by heads. With a long prompt the
+//! product by weight rows and attention by heads and position ranges. With a long prompt the
 //! threads take separate blocks of input rows through several operations,
 //! since a loop of the pool inside a task runs in place.
 
+mod attention;
 mod buffer;
 mod gemm;
 mod isa;
@@ -304,38 +305,7 @@ impl Compute {
                 row += 1;
             }
         }
-        let state = queries.width();
-        let width = state / runs[0].prefix().heads();
-        let tile = (queries.count(), width);
-        self.pool.for_each_tile(out, state, tile, &|_, col, out| {
-            let queries = queries.columns(col, width);
-            for &(first, run) in &groups {
-                let (count, source, seen) = (run.queries, run.prefix(), run.seen(0));
-                let (scores, result) = vector::attention_scratch(source, count, seen);
-                buffer::with_floats((scores + result) * buffer::LINE, |scratch| {
-                    let (scratch, _) = scratch.as_chunks_mut();
-                    let queries = queries.slice(first, count);
-                    if let Seen::Branches(branches) = run.seen {
-                        vector::branches(
-                            self.isa,
-                            queries,
-                            branches,
-                            run.source,
-                            col / width,
-                            scratch,
-                        );
-                    } else {
-                        vector::attention(self.isa, queries, source, col / width, seen, scratch);
-                    }
-                    for i in 0..count {
-                        let found = scratch[scores + i..].iter().step_by(count).flatten();
-                        for (out, &found) in out.row(first + i).iter_mut().zip(found) {
-                            *out = found;
-                        }
-                    }
-                });
-            }
-        });
+        attention::compute(self, queries, &groups, out);
     }
 
     /// Normalizes every row of `input`, `[rows][state]`, into `out`.
