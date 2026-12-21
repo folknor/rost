@@ -204,7 +204,7 @@ impl Attempt {
                 Choice::Draw {
                     temperature,
                     random,
-                } => vec![draw(search.isa, scores, *temperature, random)],
+                } => vec![draw(search.isa, scores, *temperature, random)?],
             };
             candidates.extend(picked.into_iter().map(|token| Candidate {
                 parent,
@@ -360,7 +360,7 @@ pub(super) fn extend_best(
 }
 
 /// A random token, as likely as its score at `temperature` makes it.
-fn draw(isa: Isa, scores: &[f32], temperature: f32, random: &mut Random) -> u32 {
+fn draw(isa: Isa, scores: &[f32], temperature: f32, random: &mut Random) -> Result<u32> {
     let highest = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     // The difference first, so that a low temperature cannot overflow the highest score.
     let mut weights: Vec<f32> = scores
@@ -369,15 +369,15 @@ fn draw(isa: Isa, scores: &[f32], temperature: f32, random: &mut Random) -> u32 
         .collect();
     isa.softmax(&mut weights);
     let mut left = random.next() * weights.iter().map(|&w| f64::from(w)).sum::<f64>();
-    let mut token = 0;
+    let mut token = None;
     for (&weight, id) in weights.iter().zip(0..).filter(|(weight, _)| **weight > 0.0) {
-        token = id;
+        token = Some(id);
         left -= f64::from(weight);
         if left < 0.0 {
             break;
         }
     }
-    token
+    token.ok_or_else(super::rules::not_numbers)
 }
 
 /// Random numbers that are the same every time: the splitmix64 generator.
@@ -442,7 +442,10 @@ mod tests {
             let mut random = Random::new(1);
             let mut counts = [0u32; 3];
             for _ in 0..4000 {
-                counts[index(draw(Isa::detect(), &scores, temperature, &mut random))] += 1;
+                counts[index(
+                    draw(Isa::detect(), &scores, temperature, &mut random)
+                        .expect("positive weights"),
+                )] += 1;
             }
             counts
         };
@@ -453,6 +456,11 @@ mod tests {
         let [first, _, _] = count(0.5);
         assert!((330..470).contains(&first), "{first}");
         assert_eq!(count(1e-40), [0, 0, 4000]);
+        let mut random = Random::new(1);
+        let mut scores = [f32::NEG_INFINITY; 3];
+        assert!(draw(Isa::detect(), &scores, 1.0, &mut random).is_err());
+        scores[2] = 0.0;
+        assert_eq!(draw(Isa::detect(), &scores, 1.0, &mut random).ok(), Some(2));
     }
 
     #[test]

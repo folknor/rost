@@ -59,7 +59,7 @@ nothing flags `.ok()`). That the load line exists cannot be enforced
 mechanically. (whisper-engine 3.1, 11.1; whisper-kernels 3.1; live 3.1, 4.1,
 lateral; vad-onnx 3.2)
 
-## WSP-004 - Library crates abort on input that callers or model files control
+## WSP-004 - VAD and live transcription abort on caller-controlled input
 
 - `rost-vad`: `speech_ranges` does
   `assert_eq!(probabilities.len(), samples.div_ceil(FRAME_SAMPLES))`, although
@@ -76,36 +76,8 @@ lateral; vad-onnx 3.2)
   and fine. `Preview::missing` indexes
   `boundary.probabilities[(start - open)/F..(through - open)/F]`, relying on
   `through <= arrived`.
-- `rost-whisper`: `Spectrogram::section` slices `self.samples[range.clone()]`
-  and its only caller checks the range first, so one validation has two owners.
-  `recovery::frame` uses `expect("within one window")`, which holds only because
-  `cut` clamps segments. `Mel::new` is a `pub` constructor that asserts.
-  `draw` in `decoding/search.rs` starts at `token = 0` and returns it (`"!"` in
-  GPT-2 vocabularies) when no weight is above zero. That is safe today only by
-  reasoning across three functions.
-- The kernels assert on model-file content instead of the loader refusing it:
-  `encode` asserts `conv1.weight.cols() == CONV_KERNEL * bins`. `Gemm::audio`
-  indexes `caches[0]` (zero decoder layers panics) and asserts
-  `weight.rows() == caches.len() * 2 * state`. `Inputs::audio` splits by
-  `stack.weight.rows() / (2 * state)`, which floors silently. `KeyValues::with_format`
-  asserts `state.is_multiple_of(heads)`. Only `Matrix::from_q5_0` refuses (q5_0
-  columns a multiple of 32). The loader is the neighbour scope and should
-  confirm which of these it covers.
-- `Decoder::check_prompt` and `check_tokens` assert. Whether a caller's initial
-  prompt plus previous text can push past `context_limit` was not verified from
-  the kernels scope.
-
-Suggested: refusals (`Error::Options`) or clamping on public entry points, the
-range check moved into `section`, `draw` returning `Result` or a `debug_assert`,
-and one `ModelShape::validate` in the loader that states every invariant the
-kernels assert and returns `Error::Model`, with the kernel asserts kept as
-backstops. Enforcement: clippy's `missing_panics_doc` on the library crates'
-public surface; a text rule against `assert!`/`panic` outside `#[cfg(test)]` in
-rost-vad, rost-onnx and rost-live, with an allowlist for internal invariants; a
-loader test per invariant with a crafted header; a decoding test that the
-longest allowed prompt fits; a `draw` test with all `-inf` but one.
-(vad-onnx 4.4; live 4.2, 4.3, lateral; whisper-engine 4.2, 4.3; whisper-kernels
-3.2, 4.2, 4.3)
+Suggested: return errors or clamp caller-controlled ranges and handle audio
+arriving after the stream ends. Keep assertions for internal invariants.
 
 ## WSP-005 - The AVX kernel tested on the dev host is not the AVX kernel that ships, and other arches do not build
 

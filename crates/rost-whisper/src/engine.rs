@@ -158,11 +158,7 @@ impl Engine {
         cancel: Cancel<'_>,
     ) -> Result<Transcript> {
         self.validate(options, cancel)?;
-        let samples = spectrogram
-            .samples()
-            .get(range.clone())
-            .ok_or_else(|| crate::Error::Options("invalid spectrogram range".into()))?;
-        let (mel, reused) =
+        let (mel, reused, samples) =
             spectrogram.section(range, &self.model.mel_filters, &self.compute, cancel)?;
         let mut transcript = self.prepared(&mel, samples, options, draft, cancel)?;
         transcript.work.reused_frames = reused;
@@ -429,7 +425,7 @@ mod tests {
         })
         .expect("it decodes");
         assert_eq!(asked.len(), script.len(), "windows");
-        let frames = |time| crate::time_frame(time) as u128;
+        let frames = |time| crate::time_frame(time).expect("test frame") as u128;
         let segments = transcript.segments.into_iter();
         let segments = segments.map(|s| (frames(s.start), frames(s.end), s.text));
         (asked, segments.collect())

@@ -69,6 +69,6 @@ fn frame_time(frames: usize) -> std::time::Duration {
 }
 
 /// Round down when mapping a timestamp to its containing frame.
-fn time_frame(time: std::time::Duration) -> usize {
-    usize::try_from(time.as_millis() / u128::from(FRAME_MILLIS)).expect("within one window")
+fn time_frame(time: std::time::Duration) -> Option<usize> {
+    usize::try_from(time.as_millis() / u128::from(FRAME_MILLIS)).ok()
 }

@@ -6,6 +6,9 @@
 //! The file is read in two passes. [`file`] reads what comes before the weights and notes where
 //! each tensor is. The functions here then build the model in its own order, taking one tensor
 //! after another by name. Every tensor must be there once, and none may be left over.
+//! Header validation requires nonzero layer counts and heads that divide the state width.
+//! The loader matches the filters and first convolution to the same mel bin count and
+//! builds the audio projection from exactly one key and value matrix per decoder layer.
 
 mod file;
 #[cfg(test)]

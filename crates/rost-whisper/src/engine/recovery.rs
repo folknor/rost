@@ -32,12 +32,14 @@ pub(super) fn retry(
     let Some(last) = original.last() else {
         return Ok(());
     };
-    let end = time_frame(last.end);
+    let Some(end) = time_frame(last.end) else {
+        return Ok(());
+    };
     // Short gaps also occur when the model heard the ending. On npsc-long the
     // small model left 1.04 s. Splitting at a pause lost 29 consecutive words
     // in the middle even though both pieces passed credible(). Keep the gap
     // and word checks independent. See reference/whisper-omissions.md.
-    if frames < 3 * GAP || frames - end < GAP {
+    if frames < 3 * GAP || frames.saturating_sub(end) < GAP {
         return Ok(());
     }
     let Some(cut) = pause(samples, end) else {
@@ -123,7 +125,9 @@ fn credible(piece: &DecodedWindow, frames: usize) -> bool {
         .filter(|c| c.is_alphanumeric())
         .count();
     piece.advance == frames
-        && frames - time_frame(last.end) < GAP
+        && time_frame(last.end)
+            .and_then(|end| frames.checked_sub(end))
+            .is_some_and(|gap| gap < GAP)
         && last.avg_logprob >= MIN_LOGPROB
         && letters > 0
         && letters * FRAMES_PER_SECOND <= frames * MAX_LETTERS_PER_SECOND

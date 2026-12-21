@@ -343,6 +343,10 @@ fn the_callers_text_comes_first_and_alone() {
     // Ten tokens with a space, where a context of 22 takes ten and 20 nine.
     assert!(with("123456789", 22).is_ok());
     assert!(matches!(with("123456789", 20), Err(Error::Options(_))));
+    let longest = with(&"a".repeat(222), 448).expect("longest permitted caller text");
+    assert!(longest.tokens.len() <= 448);
+    assert!(matches!(
+        with(&"a".repeat(223), 448),
     // A vocabulary that cannot encode refuses a prompt, but not the lack of one.
     assert!(with("", 448).is_ok());
     let prompted = TranscribeOptions {

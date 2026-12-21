@@ -173,13 +173,16 @@ impl Spectrogram {
         filters: &MelFilters,
         compute: &Compute,
         cancel: Cancel<'_>,
-    ) -> Result<(Mel, usize)> {
+    ) -> Result<(Mel, usize, &[f32])> {
         cancel.check()?;
-        let samples = &self.samples[range.clone()];
+        let samples = self
+            .samples
+            .get(range.clone())
+            .ok_or_else(|| Error::Options("invalid spectrogram range".into()))?;
         // Concurrent readers, even a caller re-entering from its cancellation
         // check, can always compute independently.
         let Ok(mut cache) = self.cache.try_lock() else {
-            return Ok((log_mel(filters, compute, samples, cancel)?, 0));
+            return Ok((log_mel(filters, compute, samples, cancel)?, 0, samples));
         };
         if !cache
             .as_ref()
@@ -222,7 +225,7 @@ impl Spectrogram {
         max = edge.iter().copied().fold(max, f32::max);
         drop(cache);
         let mel = scaled(data, samples.len(), bins, max, cancel)?;
-        Ok((mel, reused))
+        Ok((mel, reused, samples))
     }
 }
 
@@ -734,7 +737,7 @@ mod tests {
         let mut stream = Spectrogram::default();
         let cancel = Cancel::never();
         let check = |stream: &Spectrogram, range: std::ops::Range<usize>, filters: &MelFilters| {
-            let (got, reused) = stream
+            let (got, reused, _) = stream
                 .section(range.clone(), filters, &compute, cancel)
                 .expect("section");
             let fresh = log_mel(filters, &compute, &audio[range], cancel).expect("fresh");
@@ -794,7 +797,7 @@ mod tests {
                 section(Cancel::when(&stop)),
                 Err(Error::Cancelled)
             ));
-            let (got, _) = section(Cancel::never()).expect("resumed");
+            let (got, _, _) = section(Cancel::never()).expect("resumed");
             assert_eq!(got, mel_of(&samples));
         }
     }

@@ -284,6 +284,9 @@ impl<'a> Decoder<'a> {
     }
 
     fn check_prompt(&self, prompt: &[u32], want: &[usize]) {
+        // TokenModel treats invalid calls as programmer errors. Engine checks the
+        // full prompt length and bounds a speculative draft by the remaining space
+        // and by the vocabulary before calling prefill.
         let limit = self.context_limit();
         assert!(
             (1..=limit).contains(&prompt.len()),
