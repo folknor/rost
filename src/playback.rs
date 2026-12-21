@@ -16,6 +16,7 @@ use symphonia::core::meta::MetadataOptions;
 use tracing::{debug, info, warn};
 
 use crate::audio::choose_device;
+use crate::config::DeviceChoice;
 use crate::pulse::{Connection, Direction, SERVER_LIMIT};
 
 const MAX_CLIP_SECONDS: usize = 10;
@@ -134,11 +135,11 @@ struct PlaybackStop {
 
 impl AudioPlayer {
     /// Fails if the sound server cannot be reached or has no such speaker.
-    pub fn new(clip: &SoundClip, output_device: &str, volume: f32) -> Result<Self> {
+    pub fn new(clip: &SoundClip, output_device: &DeviceChoice, volume: f32) -> Result<Self> {
         let mut connection = Connection::open()?;
         let sink = choose_device(&mut connection, Direction::Playback, output_device, None)?;
         info!(
-            device = sink.as_deref().unwrap_or("default"),
+            device = ?sink,
             volume, "Audio playback ready"
         );
         Ok(Self {
@@ -291,7 +292,8 @@ mod tests {
     fn a_real_server_plays() -> Result<()> {
         let output = crate::audio::env::var("ROST_TEST_OUTPUT")
             .and_then(|value| value.into_string().ok())
-            .unwrap_or_else(|| "default".into());
+            .map(DeviceChoice::from)
+            .unwrap_or_default();
         let mut connection = Connection::open()?;
         let sink = choose_device(&mut connection, Direction::Playback, &output, None)?;
         let tone: Vec<f32> = (0..66_150)

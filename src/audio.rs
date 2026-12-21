@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
 
-use crate::config::AudioConfig;
+use crate::config::{AudioConfig, DeviceChoice};
 pub mod env;
 use crate::pulse::{self, Connection, Device, Direction};
 
@@ -51,11 +51,11 @@ pub fn list_devices() -> Result<()> {
     let mut connection = Connection::open()?;
     for device in connection.devices(Direction::Capture)? {
         if !device.monitor {
-            info!("Microphone: {:?} ({})", device.description, device.name);
+            info!("Microphone: {device}");
         }
     }
     for device in connection.devices(Direction::Playback)? {
-        info!("Speaker: {:?} ({})", device.description, device.name);
+        info!("Speaker: {device}");
     }
     Ok(())
 }
@@ -65,19 +65,16 @@ pub fn list_devices() -> Result<()> {
 pub fn choose_device(
     connection: &mut Connection,
     direction: Direction,
-    wanted: &str,
+    wanted: &DeviceChoice,
     previous: Option<&str>,
 ) -> Result<Option<String>> {
-    if wanted == "default" {
+    let DeviceChoice::Named(wanted) = wanted else {
         return Ok(None);
-    }
+    };
     let devices = connection.devices(direction)?;
     let found = pulse::matching(&devices, wanted, previous);
     let names = |devices: &[&Device]| {
-        let names: Vec<String> = devices
-            .iter()
-            .map(|d| format!("{:?} ({})", d.description, d.name))
-            .collect();
+        let names: Vec<String> = devices.iter().map(ToString::to_string).collect();
         names.join(", ")
     };
     let Some(device) = found.first() else {
@@ -153,7 +150,7 @@ impl<'a> AudioStream<'a> {
         match opened {
             Ok((capture, device)) => {
                 if previous != Some(device.name.as_str()) {
-                    info!("Listening to {:?} ({})", device.description, device.name);
+                    info!("Listening to {device}");
                 }
                 self.device = Some(device.name);
                 self.capture = Ok(capture);

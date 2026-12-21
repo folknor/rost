@@ -206,7 +206,7 @@ fn a_real_server_is_heard() -> Result<()> {
     let env = |name: &str| env::var(name).and_then(|value| value.into_string().ok());
     let mut config = config()?;
     if let Some(input) = env("ROST_TEST_INPUT") {
-        config.input_device = input;
+        config.input_device = input.into();
     }
     list_devices()?;
     let seconds = env("ROST_TEST_SECONDS").map_or(Ok(3), |s| s.parse())?;

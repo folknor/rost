@@ -20,10 +20,10 @@ pub struct Config {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AudioConfig {
-    #[serde(default = "default_str")]
-    pub input_device: String,
-    #[serde(default = "default_str")]
-    pub output_device: String,
+    #[serde(default, deserialize_with = "device_choice")]
+    pub input_device: DeviceChoice,
+    #[serde(default, deserialize_with = "device_choice")]
+    pub output_device: DeviceChoice,
     /// Path to WAV file played on wake word detection
     pub wake_sound: Option<String>,
     /// Volume for sound effects (wake) (0.0-1.0)
@@ -112,8 +112,26 @@ pub struct SttConfig {
 fn default_volume() -> f32 {
     1.0
 }
-fn default_str() -> String {
-    "default".into()
+#[derive(Debug, Default)]
+pub enum DeviceChoice {
+    #[default]
+    ServerDefault,
+    Named(String),
+}
+
+impl From<String> for DeviceChoice {
+    fn from(name: String) -> Self {
+        // The legacy string syntax reserves "default" for server selection.
+        if name == "default" {
+            Self::ServerDefault
+        } else {
+            Self::Named(name)
+        }
+    }
+}
+
+fn device_choice<'de, D: Deserializer<'de>>(deserializer: D) -> Result<DeviceChoice, D::Error> {
+    String::deserialize(deserializer).map(DeviceChoice::from)
 }
 fn default_models_dir() -> String {
     "./models/wake_word".into()

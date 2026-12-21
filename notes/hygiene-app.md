@@ -116,20 +116,6 @@ only holder of the constant, and `disallowed_methods` on `Instant::now` outside
 the audio and pulse modules. (app-pipeline 1.4, 6.1; wake 1, 6, other; vad-onnx
 1.7, 3.2, 6)
 
-## APP-006 - Device choice is a magic string, and devices are formatted three ways
-
-The literal device name `"default"` is spelled in `config::default_str`,
-`audio::choose_device` (`wanted == "default"`), `playback::AudioPlayer::new`
-(`unwrap_or("default")` in a log) and the `ROST_TEST_OUTPUT` fallback. The rule
-"the string default means the server's default" lives only in `choose_device`,
-and a device whose name or description really is `default` can never be chosen.
-`pulse::matching` uses `contains`, case-sensitively, on the description, so
-`input_device = "M"` matches most devices, with only a warning. Device listings
-are formatted in `list_devices` (`"{:?} ({})"`), in `choose_device`'s `names`
-closure and in `AudioStream::reopen` ("Listening to {:?} ({})"). Suggested:
-config deserialises into `enum DeviceChoice { ServerDefault, Named(String) }`,
-and one `Display for Device`. Enforcement: the type. (app-host 1.7, 3.2, other)
-
 ## APP-007 - Sizes and formats inside the audio host layer have more than one spelling
 
 - Chunk sizes: `CHUNK_SAMPLES = 512` (32 ms) in `audio.rs`, `FRAGMENT_MS = 32`
