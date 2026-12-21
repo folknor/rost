@@ -1,3 +1,5 @@
+#![deny(clippy::print_stdout)]
+
 use std::path::Path;
 
 use anyhow::{Context, Result};

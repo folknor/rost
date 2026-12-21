@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::print_stdout))]
+
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use rost_whisper::Cancel;
@@ -23,6 +25,14 @@ mod stt;
 mod vad;
 mod wakeword;
 mod ydotool;
+
+// Keep command results on stdout and tracing diagnostics on stderr.
+#[allow(clippy::print_stdout)]
+mod report {
+    pub(crate) fn line(message: std::fmt::Arguments<'_>) {
+        println!("{message}");
+    }
+}
 
 use config::Config;
 use listener::{Event, Listener};
@@ -82,7 +92,7 @@ enum Command {
     },
 }
 
-fn main() -> Result<()> {
+fn init_tracing() {
     use tracing_subscriber::EnvFilter;
     let filter = match audio::env::var("RUST_LOG") {
         Some(value) => match value.to_str() {
@@ -97,8 +107,14 @@ fn main() -> Result<()> {
         },
         None => EnvFilter::new("info"),
     };
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .init();
+}
 
+fn main() -> Result<()> {
+    init_tracing();
     let cli = Cli::parse();
 
     if matches!(cli.command, Some(Command::Devices)) {
@@ -224,12 +240,14 @@ fn run_probe_vad(path: &std::path::Path, config: &Config) -> Result<()> {
         .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
         .map_or(0, |(i, _)| i);
     let max_t = max_idx as f32 * 512.0 / 16_000.0;
-    info!("VAD frames={n} max={max:.4}@t={max_t:.2}s min={min:.4} avg={avg:.4}");
+    report::line(format_args!(
+        "VAD frames={n} max={max:.4}@t={max_t:.2}s min={min:.4} avg={avg:.4}"
+    ));
     // Show ALL high-ish frames
     for (i, &p) in probs.iter().enumerate() {
         if p > 0.05 {
             let t = i as f32 * 512.0 / 16_000.0;
-            println!("  [{i:4}] t={t:.2}s prob={p:.4}");
+            report::line(format_args!("  [{i:4}] t={t:.2}s prob={p:.4}"));
         }
     }
     Ok(())
@@ -265,18 +283,18 @@ fn run_probe_wakeword(path: &std::path::Path, config: &Config) -> Result<()> {
             if score.rose || score.confidence > 0.01 {
                 let t = fed as f32 / 16_000.0;
                 let mark = if score.rose { "  <- rose" } else { "" };
-                println!(
+                report::line(format_args!(
                     "  t={t:6.2}s {word} confidence = {:.4}{mark}",
                     score.confidence
-                );
+                ));
             }
         });
     }
     for (word, stats) in stats {
         if let Some((classifications, rises, max)) = stats {
-            println!(
+            report::line(format_args!(
                 "{word}: {classifications} classifications, max confidence {max:.4}, {rises} rises"
-            );
+            ));
         }
     }
     Ok(())
@@ -292,8 +310,7 @@ fn run_transcribe(path: &std::path::Path, config: &Config) -> Result<()> {
     );
     let transcriber = stt::Transcriber::new(&config.stt)?;
     let text = transcriber.transcribe(&samples, Cancel::never())?;
-    info!("Transcription: {text:?}");
-    println!("{text}");
+    report::line(format_args!("{text}"));
     Ok(())
 }
 
@@ -305,20 +322,20 @@ fn run_probe_dictation(path: &std::path::Path, config: &Config) -> Result<()> {
     let mut probe = pipeline::probe(&transcriber);
     let mut report = |event: Event, at: f32| {
         match &event {
-            Event::Started => println!("t={at:7.2}s wake word"),
+            Event::Started => report::line(format_args!("t={at:7.2}s wake word")),
             Event::Piece(piece) => {
                 let how = if piece.forced {
                     "without a pause"
                 } else {
                     "in a pause"
                 };
-                println!("t={at:7.2}s cut {how}");
+                report::line(format_args!("t={at:7.2}s cut {how}"));
             }
             Event::Finished { reason, .. } => {
-                println!("t={at:7.2}s finished: {reason}");
+                report::line(format_args!("t={at:7.2}s finished: {reason}"));
             }
             Event::Abandoned { reason } => {
-                println!("t={at:7.2}s abandoned: {reason}");
+                report::line(format_args!("t={at:7.2}s abandoned: {reason}"));
             }
         }
         probe(event)

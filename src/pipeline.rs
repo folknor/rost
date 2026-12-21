@@ -120,10 +120,13 @@ pub fn probe(transcriber: &Transcriber) -> impl FnMut(Event) -> bool {
         Arc::new(AtomicBool::new(false)),
         |audio, cancel| {
             let text = transcribe(audio, transcriber, cancel);
-            println!("           {:.2}s: {text:?}", audio.len() as f32 / 16_000.0);
+            crate::report::line(format_args!(
+                "           {:.2}s: {text:?}",
+                audio.len() as f32 / 16_000.0
+            ));
             text
         },
-        |text| println!("           typed: {text:?}"),
+        |text| crate::report::line(format_args!("           typed: {text:?}")),
     );
     move |event| {
         let accepted = pipeline.handle(event);

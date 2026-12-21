@@ -211,8 +211,8 @@ pub fn run(
     let mut samples = Vec::new();
 
     for i in 1..=num_samples {
-        print!("Sample {i}/{num_samples}: Press Enter, then say the word...");
-        std::io::stdout().flush()?;
+        eprint!("Sample {i}/{num_samples}: Press Enter, then say the word...");
+        std::io::stderr().flush()?;
         let mut line = String::new();
         ensure!(
             std::io::stdin().read_line(&mut line)? != 0,
@@ -223,7 +223,7 @@ pub fn run(
             audio_stream.drain();
             extractor.reset();
             vad.reset();
-            println!("  Recording... speak now!");
+            eprintln!("  Recording... speak now!");
             record(
                 || audio_stream.recv(),
                 |chunk| extractor.process(chunk),
@@ -233,7 +233,7 @@ pub fn run(
         })
         .with_context(|| format!("Could not record sample {i}/{num_samples}"))?;
 
-        println!(
+        eprintln!(
             "  Got {:.1}s of audio, {} embeddings.",
             duration,
             embeddings.len()
@@ -245,13 +245,13 @@ pub fn run(
 
     enrollment.save(&path)?;
 
-    println!(
-        "\nEnrolled '{}' with {} samples, DTW threshold {:.4}, saved to {}",
+    crate::report::line(format_args!(
+        "Enrolled '{}' with {} samples, DTW threshold {:.4}, saved to {}",
         name,
         enrollment.samples.len(),
         enrollment.threshold,
         path.display()
-    );
+    ));
 
     // Dropping the stream shuts down capture here and on early returns.
     drop(audio_stream);
@@ -264,8 +264,8 @@ fn retry_take(
     for _ in 0..MAX_ATTEMPTS {
         match attempt()? {
             Some(sample) if !sample.0.is_empty() => return Ok(sample),
-            Some(_) => println!("  Recording was too short to produce embeddings."),
-            None => println!("  No speech detected."),
+            Some(_) => eprintln!("  Recording was too short to produce embeddings."),
+            None => eprintln!("  No speech detected."),
         }
     }
     anyhow::bail!("No usable recording after {MAX_ATTEMPTS} attempts")

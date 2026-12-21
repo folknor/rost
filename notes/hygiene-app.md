@@ -145,26 +145,11 @@ that, review. (app-host 1.4, 1.5, 10.2)
   the model path from the configured VAD settings. Decide which enrollment
   settings should be configurable before exposing them.
 
-## APP-010 - Subcommand results and diagnostics share stdout and tracing with no rule
+## APP-010 - Route device listings through the CLI result reporter
 
-- `run_probe_vad` sends its summary to `info!` and its frames to stdout, so
-  `RUST_LOG=warn` loses the summary and keeps the frames.
-- `run_probe_wakeword` sends both to stdout, except "Loaded WAV", which is
-  `info!`.
-- `run_transcribe` prints the text both with `info!` and with `println!`.
-- `detect::run` prints everything with `println!`: the loaded templates, the
-  threshold, "Listening...", distances and `>>> DETECTED`. Errors go through
-  anyhow, and the AudioStream and extractor log through tracing, so the
-  operator sees two formats interleaved. There is no tracing at all for the
-  loaded enrollment, the chosen threshold or detections, so `RUST_LOG` controls
-  nothing in `detect`.
-- `enroll.rs` uses `println!`/`print!` for its interactive prompts.
-
-Suggested rule: subcommand results go to stdout through one report module, and
-diagnostics go through tracing. Enforcement: `print_stdout = "deny"` workspace
-wide, with an `#[allow]` on the report module and the CLI modules, and denied
-outright in `wakeword`, `embedding` and `dtw`. (app-host 3.1; app-pipeline 3.1;
-wake 3)
+`src/audio.rs` emits microphone and speaker listings with `info!`.
+`rost devices` needs the listing even when tracing is filtered out. Return
+the listing to the command so it can report the result to stdout.
 
 ## APP-011 - Log lines omit the dictation id, use levels without a rule, and flood on persistent faults
 
@@ -376,3 +361,9 @@ Finished dictations are queued in FIFO order and the app logs when one is
 queued for typing. Window focus can change before or during typing. Decide
 whether the user should be able to withdraw a finished dictation and how to
 identify it. Exercise any new policy with two dictations and a delayed worker.
+
+## APP-141 - The interactive enrollment prompt depends on terminal echo
+
+`src/enroll.rs` writes the prompt without a newline and relies on terminal
+echo to separate it from the recording status. With redirected input or
+terminal echo disabled, both appear on the same stderr line.

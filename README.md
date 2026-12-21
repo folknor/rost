@@ -206,8 +206,8 @@ brokkr run -- detect --name submit --verbose
 ```
 
 Detection uses the saved cutoff. Use `--verbose` to compare DTW distances for
-fresh takes and unrelated speech. Use `--threshold` to override the cutoff for
-that run. Higher DTW cutoffs accept more matches. Enrolled templates are used
+fresh takes and unrelated speech on stderr. Detections go to stdout. Use
+`--threshold` to override the cutoff for that run. Higher DTW cutoffs accept more matches. Enrolled templates are used
 by `detect`. Live dictation uses ONNX classifiers.
 
 **Tips:**

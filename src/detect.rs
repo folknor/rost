@@ -34,17 +34,16 @@ pub fn run(
     let matcher = dtw::Matcher::new(templates.iter().map(Vec::as_slice))
         .with_context(|| format!("No templates in {}", path.display()))?;
 
-    println!(
-        "Loaded '{}': {} templates, lengths {:?}",
+    tracing::info!(
         name,
-        templates.len(),
-        template_lengths,
+        templates = templates.len(),
+        ?template_lengths,
+        threshold,
+        "Loaded enrollment"
     );
-    println!("Threshold: {threshold}");
-    println!("Listening... (Ctrl+C to stop)\n");
-
     let mut audio_stream =
         AudioStream::start(audio_config).context("Failed to start audio capture")?;
+    tracing::info!("Listening... (Ctrl+C to stop)");
 
     // Sliding window of recent embeddings
     let window_capacity = matcher.window_capacity();
@@ -73,12 +72,14 @@ pub fn run(
 
             if let Some(best_dist) = matcher.distance(&window) {
                 if verbose && verbose_phase == 0 {
-                    println!("  distance: {best_dist:.4}");
+                    eprintln!("  distance: {best_dist:.4}");
                 }
 
                 let rested = last_detection.is_none_or(|t| t.elapsed() >= refractory_period);
                 if best_dist < threshold && rested {
-                    println!(">>> DETECTED '{name}' (distance: {best_dist:.4})");
+                    crate::report::line(format_args!(
+                        ">>> DETECTED '{name}' (distance: {best_dist:.4})"
+                    ));
                     last_detection = Some(Instant::now());
                     window.clear();
                 }

@@ -1,3 +1,5 @@
+#![deny(clippy::print_stdout)]
+
 use crate::embedding::{EMBEDDING_DIM, Embedding};
 
 /// Cosine distance between two embedding vectors: 1.0 - cosine_similarity.
