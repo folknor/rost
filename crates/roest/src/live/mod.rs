@@ -40,13 +40,16 @@
 //! with [`Live::retry`] if it was interrupted and may run again. A completed preview never counts
 //! as final. A final run before its piece is cut counts only once the cut matches it.
 //!
-//! Text is passed on as the model wrote it, repetitions and all.
+//! [`Live::apply`] passes text on as the model wrote it, repetitions and all.
+//! For the text røst types, run finals through [`filter::Cleaner`] and give
+//! the result to [`Live::apply_final`].
 
 use std::ops::Range;
 
 use crate::vad::{FRAME_SAMPLES, FrameBuffer, SAMPLE_RATE, Stream, Threshold};
 use roest_whisper::{Cancel, Engine, PreparedOptions, Result, Transcript};
 
+pub mod filter;
 mod job;
 #[cfg(feature = "listen")]
 mod listener;

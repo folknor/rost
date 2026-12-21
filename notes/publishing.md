@@ -28,9 +28,9 @@ dependencies"). All three were absent from the registry index when checked.
 
 ## Open
 
-- The text filters in `crates/roest-cli/src/stt.rs` (hallucinations, repetition loops, the
-  full-context retry) are the program's. `LiveListener` users get the raw text. Moving them
-  into `live` as an optional text policy was agreed as in scope, not done.
+- `roest::live::filter::Cleaner` gives library users the text the program types. Previews
+  are never filtered, so a hallucination can show in the live line until its final comes.
+  `live::transcribe`, which the bench's score uses, still returns raw text.
 - The typing pipeline still uses the final-only `Listener`. It could type `LiveListener`
   finals and use `Snapshot::committed_with` for its gap mark.
 - `roest-cli`'s unit tests read the repository's `config.toml`, outside the package, so

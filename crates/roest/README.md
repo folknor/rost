@@ -36,9 +36,12 @@ repository, does.
 
 `LiveListener` follows the listener's own recording. It hands out jobs: previews of the text
 so far, and the final text of each piece. Run them where you like and give back the results.
+`Cleaner` gives the final text without known hallucinations and repetition loops, as `rost`
+types it. Its observer gets what it did.
 
 ```rust,no_run
 use roest::listen::{EmbeddingExtractor, Event, Listener, WakeWords, Word};
+use roest::live::filter::Cleaner;
 use roest::live::{Job, ListenerEvent, LiveListener};
 use roest::vad::{EndpointOptions, Silero, Threshold};
 use roest_whisper::{Cancel, Engine, EngineOptions, Language, TranscribeOptions};
@@ -106,6 +109,7 @@ fn live_text(microphone: impl Iterator<Item = Vec<f32>>) -> Result<()> {
     )?;
     let options = TranscribeOptions::new(Language::NORWEGIAN);
     let preview = Job::prepare_preview(&engine, &options)?;
+    let cleaner = Cleaner::new(&engine, &options)?;
     let final_decode = engine.prepare_options(options)?;
 
     let mut live = LiveListener::new(listener()?);
@@ -118,10 +122,19 @@ fn live_text(microphone: impl Iterator<Item = Vec<f32>>) -> Result<()> {
         });
         // One job at a time, here on this thread. A real program uses a worker.
         if let Some(job) = live.job() {
-            match job.run((&engine, &final_decode), (&engine, &preview), Cancel::never()) {
-                Ok(report) => live.apply(&job, &report.transcript),
-                Err(_) if job.is_preview() => live.retry(&job),
-                Err(_) => live.fail_final(&job),
+            if job.is_preview() {
+                // Previews show Whisper's own text.
+                match job.run((&engine, &final_decode), (&engine, &preview), Cancel::never()) {
+                    Ok(report) => live.apply(&job, &report.transcript),
+                    Err(_) => live.retry(&job),
+                }
+            } else {
+                // Finals are cleaned as `rost` cleans what it types.
+                let cancel = Cancel::never();
+                match cleaner.final_text(&job, &engine, &final_decode, cancel, &mut |_| {}) {
+                    Ok(text) => live.apply_final(&job, text),
+                    Err(_) => live.fail_final(&job),
+                }
             }
         }
         if let Some(now) = live.snapshot() {
