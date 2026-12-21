@@ -91,6 +91,10 @@ impl<F: Fn(&[u32]) -> Vec<(u32, f32)>> Scripted<F> {
 }
 
 impl<F: Fn(&[u32]) -> Vec<(u32, f32)>> TokenModel for Scripted<F> {
+    fn reductions(&self) -> Isa {
+        Isa::detect()
+    }
+
     fn context_limit(&self) -> usize {
         self.context
     }
@@ -180,7 +184,7 @@ fn decode(
     window: Window,
 ) -> DecodedWindow {
     let cancel = Cancel::never();
-    decode_window(model, &vocab(), Isa::detect(), options, window, cancel).expect("it decodes")
+    decode_window(model, &vocab(), options, window, cancel).expect("it decodes")
 }
 
 /// Says `tokens` one after another, then ends.
@@ -392,9 +396,8 @@ fn prompts_follow_the_options_and_the_model() {
             language,
             ..options()
         };
-        let isa = Isa::detect();
         let cancel = Cancel::never();
-        decode_window(&mut model, &english, isa, &options, WINDOW, cancel).map(|_| model.prompts)
+        decode_window(&mut model, &english, &options, WINDOW, cancel).map(|_| model.prompts)
     };
     assert_eq!(run(Language::ENGLISH).ok(), Some(vec![vec![11]]));
     assert!(matches!(run(Language::NORWEGIAN), Err(Error::Options(_))));
@@ -688,9 +691,8 @@ fn broken_scores_are_an_error() {
     for bad in [f32::NAN, f32::INFINITY] {
         let script = |text: &[u32]| vec![(A, if text.len() == 1 { bad } else { 0.9 })];
         let mut model = Scripted::new(script);
-        let isa = Isa::detect();
         let cancel = Cancel::never();
-        let result = decode_window(&mut model, &vocab(), isa, &options(), window, cancel);
+        let result = decode_window(&mut model, &vocab(), &options(), window, cancel);
         assert!(matches!(
             result,
             Err(Error::Scores {
@@ -702,8 +704,8 @@ fn broken_scores_are_an_error() {
     }
     let mut model = Scripted::new(says(&[A]));
     model.no_speech = f32::NAN;
-    let (isa, cancel) = (Isa::detect(), Cancel::never());
-    let result = decode_window(&mut model, &vocab(), isa, &options(), window, cancel);
+    let cancel = Cancel::never();
+    let result = decode_window(&mut model, &vocab(), &options(), window, cancel);
     assert!(matches!(
         result,
         Err(Error::Scores {
@@ -718,8 +720,8 @@ fn broken_scores_are_an_error() {
 fn a_context_without_room_for_the_prompt_is_an_error() {
     let mut model = Scripted::new(says(&[A]));
     model.context = 2;
-    let (isa, cancel) = (Isa::detect(), Cancel::never());
-    let result = decode_window(&mut model, &vocab(), isa, &options(), WINDOW, cancel);
+    let cancel = Cancel::never();
+    let result = decode_window(&mut model, &vocab(), &options(), WINDOW, cancel);
     assert!(matches!(
         result,
         Err(Error::Options(crate::OptionError::TextContext {
@@ -745,15 +747,7 @@ fn it_can_be_cancelled_at_every_token() {
             ..options()
         };
         let cancel = Cancel::when(&stop);
-        decode_window(
-            &mut model,
-            &vocab(),
-            Isa::detect(),
-            &retries,
-            WINDOW,
-            cancel,
-        )
-        .map(|_| ())
+        decode_window(&mut model, &vocab(), &retries, WINDOW, cancel).map(|_| ())
     };
     assert!(run(usize::MAX).is_ok());
     let total = asked.get();
@@ -812,16 +806,9 @@ fn draft_verification_uses_the_greedy_rules_and_stops_at_the_first_mismatch() {
         (&[A, B, u32::MAX], 2),
     ] {
         let mut model = Scripted::new(says(&tokens));
-        let result = decode_window_with_draft(
-            &mut model,
-            &vocab(),
-            Isa::detect(),
-            &opts,
-            WINDOW,
-            draft,
-            Cancel::never(),
-        )
-        .expect("verified");
+        let result =
+            decode_window_with_draft(&mut model, &vocab(), &opts, WINDOW, draft, Cancel::never())
+                .expect("verified");
         assert_eq!(result, expected);
         assert_eq!(model.prompts.len(), 1);
         assert_eq!(model.steps, steps);
@@ -833,7 +820,6 @@ fn draft_verification_uses_the_greedy_rules_and_stops_at_the_first_mismatch() {
         let result = decode_window_with_draft(
             &mut model,
             &vocab(),
-            Isa::detect(),
             &opts,
             WINDOW,
             &tokens,
@@ -847,13 +833,6 @@ fn draft_verification_uses_the_greedy_rules_and_stops_at_the_first_mismatch() {
 fn beam_width_beyond_model_capacity_returns_an_options_error() {
     let mut model = Scripted::new(|_| vec![]);
     model.capacity = 1;
-    let result = decode_window(
-        &mut model,
-        &vocab(),
-        Isa::detect(),
-        &beam(2),
-        WINDOW,
-        Cancel::never(),
-    );
+    let result = decode_window(&mut model, &vocab(), &beam(2), WINDOW, Cancel::never());
     assert!(matches!(result, Err(Error::Options(_))));
 }

@@ -3,9 +3,7 @@
 
 use std::num::NonZeroUsize;
 
-use crate::kernels::{
-    Compute, Isa, LayerNorm, Linear, Matrix, Q5_0_BLOCK, Q5_0_BLOCK_BYTES, dequantize,
-};
+use crate::kernels::{Compute, Isa, LayerNorm, Linear, Q5_0_BLOCK, Q5_0_BLOCK_BYTES, dequantize};
 use crate::mel::Mel;
 use crate::model::{
     AudioProjection, CrossAttention, DecoderLayer, DecoderWeights, EncoderLayer, EncoderWeights,
@@ -116,14 +114,14 @@ impl Plain {
     }
 
     /// Stacks matrices the way the model wants them.
-    fn pack(isa: Isa, format: Format, parts: &[&Self]) -> Linear {
+    fn pack(compute: &Compute, format: Format, parts: &[&Self]) -> Linear {
         let cols = parts[0].cols;
         let blocks: Vec<u8> = parts.iter().flat_map(|p| p.blocks.clone()).collect();
         let weights: Vec<f32> = parts.iter().flat_map(|p| p.weights.clone()).collect();
         let rows = weights.len() / cols;
         let weight = match format {
-            Format::F32 => Matrix::from_f32(isa, rows, cols, &weights),
-            Format::Q5_0 => Matrix::from_q5_0(isa, rows, cols, &blocks),
+            Format::F32 => compute.matrix_f32(rows, cols, &weights),
+            Format::Q5_0 => compute.matrix_q5_0(rows, cols, &blocks),
         };
         let bias = parts.iter().any(|p| p.bias.is_some()).then(|| {
             parts
@@ -178,17 +176,17 @@ impl Attention {
         }
     }
 
-    fn packed(&self, isa: Isa, format: Format) -> SelfAttention {
+    fn packed(&self, compute: &Compute, format: Format) -> SelfAttention {
         SelfAttention {
-            query_key_value: Plain::pack(isa, format, &[&self.query, &self.key, &self.value]),
-            out: Plain::pack(isa, format, &[&self.out]),
+            query_key_value: Plain::pack(compute, format, &[&self.query, &self.key, &self.value]),
+            out: Plain::pack(compute, format, &[&self.out]),
         }
     }
 
-    fn packed_cross(&self, isa: Isa, format: Format) -> CrossAttention {
+    fn packed_cross(&self, compute: &Compute, format: Format) -> CrossAttention {
         CrossAttention {
-            query: Plain::pack(isa, format, &[&self.query]),
-            out: Plain::pack(isa, format, &[&self.out]),
+            query: Plain::pack(compute, format, &[&self.query]),
+            out: Plain::pack(compute, format, &[&self.out]),
         }
     }
 
@@ -236,10 +234,10 @@ impl Hidden {
         }
     }
 
-    fn packed(&self, isa: Isa, format: Format) -> FeedForward {
+    fn packed(&self, compute: &Compute, format: Format) -> FeedForward {
         FeedForward {
-            expand: Plain::pack(isa, format, &[&self.expand]),
-            contract: Plain::pack(isa, format, &[&self.contract]),
+            expand: Plain::pack(compute, format, &[&self.expand]),
+            contract: Plain::pack(compute, format, &[&self.contract]),
         }
     }
 
@@ -264,7 +262,7 @@ pub struct Tiny {
 }
 
 impl Tiny {
-    pub fn new(isa: Isa, format: Format) -> Self {
+    pub fn new(compute: &Compute, format: Format) -> Self {
         let random = &mut Random::new(5);
         let conv1 = Plain::new(random, STATE, 3 * BINS, true);
         let conv2 = Plain::new(random, STATE, 3 * STATE, true);
@@ -280,16 +278,16 @@ impl Tiny {
             .collect();
         let encoder = EncoderWeights {
             heads: AUDIO_HEADS,
-            conv1: Plain::pack(isa, format, &[&conv1]),
-            conv2: Plain::pack(isa, format, &[&conv2]),
+            conv1: Plain::pack(compute, format, &[&conv1]),
+            conv2: Plain::pack(compute, format, &[&conv2]),
             positions: random.numbers(AUDIO_CONTEXT * STATE, 0.5, 0.0),
             layers: audio_layers
                 .iter()
                 .map(|(attention, hidden)| EncoderLayer {
                     attention_norm: attention.norm.clone(),
-                    attention: attention.packed(isa, format),
+                    attention: attention.packed(compute, format),
                     feed_forward_norm: hidden.norm.clone(),
-                    feed_forward: hidden.packed(isa, format),
+                    feed_forward: hidden.packed(compute, format),
                 })
                 .collect(),
         };
@@ -300,20 +298,20 @@ impl Tiny {
         let decoder = DecoderWeights {
             audio: AudioProjection {
                 norm: layer_norm(random),
-                stacks: vec![Plain::pack(isa, format, &parts)],
+                stacks: vec![Plain::pack(compute, format, &parts)],
             },
             heads: TEXT_HEADS,
-            embedding: Plain::pack(isa, format, &[&embedding]),
+            embedding: Plain::pack(compute, format, &[&embedding]),
             positions: random.numbers(TEXT_CONTEXT * STATE, 0.5, 0.0),
             layers: text_layers
                 .iter()
                 .map(|(attention, cross, hidden)| DecoderLayer {
                     self_attention_norm: attention.norm.clone(),
-                    self_attention: attention.packed(isa, format),
+                    self_attention: attention.packed(compute, format),
                     cross_attention_norm: cross.norm.clone(),
-                    cross_attention: cross.packed_cross(isa, format),
+                    cross_attention: cross.packed_cross(compute, format),
                     feed_forward_norm: hidden.norm.clone(),
-                    feed_forward: hidden.packed(isa, format),
+                    feed_forward: hidden.packed(compute, format),
                 })
                 .collect(),
             norm: layer_norm(random),

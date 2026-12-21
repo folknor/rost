@@ -2,9 +2,6 @@
 
 use super::buffer::{Half, Line};
 
-#[cfg(target_arch = "x86_64")]
-pub use x86::{Avx, Avx2};
-
 /// Operations on vectors of 256 bits. A value of an implementing type is proof that this CPU has the
 /// instructions, since it can only be made from an [`super::Isa`].
 ///
@@ -74,28 +71,8 @@ pub trait Simd: Copy {
 mod x86 {
     use std::arch::x86_64::*;
 
-    use super::super::isa::{Isa, Level};
+    use super::super::isa::{Avx, Avx2};
     use super::{Half, Line, Simd};
-
-    /// AVX for floats, SSSE3 and SSE4.1 for integers.
-    #[derive(Clone, Copy)]
-    pub struct Avx(());
-
-    /// AVX2 and FMA.
-    #[derive(Clone, Copy)]
-    pub struct Avx2(());
-
-    impl Avx {
-        pub fn new(isa: Isa) -> Option<Self> {
-            (isa.level() >= Level::Avx).then_some(Self(()))
-        }
-    }
-
-    impl Avx2 {
-        pub fn new(isa: Isa) -> Option<Self> {
-            (isa.level() >= Level::Avx2).then_some(Self(()))
-        }
-    }
 
     /// Calls an intrinsic. Only for the methods of [`Avx`] and [`Avx2`], and the functions they call.
     macro_rules! cpu {

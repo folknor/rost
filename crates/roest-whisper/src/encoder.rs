@@ -47,14 +47,14 @@ impl EncoderState {
         cancel: Cancel<'_>,
     ) -> Result<()> {
         cancel.check()?;
-        let (isa, heads, layers) = (compute.isa(), weights.heads, weights.layers.len());
+        let (heads, layers) = (weights.heads, weights.layers.len());
         let state = weights.norm.gain.len();
         let context = self.context();
         assert!(self.positions > 0, "no encoded window");
         assert_eq!(self.rows.len(), self.positions * state);
         assert_eq!(weights.audio.norm.gain.len(), state);
         let fits = |c: &KeyValues| {
-            c.isa() == isa
+            compute.accepts(c)
                 && c.heads() == heads
                 && c.state() == state
                 && c.format() == format
@@ -63,7 +63,7 @@ impl EncoderState {
         if audio.layers.len() != layers || !audio.layers.iter().all(fits) {
             audio.layers.clear();
             audio.layers.resize_with(layers, || {
-                KeyValues::with_format(isa, heads, state, context, format)
+                compute.key_values_with_format(heads, state, context, format)
             });
         }
         audio
@@ -131,14 +131,14 @@ pub fn encode(
 
     state.context = most;
     let fits = |cache: &KeyValues| {
-        cache.isa() == compute.isa()
+        compute.accepts(cache)
             && cache.heads() == weights.heads
             && cache.state() == width
             && cache.capacity() >= most
     };
     if !state.keys_values.as_ref().is_some_and(fits) {
         // Reserved, not touched: only what windows write is ever initialized.
-        state.keys_values = Some(KeyValues::new(compute.isa(), weights.heads, width, most));
+        state.keys_values = Some(compute.key_values(weights.heads, width, most));
     }
     let keys_values = state.keys_values.as_mut().expect("made above");
     for layer in &weights.layers {
@@ -209,7 +209,7 @@ mod tests {
     fn windows_of_any_length_match_the_reference() {
         let compute = compute(3);
         for (format, tolerance) in Format::WITH_TOLERANCE {
-            let tiny = Tiny::new(compute.isa(), format);
+            let tiny = Tiny::new(&compute, format);
             // One state for all, so that nothing of a longer window may leak into a shorter one.
             let mut state = EncoderState::default();
             let windows = [(0, AUDIO_CONTEXT), (0, 5), (4, 7), (13, 3), (0, 1), (99, 2)];
@@ -227,13 +227,7 @@ mod tests {
             let run = |threads| {
                 let compute = compute(threads);
                 let mut state = EncoderState::default();
-                encoded(
-                    &Tiny::new(compute.isa(), format),
-                    &compute,
-                    2,
-                    9,
-                    &mut state,
-                );
+                encoded(&Tiny::new(&compute, format), &compute, 2, 9, &mut state);
                 reference::bits(&state.rows)
             };
             assert_eq!(run(1), run(5));
@@ -243,7 +237,7 @@ mod tests {
     #[test]
     fn a_cancelled_window_is_no_window() {
         let compute = compute(2);
-        let tiny = Tiny::new(compute.isa(), Format::F32);
+        let tiny = Tiny::new(&compute, Format::F32);
         let mut state = EncoderState::default();
         encoded(&tiny, &compute, 0, 6, &mut state);
         let expected = reference::bits(&state.rows);
@@ -269,7 +263,7 @@ mod tests {
     #[should_panic(expected = "13 positions")]
     fn more_positions_than_the_model_has_are_refused() {
         let compute = compute(1);
-        let tiny = Tiny::new(compute.isa(), Format::F32);
+        let tiny = Tiny::new(&compute, Format::F32);
         encoded(&tiny, &compute, 0, 13, &mut EncoderState::default());
     }
 }

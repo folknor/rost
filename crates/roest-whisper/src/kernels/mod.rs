@@ -1,8 +1,10 @@
 //! The arithmetic: everything that gains from vector instructions goes through here.
 //!
 //! [`Compute`] has the operations that spread over threads, [`Isa`] the ones on a single slice.
-//! Weights ([`Matrix`]) and cached keys and values ([`KeyValues`]) are opaque, so that each
-//! instruction set can keep them in the layout it reads fastest.
+//! Build weights ([`Matrix`]) and caches ([`KeyValues`]) through the same [`Compute`].
+//! AVX and AVX2 share a panel layout. Scalar kernels require plain rows.
+//! Dispatch on the checked enum at the operation boundary. Only the vector
+//! arm can enter the SIMD kernels, which share one implementation per operation.
 //!
 //! The scalar kernels define the right result, and the vector ones are tested against them. Those may
 //! round differently, but for any [`Isa`] the result must not depend on the number of threads.
@@ -29,15 +31,16 @@ mod simd;
 mod tests;
 mod vector;
 mod window;
-pub(crate) use vector::{accumulate, relative};
+pub(crate) use matrix::VectorProduct;
 
 pub(crate) use window::{Inputs as AudioInputs, Window};
 
 use std::num::NonZeroUsize;
 
-pub use isa::{Isa, Level};
+pub use isa::{Isa, Level, VectorIsa};
 pub use key_values::{Branches, Format, KeyValues, Run, Seen};
 pub use matrix::Matrix;
+use matrix::Product;
 pub use q5_0::{BLOCK as Q5_0_BLOCK, BLOCK_BYTES as Q5_0_BLOCK_BYTES, dequantize, f16_to_f32};
 
 pub(crate) use buffer::{LINE as PANEL, with_floats};
@@ -235,16 +238,11 @@ impl Compute {
     /// [`Self::linear`] for one block of rows.
     fn product(&self, layer: &Linear, input: Rows<'_>, out: &mut [f32], epilogue: Epilogue) {
         let weight = &layer.weight;
-        assert_eq!(weight.isa(), self.isa, "weights packed for another CPU");
         assert_eq!(input.width(), weight.cols());
         assert_eq!(Some(out.len()), input.count().checked_mul(weight.rows()));
-        if let Some(bias) = &layer.bias {
-            assert_eq!(bias.len(), weight.rows());
-        }
-        if self.isa.level() == Level::Scalar {
-            scalar::linear(&self.pool, layer, input, out, epilogue);
-        } else {
-            products::linear(&self.pool, self.isa, layer, input, out, epilogue);
+        match self.bind(layer) {
+            Product::Scalar(product) => product.linear(input, out, epilogue),
+            Product::Vector(product) => product.linear(input, out, epilogue),
         }
     }
 
@@ -272,7 +270,7 @@ impl Compute {
         // So that the threads can divide the rows of all runs by heads.
         let heads = runs.first().map(|run| run.prefix().heads());
         for run in runs {
-            assert_eq!(run.prefix().isa(), self.isa, "cache made for another CPU");
+            assert!(self.accepts(run.prefix()), "incompatible cache layout");
             assert_eq!(run.prefix().state(), queries.width());
             assert_eq!(Some(run.prefix().heads()), heads);
             if let Seen::Branches(branches) = run.seen {
@@ -290,11 +288,10 @@ impl Compute {
 
     /// [`Self::attention`] for one block of rows.
     fn attend(&self, queries: Rows<'_>, runs: &[Run<'_>], out: &mut [f32]) {
-        if self.isa.level() == Level::Scalar {
-            scalar::attention(&self.pool, queries, runs, out);
-            return;
+        match self.isa {
+            Isa::Scalar => scalar::attention(&self.pool, queries, runs, out),
+            Isa::Vector(isa) => attention::compute(&self.pool, isa, queries, runs, out),
         }
-        attention::compute(self, queries, runs, out);
     }
 
     /// Normalizes every row of `input`, `[rows][state]`, into `out`.
@@ -305,10 +302,9 @@ impl Compute {
         assert!(state > 0 && input.len().is_multiple_of(state));
         let normalize = |input: &[f32], out: &mut [f32]| {
             for (input, out) in input.chunks_exact(state).zip(out.chunks_exact_mut(state)) {
-                if self.isa.level() == Level::Scalar {
-                    scalar::layer_norm(norm, input, out);
-                } else {
-                    vector::layer_norm(self.isa, norm, input, out);
+                match self.isa {
+                    Isa::Scalar => scalar::layer_norm(norm, input, out),
+                    Isa::Vector(isa) => vector::layer_norm(isa, norm, input, out),
                 }
             }
         };
@@ -410,22 +406,22 @@ impl Isa {
     /// The exact GELU, `x * (1 + erf(x / sqrt(2))) / 2`, which Whisper was trained with. ggml uses
     /// the `tanh` approximation instead, so its activations differ slightly.
     pub fn gelu(self, x: &mut [f32]) {
-        if self.level() == Level::Scalar {
-            for v in x {
-                *v = scalar::gelu(*v);
+        match self {
+            Self::Scalar => {
+                for v in x {
+                    *v = scalar::gelu(*v);
+                }
             }
-        } else {
-            vector::gelu(self, x);
+            Self::Vector(isa) => vector::gelu(isa, x),
         }
     }
 
     /// Turns scores into probabilities. At least one score must be finite, and the others can be
     /// negative infinity.
     pub fn softmax(self, x: &mut [f32]) {
-        if self.level() == Level::Scalar {
-            scalar::softmax(x);
-        } else {
-            vector::softmax(self, x, 1.0);
+        match self {
+            Self::Scalar => scalar::softmax(x),
+            Self::Vector(isa) => vector::softmax(isa, x, 1.0),
         }
     }
 
@@ -435,10 +431,23 @@ impl Isa {
     ///
     /// Subtracting it from every score gives log-probabilities.
     pub fn log_sum_exp(self, x: &[f32]) -> f32 {
-        if self.level() == Level::Scalar {
-            scalar::log_sum_exp(x)
-        } else {
-            vector::log_sum_exp(self, x)
+        match self {
+            Self::Scalar => scalar::log_sum_exp(x),
+            Self::Vector(isa) => isa.log_sum_exp(x),
         }
+    }
+}
+
+impl VectorIsa {
+    pub(crate) fn relative(self, scores: &mut [f32], max: f32) {
+        vector::relative(self, scores, max);
+    }
+
+    pub(crate) fn accumulate(self, scores: &[f32], lanes: &mut [f32; 8]) {
+        vector::accumulate(self, scores, lanes);
+    }
+
+    pub(crate) fn log_sum_exp(self, scores: &[f32]) -> f32 {
+        vector::log_sum_exp(self, scores)
     }
 }

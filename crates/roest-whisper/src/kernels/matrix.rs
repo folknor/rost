@@ -1,9 +1,11 @@
 use super::buffer::{Buffer, LINE};
-use super::isa::{Isa, Level};
+use super::isa::Layout;
 use super::q5_0::{self, BLOCK, BLOCK_BYTES};
+use super::{Compute, Isa, Linear, VectorIsa};
 use crate::error::{Error, Result};
+use crate::pool::Pool;
 
-/// A weight matrix, packed for one [`Isa`]: in plain rows for the scalar kernels, and with several
+/// A weight matrix, packed by [`Compute`]: in plain rows for the scalar kernels, and with several
 /// rows side by side for the others.
 ///
 /// Products with `f32` weights are ordinary sums of products.
@@ -19,22 +21,31 @@ use crate::error::{Error, Result};
 /// produces, and those that are not numbers give an unspecified result.
 #[derive(Debug)]
 pub struct Matrix {
-    isa: Isa,
     rows: usize,
     cols: usize,
     weights: Weights,
 }
 
 #[derive(Debug)]
-pub(super) enum Weights {
+enum Weights {
+    Rows(Plain),
+    Panels(Panels),
+}
+
+#[derive(Debug)]
+pub(super) enum Plain {
     /// `[rows][cols]`
     F32(Vec<f32>),
     /// `[rows][cols / 32]`
     Q5_0(Vec<Block>),
+}
+
+#[derive(Debug)]
+pub(super) enum Panels {
     /// `[rows / 16][cols][16]`, with zeros for the rows that the last panel lacks.
-    F32Panels(Buffer),
+    F32(Buffer),
     /// `[rows / 8][cols / 32]`, filled up in the same way.
-    Q5_0Panels(Vec<Packed>),
+    Q5_0(Vec<Packed>),
 }
 
 #[derive(Clone, Debug)]
@@ -75,12 +86,14 @@ impl Matrix {
 
     /// See the note on q5_0 above. Up to here nothing overflows, whatever the weights.
     pub const LARGEST_ACTIVATION: f32 = 1e25;
+}
 
+impl Compute {
     /// From `rows` rows of `cols` floats.
-    pub fn from_f32(isa: Isa, rows: usize, cols: usize, weights: &[f32]) -> Result<Self> {
+    pub fn matrix_f32(&self, rows: usize, cols: usize, weights: &[f32]) -> Result<Matrix> {
         check(rows, cols, weights.len(), rows.checked_mul(cols))?;
-        let weights = if isa.level() == Level::Scalar {
-            Weights::F32(weights.to_vec())
+        let weights = if self.isa().layout() == Layout::Rows {
+            Weights::Rows(Plain::F32(weights.to_vec()))
         } else {
             let mut panels = Buffer::zeros(rows.next_multiple_of(LINE) * cols);
             for (row, weights) in weights.chunks_exact(cols).enumerate() {
@@ -89,10 +102,9 @@ impl Matrix {
                     *to = weight;
                 }
             }
-            Weights::F32Panels(panels)
+            Weights::Panels(Panels::F32(panels))
         };
-        Ok(Self {
-            isa,
+        Ok(Matrix {
             rows,
             cols,
             weights,
@@ -101,7 +113,7 @@ impl Matrix {
 
     /// From `rows` rows of q5_0 blocks, as they are in a file. Matrices with equal `cols` can be
     /// stacked by joining their bytes. All scales must be finite.
-    pub fn from_q5_0(isa: Isa, rows: usize, cols: usize, blocks: &[u8]) -> Result<Self> {
+    pub fn matrix_q5_0(&self, rows: usize, cols: usize, blocks: &[u8]) -> Result<Matrix> {
         if !cols.is_multiple_of(BLOCK) {
             return Err(Error::Model(format!(
                 "a q5_0 matrix with rows of {cols}, not whole blocks of {BLOCK}"
@@ -116,8 +128,8 @@ impl Matrix {
         if blocks.iter().any(|b| b[1] & 0x7c == 0x7c) {
             return Err(Error::Model("nonfinite q5_0 scale".into()));
         }
-        let weights = if isa.level() == Level::Scalar {
-            Weights::Q5_0(
+        let weights = if self.isa().layout() == Layout::Rows {
+            Weights::Rows(Plain::Q5_0(
                 blocks
                     .iter()
                     .map(|block| {
@@ -125,7 +137,7 @@ impl Matrix {
                         Block { scale, weights }
                     })
                     .collect(),
-            )
+            ))
         } else {
             let per_row = cols / BLOCK;
             let mut groups = vec![Packed::default(); rows.div_ceil(GROUP) * per_row];
@@ -135,20 +147,59 @@ impl Matrix {
                     group.set_file_block(row % GROUP, block);
                 }
             }
-            Weights::Q5_0Panels(groups)
+            Weights::Panels(Panels::Q5_0(groups))
         };
-        Ok(Self {
-            isa,
+        Ok(Matrix {
             rows,
             cols,
             weights,
         })
     }
 
-    pub fn isa(&self) -> Isa {
-        self.isa
+    /// The public kernel API can receive a layer from another compute pool.
+    /// Check layout and bias here for both the window and decoder products.
+    pub(super) fn bind<'a>(&'a self, layer: &'a Linear) -> Product<'a> {
+        if let Some(bias) = &layer.bias {
+            assert_eq!(bias.len(), layer.weight.rows());
+        }
+        match (self.isa(), &layer.weight.weights) {
+            (Isa::Scalar, Weights::Rows(rows)) => Product::Scalar(ScalarProduct {
+                pool: self.pool(),
+                layer,
+                weights: rows,
+            }),
+            (Isa::Vector(isa), Weights::Panels(panels)) => Product::Vector(VectorProduct {
+                pool: self.pool(),
+                isa,
+                layer,
+                panels,
+            }),
+            _ => panic!("weights packed for a different kernel layout"),
+        }
     }
+}
 
+pub(super) enum Product<'a> {
+    Scalar(ScalarProduct<'a>),
+    Vector(VectorProduct<'a>),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ScalarProduct<'a> {
+    pub(super) pool: &'a Pool,
+    pub(super) layer: &'a Linear,
+    pub(super) weights: &'a Plain,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct VectorProduct<'a> {
+    pub(super) pool: &'a Pool,
+    pub(super) isa: VectorIsa,
+    pub(super) layer: &'a Linear,
+    pub(super) panels: &'a Panels,
+}
+
+impl Matrix {
     pub fn rows(&self) -> usize {
         self.rows
     }
@@ -166,30 +217,26 @@ impl Matrix {
         let per_row = self.cols / BLOCK;
         let blocks = out.as_chunks_mut::<BLOCK>().0.iter_mut();
         match &self.weights {
-            Weights::F32(weights) => {
+            Weights::Rows(Plain::F32(weights)) => {
                 out.copy_from_slice(&weights[row * self.cols..][..self.cols]);
             }
-            Weights::Q5_0(all) => {
+            Weights::Rows(Plain::Q5_0(all)) => {
                 for (out, block) in blocks.zip(&all[row * per_row..]) {
                     block.read(out);
                 }
             }
-            Weights::F32Panels(panels) => {
+            Weights::Panels(Panels::F32(panels)) => {
                 let panel = &panels[row / LINE * LINE * self.cols..];
                 for (out, &weight) in out.iter_mut().zip(panel[row % LINE..].iter().step_by(LINE)) {
                     *out = weight;
                 }
             }
-            Weights::Q5_0Panels(groups) => {
+            Weights::Panels(Panels::Q5_0(groups)) => {
                 for (out, group) in blocks.zip(&groups[row / GROUP * per_row..]) {
                     group.get(row % GROUP).read(out);
                 }
             }
         }
-    }
-
-    pub(super) fn weights(&self) -> &Weights {
-        &self.weights
     }
 }
 
@@ -262,23 +309,28 @@ mod tests {
 
     #[test]
     fn wrong_sizes_are_errors() {
-        let isa = Isa::detect();
-        assert!(Matrix::from_f32(isa, 2, 3, &[0.0; 6]).is_ok());
-        assert!(Matrix::from_f32(isa, 2, 3, &[0.0; 5]).is_err());
-        assert!(Matrix::from_f32(isa, usize::MAX, 3, &[0.0; 5]).is_err());
-        assert!(Matrix::from_f32(isa, 0, 3, &[]).is_err());
-        assert!(Matrix::from_q5_0(isa, 2, 64, &[0; 4 * BLOCK_BYTES]).is_ok());
-        assert!(Matrix::from_q5_0(isa, 2, 64, &[0; 4 * BLOCK_BYTES + 1]).is_err());
-        assert!(Matrix::from_q5_0(isa, 2, 33, &[0; 4 * BLOCK_BYTES]).is_err());
+        let compute = super::super::tests::compute(Isa::detect(), 1);
+        assert!(compute.matrix_f32(2, 3, &[0.0; 6]).is_ok());
+        assert!(compute.matrix_f32(2, 3, &[0.0; 5]).is_err());
+        assert!(compute.matrix_f32(usize::MAX, 3, &[0.0; 5]).is_err());
+        assert!(compute.matrix_f32(0, 3, &[]).is_err());
+        assert!(compute.matrix_q5_0(2, 64, &[0; 4 * BLOCK_BYTES]).is_ok());
+        assert!(
+            compute
+                .matrix_q5_0(2, 64, &[0; 4 * BLOCK_BYTES + 1])
+                .is_err()
+        );
+        assert!(compute.matrix_q5_0(2, 33, &[0; 4 * BLOCK_BYTES]).is_err());
     }
 
     #[test]
     fn nonfinite_scales_are_refused_in_every_layout() {
         for isa in Isa::all() {
+            let compute = super::super::tests::compute(isa, 1);
             for bits in [0x7c00u16, 0xfc00, 0xfe01] {
                 let mut block = [0; BLOCK_BYTES];
                 block[..2].copy_from_slice(&bits.to_le_bytes());
-                assert!(Matrix::from_q5_0(isa, 1, BLOCK, &block).is_err());
+                assert!(compute.matrix_q5_0(1, BLOCK, &block).is_err());
             }
         }
     }
@@ -313,11 +365,12 @@ mod tests {
     #[test]
     fn rows_read_back_from_every_layout() {
         for isa in Isa::all() {
+            let compute = super::super::tests::compute(isa, 1);
             // One row more than a panel holds, then fewer.
             for rows in [17, 3] {
                 let weights: Vec<f32> = (0..rows * 5u8).map(f32::from).collect();
                 let rows = usize::from(rows);
-                let matrix = Matrix::from_f32(isa, rows, 5, &weights).expect("right size");
+                let matrix = compute.matrix_f32(rows, 5, &weights).expect("right size");
                 for (i, expected) in weights.as_chunks::<5>().0.iter().enumerate() {
                     let mut row = [0.5; 5];
                     matrix.read_row(i, &mut row);
@@ -329,7 +382,7 @@ mod tests {
                     .collect();
                 let mut weights = vec![0.0; rows * 64];
                 q5_0::dequantize(&bytes, &mut weights);
-                let matrix = Matrix::from_q5_0(isa, rows, 64, &bytes).expect("right size");
+                let matrix = compute.matrix_q5_0(rows, 64, &bytes).expect("right size");
                 for (i, expected) in weights.as_chunks::<64>().0.iter().enumerate() {
                     let mut row = [0.5; 64];
                     matrix.read_row(i, &mut row);

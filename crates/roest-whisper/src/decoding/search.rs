@@ -87,7 +87,7 @@ struct Candidate {
 }
 
 pub(super) struct Search<'a> {
-    pub isa: Isa,
+    pub reductions: Isa,
     pub rules: Rules<'a>,
     pub options: &'a TranscribeOptions,
     pub room: usize,
@@ -157,7 +157,6 @@ impl Attempt {
     pub fn selections<'a>(
         &'a mut self,
         rules: &'a Rules<'_>,
-        isa: Isa,
     ) -> impl Iterator<Item = Selection<'a>> {
         let width = match self.choice {
             Choice::Likeliest { width } => width,
@@ -165,7 +164,6 @@ impl Attempt {
         };
         self.live.iter_mut().map(move |path| Selection {
             rules,
-            isa,
             progress: path.progress,
             width,
             answer: &mut path.ranked,
@@ -204,7 +202,7 @@ impl Attempt {
             scores.extend_from_slice(logits(parent));
             let total = search
                 .rules
-                .restrict(search.isa, scores, &text.progress)
+                .restrict(search.reductions, scores, &text.progress)
                 .map_err(locate)?;
             let picked = match &mut self.choice {
                 Choice::Likeliest { width: 1 } => likeliest(scores, 1),
@@ -216,7 +214,7 @@ impl Attempt {
                 Choice::Draw {
                     temperature,
                     random,
-                } => vec![draw(search.isa, scores, *temperature, random).map_err(locate)?],
+                } => vec![draw(search.reductions, scores, *temperature, random).map_err(locate)?],
             };
             candidates.extend(picked.into_iter().map(|token| Candidate {
                 parent,

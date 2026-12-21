@@ -5,7 +5,6 @@
 use super::search::{Attempt, Choice, Random, Search, Text};
 use super::{DecodedWindow, Prepared, Rules, Window, probability, segments};
 use crate::decoder::Decoder;
-use crate::kernels::Isa;
 use crate::token_model::{Step, TokenModel};
 use crate::{Cancel, Result, Segment, TranscribeOptions, vocab::Vocab};
 
@@ -14,7 +13,6 @@ use crate::{Cancel, Result, Segment, TranscribeOptions, vocab::Vocab};
 pub(crate) fn decode_batch(
     models: &mut [Decoder<'_>],
     vocab: &Vocab,
-    isa: Isa,
     prepared: &Prepared<'_>,
     windows: &[Window],
     cancel: Cancel<'_>,
@@ -26,7 +24,7 @@ pub(crate) fn decode_batch(
     let mut sessions = models
         .iter()
         .zip(windows)
-        .map(|(model, &window)| Session::new(model, vocab, isa, prepared.options, window, len))
+        .map(|(model, &window)| Session::new(model, vocab, prepared.options, window, len))
         .collect::<Result<Vec<_>>>()?;
     loop {
         let steps = sessions
@@ -64,7 +62,6 @@ impl<'a> Session<'a> {
     pub fn new(
         model: &dyn TokenModel,
         vocab: &'a Vocab,
-        isa: Isa,
         options: &'a TranscribeOptions,
         window: Window,
         prompt: usize,
@@ -82,9 +79,10 @@ impl<'a> Session<'a> {
         } else {
             model.logits(0).to_vec()
         };
+        let reductions = model.reductions();
         Ok(Self {
             search: Search {
-                isa,
+                reductions,
                 rules: Rules::new(vocab, options, window),
                 options,
                 room: model.context_limit() - prompt,
@@ -92,7 +90,7 @@ impl<'a> Session<'a> {
             window,
             // Row one scores the start-of-transcript position, after
             // the static vocabulary prompt and before any draft.
-            no_speech_prob: probability(isa, model.logits(1), vocab.special().no_speech)
+            no_speech_prob: probability(reductions, model.logits(1), vocab.special().no_speech)
                 .map_err(|error| error.at(window.start, 0, 1))?,
             prompt,
             first,
@@ -141,7 +139,7 @@ impl<'a> Session<'a> {
     pub fn selections(&mut self) -> impl Iterator<Item = super::Selection<'_>> {
         self.active
             .iter_mut()
-            .flat_map(|a| a.selections(&self.search.rules, self.search.isa))
+            .flat_map(|a| a.selections(&self.search.rules))
     }
 
     fn silent(&self) -> bool {

@@ -171,27 +171,27 @@ fn measure(kernel: Kernel, count: u32, compute: &Compute) -> Result<Timed> {
         |dims, beams, format| attention_audio_layers(compute, count, dims, beams, format);
     Ok(match kernel {
         Kernel::ExpandQ5_0 => {
-            let weight = q5_0(isa, HIDDEN, STATE)?;
+            let weight = q5_0(compute, HIDDEN, STATE)?;
             linear(compute, count, weight, AUDIO, Epilogue::Gelu)
         }
         Kernel::ExpandF32 => {
-            let weight = Matrix::from_f32(isa, HIDDEN, STATE, &noise(HIDDEN * STATE, 1))?;
+            let weight = compute.matrix_f32(HIDDEN, STATE, &noise(HIDDEN * STATE, 1))?;
             linear(compute, count, weight, AUDIO, Epilogue::Gelu)
         }
         Kernel::LogitsQ5_0 => {
-            let weight = q5_0(isa, VOCAB, STATE)?;
+            let weight = q5_0(compute, VOCAB, STATE)?;
             linear(compute, count, weight, BEAMS, Epilogue::Store)
         }
         Kernel::LogitsOneQ5_0 => {
-            let weight = q5_0(isa, VOCAB, STATE)?;
+            let weight = q5_0(compute, VOCAB, STATE)?;
             linear(compute, count, weight, 1, Epilogue::Store)
         }
         Kernel::LogitsF32 => {
-            let weight = Matrix::from_f32(isa, VOCAB, STATE, &noise(VOCAB * STATE, 1))?;
+            let weight = compute.matrix_f32(VOCAB, STATE, &noise(VOCAB * STATE, 1))?;
             linear(compute, count, weight, BEAMS, Epilogue::Store)
         }
         Kernel::AttentionEncoder => {
-            let source = cache(isa, AUDIO, 3);
+            let source = cache(compute, AUDIO, 3);
             let run = Run {
                 source: &source,
                 queries: AUDIO,
@@ -202,7 +202,7 @@ fn measure(kernel: Kernel, count: u32, compute: &Compute) -> Result<Timed> {
         Kernel::AttentionText => attention_text(compute, count, TEXT),
         Kernel::AttentionTextLong => attention_text(compute, count, LONG_TEXT),
         Kernel::AttentionPrefill => {
-            let source = cache(isa, PROMPT, 3);
+            let source = cache(compute, PROMPT, 3);
             let run = Run {
                 source: &source,
                 queries: PROMPT,
@@ -211,7 +211,7 @@ fn measure(kernel: Kernel, count: u32, compute: &Compute) -> Result<Timed> {
             attention(compute, count, &[run])
         }
         Kernel::AttentionAudio => {
-            let source = cache(isa, AUDIO, 3);
+            let source = cache(compute, AUDIO, 3);
             let run = Run {
                 source: &source,
                 queries: BEAMS,
@@ -297,8 +297,7 @@ fn attention(compute: &Compute, count: u32, runs: &[Run<'_>]) -> Timed {
 
 /// One step of every beam, each with `text` tokens of its own behind it.
 fn attention_text(compute: &Compute, count: u32, text: usize) -> Timed {
-    let isa = compute.isa();
-    let sources: Vec<KeyValues> = (3..).take(BEAMS).map(|s| cache(isa, text, s)).collect();
+    let sources: Vec<KeyValues> = (3..).take(BEAMS).map(|s| cache(compute, text, s)).collect();
     let runs: Vec<Run<'_>> = sources
         .iter()
         .map(|source| Run {
@@ -324,7 +323,7 @@ fn attention_audio_layers(
 ) -> Timed {
     let caches: Vec<_> = (3..layers + 3)
         .map(|seed| {
-            let mut cache = KeyValues::with_format(compute.isa(), heads, state, AUDIO, format);
+            let mut cache = compute.key_values_with_format(heads, state, AUDIO, format);
             let rows = noise(AUDIO * 2 * state, seed);
             cache.store(0, Rows::dense(&rows, 2 * state));
             cache
@@ -348,8 +347,8 @@ fn attention_audio_layers(
 }
 
 /// Keys and values for `positions` positions.
-fn cache(isa: Isa, positions: usize, seed: u32) -> KeyValues {
-    let mut cache = KeyValues::new(isa, HEADS, STATE, positions);
+fn cache(compute: &Compute, positions: usize, seed: u32) -> KeyValues {
+    let mut cache = compute.key_values(HEADS, STATE, positions);
     let rows = noise(positions * 2 * STATE, seed);
     cache.store(0, Rows::dense(&rows, 2 * STATE));
     cache
@@ -361,7 +360,7 @@ fn scores() -> Vec<f32> {
 }
 
 /// Random weights from -1 to 1.
-fn q5_0(isa: Isa, rows: usize, cols: usize) -> Result<Matrix> {
+fn q5_0(compute: &Compute, rows: usize, cols: usize) -> Result<Matrix> {
     ensure!(
         cols.is_multiple_of(Q5_0_BLOCK),
         "q5_0 columns must fill whole blocks"
@@ -372,7 +371,7 @@ fn q5_0(isa: Isa, rows: usize, cols: usize) -> Result<Matrix> {
         // The scale, 1/16 in half precision.
         block[..2].copy_from_slice(&0x2c00u16.to_le_bytes());
     }
-    Ok(Matrix::from_q5_0(isa, rows, cols, &bytes)?)
+    Ok(compute.matrix_q5_0(rows, cols, &bytes)?)
 }
 
 /// Numbers from -1 to 1 that look random and are always the same.

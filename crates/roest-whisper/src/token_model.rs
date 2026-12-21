@@ -18,6 +18,10 @@ pub(crate) struct Step {
 /// [`Self::step`] replaces it with continuations of the ones that were live before. After an error
 /// nothing is live, and only `prefill` may follow.
 pub trait TokenModel {
+    /// Use the same reductions for raw logits and for any scores consumed
+    /// directly during a search step.
+    fn reductions(&self) -> crate::kernels::Isa;
+
     /// The most tokens the model can be given per text, prompt included. The scores after the last
     /// of them are still good for choosing one more, which then cannot be continued.
     fn context_limit(&self) -> usize;

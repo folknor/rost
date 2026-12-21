@@ -1,6 +1,6 @@
-use super::Rows;
 use super::buffer::{Buffer, Half, LINE, Line, from_half, to_half};
-use super::isa::{Isa, Level};
+use super::isa::Layout;
+use super::{Compute, Rows};
 
 /// How a cache keeps its keys and values.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -24,7 +24,6 @@ pub enum Format {
 /// others. A chunk is contiguous, so threads can write different ones at the same time.
 #[derive(Debug)]
 pub struct KeyValues {
-    isa: Isa,
     shape: Shape,
     capacity: usize,
     len: usize,
@@ -58,18 +57,30 @@ struct Shape {
     width: usize,
     /// `width` filled up to a multiple of `lanes`.
     padded: usize,
-    /// Positions per chunk.
-    lanes: usize,
+    layout: Layout,
+}
+
+impl Layout {
+    fn lanes(self) -> usize {
+        match self {
+            Self::Rows => 1,
+            Self::Panels => LINE,
+        }
+    }
 }
 
 impl Shape {
+    fn lanes(self) -> usize {
+        self.layout.lanes()
+    }
+
     fn state(self) -> usize {
         self.heads * self.width
     }
 
     /// Floats of one head in a chunk.
     fn part(self) -> usize {
-        self.lanes * (self.width + self.padded)
+        self.lanes() * (self.width + self.padded)
     }
 
     fn chunk(self) -> usize {
@@ -78,7 +89,7 @@ impl Shape {
 
     /// Where the values begin among the floats of one head.
     fn values(self) -> usize {
-        self.lanes * self.width
+        self.lanes() * self.width
     }
 
     /// Lines of one head in a chunk, for 16 positions side by side.
@@ -90,10 +101,10 @@ impl Shape {
         let (keys, values) = part.split_at_mut(self.values());
         let to = &mut values[lane * self.padded..][..self.width];
         if self.format == Format::F32 {
-            if self.lanes == 1 {
+            if self.layout == Layout::Rows {
                 keys.copy_from_slice(key);
             } else {
-                for (to, &from) in keys[lane..].iter_mut().step_by(self.lanes).zip(key) {
+                for (to, &from) in keys[lane..].iter_mut().step_by(self.lanes()).zip(key) {
                     *to = from;
                 }
             }
@@ -118,26 +129,32 @@ impl Shape {
     }
 }
 
-impl KeyValues {
+impl Compute {
+    pub(crate) fn accepts(&self, cache: &KeyValues) -> bool {
+        cache.shape.layout == self.isa().layout()
+    }
+
     /// An empty cache for `capacity` positions of `state` values, split over `heads` heads.
-    pub fn new(isa: Isa, heads: usize, state: usize, capacity: usize) -> Self {
-        Self::with_format(isa, heads, state, capacity, Format::F32)
+    pub fn key_values(&self, heads: usize, state: usize, capacity: usize) -> KeyValues {
+        self.key_values_with_format(heads, state, capacity, Format::F32)
     }
 
     /// The same, keeping the keys and values as `format` says.
-    pub fn with_format(
-        isa: Isa,
+    pub fn key_values_with_format(
+        &self,
         heads: usize,
         state: usize,
         capacity: usize,
         format: Format,
-    ) -> Self {
+    ) -> KeyValues {
+        KeyValues::new(self.isa().layout(), heads, state, capacity, format)
+    }
+}
+
+impl KeyValues {
+    fn new(layout: Layout, heads: usize, state: usize, capacity: usize, format: Format) -> Self {
         assert!(heads > 0 && state > 0 && state.is_multiple_of(heads) && capacity > 0);
-        let lanes = if isa.level() == Level::Scalar {
-            1
-        } else {
-            LINE
-        };
+        let lanes = layout.lanes();
         // As if every head were padded on both sides, so that nothing below can wrap.
         let most = heads
             .checked_mul(lanes)
@@ -151,16 +168,15 @@ impl KeyValues {
             heads,
             width,
             padded: width.next_multiple_of(lanes),
-            lanes,
+            layout,
         };
         let size = capacity.div_ceil(lanes) * shape.chunk();
-        let data = if format == Format::Bf16 && lanes == LINE {
+        let data = if format == Format::Bf16 && layout == Layout::Panels {
             Data::Halves(Vec::with_capacity(size / LINE))
         } else {
             Data::Floats(Buffer::reserved(size))
         };
         Self {
-            isa,
             shape,
             capacity,
             len: 0,
@@ -171,7 +187,7 @@ impl KeyValues {
 
     /// Initializes the chunks up to the one that holds position `end - 1`, if they are not yet.
     fn grow(&mut self, end: usize) {
-        let chunks = end.div_ceil(self.shape.lanes);
+        let chunks = end.div_ceil(self.shape.lanes());
         match &mut self.data {
             // A chunk of the scalar kernels is not whole lines, so the floats are counted in all.
             Data::Floats(data) => data.grow(chunks * self.shape.chunk()),
@@ -183,10 +199,6 @@ impl KeyValues {
                 }
             }
         }
-    }
-
-    pub fn isa(&self) -> Isa {
-        self.isa
     }
 
     pub fn format(&self) -> Format {
@@ -246,11 +258,11 @@ impl KeyValues {
         let (shape, end) = (self.shape, first + count);
         self.prepared = end;
         self.grow(end);
-        let begin = first / shape.lanes;
+        let begin = first / shape.lanes();
         let after = if count == 0 {
             begin
         } else {
-            end.div_ceil(shape.lanes)
+            end.div_ceil(shape.lanes())
         };
         let (floats, halves): (&mut [f32], &mut [Half]) = match &mut self.data {
             Data::Floats(data) => (data, &mut []),
@@ -267,12 +279,12 @@ impl KeyValues {
         (begin..after)
             .zip(chunks.skip(begin))
             .map(move |(i, data)| {
-                let start = i * shape.lanes;
+                let start = i * shape.lanes();
                 Part {
                     shape,
                     data,
                     first: first.max(start) - start,
-                    end: end.min(start + shape.lanes) - start,
+                    end: end.min(start + shape.lanes()) - start,
                 }
             })
     }
@@ -285,8 +297,8 @@ impl KeyValues {
         // Prepare exactly this write, as for a sequential store.
         drop(self.parts(0, count));
         let write = |i: usize, data: PartData<'_>| {
-            let first = i * shape.lanes;
-            let end = shape.lanes.min(count - first);
+            let first = i * shape.lanes();
+            let end = shape.lanes().min(count - first);
             Part {
                 shape,
                 first: 0,
@@ -295,7 +307,7 @@ impl KeyValues {
             }
             .write(rows.slice(first, end));
         };
-        let chunks = count.div_ceil(shape.lanes);
+        let chunks = count.div_ceil(shape.lanes());
         match &mut self.data {
             Data::Floats(data) => {
                 let size = shape.chunk();
@@ -317,7 +329,7 @@ impl KeyValues {
     /// the prepared chunks once, before the pool takes the heads.
     pub(super) fn audio_heads(&mut self, count: usize) -> Vec<AudioHead<'_>> {
         let shape = self.shape;
-        assert_eq!(shape.lanes, LINE);
+        assert_eq!(shape.lanes(), LINE);
         let mut heads: Vec<_> = (0..shape.heads)
             .map(|_| AudioHead {
                 width: shape.width,
@@ -357,16 +369,16 @@ impl KeyValues {
 
     /// Becomes the first `len` positions of `other`, given that the first `same` already are.
     pub fn copy_from(&mut self, other: &Self, same: usize, len: usize) {
-        assert_eq!((self.isa, self.shape), (other.isa, other.shape));
+        assert_eq!(self.shape, other.shape);
         assert!(same <= self.len && same <= len && len <= other.len && len <= self.capacity);
         let shape = self.shape;
-        let chunks = len.div_ceil(shape.lanes);
+        let chunks = len.div_ceil(shape.lanes());
         self.grow(len);
         // The positions of chunk `i` to copy, if any.
         let range = |i: usize| {
-            let start = i * shape.lanes;
-            (same < start + shape.lanes)
-                .then(|| same.max(start) - start..len.min(start + shape.lanes) - start)
+            let start = i * shape.lanes();
+            (same < start + shape.lanes())
+                .then(|| same.max(start) - start..len.min(start + shape.lanes()) - start)
         };
         match (&mut self.data, &other.data) {
             (Data::Floats(to), Data::Floats(from)) => {
@@ -378,8 +390,8 @@ impl KeyValues {
                     for (to, from) in to.chunks_exact_mut(shape.part()).zip(heads) {
                         let (to_keys, to_values) = to.split_at_mut(shape.values());
                         let (from_keys, from_values) = from.split_at(shape.values());
-                        let keys = from_keys.chunks_exact(shape.lanes);
-                        for (to, from) in to_keys.chunks_exact_mut(shape.lanes).zip(keys) {
+                        let keys = from_keys.chunks_exact(shape.lanes());
+                        for (to, from) in to_keys.chunks_exact_mut(shape.lanes()).zip(keys) {
                             to[range.clone()].copy_from_slice(&from[range.clone()]);
                         }
                         let values = range.start * shape.padded..range.end * shape.padded;
@@ -416,18 +428,19 @@ impl KeyValues {
     }
 
     pub(crate) fn panel(&self) -> Self {
-        Self::new(self.isa, self.heads(), self.state(), LINE)
+        Self::new(
+            self.shape.layout,
+            self.heads(),
+            self.state(),
+            LINE,
+            Format::F32,
+        )
     }
 
     /// Each row of a step can have different descendants. Keep its heads in
     /// the scalar layout for direct access, even when the prefix is packed.
     pub(crate) fn step_table(&self, beams: usize) -> Self {
-        Self::new(
-            Isa::new(Level::Scalar).expect("scalar"),
-            self.heads(),
-            self.state(),
-            beams,
-        )
+        Self::new(Layout::Rows, self.heads(), self.state(), beams, Format::F32)
     }
 
     /// Promote a surviving row from a step table into the packed prefix.
@@ -449,7 +462,7 @@ impl KeyValues {
     /// The key and the value of one position in one head, as the scalar kernels keep them.
     #[inline(always)]
     pub(super) fn row(&self, head: usize, position: usize) -> (&[f32], &[f32]) {
-        assert!(position < self.len && self.shape.lanes == 1);
+        assert!(position < self.len && self.shape.layout == Layout::Rows);
         let Data::Floats(data) = &self.data else {
             unreachable!("one position per chunk is kept in floats")
         };
@@ -485,7 +498,7 @@ impl KeyValues {
     /// Where in [`Self::lines`] the head of the chunk that begins at `position` begins.
     #[inline(always)]
     pub(super) fn line(&self, head: usize, position: usize) -> usize {
-        assert!(self.shape.lanes == LINE && position.is_multiple_of(LINE));
+        assert!(self.shape.lanes() == LINE && position.is_multiple_of(LINE));
         assert!(head < self.shape.heads && position < self.len);
         position / LINE * self.chunk_lines() + head * self.shape.part() / LINE
     }
@@ -637,7 +650,7 @@ impl<'a> Branches<'a> {
         assert_eq!(count, self.paths.len());
         assert_eq!(current.state(), self.prefix.state());
         assert_eq!(current.heads(), self.prefix.heads());
-        assert_eq!(current.isa().level(), Level::Scalar);
+        assert_eq!(current.shape.layout, Layout::Rows);
         assert!(!self.prefix.is_empty());
     }
 
@@ -732,6 +745,7 @@ impl<'a> Run<'a> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Isa, tests::compute};
     use super::*;
 
     /// Rows of 8 values, all different.
@@ -742,11 +756,11 @@ mod tests {
     /// What `cache`, with two heads of two values, holds at `position`, laid out as it was stored.
     fn read(cache: &KeyValues, position: usize) -> Vec<f32> {
         let shape = cache.shape;
-        let (chunk, lane) = (position / shape.lanes, position % shape.lanes);
+        let (chunk, lane) = (position / shape.lanes(), position % shape.lanes());
         match &cache.data {
             Data::Floats(data) => {
                 let head = |head| &data[chunk * shape.chunk() + head * shape.part()..];
-                let keys = (0..4).map(|i| head(i / 2)[i % 2 * shape.lanes + lane]);
+                let keys = (0..4).map(|i| head(i / 2)[i % 2 * shape.lanes() + lane]);
                 let values =
                     (0..4).map(|i| head(i / 2)[shape.values() + lane * shape.padded + i % 2]);
                 keys.chain(values).collect()
@@ -794,18 +808,18 @@ mod tests {
         let rows: Vec<f32> = rows(31).iter().map(|x| x * 1.001 + 0.3).collect();
         for isa in Isa::all() {
             for (first, count) in [(0, 31), (16, 15), (5, 7), (14, 17), (17, 1)] {
-                let mut cache = KeyValues::with_format(isa, 2, 4, 33, Format::Bf16);
+                let mut cache = compute(isa, 1).key_values_with_format(2, 4, 33, Format::Bf16);
                 cache.store(0, Rows::dense(&rows[..8 * first.max(1)], 8));
                 let new: Vec<f32> = rows[..8 * count].iter().map(|x| -x).collect();
                 cache.store(first, Rows::dense(&new, 8));
                 let expected = [&rows[..8 * first], &new[..]].concat();
                 check(&cache, &[&kept(Format::Bf16, &expected)]);
             }
-            let mut a = KeyValues::with_format(isa, 2, 4, 33, Format::Bf16);
+            let mut a = compute(isa, 1).key_values_with_format(2, 4, 33, Format::Bf16);
             a.store(0, Rows::dense(&rows, 8));
             let other: Vec<f32> = rows.iter().map(|x| -x).collect();
             for (same, len) in [(0, 31), (1, 3), (17, 19), (15, 17), (3, 12), (20, 20)] {
-                let mut b = KeyValues::with_format(isa, 2, 4, 50, Format::Bf16);
+                let mut b = compute(isa, 1).key_values_with_format(2, 4, 50, Format::Bf16);
                 b.store(0, Rows::dense(&other, 8));
                 b.copy_from(&a, same, len);
                 let expected = [&other[..8 * same], &rows[8 * same..8 * len]].concat();
@@ -827,7 +841,7 @@ mod tests {
         let rows = rows(31);
         for isa in Isa::all() {
             for (first, count) in [(0, 31), (16, 15), (5, 7), (14, 17), (17, 1)] {
-                let mut cache = KeyValues::new(isa, 2, 4, 33);
+                let mut cache = compute(isa, 1).key_values(2, 4, 33);
                 cache.store(0, Rows::dense(&rows[..8 * first.max(1)], 8));
                 let new: Vec<f32> = rows[..8 * count].iter().map(|x| -x).collect();
                 cache.store(first, Rows::dense(&new, 8));
@@ -841,10 +855,10 @@ mod tests {
         let rows = rows(31);
         let other: Vec<f32> = rows.iter().map(|x| -x).collect();
         for isa in Isa::all() {
-            let mut a = KeyValues::new(isa, 2, 4, 33);
+            let mut a = compute(isa, 1).key_values(2, 4, 33);
             a.store(0, Rows::dense(&rows, 8));
             for (same, len) in [(0, 31), (1, 3), (17, 19), (15, 17), (16, 31), (20, 20)] {
-                let mut b = KeyValues::new(isa, 2, 4, 50);
+                let mut b = compute(isa, 1).key_values(2, 4, 50);
                 // Where the two are the same is the caller's claim. That it stays shows it is used.
                 b.store(0, Rows::dense(&other, 8));
                 b.copy_from(&a, same, len);
@@ -859,7 +873,7 @@ mod tests {
     fn parts_that_were_not_finished_do_not_count() {
         let rows = rows(20);
         for isa in Isa::all() {
-            let mut cache = KeyValues::new(isa, 2, 4, 33);
+            let mut cache = compute(isa, 1).key_values(2, 4, 33);
             cache.store(0, Rows::dense(&rows, 8));
             assert!(cache.parts(18, 15).map(|part| part.count()).sum::<usize>() == 15);
             check(&cache, &[&rows[..8 * 18]]);
@@ -870,7 +884,7 @@ mod tests {
 
     #[test]
     fn runs_can_be_cut_anywhere() {
-        let cache = KeyValues::new(Isa::detect(), 1, 2, 3);
+        let cache = compute(Isa::detect(), 1).key_values(1, 2, 3);
         let run = |queries, seen| Run {
             source: &cache,
             queries,
@@ -909,10 +923,10 @@ mod tests {
         let rows = rows(20);
         for isa in Isa::all() {
             for format in [Format::F32, Format::Bf16] {
-                let mut cache = KeyValues::with_format(isa, 2, 4, 1000, format);
+                let mut cache = compute(isa, 1).key_values_with_format(2, 4, 1000, format);
                 assert_eq!(touched(&cache), 0);
                 cache.store(0, Rows::dense(&rows, 8));
-                let chunks = 20usize.div_ceil(cache.shape.lanes);
+                let chunks = 20usize.div_ceil(cache.shape.lanes());
                 let lines = (chunks * cache.shape.chunk()).div_ceil(LINE);
                 assert_eq!(touched(&cache), lines);
                 // Used again, it keeps what it has and shows only what is written now.
@@ -928,7 +942,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "no part was handed out")]
     fn positions_that_were_not_handed_out_cannot_count() {
-        let mut cache = KeyValues::new(Isa::detect(), 2, 4, 40);
+        let mut cache = compute(Isa::detect(), 1).key_values(2, 4, 40);
         cache.store(0, Rows::dense(&rows(20), 8));
         cache.clear();
         assert_eq!(cache.parts(0, 1).count(), 1);
@@ -938,7 +952,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "no part was handed out")]
     fn a_finished_write_cannot_count_more() {
-        let mut cache = KeyValues::new(Isa::detect(), 2, 4, 40);
+        let mut cache = compute(Isa::detect(), 1).key_values(2, 4, 40);
         cache.store(0, Rows::dense(&rows(20), 8));
         assert_eq!(cache.parts(0, 17).count(), 2);
         cache.finish(16);
@@ -948,13 +962,13 @@ mod tests {
     #[test]
     #[should_panic(expected = "cannot fit")]
     fn sizes_that_wrap_are_refused() {
-        KeyValues::new(Isa::detect(), 1, usize::MAX / 32 + 1, 1);
+        compute(Isa::detect(), 1).key_values(1, usize::MAX / 32 + 1, 1);
     }
 
     #[test]
     #[should_panic(expected = "missing")]
     fn gaps_are_refused() {
-        let mut cache = KeyValues::new(Isa::detect(), 1, 2, 3);
+        let mut cache = compute(Isa::detect(), 1).key_values(1, 2, 3);
         cache.store(1, Rows::dense(&[0.0; 4], 4));
     }
 }

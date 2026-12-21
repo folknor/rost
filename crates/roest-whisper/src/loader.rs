@@ -20,7 +20,9 @@ use std::path::Path;
 
 use crate::engine::WeightFormat;
 use crate::error::{Error, Result};
-use crate::kernels::{Isa, LayerNorm, Linear, Matrix, Q5_0_BLOCK, Q5_0_BLOCK_BYTES, dequantize};
+use crate::kernels::{
+    Compute, LayerNorm, Linear, Matrix, Q5_0_BLOCK, Q5_0_BLOCK_BYTES, dequantize,
+};
 use crate::model::{
     AudioProjection, CONV_KERNEL, CrossAttention, DecoderLayer, DecoderWeights, Dims, EncoderLayer,
     EncoderWeights, FeedForward, Model, SelfAttention,
@@ -28,7 +30,7 @@ use crate::model::{
 
 use file::{ModelFile, TensorType, floats};
 
-/// Loads the model at `path`, with its matrices packed for `isa`.
+/// Loads the model at `path`, with its matrices packed for `compute`.
 ///
 /// Tensors can be `f32` or `f16`, and matrices other than the convolutions also q5_0. Matrices that
 /// [`crate::model`] stacks into one must be all q5_0 or all floats.
@@ -36,7 +38,7 @@ use file::{ModelFile, TensorType, floats};
 /// A damaged, truncated or unsupported file is an [`crate::Error::Model`] that says what is wrong.
 pub fn load(
     path: &Path,
-    isa: Isa,
+    compute: &Compute,
     encoder_weights: WeightFormat,
     decoder_weights: WeightFormat,
 ) -> Result<Model> {
@@ -48,7 +50,7 @@ pub fn load(
     read(
         BufReader::new(file),
         path,
-        isa,
+        compute,
         encoder_weights,
         decoder_weights,
     )
@@ -58,7 +60,7 @@ pub fn load(
 fn read(
     input: impl Read + Seek,
     path: &Path,
-    isa: Isa,
+    compute: &Compute,
     encoder_weights: WeightFormat,
     decoder_weights: WeightFormat,
 ) -> Result<Model> {
@@ -67,13 +69,13 @@ fn read(
         let dims = file.dims;
         let encoder = Weights {
             file: &mut file,
-            isa,
+            compute,
             format: encoder_weights,
         }
         .encoder(&dims)?;
         let decoder = Weights {
             file: &mut file,
-            isa,
+            compute,
             format: decoder_weights,
         }
         .decoder(&dims)?;
@@ -95,7 +97,7 @@ fn read(
 /// Builds the parts of a model from the tensors of a file.
 struct Weights<'a, 'p, R> {
     file: &'a mut ModelFile<'p, R>,
-    isa: Isa,
+    compute: &'a Compute,
     format: WeightFormat,
 }
 
@@ -266,11 +268,11 @@ impl<R: Read + Seek> Weights<'_, '_, R> {
                 .collect::<Vec<_>>()
                 .concat();
             return match self.format {
-                WeightFormat::AsStored => Matrix::from_q5_0(self.isa, rows, cols, &blocks),
+                WeightFormat::AsStored => self.compute.matrix_q5_0(rows, cols, &blocks),
                 WeightFormat::F32 => {
                     let mut weights = vec![0.0; blocks.len() / Q5_0_BLOCK_BYTES * Q5_0_BLOCK];
                     dequantize(&blocks, &mut weights);
-                    Matrix::from_f32(self.isa, rows, cols, &weights)
+                    self.compute.matrix_f32(rows, cols, &weights)
                 }
             };
         }
@@ -278,7 +280,7 @@ impl<R: Read + Seek> Weights<'_, '_, R> {
         for (name, (kind, bytes)) in names.iter().zip(&parts) {
             weights.extend(floats(name, *kind, bytes)?);
         }
-        Matrix::from_f32(self.isa, rows, cols, &weights)
+        self.compute.matrix_f32(rows, cols, &weights)
     }
 
     /// A convolution from `inputs` to `outputs` channels, as [`EncoderWeights::conv2`] describes.
@@ -286,7 +288,9 @@ impl<R: Read + Seek> Weights<'_, '_, R> {
         let weights = self.floats(&format!("{name}.weight"), &[CONV_KERNEL, inputs, outputs])?;
         let weights = frames_first(&weights, inputs);
         Ok(Linear {
-            weight: Matrix::from_f32(self.isa, outputs, CONV_KERNEL * inputs, &weights)?,
+            weight: self
+                .compute
+                .matrix_f32(outputs, CONV_KERNEL * inputs, &weights)?,
             bias: Some(self.floats(&format!("{name}.bias"), &[1, outputs])?),
         })
     }

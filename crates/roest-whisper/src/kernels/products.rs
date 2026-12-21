@@ -1,11 +1,11 @@
 //! Products of the vector kernels with whole matrices.
 
 use super::buffer::{self, LINE, Line};
-use super::matrix::{GROUP, Packed, Weights};
+use super::matrix::{GROUP, Packed, Panels, VectorProduct};
 use super::q5_0::BLOCK;
 use super::vector;
-use super::{Epilogue, Isa, Linear, Rows};
-use crate::pool::{Pool, Tile};
+use super::{Epilogue, Linear, Rows, VectorIsa};
+use crate::pool::Tile;
 
 /// Columns of float weights worked through at a time, so that a panel of them fits in the
 /// first-level cache with room for the inputs.
@@ -23,51 +23,68 @@ pub struct InputBlock {
     pub values: [[i8; 4]; BLOCK / 4],
 }
 
-/// The products of a few input rows. The threads divide the rows of the weights.
-pub fn linear(
-    pool: &Pool,
-    isa: Isa,
-    layer: &Linear,
-    input: Rows<'_>,
-    out: &mut [f32],
-    epilogue: Epilogue,
-) {
-    let rows = layer.weight.rows();
-    prepared(isa, layer, input, |panel, task| {
-        let ranges = if pool.in_region() {
-            pool.threads()
-        } else {
-            4 * pool.threads()
-        };
-        let some = rows.div_ceil(panel).div_ceil(ranges) * panel;
-        pool.for_each_tile(out, rows, (input.count(), some), &|_, first, out| {
-            let finish = Finish {
-                isa,
-                layer,
-                epilogue,
-                first,
-                out,
-            };
-            task(finish);
-        });
-    });
+impl super::Compute {
+    pub(crate) fn vector_product<'a>(&'a self, layer: &'a Linear) -> Option<VectorProduct<'a>> {
+        match self.bind(layer) {
+            super::Product::Scalar(_) => None,
+            super::Product::Vector(product) => Some(product),
+        }
+    }
 }
 
-/// Reuse the normal product kernels, but let the search consume fixed
-/// vocabulary ranges as each finishes. Quantize the input only once.
-impl super::Compute {
+impl VectorProduct<'_> {
+    pub(crate) fn pool(&self) -> &crate::pool::Pool {
+        self.pool
+    }
+
+    pub(crate) fn rows(self) -> usize {
+        self.layer.weight.rows()
+    }
+
+    pub(crate) fn reductions(self) -> VectorIsa {
+        self.isa
+    }
+
+    /// The products of a few input rows. The threads divide the rows of the weights.
+    pub(super) fn linear(self, input: Rows<'_>, out: &mut [f32], epilogue: Epilogue) {
+        let Self {
+            pool, isa, layer, ..
+        } = self;
+        let rows = layer.weight.rows();
+        self.prepared(input, |panel, task| {
+            let ranges = if pool.in_region() {
+                pool.threads()
+            } else {
+                4 * pool.threads()
+            };
+            let some = rows.div_ceil(panel).div_ceil(ranges) * panel;
+            pool.for_each_tile(out, rows, (input.count(), some), &|_, first, out| {
+                let finish = Finish {
+                    isa,
+                    layer,
+                    epilogue,
+                    first,
+                    out,
+                };
+                task(finish);
+            });
+        });
+    }
+
+    /// Reuse the normal product kernels, but let the search consume fixed
+    /// vocabulary ranges as each finishes. Quantize the input only once.
     pub(crate) fn logits<T: Send>(
-        &self,
-        layer: &Linear,
+        self,
         input: Rows<'_>,
         tiles: &mut [T],
         consume: impl Fn(usize, &mut T, &dyn Fn(usize, &mut [f32])) + Sync,
     ) {
-        let isa = self.isa();
-        assert_eq!(layer.weight.isa(), isa);
+        let Self {
+            pool, isa, layer, ..
+        } = self;
         assert_eq!(layer.weight.cols(), input.width());
-        prepared(isa, layer, input, |panel, task| {
-            self.pool().for_each_chunk(tiles, 1, &|i, tile| {
+        self.prepared(input, |panel, task| {
+            pool.for_each_chunk(tiles, 1, &|i, tile| {
                 consume(i, &mut tile[0], &|first, data| {
                     let width = data.len() / input.count();
                     assert!(first.is_multiple_of(panel) && width <= layer.weight.rows() - first);
@@ -84,23 +101,25 @@ impl super::Compute {
             });
         });
     }
-}
 
-fn prepared(isa: Isa, layer: &Linear, input: Rows<'_>, spread: impl FnOnce(usize, &Task<'_>)) {
-    match layer.weight.weights() {
-        Weights::F32Panels(weights) => {
-            spread(LINE, &|to| floats(weights.lines(), input, to));
+    fn prepared(self, input: Rows<'_>, spread: impl FnOnce(usize, &Task<'_>)) {
+        let Self {
+            isa, layer, panels, ..
+        } = self;
+        match panels {
+            Panels::F32(weights) => {
+                spread(LINE, &|to| floats(weights.lines(), input, to));
+            }
+            Panels::Q5_0(groups) => {
+                let per_row = layer.weight.cols() / BLOCK;
+                buffer::with_inputs(input.count() * per_row, |blocks| {
+                    for (i, blocks) in blocks.chunks_exact_mut(per_row).enumerate() {
+                        vector::quantize(isa, input.row(i), blocks);
+                    }
+                    spread(GROUP, &|to| integers(groups, blocks, per_row, to));
+                });
+            }
         }
-        Weights::Q5_0Panels(groups) => {
-            let per_row = layer.weight.cols() / BLOCK;
-            buffer::with_inputs(input.count() * per_row, |blocks| {
-                for (i, blocks) in blocks.chunks_exact_mut(per_row).enumerate() {
-                    vector::quantize(isa, input.row(i), blocks);
-                }
-                spread(GROUP, &|to| integers(groups, blocks, per_row, to));
-            });
-        }
-        Weights::F32(_) | Weights::Q5_0(_) => unreachable!("weights for the scalar kernels"),
     }
 }
 
@@ -108,7 +127,7 @@ type Task<'a> = dyn Fn(Finish<'_, '_>) + Sync + 'a;
 
 /// Where the products of some rows of weights go, and what becomes of them.
 struct Finish<'a, 'b> {
-    isa: Isa,
+    isa: VectorIsa,
     layer: &'a Linear,
     epilogue: Epilogue,
     /// The first of the rows of weights.

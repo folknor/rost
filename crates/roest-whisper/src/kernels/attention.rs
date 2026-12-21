@@ -2,14 +2,16 @@
 //! how many positions it sees, even when it shares part of a beam history.
 
 use super::buffer::{self, LINE};
-use super::{ATTENTION_BLOCK, Compute, Rows, Run, Seen, vector};
-use crate::pool::Tile;
+use super::{ATTENTION_BLOCK, Rows, Run, Seen, VectorIsa, vector};
+use crate::pool::{Pool, Tile};
 
 /// Three nearly equal pieces give an integral number of tasks per core
 /// for both 16 and 20 heads on six cores. Leave short histories whole.
 const PIECES: usize = 3;
 const WHOLE: usize = 256;
 
+// The batch describes the queries. The caller supplies the vector
+// instructions for both the partial sums and their merge.
 struct Batch<'a> {
     queries: Rows<'a>,
     groups: &'a [(usize, Run<'a>)],
@@ -18,7 +20,13 @@ struct Batch<'a> {
     lines: usize,
 }
 
-pub(super) fn compute(compute: &Compute, queries: Rows<'_>, runs: &[Run<'_>], out: &mut [f32]) {
+pub(super) fn compute(
+    pool: &Pool,
+    isa: VectorIsa,
+    queries: Rows<'_>,
+    runs: &[Run<'_>],
+    out: &mut [f32],
+) {
     // Causal rows can share a tile up to the next change in piece
     // boundaries. Only the last piece then has a different visible end.
     let mut groups = [(0, runs[0]); ATTENTION_BLOCK];
@@ -60,8 +68,6 @@ pub(super) fn compute(compute: &Compute, queries: Rows<'_>, runs: &[Run<'_>], ou
         1
     };
     let tile = (rows, width);
-    let pool = compute.pool();
-    let isa = compute.isa();
     if pieces == 1 || heads.is_multiple_of(pool.threads()) {
         // When heads already divide evenly, keep the same partial sums
         // local to a worker and spare the second trip through the pool.
@@ -95,7 +101,7 @@ fn partition(seen: usize) -> Option<usize> {
 impl Batch<'_> {
     /// Each task owns one head and one piece, including all queries that
     /// share the same cache. Result layout per group is [strip][query].
-    fn part(&self, isa: super::Isa, head: usize, piece: usize, out: &mut [[f32; LINE]]) {
+    fn part(&self, isa: VectorIsa, head: usize, piece: usize, out: &mut [[f32; LINE]]) {
         let queries = self.queries.columns(head * self.width, self.width);
         for &(first, run) in self.groups {
             let seen = run.most_seen();
@@ -121,7 +127,7 @@ impl Batch<'_> {
         }
     }
 
-    fn finish(&self, isa: super::Isa, parts: &[[f32; LINE]], out: &mut Tile<'_, f32>) {
+    fn finish(&self, isa: VectorIsa, parts: &[[f32; LINE]], out: &mut Tile<'_, f32>) {
         let stride = self.queries.count() * self.lines;
         for &(first, run) in self.groups {
             let count = run.queries;

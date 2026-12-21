@@ -61,15 +61,13 @@ impl<'a> Decoder<'a> {
     ) -> Result<Self> {
         assert!(max_beams > 0, "no beams");
         let state = weights.norm.gain.len();
-        let (isa, layers, heads) = (compute.isa(), weights.layers.len(), weights.heads);
+        let (layers, heads) = (weights.layers.len(), weights.heads);
         let capacity = weights.positions.len() / state;
-        let fits = |text: &BeamCache| text.fits(isa, layers, heads, state, capacity);
+        let fits = |text: &BeamCache| text.fits(compute, layers, heads, state, capacity);
         match &mut storage.text {
             Some(text) if fits(text) => text.prepare(max_beams),
             text => {
-                *text = Some(BeamCache::new(
-                    isa, max_beams, layers, heads, state, capacity,
-                ));
+                *text = Some(compute.beam_cache(max_beams, layers, heads, state, capacity));
             }
         }
         let decoder = Self {
@@ -202,11 +200,10 @@ impl<'a> Decoder<'a> {
             ..
         } = &mut *first.storage;
         let scored = want.map_or(total, |positions| positions.len() * inputs.len());
-        // A caller comparing models may ask for scalar reductions
-        // even when the network uses vector products.
-        let fused = compute.isa().level() != crate::kernels::Level::Scalar
-            && requests.iter().all(|r| r.isa == compute.isa())
-            && requests.iter().any(|r| !r.sampling());
+        // Raw and fused scores use this same decoder's reductions.
+        let fused = compute
+            .vector_product(&weights.embedding)
+            .filter(|_| requests.iter().any(|r| !r.sampling()));
         if scored > 0 {
             let len = scored * vocab;
 
@@ -218,13 +215,8 @@ impl<'a> Decoder<'a> {
             } else {
                 activations.finish_some(compute, &weights.norm, 0..total)
             };
-            if fused {
-                tiles.score(
-                    compute,
-                    &weights.embedding,
-                    Rows::dense(rows, state),
-                    requests,
-                );
+            if let Some(product) = fused {
+                tiles.score(product, Rows::dense(rows, state), requests);
             } else {
                 if logits.len() < len {
                     logits.resize(len, 0.0);
@@ -239,7 +231,7 @@ impl<'a> Decoder<'a> {
         }
 
         let count = |tokens: &[u32]| want.map_or(tokens.len(), <[usize]>::len);
-        if fused {
+        if fused.is_some() {
             let mut offset = 0;
             for (storage, tokens) in std::iter::once(logits)
                 .chain(rest.iter_mut().map(|model| &mut model.storage.logits))
@@ -273,7 +265,7 @@ impl<'a> Decoder<'a> {
             }
             let rows = count(tokens);
             // Only raw rows can be retrieved with TokenModel::logits.
-            model.scored = if fused && rows > 0 && !requests[offset].sampling() {
+            model.scored = if fused.is_some() && rows > 0 && !requests[offset].sampling() {
                 0
             } else {
                 rows
@@ -320,6 +312,10 @@ impl Decoder<'_> {
 }
 
 impl TokenModel for Decoder<'_> {
+    fn reductions(&self) -> crate::kernels::Isa {
+        self.compute.isa()
+    }
+
     fn context_limit(&self) -> usize {
         self.text_ref().capacity()
     }
@@ -483,7 +479,7 @@ mod tests {
     fn prompts_and_branching_beams_match_the_reference() {
         let compute = compute(3);
         for (format, tolerance) in Format::WITH_TOLERANCE {
-            let tiny = Tiny::new(compute.isa(), format);
+            let tiny = Tiny::new(&compute, format);
             for positions in [AUDIO_CONTEXT, 5, 1] {
                 let audio = audio(positions, 21);
                 let (rows, _) = audio.rows.as_chunks::<STATE>();
@@ -519,7 +515,7 @@ mod tests {
     #[test]
     fn a_prompt_can_go_unscored() {
         let compute = compute(2);
-        let tiny = Tiny::new(compute.isa(), Format::F32);
+        let tiny = Tiny::new(&compute, Format::F32);
         let mut decoder = decoder(&tiny, &compute, &audio(4, 22));
         prefill(&mut decoder, &[1, 2], &[]);
         assert!(catch_unwind(AssertUnwindSafe(|| decoder.logits(0).len())).is_err());
@@ -547,7 +543,7 @@ mod tests {
         let cancel = Cancel::never();
         let compute = compute(3);
         for (format, _) in Format::WITH_TOLERANCE {
-            let mut tiny = Tiny::new(compute.isa(), format);
+            let mut tiny = Tiny::new(&compute, format);
             tiny.decoder.positions = reference::noise(56 * STATE, 51);
             for cache in [F32, crate::kernels::Format::Bf16] {
                 let make = || {
@@ -608,7 +604,7 @@ mod tests {
     fn sampling_rows_match_single_paths_when_other_rows_drop_out() {
         let compute = compute(3);
         for (format, _) in Format::WITH_TOLERANCE {
-            let mut tiny = Tiny::new(compute.isa(), format);
+            let mut tiny = Tiny::new(&compute, format);
             tiny.decoder.positions = reference::noise(64 * STATE, 12);
             let make = || {
                 let mut model = decoder(&tiny, &compute, &audio(7, 53));
@@ -639,7 +635,7 @@ mod tests {
     fn causal_draft_and_rewound_suffix_match_greedy_bit_for_bit() {
         let compute = compute(4);
         for (format, _) in Format::WITH_TOLERANCE {
-            let mut tiny = Tiny::new(compute.isa(), format);
+            let mut tiny = Tiny::new(&compute, format);
             tiny.decoder.positions = reference::noise(64 * STATE, 6);
             let make = || decoder(&tiny, &compute, &audio(9, 22));
             let mut draft = make();
@@ -667,7 +663,7 @@ mod tests {
         for (format, _) in Format::WITH_TOLERANCE {
             let run = |threads| {
                 let compute = compute(threads);
-                let tiny = Tiny::new(compute.isa(), format);
+                let tiny = Tiny::new(&compute, format);
                 scores(&mut decoder(&tiny, &compute, &audio(9, 23)))
             };
             assert_eq!(run(1), run(5));
@@ -677,7 +673,7 @@ mod tests {
     #[test]
     fn the_next_window_leaves_nothing_of_the_last() {
         let compute = compute(2);
-        let tiny = Tiny::new(compute.isa(), Format::F32);
+        let tiny = Tiny::new(&compute, Format::F32);
         let mut used = decoder(&tiny, &compute, &audio(7, 24));
         // Shorter, then longer than any before.
         for (positions, seed) in [(3, 25), (AUDIO_CONTEXT, 26)] {
@@ -712,7 +708,7 @@ mod tests {
     fn storage_that_was_used_changes_nothing() {
         let compute = compute(2);
         for audio_cache in [F32, crate::kernels::Format::Bf16] {
-            let tiny = Tiny::new(compute.isa(), Format::F32);
+            let tiny = Tiny::new(&compute, Format::F32);
             let mut storage = Storage::default();
             // All three slots written, then two, then all three again over shorter audio, which
             // brings back a slot that was idle with the text of before.
@@ -806,7 +802,7 @@ mod tests {
     #[test]
     fn after_a_cancel_only_a_new_prompt_works() {
         let compute = compute(2);
-        let tiny = Tiny::new(compute.isa(), Format::F32);
+        let tiny = Tiny::new(&compute, Format::F32);
         let audio = audio(6, 27);
         let made = stop_everywhere(|cancel| {
             Decoder::new(&tiny.decoder, &compute, fresh(), &audio, 2, F32, cancel).map(drop)
@@ -838,7 +834,7 @@ mod tests {
     #[test]
     fn bad_calls_panic_and_change_nothing() {
         let compute = compute(1);
-        let tiny = Tiny::new(compute.isa(), Format::F32);
+        let tiny = Tiny::new(&compute, Format::F32);
         let audio = audio(6, 28);
         let mut other = decoder(&tiny, &compute, &audio);
         scores(&mut other);

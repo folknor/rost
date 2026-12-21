@@ -12,10 +12,34 @@ pub enum Level {
 
 /// Proof that this CPU has the instructions of a [`Level`].
 ///
-/// There is no other way to get one than to ask the CPU, so kernels can use it as the reason why
-/// calling them is safe.
+/// Scalar needs no special instructions. Vector proofs can only be obtained
+/// by asking this CPU which instructions it supports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Isa(Level);
+pub enum Isa {
+    Scalar,
+    Vector(VectorIsa),
+}
+
+/// Only the feature check below can construct the proof inside each variant.
+/// Every vector entry requires one, including fused decoder reductions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VectorIsa {
+    Avx(Avx),
+    Avx2(Avx2),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Avx(());
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Avx2(());
+
+/// Both vector kernels read the same panels. Beam step tables always use rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Layout {
+    Rows,
+    Panels,
+}
 
 impl Isa {
     /// The best this CPU has.
@@ -23,12 +47,19 @@ impl Isa {
         [Level::Avx2, Level::Avx]
             .into_iter()
             .find_map(Self::new)
-            .unwrap_or(Self(Level::Scalar))
+            .unwrap_or(Self::Scalar)
     }
 
     /// `level`, if this CPU has it. Lets tests and benchmarks run the kernels of older CPUs.
     pub fn new(level: Level) -> Option<Self> {
-        supported(level).then_some(Self(level))
+        if !supported(level) {
+            return None;
+        }
+        Some(match level {
+            Level::Scalar => Self::Scalar,
+            Level::Avx => Self::Vector(VectorIsa::Avx(Avx(()))),
+            Level::Avx2 => Self::Vector(VectorIsa::Avx2(Avx2(()))),
+        })
     }
 
     /// Every one this CPU has, so that tests can compare them.
@@ -40,7 +71,18 @@ impl Isa {
     }
 
     pub fn level(self) -> Level {
-        self.0
+        match self {
+            Self::Scalar => Level::Scalar,
+            Self::Vector(VectorIsa::Avx(_)) => Level::Avx,
+            Self::Vector(VectorIsa::Avx2(_)) => Level::Avx2,
+        }
+    }
+
+    pub(super) fn layout(self) -> Layout {
+        match self {
+            Self::Scalar => Layout::Rows,
+            Self::Vector(_) => Layout::Panels,
+        }
     }
 }
 

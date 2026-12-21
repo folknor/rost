@@ -108,17 +108,16 @@ pub struct DecodedWindow {
 /// Log-probabilities are the model's own at every temperature, out of the tokens that could follow.
 ///
 /// `options` must pass [`TranscribeOptions::validate`], `window` must have encoded audio, and `model`
-/// must know the tokens of `vocab` and allow as many beams as the search is wide. `isa` is for the vector functions over the scores.
+/// must know the tokens of `vocab` and allow as many beams as the search is wide.
 #[cfg(test)]
 pub(crate) fn decode_window(
     model: &mut dyn TokenModel,
     vocab: &Vocab,
-    isa: Isa,
     options: &TranscribeOptions,
     window: Window,
     cancel: Cancel<'_>,
 ) -> Result<DecodedWindow> {
-    decode_window_with_draft(model, vocab, isa, options, window, &[], cancel)
+    decode_window_with_draft(model, vocab, options, window, &[], cancel)
 }
 
 /// As [decode_window], with candidate tokens from an earlier greedy
@@ -130,7 +129,6 @@ pub(crate) fn decode_window(
 pub(crate) fn decode_window_with_draft(
     model: &mut dyn TokenModel,
     vocab: &Vocab,
-    isa: Isa,
     options: &TranscribeOptions,
     window: Window,
     draft: &[u32],
@@ -141,13 +139,12 @@ pub(crate) fn decode_window_with_draft(
         options,
         prompt: &prompt,
     };
-    decode_one(model, vocab, isa, &prepared, window, draft, cancel).map(|(text, _)| text)
+    decode_one(model, vocab, &prepared, window, draft, cancel).map(|(text, _)| text)
 }
 
 pub(crate) fn decode_one(
     model: &mut dyn TokenModel,
     vocab: &Vocab,
-    isa: Isa,
     prepared: &Prepared<'_>,
     window: Window,
     draft: &[u32],
@@ -173,7 +170,7 @@ pub(crate) fn decode_one(
         want.extend(len..tokens.len());
     }
     model.prefill(&tokens, &want, cancel)?;
-    let mut session = Session::new(model, vocab, isa, options, window, len)?;
+    let mut session = Session::new(model, vocab, options, window, len)?;
     let mut step = session.verify(model, &tokens[len..], cancel)?;
     while !step.tokens.is_empty() {
         model.step_search(

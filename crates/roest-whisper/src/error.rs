@@ -80,9 +80,10 @@ impl std::error::Error for Error {
     }
 }
 
-/// The invalid input to a transcription or preparation operation.
+/// Invalid input to model loading, option preparation or transcription.
 #[derive(Debug)]
 pub enum OptionError {
+    UnsupportedIsa(crate::kernels::Level),
     BeamWidth {
         width: usize,
         capacity: usize,
@@ -119,6 +120,9 @@ pub enum OptionError {
 impl fmt::Display for OptionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::UnsupportedIsa(level) => {
+                write!(f, "this CPU does not support the {level:?} kernels")
+            }
             Self::BeamWidth { width, capacity } => {
                 write!(f, "beam width {width}, expected 1 to {capacity}")
             }

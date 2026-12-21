@@ -9,14 +9,15 @@
 //! multiplied with all of them at once, so there are no sums across a vector.
 
 use super::buffer::{Half, LINE, Line};
+use super::isa::{Avx, Avx2, VectorIsa};
 use super::key_values::{Branches, KeyValues, Lines};
 use super::matrix::{Group, Matrix, Packed};
 use super::products::InputBlock;
 use super::q5_0::BLOCK;
-use super::simd::{Avx, Avx2, Simd};
-use super::{Epilogue, Isa, LAYER_NORM_EPSILON, LayerNorm, Rows};
+use super::simd::Simd;
+use super::{Epilogue, LAYER_NORM_EPSILON, LayerNorm, Rows};
 
-/// Defines a function that takes an [`Isa`] and calls `body` compiled for it.
+/// Defines a function that takes a [`VectorIsa`] and calls `body` compiled for it.
 ///
 /// All that `body` calls must be inlined into it. A function that is not, or a closure handed to one,
 /// is compiled for the instructions of any CPU and calls every single operation. The result is right
@@ -24,7 +25,7 @@ use super::{Epilogue, Isa, LAYER_NORM_EPSILON, LayerNorm, Rows};
 macro_rules! entry {
     ($(#[$doc:meta])* $name:ident => $body:ident($($arg:ident: $type:ty),*) $(-> $out:ty)?) => {
         $(#[$doc])*
-        pub fn $name(isa: Isa, $($arg: $type),*) $(-> $out)? {
+        pub fn $name(isa: VectorIsa, $($arg: $type),*) $(-> $out)? {
             #[target_feature(enable = "avx,ssse3,sse4.1")]
             fn avx(s: Avx, $($arg: $type),*) $(-> $out)? {
                 $body(s, $($arg),*)
@@ -33,13 +34,11 @@ macro_rules! entry {
             fn avx2(s: Avx2, $($arg: $type),*) $(-> $out)? {
                 $body(s, $($arg),*)
             }
-            if let Some(s) = Avx2::new(isa) {
-                // SAFETY: `s` proves that the CPU has AVX2 and FMA.
-                unsafe { avx2(s, $($arg),*) }
-            } else {
-                let s = Avx::new(isa).expect("vector instructions");
-                // SAFETY: `s` proves that the CPU has AVX, SSSE3 and SSE4.1.
-                unsafe { avx(s, $($arg),*) }
+            match isa {
+                // SAFETY: each token proves the target features of its entry.
+                VectorIsa::Avx(s) => unsafe { avx(s, $($arg),*) },
+                // SAFETY: this token proves AVX2 and FMA.
+                VectorIsa::Avx2(s) => unsafe { avx2(s, $($arg),*) },
             }
         }
     };

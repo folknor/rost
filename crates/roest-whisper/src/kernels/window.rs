@@ -3,10 +3,12 @@
 //! float and quantized matrices within a layer.
 
 use super::buffer::{self, Buffer};
-use super::gemm::{Gemm, Input, takes_blocks};
+use super::gemm::{Gemm, Input};
 use super::products::InputBlock;
 use super::q5_0::BLOCK;
-use super::{Compute, Epilogue, KeyValues, LayerNorm, Level, Linear, Rows, Run, Seen, vector};
+use super::{
+    Compute, Epilogue, Isa, KeyValues, LayerNorm, Linear, Rows, Run, Seen, VectorIsa, vector,
+};
 use crate::model::{FeedForward, SelfAttention};
 
 /// Storage for one product's inputs, reused across layers and windows.
@@ -41,15 +43,15 @@ impl Inputs {
         let state = norm.gain.len();
         assert_eq!(state, next.weight.cols());
         assert!(rows.len().is_multiple_of(state));
-        if takes_blocks(next) {
+        if let Some(isa) = compute.block_kernel(next) {
             let out = self.blocks(rows.len());
             let stride = state / BLOCK;
             compute.pool().for_each_chunk(out, 4 * stride, &|i, chunk| {
                 buffer::with_floats(state, |row| {
                     let input = rows[4 * i * state..].chunks_exact(state);
                     for (x, blocks) in input.zip(chunk.chunks_exact_mut(stride)) {
-                        vector::layer_norm(compute.isa(), norm, x, row);
-                        vector::quantize(compute.isa(), row, blocks);
+                        vector::layer_norm(isa, norm, x, row);
+                        vector::quantize(isa, row, blocks);
                     }
                 });
             });
@@ -72,20 +74,20 @@ impl Inputs {
     ) {
         let state = projection.norm.gain.len();
         let stacks = &projection.stacks;
-        let blocks = stacks.iter().any(takes_blocks);
-        if blocks && stacks.iter().all(takes_blocks) {
+        let blocks = stacks.iter().find_map(|stack| compute.block_kernel(stack));
+        if blocks.is_some() && stacks.iter().all(|s| compute.block_kernel(s).is_some()) {
             self.normalize(compute, &projection.norm, rows, &stacks[0]);
         } else {
             compute.layer_norm(&projection.norm, rows, self.floats(rows.len()));
-            if blocks {
-                self.quantize(compute, rows.len());
+            if let Some(isa) = blocks {
+                self.quantize(isa, rows.len());
             }
         }
         for stack in stacks {
             let layers = stack.weight.rows() / (2 * state);
             let (group, rest) = caches.split_at_mut(layers);
             caches = rest;
-            let input = if takes_blocks(stack) {
+            let input = if compute.block_kernel(stack).is_some() {
                 Input::Blocks(&self.blocks[..rows.len() / BLOCK])
             } else {
                 Input::Floats(Rows::dense(&self.floats[..rows.len()], state))
@@ -95,13 +97,9 @@ impl Inputs {
         assert!(caches.is_empty());
     }
 
-    fn quantize(&mut self, compute: &Compute, len: usize) {
+    fn quantize(&mut self, isa: VectorIsa, len: usize) {
         self.blocks(len);
-        vector::quantize(
-            compute.isa(),
-            &self.floats[..len],
-            &mut self.blocks[..len / BLOCK],
-        );
+        vector::quantize(isa, &self.floats[..len], &mut self.blocks[..len / BLOCK]);
     }
 
     /// A task owns a head of a block of queries. Give out every block
@@ -116,33 +114,49 @@ impl Inputs {
         let state = queries.width();
         assert_eq!(state, next.weight.cols());
         assert_eq!(state, source.state());
-        assert_eq!(compute.isa(), source.isa());
+        assert!(compute.accepts(source), "incompatible cache layout");
         let len = queries.count() * state;
         let width = source.width();
-        if takes_blocks(next) && width.is_multiple_of(BLOCK) {
-            let out = self.blocks(len);
-            heads(compute, queries, source, out, width / BLOCK, |row, dst| {
-                vector::quantize(compute.isa(), row, dst);
-            });
-            return Input::Blocks(out);
-        }
-        self.floats.grow(len);
-        let out = &mut self.floats[..len];
-        if compute.isa().level() == Level::Scalar {
+        let Isa::Vector(isa) = compute.isa() else {
+            let out = self.floats(len);
             let run = Run {
                 source,
                 queries: queries.count(),
                 seen: Seen::First(source.len()),
             };
             compute.attention(queries, &[run], out);
-        } else {
-            heads(compute, queries, source, out, width, |row, dst| {
-                dst.copy_from_slice(row);
-            });
+            return Input::Floats(Rows::dense(out, state));
+        };
+        let blocks = compute.block_kernel(next).is_some();
+        if blocks && width.is_multiple_of(BLOCK) {
+            let out = self.blocks(len);
+            heads(
+                compute.pool(),
+                isa,
+                queries,
+                source,
+                out,
+                width / BLOCK,
+                |row, dst| {
+                    vector::quantize(isa, row, dst);
+                },
+            );
+            return Input::Blocks(out);
         }
-        if takes_blocks(next) {
+        heads(
+            compute.pool(),
+            isa,
+            queries,
+            source,
+            self.floats(len),
+            width,
+            |row, dst| {
+                dst.copy_from_slice(row);
+            },
+        );
+        if blocks {
             // A quantization block can span several unusually narrow heads.
-            self.quantize(compute, len);
+            self.quantize(isa, len);
             Input::Blocks(&self.blocks[..len / BLOCK])
         } else {
             Input::Floats(Rows::dense(&self.floats[..len], state))
@@ -152,7 +166,8 @@ impl Inputs {
 
 #[inline(always)]
 fn heads<T: Send>(
-    compute: &Compute,
+    pool: &crate::pool::Pool,
+    isa: VectorIsa,
     queries: Rows<'_>,
     source: &KeyValues,
     out: &mut [T],
@@ -172,28 +187,26 @@ fn heads<T: Send>(
             rows[h * padded + i] = dst;
         }
     }
-    compute
-        .pool()
-        .for_each_chunk(&mut rows, QUERIES, &|task, out| {
-            let head = task * QUERIES / padded;
-            let first = task * QUERIES % padded;
-            let n = QUERIES.min(count - first);
-            let q = queries.slice(first, n).columns(head * width, width);
-            buffer::with_floats(n * source.padded_width() + width, |scratch| {
-                let (sums, row) = scratch.split_at_mut(n * source.padded_width());
-                let sums = sums.as_chunks_mut().0;
-                flash(compute.isa(), q, source, head, sums);
-                for (i, dst) in out[..n].iter_mut().enumerate() {
-                    for (to, from) in row
-                        .chunks_mut(buffer::LINE)
-                        .zip(sums[i..].iter().step_by(n))
-                    {
-                        to.copy_from_slice(&from[..to.len()]);
-                    }
-                    emit(row, dst);
+    pool.for_each_chunk(&mut rows, QUERIES, &|task, out| {
+        let head = task * QUERIES / padded;
+        let first = task * QUERIES % padded;
+        let n = QUERIES.min(count - first);
+        let q = queries.slice(first, n).columns(head * width, width);
+        buffer::with_floats(n * source.padded_width() + width, |scratch| {
+            let (sums, row) = scratch.split_at_mut(n * source.padded_width());
+            let sums = sums.as_chunks_mut().0;
+            flash(isa, q, source, head, sums);
+            for (i, dst) in out[..n].iter_mut().enumerate() {
+                for (to, from) in row
+                    .chunks_mut(buffer::LINE)
+                    .zip(sums[i..].iter().step_by(n))
+                {
+                    to.copy_from_slice(&from[..to.len()]);
                 }
-            });
+                emit(row, dst);
+            }
         });
+    });
 }
 
 /// A layer needs two inputs at once. The wider one holds QKV first, then
@@ -238,7 +251,9 @@ impl Window {
         let hidden = expand.weight.rows();
         assert_eq!(hidden, contract.weight.cols());
         let len = rows.len() / norm.gain.len() * hidden;
-        let wide = if takes_blocks(contract) {
+        let wide = if let Gemm::Vector(ref product) = product
+            && compute.block_kernel(contract).is_some()
+        {
             let out = self.wide.blocks(len);
             product.gelu_blocks(out);
             Input::Blocks(out)
@@ -255,12 +270,12 @@ impl Compute {
     /// Loaded convolutions use floats and read overlapping windows directly.
     /// A model built by hand can also use q5_0, as the reference tests do.
     pub(crate) fn convolve(&self, layer: &Linear, input: Rows<'_>, out: &mut [f32]) {
-        if takes_blocks(layer) {
+        if let Some(isa) = self.block_kernel(layer) {
             assert_eq!(input.width(), layer.weight.cols());
             let stride = input.width() / BLOCK;
             buffer::with_inputs(input.count() * stride, |blocks| {
                 for (i, row) in blocks.chunks_exact_mut(stride).enumerate() {
-                    vector::quantize(self.isa(), input.row(i), row);
+                    vector::quantize(isa, input.row(i), row);
                 }
                 Gemm::new(self, layer, Input::Blocks(blocks)).write(out, Epilogue::Gelu);
             });

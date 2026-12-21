@@ -4,7 +4,7 @@ use std::path::Path;
 use super::{frames_first, load, read};
 use crate::engine::WeightFormat::{self, AsStored, F32};
 use crate::error::{Error, Result};
-use crate::kernels::{Isa, LayerNorm, Linear, Matrix, dequantize, f16_to_f32};
+use crate::kernels::{Compute, Isa, LayerNorm, Linear, Matrix, dequantize, f16_to_f32};
 use crate::model::{Model, SelfAttention};
 
 const VOCAB: usize = 51_865;
@@ -238,7 +238,7 @@ impl Sample {
 
 /// A model with one layer on each side and weights without meaning, for tests of the whole engine. Its
 /// text context has room for three tokens after the prompt.
-pub(crate) fn sample_model() -> Model {
+pub(crate) fn sample_model() -> Vec<u8> {
     let mut sample = Sample::new(TYPE_Q5_0);
     // Numbers this large would drown the audio.
     for tensor in &mut sample.tensors {
@@ -250,12 +250,16 @@ pub(crate) fn sample_model() -> Model {
                 .collect();
         }
     }
-    sample.load(AsStored).expect("a good file")
+    sample.bytes()
+}
+
+fn compute() -> Compute {
+    Compute::new(Isa::detect(), std::num::NonZeroUsize::MIN).expect("no workers")
 }
 
 fn parse(bytes: &[u8], format: WeightFormat) -> Result<Model> {
     let path = Path::new("sample.bin");
-    read(Cursor::new(bytes), path, Isa::detect(), format, format)
+    read(Cursor::new(bytes), path, &compute(), format, format)
 }
 
 /// What is wrong with a file that must be refused as a bad model.
@@ -493,7 +497,7 @@ fn stacks_stop_at_changes_of_cross_attention_format() {
 fn each_side_has_its_own_weight_format() {
     let bytes = Sample::new(TYPE_Q5_0).bytes();
     let path = Path::new("sample.bin");
-    let model = read(Cursor::new(bytes), path, Isa::detect(), F32, AsStored).expect("a good file");
+    let model = read(Cursor::new(bytes), path, &compute(), F32, AsStored).expect("a good file");
     let encoder = &model.encoder.layers[0].feed_forward.expand.weight;
     let decoder = &model.decoder.layers[0].feed_forward.expand.weight;
     assert!(!is_quantized(encoder) && is_quantized(decoder));
@@ -605,7 +609,7 @@ fn damaged_lengths_allocate_nothing() {
 fn a_file_that_cannot_be_read_is_not_a_bad_model() {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR"));
     for path in [directory.to_owned(), directory.join("no such file")] {
-        let result = load(&path, Isa::detect(), AsStored, AsStored);
+        let result = load(&path, &compute(), AsStored, AsStored);
         assert!(matches!(result, Err(Error::Io { path: named, .. }) if named == path));
     }
 }
@@ -627,7 +631,7 @@ fn check_norwegian_model(
         encoder,
         decoder,
         mel_filters,
-    } = load(&path, Isa::detect(), AsStored, AsStored).expect("a good file");
+    } = load(&path, &compute(), AsStored, AsStored).expect("a good file");
     // OpenAI's tokens for these, from its ranks.
     let names = " Horpestad, Pollestad, Vigrestad, Undheim, Nærbø, Jæren.";
     let mixed = "Det er'ke 12 kr  i  hjørnet\n";

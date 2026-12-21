@@ -4,10 +4,10 @@
 //! next. Each sum follows the decoder kernel's K order, including across slices.
 
 use super::buffer::{self, LINE, Line};
-use super::matrix::{GROUP, Packed, Weights};
+use super::matrix::{GROUP, Packed, Panels, Product, ScalarProduct, VectorProduct};
 use super::products::InputBlock;
 use super::q5_0::BLOCK;
-use super::{Compute, Epilogue, Isa, KeyValues, Linear, Rows, scalar, vector};
+use super::{Compute, Epilogue, KeyValues, Linear, Rows, VectorIsa, vector};
 
 /// One strip is a whole quantization block. No two tasks can own part of the
 /// same block, even when expand and contract use different weight formats.
@@ -30,60 +30,121 @@ pub(super) enum Input<'a> {
     Blocks(&'a [InputBlock]),
 }
 
-pub(super) fn takes_blocks(layer: &Linear) -> bool {
-    matches!(layer.weight.weights(), Weights::Q5_0Panels(_))
+impl Compute {
+    /// Only the quantized panel kernel consumes blocks prepared by the producer.
+    pub(super) fn block_kernel(&self, layer: &Linear) -> Option<VectorIsa> {
+        let product = self.vector_product(layer)?;
+        matches!(product.panels, Panels::Q5_0(_)).then_some(product.isa)
+    }
 }
 
-/// The same product can finish in float rows or feed another product directly.
-pub(super) struct Gemm<'a> {
-    compute: &'a Compute,
+/// Pair the inputs with their weights once, before scheduling any strips.
+pub(super) enum Gemm<'a> {
+    Scalar(ScalarProduct<'a>, Rows<'a>),
+    Vector(VectorGemm<'a>),
+}
+
+#[derive(Clone, Copy)]
+enum Pair<'a> {
+    Floats(&'a [Line], Rows<'a>),
+    Blocks(&'a [Packed], &'a [InputBlock]),
+}
+
+pub(super) struct VectorGemm<'a> {
+    pool: &'a crate::pool::Pool,
+    isa: VectorIsa,
     layer: &'a Linear,
-    input: Input<'a>,
+    pair: Pair<'a>,
     count: usize,
 }
 
 impl<'a> Gemm<'a> {
     pub(super) fn new(compute: &'a Compute, layer: &'a Linear, input: Input<'a>) -> Self {
-        let weight = &layer.weight;
-        assert_eq!(compute.isa(), weight.isa());
-        if let Some(bias) = &layer.bias {
-            assert_eq!(bias.len(), weight.rows());
+        if let Input::Floats(rows) = input {
+            assert_eq!(rows.width(), layer.weight.cols());
         }
-        let count = match input {
-            Input::Floats(rows) => {
-                assert!(!takes_blocks(layer));
-                assert_eq!(rows.width(), weight.cols());
-                rows.count()
-            }
-            Input::Blocks(blocks) => {
-                assert!(takes_blocks(layer));
-                let per_row = weight.cols() / BLOCK;
-                assert!(blocks.len().is_multiple_of(per_row));
-                blocks.len() / per_row
-            }
-        };
-        Self {
-            compute,
-            layer,
-            input,
-            count,
+        match (compute.bind(layer), input) {
+            (Product::Scalar(product), Input::Floats(rows)) => Self::Scalar(product, rows),
+            (Product::Scalar(_), Input::Blocks(_)) => panic!("scalar products take float rows"),
+            (Product::Vector(product), input) => Self::Vector(VectorGemm::new(product, input)),
         }
     }
 
     pub(super) fn write(&self, out: &mut [f32], op: Epilogue) {
+        match self {
+            Self::Scalar(product, rows) => product.linear(*rows, out, op),
+            Self::Vector(product) => product.write(out, op),
+        }
+    }
+
+    pub(super) fn audio(&self, caches: &mut [KeyValues]) {
+        match self {
+            Self::Scalar(product, rows) => {
+                audio_rows(product.layer, rows.count(), caches, |first, count, out| {
+                    product.linear(rows.slice(first, count), out, Epilogue::Store);
+                });
+            }
+            Self::Vector(product) => product.audio(caches),
+        }
+    }
+}
+
+/// Plain scalar rows, or a head that shares a strip with another
+/// head. Bound the intermediate to one cache chunk per layer.
+fn audio_rows(
+    layer: &Linear,
+    positions: usize,
+    caches: &mut [KeyValues],
+    write: impl Fn(usize, usize, &mut [f32]),
+) {
+    let width = layer.weight.rows();
+    let pair = 2 * layer.weight.cols();
+    assert_eq!(width, caches.len() * pair);
+    for first in (0..positions).step_by(LINE) {
+        let count = LINE.min(positions - first);
+        buffer::with_floats(count * width, |out| {
+            write(first, count, out);
+            let rows = Rows::dense(out, width);
+            for (layer, cache) in caches.iter_mut().enumerate() {
+                cache.store(first, rows.columns(layer * pair, pair));
+            }
+        });
+    }
+}
+
+impl<'a> VectorGemm<'a> {
+    fn new(product: VectorProduct<'a>, input: Input<'a>) -> Self {
+        let VectorProduct {
+            pool,
+            isa,
+            layer,
+            panels,
+        } = product;
+        let (pair, count) = match (panels, input) {
+            (Panels::F32(w), Input::Floats(x)) => (Pair::Floats(w.lines(), x), x.count()),
+            (Panels::Q5_0(w), Input::Blocks(x)) => {
+                let per_row = layer.weight.cols() / BLOCK;
+                assert!(x.len().is_multiple_of(per_row));
+                (Pair::Blocks(w, x), x.len() / per_row)
+            }
+            _ => panic!("input format does not match the weights"),
+        };
+        Self {
+            pool,
+            isa,
+            layer,
+            pair,
+            count,
+        }
+    }
+
+    fn write(&self, out: &mut [f32], op: Epilogue) {
         let width = self.layer.weight.rows();
         assert_eq!(Some(out.len()), self.count.checked_mul(width));
-        if self.compute.isa().level() == super::Level::Scalar {
-            let Input::Floats(rows) = self.input else {
-                unreachable!()
-            };
-            return scalar::linear(self.compute.pool(), self.layer, rows, out, op);
-        }
-        self.compute
-            .pool()
+        self.pool
             .for_each_tile(out, width, (self.count, STRIP), &|_, col, tile| {
                 self.strip(col, |i, sums, bias| {
-                    vector::finish(self.compute.isa(), sums, bias, op, tile.row(i));
+                    vector::finish(self.isa, sums, bias, op, tile.row(i));
                 });
             });
     }
@@ -91,65 +152,47 @@ impl<'a> Gemm<'a> {
     /// One stacked product. Each task owns one head of one layer,
     /// both K and V, for the whole window. The only f32 intermediate
     /// is a strip of sums, even when the caches are bf16.
-    pub(super) fn audio(&self, caches: &mut [KeyValues]) {
+    fn audio(&self, caches: &mut [KeyValues]) {
         let state = self.layer.weight.cols();
         let width = caches[0].width();
         let heads = caches[0].heads();
         assert_eq!(self.layer.weight.rows(), caches.len() * 2 * state);
-        if self.compute.isa().level() == super::Level::Scalar || !width.is_multiple_of(STRIP) {
-            return self.audio_rows(caches);
+        if !width.is_multiple_of(STRIP) {
+            return audio_rows(self.layer, self.count, caches, |first, count, out| {
+                let pair = match self.pair {
+                    Pair::Floats(w, x) => Pair::Floats(w, x.slice(first, count)),
+                    Pair::Blocks(w, x) => {
+                        let stride = state / BLOCK;
+                        Pair::Blocks(w, &x[first * stride..][..count * stride])
+                    }
+                };
+                Self {
+                    pair,
+                    count,
+                    ..*self
+                }
+                .write(out, Epilogue::Store);
+            });
         }
         let mut destinations: Vec<_> = caches
             .iter_mut()
             .flat_map(|cache| cache.audio_heads(self.count))
             .collect();
-        self.compute
-            .pool()
-            .for_each_chunk(&mut destinations, 1, &|i, dst| {
-                let first = i / heads * 2 * state + i % heads * width;
-                for offset in [0, state] {
-                    for col in (0..width).step_by(STRIP) {
-                        self.strip(first + offset + col, |pos, sums, bias| {
-                            let mut row = [0.0; STRIP];
-                            vector::finish(
-                                self.compute.isa(),
-                                sums,
-                                bias,
-                                Epilogue::Store,
-                                &mut row,
-                            );
-                            dst[0].write(pos, col, offset == 0, &row);
-                        });
-                    }
+        self.pool.for_each_chunk(&mut destinations, 1, &|i, dst| {
+            let first = i / heads * 2 * state + i % heads * width;
+            for offset in [0, state] {
+                for col in (0..width).step_by(STRIP) {
+                    self.strip(first + offset + col, |pos, sums, bias| {
+                        let mut row = [0.0; STRIP];
+                        vector::finish(self.isa, sums, bias, Epilogue::Store, &mut row);
+                        dst[0].write(pos, col, offset == 0, &row);
+                    });
                 }
-            });
+            }
+        });
         drop(destinations);
         for cache in caches {
             cache.finish(self.count);
-        }
-    }
-
-    /// Plain scalar rows, or a head that shares a strip with another
-    /// head. Bound the intermediate to one cache chunk per layer.
-    fn audio_rows(&self, caches: &mut [KeyValues]) {
-        let width = self.layer.weight.rows();
-        let pair = 2 * self.layer.weight.cols();
-        for first in (0..self.count).step_by(LINE) {
-            let count = LINE.min(self.count - first);
-            let input = match self.input {
-                Input::Floats(rows) => Input::Floats(rows.slice(first, count)),
-                Input::Blocks(blocks) => {
-                    let stride = self.layer.weight.cols() / BLOCK;
-                    Input::Blocks(&blocks[first * stride..][..count * stride])
-                }
-            };
-            buffer::with_floats(count * width, |out| {
-                Self::new(self.compute, self.layer, input).write(out, Epilogue::Store);
-                let rows = Rows::dense(out, width);
-                for (layer, cache) in caches.iter_mut().enumerate() {
-                    cache.store(first, rows.columns(layer * pair, pair));
-                }
-            });
         }
     }
 
@@ -157,35 +200,31 @@ impl<'a> Gemm<'a> {
         let width = self.layer.weight.rows();
         assert!(width.is_multiple_of(BLOCK));
         assert_eq!(Some(out.len()), self.count.checked_mul(width / BLOCK));
-        self.compute.pool().for_each_tile(
-            out,
-            width / BLOCK,
-            (self.count, 1),
-            &|_, block, tile| {
+        self.pool
+            .for_each_tile(out, width / BLOCK, (self.count, 1), &|_, block, tile| {
                 self.strip(block * BLOCK, |i, sums, bias| {
-                    vector::gelu_blocks(self.compute.isa(), sums, bias, tile.row(i));
+                    vector::gelu_blocks(self.isa, sums, bias, tile.row(i));
                 });
-            },
-        );
+            });
     }
 
     #[inline(always)]
     fn strip(&self, col: usize, mut emit: impl FnMut(usize, &[f32], Option<&[f32]>)) {
         let width = STRIP.min(self.layer.weight.rows() - col);
         let bias = self.layer.bias.as_deref().map(|b| &b[col..][..width]);
-        let isa = self.compute.isa();
+        let isa = self.isa;
         let count = self.count;
         buffer::with_floats(count * STRIP, |sums| {
             sums.fill(0.0);
-            match (self.layer.weight.weights(), self.input) {
-                (Weights::F32Panels(w), Input::Floats(x)) => {
+            match self.pair {
+                Pair::Floats(w, x) => {
                     let first = col / LINE * x.width();
-                    let weights = &w.lines()[first..][..width.div_ceil(LINE) * x.width()];
+                    let weights = &w[first..][..width.div_ceil(LINE) * x.width()];
                     let sums = sums.as_chunks_mut().0;
                     floats(isa, weights, x, sums);
                     gather(sums, count, |i, row| emit(i, &row[..width], bias));
                 }
-                (Weights::Q5_0Panels(w), Input::Blocks(x)) => {
+                Pair::Blocks(w, x) => {
                     let stride = self.layer.weight.cols() / BLOCK;
                     let first = col / GROUP * stride;
                     let weights = &w[first..][..width.div_ceil(GROUP) * stride];
@@ -193,7 +232,6 @@ impl<'a> Gemm<'a> {
                     integers(isa, weights, x, stride, sums);
                     gather(sums, count, |i, row| emit(i, &row[..width], bias));
                 }
-                _ => unreachable!("vector weights and their prepared inputs"),
             }
         });
     }
@@ -216,7 +254,7 @@ fn gather<const N: usize>(
     }
 }
 
-fn floats(isa: Isa, weights: &[Line], input: Rows<'_>, sums: &mut [[f32; LINE]]) {
+fn floats(isa: VectorIsa, weights: &[Line], input: Rows<'_>, sums: &mut [[f32; LINE]]) {
     let cols = input.width();
     let count = input.count();
     for k in (0..cols).step_by(FLOAT_DEPTH) {
@@ -233,7 +271,7 @@ fn floats(isa: Isa, weights: &[Line], input: Rows<'_>, sums: &mut [[f32; LINE]])
 }
 
 fn integers(
-    isa: Isa,
+    isa: VectorIsa,
     weights: &[Packed],
     input: &[InputBlock],
     stride: usize,

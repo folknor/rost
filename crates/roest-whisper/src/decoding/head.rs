@@ -2,7 +2,7 @@
 
 use super::rules::{InvalidScores, Last, Progress, Rules, index};
 use super::search::extend_best;
-use crate::kernels::{Compute, Isa, Linear, Rows, accumulate, relative, with_floats};
+use crate::kernels::{Rows, VectorIsa, VectorProduct, with_floats};
 
 pub(super) struct Ranked {
     pub total: f32,
@@ -13,7 +13,6 @@ pub(super) struct Ranked {
 /// raw logits can use the default TokenModel implementation.
 pub struct Selection<'a> {
     pub(super) rules: &'a Rules<'a>,
-    pub(crate) isa: Isa,
     pub(super) progress: Progress,
     pub(super) width: usize,
     pub(super) answer: &'a mut Option<Result<Ranked, InvalidScores>>,
@@ -50,14 +49,13 @@ impl Selection<'_> {
 impl Tiles {
     pub(crate) fn score(
         &mut self,
-        compute: &Compute,
-        layer: &Linear,
+        product: VectorProduct<'_>,
         input: Rows<'_>,
         requests: &mut [Selection<'_>],
     ) {
         assert_eq!(input.count(), requests.len());
-        let isa = compute.isa();
-        let vocab = layer.weight.rows();
+        let isa = product.reductions();
+        let vocab = product.rows();
         // One suffix contains the end token and every timestamp. They
         // must compete together after the timestamp rule has run.
         let last = index(requests[0].rules.end_of_text()) / WORDS;
@@ -83,7 +81,7 @@ impl Tiles {
             .min(vocab);
         self.0.resize_with(last + 1, Tile::default);
         let tiles = &mut self.0[first..=last];
-        compute.logits(layer, input, tiles, |i, tile, product| {
+        product.logits(input, tiles, |i, tile, product| {
             let offset = (first + i) * WORDS;
             let size = if first + i == last {
                 after - offset
@@ -128,7 +126,7 @@ impl Tiles {
         // Local log-sums cannot be rescaled and added exactly. Exponentiate
         // against the row maximum, then continue the original eight sums in
         // token order. The tile buffers become powers and are reused next step.
-        compute.pool().for_each_chunk(words, 1, &|_, tile| {
+        product.pool().for_each_chunk(words, 1, &|_, tile| {
             for ((scores, row), r) in tile[0]
                 .scores
                 .as_chunks_mut::<WORDS>()
@@ -138,13 +136,13 @@ impl Tiles {
                 .zip(&*requests)
             {
                 if !r.sampling() && row.max.is_finite() {
-                    relative(isa, scores, row.max);
+                    isa.relative(scores, row.max);
                 }
             }
         });
         let offset = last * WORDS;
         let width = after - offset;
-        compute.pool().for_each_chunk(requests, 1, &|i, r| {
+        product.pool().for_each_chunk(requests, 1, &|i, r| {
             let r = &mut r[0];
             if !r.sampling() {
                 let tail = &suffix.scores[i * width..][..width];
@@ -170,7 +168,7 @@ fn ids(offset: usize) -> std::ops::RangeFrom<u32> {
 impl Selection<'_> {
     fn finish(
         &self,
-        isa: Isa,
+        isa: VectorIsa,
         i: usize,
         tiles: &[Tile],
         row: &Summary,
@@ -183,15 +181,15 @@ impl Selection<'_> {
         let mut lanes = [0.; 8];
         if row.max.is_finite() {
             for tile in tiles {
-                accumulate(isa, &tile.scores[i * WORDS..][..WORDS], &mut lanes);
+                isa.accumulate(&tile.scores[i * WORDS..][..WORDS], &mut lanes);
                 if !stamps_only {
                     extend_best(&mut best, self.count(), tile.rows[i].best.iter().copied());
                 }
             }
             with_floats(times, |end| {
                 end.copy_from_slice(&suffix[..times]);
-                relative(isa, end, row.max);
-                accumulate(isa, end, &mut lanes);
+                isa.relative(end, row.max);
+                isa.accumulate(end, &mut lanes);
             });
         }
         let words = if row.max.is_finite() {
@@ -226,7 +224,7 @@ mod tests {
     use super::*;
     use crate::TranscribeOptions;
     use crate::decoding::Window;
-    use crate::kernels::{Epilogue, Level, Matrix};
+    use crate::kernels::{Compute, Epilogue, Isa, Linear};
     use crate::vocab::{SpecialTokens, Vocab};
     use std::num::NonZeroUsize;
 
@@ -262,14 +260,15 @@ mod tests {
         ] {
             bias[id] = 12.;
         }
-        for isa in Isa::all().filter(|isa| isa.level() != Level::Scalar) {
-            let layer = Linear {
-                weight: Matrix::from_f32(isa, N, 1, &vec![0.; N]).expect("matrix"),
-                bias: Some(bias.clone()),
-            };
+        for isa in Isa::all().filter(|isa| matches!(isa, Isa::Vector(_))) {
             for threads in [1, 6] {
                 let c =
                     Compute::new(isa, NonZeroUsize::new(threads).expect("threads")).expect("pool");
+                let layer = Linear {
+                    weight: c.matrix_f32(N, 1, &vec![0.; N]).expect("matrix"),
+                    bias: Some(bias.clone()),
+                };
+                let product = c.vector_product(&layer).expect("vector kernel");
                 let mut tiles = Tiles::default();
                 for cases in [
                     vec![
@@ -292,7 +291,6 @@ mod tests {
                         .zip(&mut answers)
                         .map(|(&(last, width), answer)| Selection {
                             rules: &rules,
-                            isa,
                             progress: Progress {
                                 last,
                                 time: 10,
@@ -303,7 +301,7 @@ mod tests {
                         })
                         .collect();
                     c.pool()
-                        .region(|| tiles.score(&c, &layer, input, &mut requests));
+                        .region(|| tiles.score(product, input, &mut requests));
                     for (i, (r, row)) in requests
                         .iter_mut()
                         .zip(raw.as_chunks_mut::<N>().0.iter_mut())

@@ -1,62 +1,61 @@
 //! The kernels in plain Rust. They favour being obviously right over being fast.
 
 use super::key_values::Run;
-use super::matrix::{Block, Matrix, Weights};
+use super::matrix::{Block, Matrix, Plain, ScalarProduct};
 use super::q5_0::BLOCK;
-use super::{Epilogue, LAYER_NORM_EPSILON, LayerNorm, Linear, Rows};
+use super::{Epilogue, LAYER_NORM_EPSILON, LayerNorm, Rows};
 use crate::pool::Pool;
 
 /// Output values per task.
 const TASK: usize = 256;
 
-pub(super) fn linear(
-    pool: &Pool,
-    layer: &Linear,
-    input: Rows<'_>,
-    out: &mut [f32],
-    epilogue: Epilogue,
-) {
-    let rows = layer.weight.rows();
-    let bias = layer.bias.as_deref();
-    let each = |product: &(dyn Fn(usize, usize) -> f32 + Sync), out: &mut [f32]| {
-        pool.for_each_chunk(out, TASK, &|task, out| {
-            for (at, out) in (task * TASK..).zip(out) {
-                let row = at % rows;
-                let value = product(row, at / rows) + bias.map_or(0.0, |bias| bias[row]);
-                match epilogue {
-                    Epilogue::Store => *out = value,
-                    Epilogue::Gelu => *out = gelu(value),
-                    Epilogue::Add => *out += value,
+impl ScalarProduct<'_> {
+    pub(super) fn linear(self, input: Rows<'_>, out: &mut [f32], epilogue: Epilogue) {
+        let Self {
+            pool,
+            layer,
+            weights,
+        } = self;
+        let rows = layer.weight.rows();
+        assert_eq!(Some(out.len()), input.count().checked_mul(rows));
+        let bias = layer.bias.as_deref();
+        let each = |product: &(dyn Fn(usize, usize) -> f32 + Sync), out: &mut [f32]| {
+            pool.for_each_chunk(out, TASK, &|task, out| {
+                for (at, out) in (task * TASK..).zip(out) {
+                    let row = at % rows;
+                    let value = product(row, at / rows) + bias.map_or(0.0, |bias| bias[row]);
+                    match epilogue {
+                        Epilogue::Store => *out = value,
+                        Epilogue::Gelu => *out = gelu(value),
+                        Epilogue::Add => *out += value,
+                    }
                 }
-            }
-        });
-    };
-    let cols = layer.weight.cols();
-    match layer.weight.weights() {
-        Weights::F32(weights) => each(
-            &|row, i| dot(&weights[row * cols..][..cols], input.row(i)),
-            out,
-        ),
-        Weights::Q5_0(blocks) => {
-            let per_row = cols / BLOCK;
-            let input: Vec<Block> = (0..input.count())
-                .flat_map(|i| quantize(input.row(i)))
-                .collect();
-            each(
-                &|row, i| {
-                    let weights = &blocks[row * per_row..][..per_row];
-                    let input = &input[i * per_row..][..per_row];
-                    weights
-                        .iter()
-                        .zip(input)
-                        .map(|(w, x)| dot_block(w, x))
-                        .sum()
-                },
+            });
+        };
+        let cols = layer.weight.cols();
+        match weights {
+            Plain::F32(weights) => each(
+                &|row, i| dot(&weights[row * cols..][..cols], input.row(i)),
                 out,
-            );
-        }
-        Weights::F32Panels(_) | Weights::Q5_0Panels(_) => {
-            unreachable!("weights for vector kernels")
+            ),
+            Plain::Q5_0(blocks) => {
+                let per_row = cols / BLOCK;
+                let input: Vec<Block> = (0..input.count())
+                    .flat_map(|i| quantize(input.row(i)))
+                    .collect();
+                each(
+                    &|row, i| {
+                        let weights = &blocks[row * per_row..][..per_row];
+                        let input = &input[i * per_row..][..per_row];
+                        weights
+                            .iter()
+                            .zip(input)
+                            .map(|(w, x)| dot_block(w, x))
+                            .sum()
+                    },
+                    out,
+                );
+            }
         }
     }
 }
