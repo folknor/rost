@@ -37,6 +37,25 @@ mod report {
 use config::{Config, EnrollmentConfig};
 use listener::{Event, Listener};
 
+/// Diagnostic cadence in 16 kHz audio, carrying fractional frames forward.
+#[derive(Default)]
+struct DiagWindow {
+    samples: usize,
+}
+
+impl DiagWindow {
+    const SAMPLES: usize = 3 * 16_000;
+
+    fn advance(&mut self, samples: usize) -> bool {
+        self.samples += samples;
+        if self.samples < Self::SAMPLES {
+            return false;
+        }
+        self.samples %= Self::SAMPLES;
+        true
+    }
+}
+
 /// How long to wait between attempts to open a lost microphone.
 const REOPEN_INTERVAL: Duration = Duration::from_secs(2);
 

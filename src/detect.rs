@@ -1,5 +1,4 @@
 use std::path::Path;
-use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 
@@ -8,6 +7,8 @@ use crate::config::AudioConfig;
 use crate::dtw;
 use crate::embedding::{EMBEDDING_DIM, EmbeddingExtractor};
 use crate::enroll::WordName;
+
+const REFRACTORY_EMBEDDINGS: usize = (1500_usize * 16).div_ceil(rost_wake::HOP);
 
 pub(crate) fn parse_threshold(text: &str) -> Result<f32, String> {
     text.parse::<f32>()
@@ -55,10 +56,9 @@ pub fn run(
     let window_capacity = matcher.window_capacity();
     let mut window: Vec<[f32; EMBEDDING_DIM]> = Vec::with_capacity(window_capacity + 1);
 
-    let mut last_detection: Option<Instant> = None;
     // DTW scores a rolling window containing the same utterance for several
     // embeddings. Clear it and wait before reporting another match.
-    let refractory_period = std::time::Duration::from_millis(1500);
+    let mut cooldown: usize = 0;
     let mut verbose_phase = 0;
 
     loop {
@@ -67,6 +67,7 @@ pub fn run(
         let new_embeddings = extractor.process(&chunk)?;
 
         for emb in new_embeddings {
+            cooldown = cooldown.saturating_sub(1);
             window.push(emb);
 
             // Keep window bounded
@@ -81,12 +82,11 @@ pub fn run(
                     eprintln!("  distance: {best_dist:.4}");
                 }
 
-                let rested = last_detection.is_none_or(|t| t.elapsed() >= refractory_period);
-                if best_dist < threshold && rested {
+                if best_dist < threshold && cooldown == 0 {
                     crate::report::line(format_args!(
                         ">>> DETECTED '{name}' (distance: {best_dist:.4})"
                     ));
-                    last_detection = Some(Instant::now());
+                    cooldown = REFRACTORY_EMBEDDINGS;
                     window.clear();
                 }
             }

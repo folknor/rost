@@ -1,5 +1,4 @@
 use std::path::Path;
-use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use rost_vad::{FRAME_SAMPLES, Silero, Stream};
@@ -16,7 +15,7 @@ pub struct SileroVad {
     diag_max_prob: f32,
     diag_min_prob: f32,
     diag_frames: u32,
-    diag_last_log: Instant,
+    diag_window: crate::DiagWindow,
 }
 
 /// Load the Silero VAD model file.
@@ -39,7 +38,7 @@ impl SileroVad {
             diag_max_prob: 0.0,
             diag_min_prob: 1.0,
             diag_frames: 0,
-            diag_last_log: Instant::now(),
+            diag_window: crate::DiagWindow::default(),
         })
     }
 
@@ -47,29 +46,34 @@ impl SileroVad {
     ///
     /// Error recovery follows the contract of [`Stream::push`].
     pub fn process(&mut self, frame: &[f32; FRAME_SAMPLES]) -> rost_vad::Result<f32> {
-        let prob = self.stream.push(frame)?;
-
-        self.diag_frames += 1;
-        self.diag_max_prob = self.diag_max_prob.max(prob);
-        self.diag_min_prob = self.diag_min_prob.min(prob);
-        if self.diag_last_log.elapsed() >= Duration::from_secs(3) {
+        let result = self.stream.push(frame);
+        if let Ok(prob) = result {
+            self.diag_frames += 1;
+            self.diag_max_prob = self.diag_max_prob.max(prob);
+            self.diag_min_prob = self.diag_min_prob.min(prob);
+        }
+        if self.diag_window.advance(FRAME_SAMPLES) && self.diag_frames != 0 {
             info!(
                 max_prob = self.diag_max_prob,
                 min_prob = self.diag_min_prob,
                 frames = self.diag_frames,
-                "VAD diag (3s window)"
+                window_samples = crate::DiagWindow::SAMPLES,
+                "VAD diag"
             );
             self.diag_max_prob = 0.0;
             self.diag_min_prob = 1.0;
             self.diag_frames = 0;
-            self.diag_last_log = Instant::now();
         }
-        Ok(prob)
+        result
     }
 
     /// Forget all earlier audio.
     pub fn reset(&mut self) {
         self.stream.reset();
+        self.diag_window = crate::DiagWindow::default();
+        self.diag_frames = 0;
+        self.diag_min_prob = 1.0;
+        self.diag_max_prob = 0.0;
     }
 }
 

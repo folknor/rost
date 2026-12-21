@@ -74,7 +74,7 @@ When the wake word doesn't fire or STT looks off, work from the bottom of the pi
 
 `brokkr run -- probe-vad recordings/dump.wav` feeds the WAV through Silero VAD and prints per-frame speech probabilities for any frame >0.05. It also runs three synthetic frames (silence, sine, noise) first so you can sanity-check that the model is loaded correctly even without a recording. Clean speech should peak at 1.0; if all frames are near zero, the model invocation is wrong (input shape, context buffer, sr tensor type or shape).
 
-The main loop also logs a `Wake word diag` line per configured word every 3 seconds at info level with `max_confidence`, `max_audio_peak`, and `classifications` for the window - quick way to see whether audio is reaching the detector and how close it's getting to threshold.
+The main loop also logs a `Wake word diag` line per configured word roughly every 3 seconds of audio at debug level with `max_confidence`, `max_audio_peak`, and `classifications` for the window - quick way to see whether audio is reaching the detector and how close it's getting to threshold.
 
 `brokkr run -- probe-dictation recording.wav` feeds a 16 kHz mono PCM-16 WAV through the dictation pipeline. It reports wake-word detections, recording cuts and how dictations end, then prints the text that would be typed. It bypasses the microphone and `ydotool`.
 

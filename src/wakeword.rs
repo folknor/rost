@@ -5,7 +5,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use rost_wake::Classifier;
 use serde::Deserialize;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::config::{Probability, WakeWordConfig};
 use crate::embedding::{EMBEDDING_DIM, Embedding, EmbeddingExtractor};
@@ -35,6 +35,8 @@ pub struct WakeWords {
     wake: WakeWordDetector,
     submit: Option<WakeWordDetector>,
     cancel: Option<WakeWordDetector>,
+    diag_window: crate::DiagWindow,
+    diag_peak: f32,
 }
 
 impl WakeWords {
@@ -49,6 +51,8 @@ impl WakeWords {
             wake: WakeWordDetector::new(wake)?,
             submit: load(submit)?,
             cancel: load(cancel)?,
+            diag_window: crate::DiagWindow::default(),
+            diag_peak: 0.0,
         })
     }
 
@@ -56,6 +60,14 @@ impl WakeWords {
     /// after losing the microphone. Not for changes of state, see above.
     pub fn reset(&mut self) {
         self.extractor.reset();
+        self.diag_window = crate::DiagWindow::default();
+        self.diag_peak = 0.0;
+        for detector in std::iter::once(&mut self.wake)
+            .chain(self.submit.as_mut())
+            .chain(self.cancel.as_mut())
+        {
+            detector.clear_diagnostics();
+        }
         self.reset_classifiers();
     }
 
@@ -85,18 +97,28 @@ impl WakeWords {
             Err(e) => {
                 warn!("Wake word front end error: {e}");
                 self.reset_classifiers();
-                return Heard::default();
+                Vec::new()
             }
         };
-        let peak = audio.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        self.diag_peak = audio.iter().fold(self.diag_peak, |m, &s| m.max(s.abs()));
         let mut hear = |name, d: &mut WakeWordDetector| {
-            d.process(&embeddings, peak, |score| observe(name, score))
+            d.process(&embeddings, name, |score| observe(name, score))
         };
-        Heard {
+        let heard = Heard {
             wake: hear("wake", &mut self.wake),
             submit: self.submit.as_mut().is_some_and(|d| hear("submit", d)),
             cancel: self.cancel.as_mut().is_some_and(|d| hear("cancel", d)),
+        };
+        if self.diag_window.advance(audio.len()) {
+            let peak = std::mem::take(&mut self.diag_peak);
+            self.wake.log_diagnostics("wake", peak);
+            for (role, detector) in [("submit", &mut self.submit), ("cancel", &mut self.cancel)] {
+                if let Some(detector) = detector {
+                    detector.log_diagnostics(role, peak);
+                }
+            }
         }
+        heard
     }
 }
 
@@ -133,9 +155,7 @@ struct WakeWordDetector {
     edge: RisingEdge,
     /// Diagnostics: rolling stats since last info log.
     diag_max_conf: f32,
-    diag_max_abs_audio: f32,
     diag_classifications: u32,
-    diag_last_log: std::time::Instant,
 }
 
 // OpenWakeWord sidecars can also contain metadata unrelated to the cutoff.
@@ -202,9 +222,7 @@ impl WakeWordDetector {
             embedding_buffer: Vec::with_capacity((classifier_window + 1) * EMBEDDING_DIM),
             edge: RisingEdge::default(),
             diag_max_conf: 0.0,
-            diag_max_abs_audio: 0.0,
             diag_classifications: 0,
-            diag_last_log: std::time::Instant::now(),
         })
     }
 
@@ -213,10 +231,9 @@ impl WakeWordDetector {
     fn process(
         &mut self,
         embeddings: &[Embedding],
-        audio_peak: f32,
+        role: &str,
         mut observe: impl FnMut(Score),
     ) -> bool {
-        self.diag_max_abs_audio = self.diag_max_abs_audio.max(audio_peak);
         let mut heard = false;
 
         for emb in embeddings {
@@ -226,7 +243,8 @@ impl WakeWordDetector {
                     self.diag_classifications += 1;
                     self.diag_max_conf = self.diag_max_conf.max(score.confidence);
                     if score.rose {
-                        info!(
+                        debug!(
+                            role,
                             model = &*self.model,
                             confidence = score.confidence,
                             "Score rose across threshold"
@@ -243,22 +261,26 @@ impl WakeWordDetector {
             }
         }
 
-        if self.diag_last_log.elapsed() >= std::time::Duration::from_secs(3) {
-            info!(
-                model = &*self.model,
-                max_confidence = self.diag_max_conf,
-                max_audio_peak = self.diag_max_abs_audio,
-                classifications = self.diag_classifications,
-                threshold = self.threshold,
-                "Wake word diag (3s window)"
-            );
-            self.diag_max_conf = 0.0;
-            self.diag_max_abs_audio = 0.0;
-            self.diag_classifications = 0;
-            self.diag_last_log = std::time::Instant::now();
-        }
-
         heard
+    }
+
+    fn log_diagnostics(&mut self, role: &str, peak: f32) {
+        debug!(
+            role,
+            model = %self.model,
+            max_confidence = self.diag_max_conf,
+            max_audio_peak = peak,
+            classifications = self.diag_classifications,
+            threshold = self.threshold,
+            window_samples = crate::DiagWindow::SAMPLES,
+            "Wake word diag"
+        );
+        self.clear_diagnostics();
+    }
+
+    fn clear_diagnostics(&mut self) {
+        self.diag_max_conf = 0.0;
+        self.diag_classifications = 0;
     }
 
     /// Add the next embedding and classify the latest window. `None` until
