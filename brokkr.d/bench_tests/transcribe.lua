@@ -95,8 +95,8 @@ test("the verdict is the digest, and only known fields are stored", function()
 end)
 
 test("a harness that fails or leaves something out fails the run", function()
-    expect_failure(transcribe({ exit = 1, stderr = "Error: the passes gave different texts\n" }),
-        "the passes gave different texts")
+    expect_failure(transcribe({ exit = 1, stderr = "Error: pass 2 produced different text than pass 1\n" }),
+        "pass 2 produced different text than pass 1")
     local cut = report()
     cut.load_us = nil
     expect_failure(transcribe({ stdout = json.encode(cut) }), "reported no load_us")

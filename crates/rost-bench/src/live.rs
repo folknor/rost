@@ -85,6 +85,15 @@ struct Replay {
     text: String,
 }
 
+fn worker_panic(panic: &(dyn std::any::Any + Send)) -> anyhow::Error {
+    let message = panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("unknown panic payload");
+    anyhow::anyhow!("live benchmark worker panicked: {message}")
+}
+
 impl Replay {
     /// The updates while audio still arrives that changed what is on screen.
     fn live(&self) -> Vec<&Update> {
@@ -140,7 +149,8 @@ fn report_decode(args: &Args, job: &Job, report: &TranscriptionReport) {
 pub fn run(args: &Args) -> Result<()> {
     ensure!(
         args.slowdown.is_finite() && args.slowdown >= 1.0,
-        "invalid slowdown"
+        "invalid slowdown {}",
+        args.slowdown
     );
     let engine = Engine::load(
         &args.model,
@@ -355,7 +365,7 @@ fn clocked(
     std::thread::scope(|scope| -> Result<()> {
         let (send, work) = mpsc::channel::<Job>();
         let (reply, receive) = mpsc::channel();
-        scope.spawn(move || {
+        let worker = scope.spawn(move || {
             for job in work {
                 let start = Instant::now();
                 let result = options.run(&job, engine);
@@ -371,65 +381,72 @@ fn clocked(
                 }
             }
         });
-        let start = Instant::now();
-        let clock = || start.elapsed().as_secs_f64() * args.slowdown;
-        let mut pushed = 0;
-        let mut running = false;
-        let mut before = live.snapshot();
-        let mut completed: Option<Completion> = None;
-        loop {
-            while pushed < samples.len() {
-                let next = (pushed + rost_vad::FRAME_SAMPLES).min(samples.len());
-                if next as f64 / RATE > clock() {
+        let result = (|| -> Result<()> {
+            let start = Instant::now();
+            let clock = || start.elapsed().as_secs_f64() * args.slowdown;
+            let mut pushed = 0;
+            let mut running = false;
+            let mut before = live.snapshot();
+            let mut completed: Option<Completion> = None;
+            loop {
+                while pushed < samples.len() {
+                    let next = (pushed + rost_vad::FRAME_SAMPLES).min(samples.len());
+                    if next as f64 / RATE > clock() {
+                        break;
+                    }
+                    live.push(&samples[pushed..next]);
+                    pushed = next;
+                }
+                if pushed == samples.len() {
+                    live.end();
+                }
+                if let Some(reply) = completed.take() {
+                    replay.complete(args, &mut live, reply)?;
+                    running = false;
+                }
+                let after = live.snapshot();
+                observe(
+                    &mut replay.updates,
+                    &before,
+                    &after,
+                    clock(),
+                    args.show_text,
+                );
+                before = after;
+                if before.done {
+                    replay.done = clock();
+                    // A candidate may already have supplied the final while
+                    // a preview is stopping. Count its work, not its latency.
+                    if running {
+                        replay.complete(args, &mut live, receive.recv()?)?;
+                    }
                     break;
                 }
-                live.push(&samples[pushed..next]);
-                pushed = next;
-            }
-            if pushed == samples.len() {
-                live.end();
-            }
-            if let Some(reply) = completed.take() {
-                replay.complete(args, &mut live, reply)?;
-                running = false;
-            }
-            let after = live.snapshot();
-            observe(
-                &mut replay.updates,
-                &before,
-                &after,
-                clock(),
-                args.show_text,
-            );
-            before = after;
-            if before.done {
-                replay.done = clock();
-                // A candidate may already have supplied the final while
-                // a preview is stopping. Count its work, not its latency.
-                if running {
-                    replay.complete(args, &mut live, receive.recv()?)?;
+                if !running && let Some(job) = live.job() {
+                    send.send(job)?;
+                    replay.jobs += 1;
+                    running = true;
                 }
-                break;
-            }
-            if !running && let Some(job) = live.job() {
-                send.send(job)?;
-                replay.jobs += 1;
-                running = true;
-            }
-            if pushed == samples.len() {
-                ensure!(running, "missing final job");
-                completed = Some(receive.recv()?);
-            } else {
-                let next = (pushed + rost_vad::FRAME_SAMPLES).min(samples.len());
-                let wait = (next as f64 / RATE - clock()).max(0.0) / args.slowdown;
-                match receive.recv_timeout(Duration::from_secs_f64(wait)) {
-                    Ok(reply) => completed = Some(reply),
-                    Err(mpsc::RecvTimeoutError::Timeout) => (),
-                    Err(e) => return Err(e.into()),
+                if pushed == samples.len() {
+                    ensure!(running, "missing final job");
+                    completed = Some(receive.recv()?);
+                } else {
+                    let next = (pushed + rost_vad::FRAME_SAMPLES).min(samples.len());
+                    let wait = (next as f64 / RATE - clock()).max(0.0) / args.slowdown;
+                    match receive.recv_timeout(Duration::from_secs_f64(wait)) {
+                        Ok(reply) => completed = Some(reply),
+                        Err(mpsc::RecvTimeoutError::Timeout) => (),
+                        Err(e) => return Err(e.into()),
+                    }
                 }
             }
-        }
-        Ok(())
+            Ok(())
+        })();
+        drop(send);
+        worker
+            .join()
+            .map_err(|panic| worker_panic(panic.as_ref()))?;
+        result
     })?;
     replay.pieces = live.pieces().count();
     replay.text = live.text().context("unfinished replay")?;

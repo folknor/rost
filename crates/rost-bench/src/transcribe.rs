@@ -174,7 +174,7 @@ fn rost(
         audio_context,
         build: crate::build(engine.compute().isa()),
     };
-    for _ in 0..args.passes.get() {
+    for pass in 1..=args.passes.get() {
         let start = Instant::now();
         let first = engine
             .transcribe(samples, &options, Cancel::never())?
@@ -196,7 +196,7 @@ fn rost(
         );
         ensure!(
             outcome.text.get_or_insert_with(|| text.clone()) == &text,
-            "the passes gave different texts"
+            "pass {pass} produced different text than pass 1"
         );
     }
     Ok(outcome)
@@ -247,10 +247,14 @@ fn whisper_cpp(args: &Args, samples: &[f32], options: &TranscribeOptions) -> Res
     params.set_print_progress(false);
     params.set_print_realtime(false);
     params.set_print_timestamps(false);
-    for _ in 0..args.passes.get() {
+    for pass in 1..=args.passes.get() {
         let start = Instant::now();
-        let mut state = context.create_state()?;
-        state.full(params.clone(), samples)?;
+        let mut state = context
+            .create_state()
+            .with_context(|| format!("pass {pass}: cannot create whisper.cpp state"))?;
+        state
+            .full(params.clone(), samples)
+            .with_context(|| format!("pass {pass}: whisper.cpp transcription failed"))?;
         let mut text = String::new();
         for i in 0..state.full_n_segments() {
             let segment = state.get_segment(i).context("a segment is missing")?;
@@ -260,7 +264,7 @@ fn whisper_cpp(args: &Args, samples: &[f32], options: &TranscribeOptions) -> Res
         let text = text.trim();
         ensure!(
             outcome.text.get_or_insert_with(|| text.to_owned()) == text,
-            "the passes gave different texts"
+            "pass {pass} produced different text than pass 1"
         );
     }
     Ok(outcome)

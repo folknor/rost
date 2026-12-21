@@ -124,11 +124,6 @@ partial VAD frame, and whole-clip classification pads.
   displays "cannot read" even for a failed seek, and `Error::Threads` omits the
   requested count. Use a structured `OptionError` and include the operation and
   relevant values.
-- The bench calls `state.full(params, samples)?` and `context.create_state()?`
-  without operation context. In `live`, `receive.recv()?` can surface a worker
-  panic as a closed channel depending on ordering. Join the worker and report
-  the panic. Include the value in "invalid slowdown" and the pass in "the
-  passes gave different texts".
 
 ## APP-015 - Typing failures and a dead worker are told only to the journal
 
