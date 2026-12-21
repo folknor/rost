@@ -7,17 +7,87 @@ use crate::kernels::TextCache;
 use crate::kernels::buffer::Lines;
 use crate::kernels::micro::float_tile;
 use crate::pool::{Pool, Tile};
+use std::ops::Range;
 
 /// Three nearly equal pieces give an integral number of tasks per core
 /// for both 16 and 20 heads on six cores. Leave short histories whole.
 const PIECES: usize = 3;
 const WHOLE: usize = 256;
 
+// The ratios of the pieces share a vector.
+const _: () = assert!(PIECES >= 2 && PIECES <= LANES);
+// No piece of a split history is empty, so a merge can read all of them. With steps of k lines, only
+// k < PIECES can leave the last one empty, and then at most (PIECES - 1) * k lines are seen.
+const _: () = assert!(WHOLE >= (PIECES - 1) * (PIECES - 1) * LINE);
+
+/// How the positions that a query sees are cut. It depends on nothing but their number, so
+/// that neither the threads nor the other queries can change the result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Split {
+    /// One softmax over all of them.
+    Whole,
+    /// [`PIECES`] unnormalized sums, each with its maximum and denominator, that are merged. All
+    /// pieces but the last have `step` positions.
+    Pieces { step: usize },
+}
+
+impl Split {
+    fn of(seen: usize) -> Self {
+        if seen > WHOLE {
+            Self::Pieces {
+                step: seen.div_ceil(PIECES).next_multiple_of(LINE),
+            }
+        } else {
+            Self::Whole
+        }
+    }
+
+    /// The positions of a piece, if there is such a piece.
+    fn positions(self, piece: usize, seen: usize) -> Option<Range<usize>> {
+        match self {
+            Self::Whole => (piece == 0).then_some(0..seen),
+            Self::Pieces { step } => {
+                (piece < PIECES).then(|| piece * step..seen.min((piece + 1) * step))
+            }
+        }
+    }
+}
+
+/// Queries of a batch, from row `first` on, that share a source and a split. Their pieces start at
+/// the same positions, and only the last one can end elsewhere for each query.
+#[derive(Clone, Copy)]
+pub(super) struct Group<'a> {
+    first: usize,
+    run: Run<'a>,
+    split: Split,
+}
+
+impl<'a> Group<'a> {
+    /// The longest group that starts at query `skip` of `run`.
+    fn starting_at(run: Run<'a>, skip: usize, first: usize) -> Self {
+        let split = Split::of(run.seen(skip));
+        let mut group = Self { first, run, split };
+        if let Seen::Causal { before } = run.seen {
+            group.run.seen = Seen::Causal {
+                before: before + skip,
+            };
+            group.run.queries = (skip..run.queries)
+                .take_while(|&i| Split::of(run.seen(i)) == split)
+                .count();
+        }
+        group
+    }
+
+    fn positions(&self, piece: usize) -> Option<Range<usize>> {
+        self.split.positions(piece, self.run.most_seen())
+    }
+}
+
 // The batch describes the queries. The caller supplies the vector
 // instructions for both the partial sums and their merge.
 struct Batch<'a> {
     queries: Rows<'a>,
-    groups: &'a [(usize, Run<'a>)],
+    groups: &'a [Group<'a>],
     width: usize,
     /// One line for max and denominator, then one per strip of the value.
     lines: usize,
@@ -30,45 +100,40 @@ pub(super) fn compute(
     runs: &[Run<'_>],
     out: &mut [f32],
 ) {
-    // Causal rows can share a tile up to the next change in piece
-    // boundaries. Only the last piece then has a different visible end.
-    let mut groups = [(0, runs[0]); ATTENTION_BLOCK];
+    let rows = queries.count();
+    // Every group has a row, so there are never more groups than a block has rows.
+    assert!(rows <= ATTENTION_BLOCK);
+    let unused = Group {
+        first: 0,
+        run: runs[0],
+        split: Split::Whole,
+    };
+    let mut groups = [unused; ATTENTION_BLOCK];
     let (mut n, mut row) = (0, 0);
     for &run in runs {
-        let mut i = 0;
-        while i < run.queries {
-            let mut group = run;
-            if let Seen::Causal { before } = run.seen {
-                group.seen = Seen::Causal { before: before + i };
-                let step = partition(run.seen(i));
-                group.queries = 1;
-                while i + group.queries < run.queries
-                    && partition(run.seen(i + group.queries)) == step
-                {
-                    group.queries += 1;
-                }
-            }
-            groups[n] = (row, group);
+        let mut skip = 0;
+        while skip < run.queries {
+            let group = Group::starting_at(run, skip, row);
+            groups[n] = group;
             n += 1;
-            i += group.queries;
-            row += group.queries;
+            skip += group.run.queries;
+            row += group.run.queries;
         }
     }
     let groups = &groups[..n];
-    let heads = groups[0].1.shape.heads;
-    let width = groups[0].1.shape.head_width;
+    let heads = runs[0].shape.heads;
+    let width = runs[0].shape.head_width;
     let batch = Batch {
         queries,
         groups,
         width,
         lines: 1 + width.div_ceil(LINE),
     };
-    let rows = queries.count();
     let size = batch.lines * rows;
-    let pieces = if groups.iter().any(|(_, run)| run.seen(0) > WHOLE) {
-        PIECES
-    } else {
+    let pieces = if groups.iter().all(|group| group.split == Split::Whole) {
         1
+    } else {
+        PIECES
     };
     let tile = (rows, width);
     if pieces == 1 || heads.is_multiple_of(pool.threads()) {
@@ -97,30 +162,24 @@ pub(super) fn compute(
     }
 }
 
-fn partition(seen: usize) -> Option<usize> {
-    (seen > WHOLE).then(|| seen.div_ceil(PIECES).next_multiple_of(LINE))
-}
-
 impl Batch<'_> {
     /// Each task owns one head and one piece, including all queries that
     /// share the same cache. Result layout per group is [strip][query].
+    /// What belongs to a whole group stays unwritten in all pieces but the first.
     fn part(&self, isa: VectorIsa, head: usize, piece: usize, out: &mut [[f32; LINE]]) {
         let queries = self.queries.columns(head * self.width, self.width);
-        for &(first, run) in self.groups {
-            let seen = run.most_seen();
-            let step = partition(seen).unwrap_or(seen);
-            let start = piece * step;
-            if start >= seen {
+        for group in self.groups {
+            let Some(positions) = group.positions(piece) else {
                 continue;
-            }
-            let positions = start..seen.min(start + step);
-            let count = run.queries;
+            };
+            let first = group.first;
+            let count = group.run.queries;
             let sums = &mut out[first * self.lines..][..count * self.lines];
             buffer::with_floats(count * positions.len().next_multiple_of(LINE), |scores| {
                 attention(
                     isa,
                     queries.slice(first, count),
-                    run,
+                    *group,
                     head,
                     positions,
                     scores.as_chunks_mut().0,
@@ -132,17 +191,22 @@ impl Batch<'_> {
 
     fn finish(&self, isa: VectorIsa, parts: &[[f32; LINE]], out: &mut Tile<'_, f32>) {
         let stride = self.queries.count() * self.lines;
-        for &(first, run) in self.groups {
+        for &Group { first, run, split } in self.groups {
             let count = run.queries;
             for i in 0..count {
                 let at = first * self.lines + i;
                 let row = out.row(first + i);
-                if run.seen(0) > WHOLE {
-                    merge(isa, &parts[at..], stride, count, row);
-                } else {
-                    let found = parts[at + count..].iter().step_by(count).flatten();
-                    for (to, &x) in row.iter_mut().zip(found) {
-                        *to = x;
+                match split {
+                    Split::Whole => {
+                        let found = parts[at + count..].iter().step_by(count).flatten();
+                        for (to, &x) in row.iter_mut().zip(found) {
+                            *to = x;
+                        }
+                    }
+                    Split::Pieces { .. } => {
+                        let pieces =
+                            std::array::from_fn(|piece| &parts[piece * stride..][..stride][at..]);
+                        merge(isa, pieces, count, row);
                     }
                 }
             }
@@ -151,41 +215,47 @@ impl Batch<'_> {
 }
 
 entry! {
-    /// One position range of one head. A full range is normalized here.
+    /// One position range of one head. The sums of a whole range are normalized here, and those of a
+    /// piece come with what [`merge`] needs to do so.
     attention => attention_body(
-        queries: Rows<'_>, run: Run<'_>, head: usize, positions: std::ops::Range<usize>,
+        queries: Rows<'_>, group: Group<'_>, head: usize, positions: Range<usize>,
         scores: &mut [[f32; LINE]], result: &mut [[f32; LINE]]
     )
 }
 entry! {
     /// One query, with each piece's maximum and denominator followed by value strips.
     merge => merge_body(
-        parts: &[[f32; LINE]], stride: usize, count: usize, out: &mut [f32]
+        pieces: [&[[f32; LINE]]; PIECES], count: usize, out: &mut [f32]
     )
 }
 
-/// Rescale all three unnormalized value sums to the largest score, then
+/// Rescale the unnormalized value sums of all pieces to the largest score, then
 /// normalize once. Always accumulate in position order, even on one thread.
 #[inline(always)]
-fn merge_body<S: Simd>(s: S, parts: &[[f32; LINE]], stride: usize, count: usize, out: &mut [f32]) {
-    let (a, b, c) = (parts[0], parts[stride], parts[2 * stride]);
-    let max = a[0].max(b[0]).max(c[0]);
-    let mut ratios = [0.0; 8];
-    ratios[..3].copy_from_slice(&[a[0] - max, b[0] - max, c[0] - max]);
+fn merge_body<S: Simd>(s: S, pieces: [&[[f32; LINE]]; PIECES], count: usize, out: &mut [f32]) {
+    let mut max = pieces[0][0][0];
+    for piece in &pieces[1..] {
+        max = max.max(piece[0][0]);
+    }
+    let mut ratios = [0.0; LANES];
+    for (ratio, piece) in ratios.iter_mut().zip(pieces) {
+        *ratio = piece[0][0] - max;
+    }
     s.store(exp(s, s.load(&ratios)), &mut ratios);
-    let mut sum = a[1] * ratios[0];
-    sum = s.mul_add_scalar(b[1], ratios[1], sum);
-    sum = s.mul_add_scalar(c[1], ratios[2], sum);
+    let mut sum = pieces[0][0][1] * ratios[0];
+    for (piece, &ratio) in pieces[1..].iter().zip(&ratios[1..PIECES]) {
+        sum = s.mul_add_scalar(piece[0][1], ratio, sum);
+    }
     let inverse = s.splat(1.0 / sum);
     for (strip, row) in out.chunks_mut(LINE).enumerate() {
         let at = (strip + 1) * count;
-        let a = parts[at].as_chunks().0;
-        let b = parts[stride + at].as_chunks().0;
-        let c = parts[2 * stride + at].as_chunks().0;
-        for (i, to) in row.chunks_mut(8).enumerate() {
-            let x = s.mul(s.load(&a[i]), s.splat(ratios[0]));
-            let x = s.mul_add(s.load(&b[i]), s.splat(ratios[1]), x);
-            let x = s.mul_add(s.load(&c[i]), s.splat(ratios[2]), x);
+        let lines = pieces.map(|piece| piece[at].as_chunks::<LANES>().0);
+        for (i, to) in row.chunks_mut(LANES).enumerate() {
+            let mut x = s.mul(s.load(&lines[0][i]), s.splat(ratios[0]));
+            // Plain slices rather than `skip`, whose state would stay in the loop.
+            for (line, &ratio) in lines[1..].iter().zip(&ratios[1..PIECES]) {
+                x = s.mul_add(s.load(&line[i]), s.splat(ratio), x);
+            }
             store_part(s, s.mul(x, inverse), to);
         }
     }
@@ -195,19 +265,19 @@ fn merge_body<S: Simd>(s: S, parts: &[[f32; LINE]], stride: usize, count: usize,
 fn attention_body<S: Simd>(
     s: S,
     queries: Rows<'_>,
-    run: Run<'_>,
+    group: Group<'_>,
     head: usize,
-    positions: std::ops::Range<usize>,
+    positions: Range<usize>,
     scores: &mut [[f32; LINE]],
     result: &mut [[f32; LINE]],
 ) {
-    match run.source {
+    match group.run.source {
         Source::Rows(_) => panic!("incompatible cache layout"),
         Source::Floats(lines) => {
-            attention_in(s, queries, run, lines, head, positions, scores, result);
+            attention_in(s, queries, group, lines, head, positions, scores, result);
         }
         Source::Bf16(lines) => {
-            attention_in(s, queries, run, lines, head, positions, scores, result);
+            attention_in(s, queries, group, lines, head, positions, scores, result);
         }
     }
 }
@@ -219,10 +289,10 @@ fn attention_body<S: Simd>(
 fn attention_in<S: Simd, U: Unit>(
     s: S,
     queries: Rows<'_>,
-    run: Run<'_>,
+    Group { run, split, .. }: Group<'_>,
     lines_of: &[U],
     head: usize,
-    positions: std::ops::Range<usize>,
+    positions: Range<usize>,
     scores: &mut [[f32; LINE]],
     result: &mut [[f32; LINE]],
 ) {
@@ -268,12 +338,13 @@ fn attention_in<S: Simd, U: Unit>(
         }
         let visible = run.seen(i);
         let row = &mut scores[..len.min(visible - start)];
-        if row.len() == visible {
-            softmax_body(s, row, scale);
-        } else {
-            let max = scale_scores(s, row, scale);
-            stats[i][0] = max;
-            stats[i][1] = total(s, powers(s, row, max, s.splat(0.0)));
+        match split {
+            Split::Whole => softmax_body(s, row, scale),
+            Split::Pieces { .. } => {
+                let max = scale_scores(s, row, scale);
+                stats[i][0] = max;
+                stats[i][1] = total(s, powers(s, row, max, s.splat(0.0)));
+            }
         }
     }
     sums.fill([0.0; LINE]);
@@ -303,11 +374,11 @@ fn attention_in<S: Simd, U: Unit>(
             for (j, &weight) in scores[recent..len].iter().enumerate() {
                 let (_, value) = branches.row(head, i, start + recent - run.len + j);
                 for (sum, value) in sums[i..].iter_mut().step_by(count).zip(value.chunks(LINE)) {
-                    let (chunks, tail) = value.as_chunks::<8>();
+                    let (chunks, tail) = value.as_chunks::<LANES>();
                     for (sum, chunk) in sum.as_chunks_mut().0.iter_mut().zip(chunks) {
                         s.store(s.mul_add(s.splat(weight), s.load(chunk), s.load(sum)), sum);
                     }
-                    for (sum, &x) in sum[chunks.len() * 8..].iter_mut().zip(tail) {
+                    for (sum, &x) in sum[chunks.len() * LANES..].iter_mut().zip(tail) {
                         *sum = s.mul_add_scalar(weight, x, *sum);
                     }
                 }
@@ -325,17 +396,21 @@ fn score_keys<'a, S: Simd, U: Unit + 'a>(
     scores: &mut [[f32; LINE]],
     tile: &mut [[f32; LINE]],
 ) {
-    // Pack the usual five beams once per piece. Fixed row offsets keep the query
-    // stride out of the key product, and one tile covers all five scores.
-    if queries.count() == 5 && queries.width() == 64 && keys.len() > 1 {
-        let mut packed = [[0.0; 64]; 5];
+    /// The usual search, and the usual head width of a Whisper model.
+    const BEAMS: usize = 5;
+    const WIDTH: usize = 64;
+
+    // Pack the usual beams once per piece. Fixed row offsets keep the query
+    // stride out of the key product, and one tile covers all their scores.
+    if queries.count() == BEAMS && queries.width() == WIDTH && keys.len() > 1 {
+        let mut packed = [[0.0; WIDTH]; BEAMS];
         for (i, row) in packed.iter_mut().enumerate() {
             row.copy_from_slice(queries.row(i));
         }
-        let queries = Rows::dense(packed.as_flattened(), 64);
+        let queries = Rows::dense(packed.as_flattened(), WIDTH);
         for (line, keys) in keys.enumerate() {
-            let mut dots = [[0.0; LINE]; 5];
-            float_tile::<S, U, 5>(s, queries, 0, Panel::dense(keys), &mut dots);
+            let mut dots = [[0.0; LINE]; BEAMS];
+            float_tile::<S, U, BEAMS>(s, queries, 0, Panel::dense(keys), &mut dots);
             for (i, dot) in dots.into_iter().enumerate() {
                 scores[i * lines + line] = dot;
             }
@@ -404,7 +479,7 @@ impl Panels {
     }
 
     #[inline(always)]
-    fn blocks(&self) -> std::ops::Range<usize> {
+    fn blocks(&self) -> Range<usize> {
         self.offset / LINE..self.end.div_ceil(LINE)
     }
 
@@ -509,4 +584,27 @@ fn panel_group(
         end += 1;
     }
     (panel, end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pieces_cover_every_position_in_order_and_none_is_empty() {
+        for seen in 1..=3000 {
+            let split = Split::of(seen);
+            assert_eq!(split == Split::Whole, seen <= WHOLE);
+            let mut next = 0;
+            let mut count = 0;
+            while let Some(piece) = split.positions(count, seen) {
+                assert_eq!(piece.start, next);
+                assert!(!piece.is_empty() && piece.start.is_multiple_of(LINE));
+                next = piece.end;
+                count += 1;
+            }
+            assert_eq!(next, seen);
+            assert_eq!(count, if seen > WHOLE { PIECES } else { 1 });
+        }
+    }
 }

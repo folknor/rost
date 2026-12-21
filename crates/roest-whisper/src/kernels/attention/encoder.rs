@@ -77,8 +77,14 @@ pub(in crate::kernels) fn heads<T: Send>(
         });
 }
 
+/// Whole register tiles, so that only the last queries of a window can leave registers unused.
 const QUERIES: usize = 24;
+const _: () = assert!(QUERIES.is_multiple_of(FLOAT_INPUTS));
+
+/// Positions between updates of the sums, which have to be whole panels of the cache. The scores of
+/// a tile take 6 KiB, whatever the length of the window.
 const POSITIONS: usize = 64;
+const _: () = assert!(POSITIONS.is_multiple_of(LINE));
 
 entry! {
     /// One head, with the result in strips of 16 columns, all queries per strip.
@@ -103,8 +109,7 @@ fn flash_body<S: Simd>(
     let mut maxima = [f32::NEG_INFINITY; QUERIES];
     // Keep the eight running sums in the same position order as softmax.
     let mut totals = [s.splat(0.0); QUERIES];
-    // 6 KiB of scores even at full context. The last panel may read
-    // stale lanes, which are excluded from both softmax and the product.
+    // The last panel may read stale lanes, which are excluded from both softmax and the product.
     let mut scores = [[0.0; LINE]; QUERIES * POSITIONS / LINE];
     let mut dots = [[0.0; LINE]; QUERIES];
     let scale = shape.attention_scale();

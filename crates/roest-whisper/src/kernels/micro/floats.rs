@@ -6,6 +6,9 @@ entry! {
     /// line for each column.
     float_products => float_products_body(inputs: Rows<'_>, panel: &[Line], sums: &mut [[f32; LINE]])
 }
+/// Inputs that the float kernel takes at once: as many as the 16 registers have room for.
+pub(in crate::kernels) const FLOAT_INPUTS: usize = 6;
+
 /// A line of 16 values, as the kernels read it.
 pub(in crate::kernels) trait Unit: Copy {
     fn load<S: Simd>(&self, s: S) -> [S::F; 2];
@@ -66,20 +69,9 @@ pub(in crate::kernels) fn float_tiles<S: Simd, U: Unit>(
     sums: &mut [[f32; LINE]],
 ) {
     assert_eq!(inputs.count(), sums.len());
-    let mut first = 0;
-    while first < sums.len() {
-        let rest = &mut sums[first..];
-        let count = rest.len().min(S::FLOAT_INPUTS);
-        match count {
-            1 => float_tile::<S, U, 1>(s, inputs, first, panel, rest),
-            2 => float_tile::<S, U, 2>(s, inputs, first, panel, rest),
-            3 => float_tile::<S, U, 3>(s, inputs, first, panel, rest),
-            4 => float_tile::<S, U, 4>(s, inputs, first, panel, rest),
-            5 => float_tile::<S, U, 5>(s, inputs, first, panel, rest),
-            _ => float_tile::<S, U, 6>(s, inputs, first, panel, rest),
-        }
-        first += count.min(6);
-    }
+    in_tiles!(sums, FLOAT_INPUTS, [1 2 3 4 5 6], |T, first, rest| {
+        float_tile::<S, U, T>(s, inputs, first, panel, rest);
+    });
 }
 
 #[inline(always)]

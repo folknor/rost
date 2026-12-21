@@ -7,8 +7,11 @@ use std::thread::LocalKey;
 
 use super::gemm::{Blocks, InputBlock};
 use super::matrix::Group;
+use super::simd::LANES;
 
-pub const LINE: usize = 16;
+/// Values side by side in a panel, of weights or of positions. Two vectors of floats, which are a
+/// cache line.
+pub const LINE: usize = 2 * LANES;
 
 /// Distance in complete vectors of 16 values, for either f32 or bf16.
 #[derive(Clone, Copy)]
@@ -19,20 +22,26 @@ pub(super) struct Lines(pub usize);
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Line(pub [f32; LINE]);
 
+// Lines are read and written as plain floats, so there can be nothing between them.
+const _: () = assert!(size_of::<Line>() == LINE * size_of::<f32>());
+const _: () = assert!(align_of::<Line>() == size_of::<Line>());
+
 /// A line of 16 values in 16 bits each, the upper halves of their `f32`: word `i` has value `i` in its
-/// high half and value `i + 8` in its low half, so that one mask gives the first eight and one shift the
-/// others.
+/// high half and value `i + LANES` in its low half, so that one mask gives the first vector and one
+/// shift the other.
 #[repr(C, align(32))]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Bf16Line(pub [u32; LINE / 2]);
+pub struct Bf16Line(pub [u32; LANES]);
+
+const _: () = assert!(size_of::<Bf16Line>() == LINE * size_of::<Bf16>());
 
 impl Bf16Line {
     #[cfg(test)]
     pub fn get(&self, i: usize) -> Bf16 {
-        let word = self.0[i % 8];
+        let word = self.0[i % LANES];
         // The cast keeps the half that is asked for.
         #[allow(clippy::cast_possible_truncation)]
-        if i < 8 {
+        if i < LANES {
             Bf16((word >> 16) as u16)
         } else {
             Bf16(word as u16)
@@ -40,8 +49,8 @@ impl Bf16Line {
     }
 
     pub fn set(&mut self, i: usize, Bf16(x): Bf16) {
-        let word = &mut self.0[i % 8];
-        *word = if i < 8 {
+        let word = &mut self.0[i % LANES];
+        *word = if i < LANES {
             (*word & 0xffff) | u32::from(x) << 16
         } else {
             (*word & 0xffff_0000) | u32::from(x)

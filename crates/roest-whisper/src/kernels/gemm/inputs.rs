@@ -45,17 +45,15 @@ impl Inputs {
                 let isa = w.isa();
                 let out = self.blocks(Blocks::covering(rows.len()));
                 let blocks_per_row = Blocks::covering(state).count();
-                compute
-                    .pool()
-                    .for_each_chunk(out, 4 * blocks_per_row, &|i, chunk| {
-                        buffer::with_floats(state, |row| {
-                            let input = rows[4 * i * state..].chunks_exact(state);
-                            for (x, blocks) in input.zip(chunk.chunks_exact_mut(blocks_per_row)) {
-                                micro::layer_norm(isa, norm, x, row);
-                                micro::quantize(isa, row, blocks);
-                            }
-                        });
+                compute.normalize_rows(rows, state, out, blocks_per_row, &|rows, out| {
+                    buffer::with_floats(state, |row| {
+                        let out = out.chunks_exact_mut(blocks_per_row);
+                        for (x, blocks) in rows.chunks_exact(state).zip(out) {
+                            micro::layer_norm(isa, norm, x, row);
+                            micro::quantize(isa, row, blocks);
+                        }
                     });
+                });
                 w.with(out, state)
             }
         }

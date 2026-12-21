@@ -7,13 +7,14 @@ mod scalar;
 use super::buffer::{self, LINE};
 use super::key_values::{Seen, Shape, Source};
 use super::micro::{
-    Panel, Unit, exp, float_tiles, powers, scale_scores, softmax_body, store_part, total,
+    FLOAT_INPUTS, Panel, Unit, exp, float_tiles, powers, scale_scores, softmax_body, store_part,
+    total,
 };
-use super::simd::{Simd, entry};
+use super::simd::{LANES, Simd, entry};
 use super::{Compute, Isa, RowLayout, Rows, Run, VectorIsa, WindowCache};
 pub(super) use encoder::heads;
 
-/// Queries that go over the same keys and values together.
+/// Queries that go over the same keys and values together, at most.
 const ATTENTION_BLOCK: usize = 24;
 
 /// Queries and visibility sliced together to fit the decoder's fixed arrays.

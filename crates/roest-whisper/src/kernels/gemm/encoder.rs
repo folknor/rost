@@ -4,6 +4,9 @@
 //! next. Each sum follows the decoder kernel's K order, including across slices.
 
 use super::*;
+use crate::kernels::isa::{Avx, Avx2};
+use crate::kernels::micro::FLOAT_INPUTS;
+use crate::kernels::simd::Simd;
 use crate::kernels::stacked::Kv;
 
 /// One strip is a whole quantization block. No two tasks can own part of the
@@ -12,11 +15,15 @@ const STRIP: usize = BLOCK;
 const _: () = assert!(STRIP.is_multiple_of(GROUP) && STRIP.is_multiple_of(LINE));
 
 /// Reuse this much input across the panels in a strip before taking more.
-/// A multiple of both vector kernels' register tiles.
+/// Whole register tiles, so that a full block leaves no register unused.
 const POSITIONS: usize = 48;
+const _: () = assert!(
+    POSITIONS.is_multiple_of(FLOAT_INPUTS)
+        && POSITIONS.is_multiple_of(<Avx as Simd>::INTEGER_INPUTS)
+        && POSITIONS.is_multiple_of(<Avx2 as Simd>::INTEGER_INPUTS)
+);
 
-/// A float panel is 16 KiB. Four unpacked integer panels together are 18 KiB.
-const FLOAT_DEPTH: usize = 256;
+/// Blocks of q5_0 weights unpacked at a time, for all four panels of a strip: 18 KiB.
 const BLOCKS: usize = 16;
 
 /// The scalar kernel quantizes its own float rows, even for q5_0.

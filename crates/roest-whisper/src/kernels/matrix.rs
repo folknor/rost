@@ -1,6 +1,7 @@
 use super::buffer::{Buffer, LINE};
 use super::isa::Layout;
 use super::q5_0::{self, BLOCK, BLOCK_BYTES, F16};
+use super::simd::LANES;
 use super::{Compute, Isa, Linear, VectorIsa};
 use crate::pool::Pool;
 use std::fmt;
@@ -90,8 +91,8 @@ pub(super) struct Block {
     pub weights: [i8; BLOCK],
 }
 
-/// Rows per [`Group`].
-pub(super) const GROUP: usize = 8;
+/// Rows per [`Group`]: one vector holds a sum for each.
+pub(super) const GROUP: usize = LANES;
 
 /// One block from each of eight rows, as the kernels read it.
 #[derive(Clone, Debug, Default)]

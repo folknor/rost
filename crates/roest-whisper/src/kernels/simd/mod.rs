@@ -3,35 +3,37 @@
 use super::buffer::{Bf16Line, Line};
 use super::q5_0::F16;
 
+/// Floats in one vector.
+pub(super) const LANES: usize = 8;
+
 /// Operations on vectors of 256 bits. A value of an implementing type is proof that this CPU has the
 /// instructions, since it can only be made from an [`super::Isa`].
 ///
 /// Everything is inlined into functions that are compiled for those instructions. See
 /// [`entry`].
 pub trait Simd: Copy {
-    /// Inputs that the float kernel takes at once: as many as the 16 registers have room for.
-    const FLOAT_INPUTS: usize;
-    /// The same for the integer kernel.
+    /// Inputs that the integer kernel takes at once: as many as the 16 registers have room for.
     const INTEGER_INPUTS: usize;
 
-    /// Eight floats.
+    /// [`LANES`] floats.
     type F: Copy;
     /// 32 bytes, as 8, 16 or 32-bit integers.
     type I: Copy;
 
     fn splat(self, x: f32) -> Self::F;
-    fn load(self, x: &[f32; 8]) -> Self::F;
+    fn load(self, x: &[f32; LANES]) -> Self::F;
     /// Uses that the memory is aligned. Built for Sandy Bridge, every other 256-bit load is split.
     fn load_line(self, x: &Line) -> [Self::F; 2];
     /// The same for a line in 16 bits, widened exactly.
     fn load_bf16(self, x: &Bf16Line) -> [Self::F; 2];
     /// Widen eight finite IEEE binary16 scales, including signed zeros and subnormals.
-    fn load_f16_scales(self, bits: &[F16; 8]) -> Self::F;
-    fn store(self, x: Self::F, out: &mut [f32; 8]);
+    fn load_f16_scales(self, bits: &[F16; LANES]) -> Self::F;
+    fn store(self, x: Self::F, out: &mut [f32; LANES]);
     fn add(self, a: Self::F, b: Self::F) -> Self::F;
     fn sub(self, a: Self::F, b: Self::F) -> Self::F;
     fn mul(self, a: Self::F, b: Self::F) -> Self::F;
     fn div(self, a: Self::F, b: Self::F) -> Self::F;
+    /// `b` where either is not a number.
     fn max(self, a: Self::F, b: Self::F) -> Self::F;
     /// `a * b + c`, rounded once or twice.
     fn mul_add(self, a: Self::F, b: Self::F, c: Self::F) -> Self::F;

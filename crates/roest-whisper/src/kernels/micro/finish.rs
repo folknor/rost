@@ -26,8 +26,8 @@ fn finish_body<S: Simd>(
     out: &mut [f32],
 ) {
     assert!(sums.len() == out.len() && bias.is_none_or(|bias| bias.len() == out.len()));
-    for at in (0..out.len()).step_by(8) {
-        let end = out.len().min(at + 8);
+    for at in (0..out.len()).step_by(LANES) {
+        let end = out.len().min(at + LANES);
         let mut x = load_part(s, &sums[at..end], 0.0);
         if let Some(bias) = bias {
             x = s.add(x, load_part(s, &bias[at..end], 0.0));

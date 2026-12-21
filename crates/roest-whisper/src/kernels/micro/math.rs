@@ -11,36 +11,36 @@ entry! {
     softmax => softmax_body(x: &mut [f32], scale: f32)
 }
 entry! {
-    log_sum_exp => log_sum_exp_body(x: &[f32]) -> f32
-}
-
-entry! {
-    /// Word probabilities relative to the maximum of the entire row.
-    relative => relative_body(x: &mut [f32], max: f32)
+    /// The highest score, or negative infinity if there is none. Passes over what is not a number.
+    highest => highest_body(x: &[f32]) -> f32
 }
 entry! {
-    /// Continue the same eight sums across a vocabulary tile boundary.
-    accumulate => accumulate_body(x: &[f32], lanes: &mut [f32; 8])
+    /// Adds `e^(x - max)` to the sums, one for each lane.
+    add_powers => add_powers_body(x: &[f32], max: f32, lanes: &mut [f32; LANES])
 }
 
 #[inline(always)]
-fn relative_body<S: Simd>(s: S, x: &mut [f32], max: f32) {
-    for block in x.chunks_mut(8) {
-        let shifted = s.sub(load_part(s, block, f32::NEG_INFINITY), s.splat(max));
-        store_part(s, exp(s, shifted), block);
+fn highest_body<S: Simd>(s: S, x: &[f32]) -> f32 {
+    let mut max = s.splat(f32::NEG_INFINITY);
+    for x in x.chunks(LANES) {
+        // In this order, what is not a number leaves the maximum before it in place.
+        max = s.max(load_part(s, x, f32::NEG_INFINITY), max);
     }
+    highest_lane(s, max)
 }
 
 #[inline(always)]
-fn accumulate_body<S: Simd>(s: S, x: &[f32], lanes: &mut [f32; 8]) {
+fn add_powers_body<S: Simd>(s: S, x: &[f32], max: f32, lanes: &mut [f32; LANES]) {
+    let max = s.splat(max);
     let mut sum = s.load(lanes);
-    for block in x.chunks(8) {
-        sum = s.add(sum, load_part(s, block, 0.0));
+    for x in x.chunks(LANES) {
+        let x = load_part(s, x, f32::NEG_INFINITY);
+        sum = s.add(sum, exp(s, s.sub(x, max)));
     }
     s.store(sum, lanes);
 }
 
-/// Up to eight values, and `rest` in the other places.
+/// Up to [`LANES`] values, and `rest` in the other places.
 #[inline(always)]
 pub(super) fn load_part<S: Simd>(s: S, x: &[f32], rest: f32) -> S::F {
     if let Some(x) = x.first_chunk() {
@@ -49,28 +49,28 @@ pub(super) fn load_part<S: Simd>(s: S, x: &[f32], rest: f32) -> S::F {
     s.load(&padded(x, rest))
 }
 
-/// Up to eight values, as many as `out` has room for.
+/// Up to [`LANES`] values, as many as `out` has room for.
 #[inline(always)]
 pub(in crate::kernels) fn store_part<S: Simd>(s: S, x: S::F, out: &mut [f32]) {
     if let Some(out) = out.first_chunk_mut() {
         s.store(x, out);
         return;
     }
-    let mut all = [0.0; 8];
+    let mut all = [0.0; LANES];
     s.store(x, &mut all);
     out.copy_from_slice(&all[..out.len()]);
 }
 
 #[inline(always)]
 pub(in crate::kernels) fn total<S: Simd>(s: S, x: S::F) -> f32 {
-    let mut all = [0.0; 8];
+    let mut all = [0.0; LANES];
     s.store(x, &mut all);
     all.iter().sum()
 }
 
 #[inline(always)]
-fn highest<S: Simd>(s: S, x: S::F) -> f32 {
-    let mut all = [0.0; 8];
+fn highest_lane<S: Simd>(s: S, x: S::F) -> f32 {
+    let mut all = [0.0; LANES];
     s.store(x, &mut all);
     all.iter().copied().fold(f32::NEG_INFINITY, f32::max)
 }
@@ -123,7 +123,7 @@ pub(super) fn gelu_of<S: Simd>(s: S, x: S::F) -> S::F {
 
 #[inline(always)]
 fn gelu_body<S: Simd>(s: S, x: &mut [f32]) {
-    for x in x.chunks_mut(8) {
+    for x in x.chunks_mut(LANES) {
         let y = gelu_of(s, load_part(s, x, 0.0));
         store_part(s, y, x);
     }
@@ -133,18 +133,18 @@ fn gelu_body<S: Simd>(s: S, x: &mut [f32]) {
 pub(in crate::kernels) fn scale_scores<S: Simd>(s: S, x: &mut [f32], scale: f32) -> f32 {
     let scale = s.splat(scale);
     let mut max = s.splat(f32::NEG_INFINITY);
-    for x in x.chunks_mut(8) {
+    for x in x.chunks_mut(LANES) {
         let scaled = s.mul(load_part(s, x, f32::NEG_INFINITY), scale);
         max = s.max(max, scaled);
         store_part(s, scaled, x);
     }
-    highest(s, max)
+    highest_lane(s, max)
 }
 
 #[inline(always)]
 pub(in crate::kernels) fn powers<S: Simd>(s: S, x: &mut [f32], max: f32, mut sum: S::F) -> S::F {
     let max = s.splat(max);
-    for x in x.chunks_mut(8) {
+    for x in x.chunks_mut(LANES) {
         let power = exp(s, s.sub(load_part(s, x, f32::NEG_INFINITY), max));
         sum = s.add(sum, power);
         store_part(s, power, x);
@@ -157,28 +157,10 @@ pub(in crate::kernels) fn softmax_body<S: Simd>(s: S, x: &mut [f32], scale: f32)
     let max = scale_scores(s, x, scale);
     let sum = powers(s, x, max, s.splat(0.0));
     let inverse = s.splat(1.0 / total(s, sum));
-    for x in x.chunks_mut(8) {
+    for x in x.chunks_mut(LANES) {
         let y = s.mul(load_part(s, x, 0.0), inverse);
         store_part(s, y, x);
     }
-}
-
-#[inline(always)]
-fn log_sum_exp_body<S: Simd>(s: S, x: &[f32]) -> f32 {
-    let mut max = s.splat(f32::NEG_INFINITY);
-    for x in x.chunks(8) {
-        max = s.max(max, load_part(s, x, f32::NEG_INFINITY));
-    }
-    let max = highest(s, max);
-    if max == f32::NEG_INFINITY {
-        return max;
-    }
-    let mut sum = s.splat(0.0);
-    for x in x.chunks(8) {
-        let x = load_part(s, x, f32::NEG_INFINITY);
-        sum = s.add(sum, exp(s, s.sub(x, s.splat(max))));
-    }
-    total(s, sum).ln() + max
 }
 
 /// The sums are kept in four vectors each. One would leave the CPU waiting for every addition.
@@ -193,7 +175,7 @@ fn layer_norm_body<S: Simd>(s: S, norm: &LayerNorm, x: &[f32], out: &mut [f32]) 
     // At most a few thousand, so the conversion is exact.
     #[allow(clippy::cast_precision_loss)]
     let count = len as f32;
-    let (blocks, end) = x.as_chunks::<32>();
+    let (blocks, end) = x.as_chunks::<{ 4 * LANES }>();
 
     let mut sums = [s.splat(0.0); 4];
     for x in blocks.iter().chain([&padded(end, 0.0)]) {
@@ -210,12 +192,13 @@ fn layer_norm_body<S: Simd>(s: S, norm: &LayerNorm, x: &[f32], out: &mut [f32]) 
             *sum = s.mul_add(x, x, *sum);
         }
     }
-    let scale = s.splat(1.0 / (total_of_four(s, sums) / count + LAYER_NORM_EPSILON).sqrt());
+    let scale = s.splat(1.0 / (total_of_four(s, sums) / count + LayerNorm::EPSILON).sqrt());
 
-    let finish = |x: &[f32; 8], gain: &[f32; 8], bias: &[f32; 8], out: &mut [f32; 8]| {
-        let x = s.mul(s.sub(s.load(x), means), scale);
-        s.store(s.mul_add(x, s.load(gain), s.load(bias)), out);
-    };
+    let finish =
+        |x: &[f32; LANES], gain: &[f32; LANES], bias: &[f32; LANES], out: &mut [f32; LANES]| {
+            let x = s.mul(s.sub(s.load(x), means), scale);
+            s.store(s.mul_add(x, s.load(gain), s.load(bias)), out);
+        };
     let (gains, gain) = norm.gain.as_chunks();
     let (biases, bias) = norm.bias.as_chunks();
     let (outs, out) = out.as_chunks_mut();
@@ -223,7 +206,7 @@ fn layer_norm_body<S: Simd>(s: S, norm: &LayerNorm, x: &[f32], out: &mut [f32]) 
     for ((out, x), (gain, bias)) in outs.iter_mut().zip(xs).zip(gains.iter().zip(biases)) {
         finish(x, gain, bias, out);
     }
-    let mut last = [0.0; 8];
+    let mut last = [0.0; LANES];
     finish(
         &padded(x, 0.0),
         &padded(gain, 0.0),

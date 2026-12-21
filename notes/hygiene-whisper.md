@@ -163,102 +163,26 @@ into the cache on every call, where an identity would do because the engine's
 filters never change, and that the comparison exists only because the fields
 are `pub` (STR-023 in `notes/structural.md`).
 
-## WSP-012 - Kernel tiles, blocks and depths are scattered, coupled to each other, and tuned to one host
+## WSP-012 - Kernel tiling is tuned to one host
 
-These are the constants: `PRODUCT_BLOCK = 12`, `LINEAR_BLOCK = 48` and
-`ATTENTION_BLOCK = 24`; `FEWEST = 4` inside `for_blocks`; the `4 * state`
-chunking in `layer_norm`; `FLOAT_DEPTH` and `INTEGER_DEPTH = 32` in
-`products.rs`; `4 * pool.threads()` ranges and `<= 5` packed rows; `STRIP`,
-`POSITIONS = 48`, `FLOAT_DEPTH` and `BLOCKS = 16` in `gemm.rs`; `PIECES = 3` and
-`WHOLE = 256` in `attention.rs`; `QUERIES = 24` and `POSITIONS = 64` in
-`flash.rs`; the function-local `TOGETHER = 4 * LINE` in `vector.rs`; `TASK = 256`
-in `scalar.rs`; and the `4 * stride` chunking in `window.rs`. Nothing answers
-"what can I tune here", and `reference/` has no `performance.md` recording why
-each value was chosen or on which host. Some must stay const because they size
-stack arrays or the compiler unrolls on them. Others only steer scheduling
-(`LINEAR_BLOCK`, `PRODUCT_BLOCK`, `WHOLE`, `INTEGER_DEPTH`, `4 * threads`,
-`TASK`), so the second program's AVX-only CPU gets tiles tuned for the 5900X,
-and the bench cannot sweep them. The couplings between them:
+The sizes that only steer tiling and scheduling were chosen on the 5900X:
+`PRODUCT_BLOCK`, `LINEAR_BLOCK`, `ATTENTION_BLOCK`, `INTEGER_DEPTH`,
+`FLOAT_DEPTH`, `SPARE`, the scalar `TASK`, and `PIECES` and `WHOLE` in decoder
+attention. The second program's AVX-only CPU gets the same ones, and the bench
+cannot sweep them.
 
-- `FLOAT_DEPTH = 256` is defined in both `products.rs` ("a panel fits in the
-  first-level cache") and `gemm.rs` ("A float panel is 16 KiB"). The gemm module
-  doc claims each sum "follows the decoder kernel's K order, including across
-  slices", which is a bit-exactness claim between the two paths. No test
-  compares them.
-- `PIECES = 3` in `attention.rs`, while `vector/decoder.rs::merge_body`
-  hard-codes three (`parts[0]`, `parts[stride]`, `parts[2 * stride]`,
-  `ratios[..3]`, three `mul_add`s). With `PIECES = 4` the fourth piece is
-  silently dropped, and with 2, `merge` reads the next head's scratch or past
-  the end. The value is tuned to "an integral number of tasks per core for both
-  16 and 20 heads on six cores", while the 5900X gives 12 and the AVX-only
-  host's core count is unknown, so 60/8 is uneven on 8 cores. The
-  `heads.is_multiple_of(pool.threads())` branch picks a different path per
-  thread count (bit-identical, and tested at 1, 2, 4 and 5 threads). `WHOLE`
-  is a measured crossover with no host recorded. `Batch::finish` decides merge
-  against copy with `run.seen(0) > WHOLE`, while `part` uses
-  `partition(run.most_seen())`. They agree today, but they are two expressions
-  for one decision.
-- Register tiles: `Simd::FLOAT_INPUTS = 6` is never read beyond a cap. Both
-  impls set it to 6, and `float_tiles` hard-codes `1..=5, _ => 6` and
-  `count.min(6)`. `INTEGER_INPUTS` (2 or 4) is load-bearing, and
-  `integer_products_body` matches `1..=3, _ => 4`. `packed_products_body` has
-  `unreachable!()` beyond 5, which relies on `products::integers` checking
-  `sums.len() <= 5`, a fourth spelling. `gemm.rs::POSITIONS = 48` is documented
-  as a multiple of both register tiles, and nothing checks that.
-  `decoding::Tiles` must agree with `panel` (16 for f32, 8 for q5_0), which only
-  the `products::logits` assert enforces, at run time.
-- `matrix.rs::GROUP = 8`, while the signatures in `vector.rs` say
-  `[[f32; 8]]` and `simd.rs` says `load_f16_scales(&[F16; 8])`, meaning "eight floats in a
-  256-bit register", which happens to equal `GROUP`.
-- `LINE = 16` in `buffer.rs`, with `Line` at `align(64)` and `Bf16Line` at
-  `align(32)`. The 64 is a second spelling, and `size_of::<Line>() == 64` is not
-  asserted. `mod.rs` re-exports `LINE as PANEL`, two names for one value.
-- `ATTENTION_BLOCK` sizes stack arrays in `mod.rs` (twice) and in
-  `attention.rs::compute`. The bound, one group per row and so
-  `n <= ATTENTION_BLOCK`, holds by construction but is argued nowhere, and an
-  overflow would be an index panic.
-- Cache assumptions: "A float panel is 16 KiB. Four unpacked integer panels
-  together are 18 KiB", `FLOAT_DEPTH` "fits in the first-level cache",
-  `TOGETHER` "each takes the same places in a cache with 8 ways", and `flash.rs`
-  "6 KiB of scores". Sandy Bridge and Zen 3 both have a 32 KiB, 8-way L1D, so
-  these hold on both current hosts by luck, not detection. A 48 KiB L1D (Ice
-  Lake and later, Zen 5) is under-tuned. Nothing reads `/sys/.../cache/` or
-  CPUID leaf 4. Because results are tile-independent by design, a host that
-  differs is slower, never wrong.
-- `LAYER_NORM_EPSILON` in `kernels/mod.rs` is a property of the Whisper model,
-  not of the kernels.
+- `PIECES = 3` gives "an integral number of tasks per core for both 16 and 20
+  heads on six cores". Other core counts can come out uneven, and `WHOLE` is a
+  measured crossover with no host recorded. Unlike the others, these two change
+  how the result is rounded.
+- The depths, `TOGETHER` and the score tile of encoder attention assume a
+  32 KiB, 8-way first-level data cache, which both current hosts have. Nothing
+  reads the real one from `/sys/.../cache/` or CPUID leaf 4, so a CPU with
+  48 KiB is under-tuned. Such a host is slower, never wrong.
+- `reference/` has no `performance.md` with the measurements behind each value.
 
-Suggested: one `kernels/tiles.rs` holding every tile, block and depth constant,
-each with a line saying what it trades and on which CPU it was measured, and
-the measurements in `reference/performance.md`; a `Tiles` struct on `Compute`
-with defaults per `Level` for the scheduling-only values; `merge` taking
-`[&[[f32; LINE]]; PIECES]` or a const generic, and later a piece count derived
-from threads and heads; dispatch written as a macro over the trait constants;
-`PACKED_MOST = 5` shared by `products.rs` and `vector.rs`; `[[f32; GROUP]]` in
-the signatures; the partition result stored on the group once. Enforcement:
-const asserts (`POSITIONS % S::FLOAT_INPUTS == 0` and
-`POSITIONS % S::INTEGER_INPUTS == 0`, `size_of::<Line>() == 64`,
-`GROUP` equals the f32 lanes of `S::F`, `n <= ATTENTION_BLOCK` as a
-`debug_assert`), the array type for `PIECES`, a text rule refusing
-`const [A-Z_]+: usize` under `kernels/` outside `tiles.rs` (format constants
-such as `BLOCK` and `BLOCK_BYTES` excepted), a test comparing
-`Gemm::write` and `products::linear` bits if that equality is meant, a test
-with 24 one-row runs, and a bit-exactness sweep over piece counts once it is a
-parameter. (whisper-kernels 1.1 to 1.6, 1.10, 2.1, 2.2, 4.4, 10.3, 11.2, 11.3,
-other)
-
-The design hunt (whisper-kernels 2.3, 2.6, 4.2) adds to the `PIECES` coupling:
-`merge_body` also assumes all three pieces were written, while `Batch::part`
-`continue`s when `start >= seen`; with `seen > 256` and the step about `seen/3`
-rounded up to 16, piece 2 always starts below `seen` (for seen above 96), so it
-is safe only by that arithmetic, which the `WHOLE` threshold guarantees and
-nothing states. Its owner: one `Split` type in `attention.rs` computing the
-pieces' ranges, passed to the merge as a `const N` (or `merge_body` taking
-`pieces` and looping), asserting every piece is non-empty when split. On
-`FLOAT_DEPTH`, it notes the two values need not be equal for bitwise agreement,
-since `float_tile` accumulates in K order regardless of chunking, so the
-duplication reads as a coupling it is not; the driver equality itself is
-CON-043 in `notes/consolidations.md`.
+Possible: defaults per `Level` for the scheduling-only values, and a piece count
+derived from threads and heads. (whisper-kernels 1.1 to 1.6, 4.4)
 
 ## WSP-013 - Kernel work splitting and scratch memory are handled several ways
 

@@ -45,13 +45,73 @@ fn softmax_and_log_sum_exp_handle_masked_and_large_scores() {
             let sum = isa.log_sum_exp(nothing);
             assert_eq!(sum.to_bits(), f32::NEG_INFINITY.to_bits());
         }
+    }
+}
+
+/// Negative infinity would pass for a row without scores, and a broken model for a masked one.
+#[test]
+fn a_log_sum_with_an_invalid_score_is_not_a_number() {
+    for isa in Isa::all() {
         for bad in [f32::NAN, f32::INFINITY] {
-            for at in 0..20 {
-                let mut x = [1.0; 20];
-                x[at] = bad;
-                assert!(!isa.log_sum_exp(&x).is_finite());
+            for others in [1.0, f32::NEG_INFINITY, bad] {
+                for at in 0..20 {
+                    let mut x = [others; 20];
+                    x[at] = bad;
+                    assert!(isa.log_sum_exp(&x).is_nan(), "{isa:?}, {bad} at {at}");
+                }
             }
         }
+    }
+    // An invalid score must not hide the maximum before it in the same lane.
+    let mut x = [f32::NEG_INFINITY; 24];
+    (x[0], x[8], x[16]) = (100.0, f32::NAN, 0.0);
+    for isa in vector_levels() {
+        assert_eq!(micro::highest(isa, &x).to_bits(), 100f32.to_bits());
+    }
+}
+
+/// How many masked scores follow depends on what else is in the batch.
+#[test]
+fn masked_scores_at_the_end_do_not_change_a_log_sum() {
+    for isa in Isa::all() {
+        let mut x: Vec<f32> = noise(1019, 21).iter().map(|x| 9.0 * x).collect();
+        let expected = isa.log_sum_exp(&x);
+        for len in [1023, 1024, 1025, 2049] {
+            x.resize(len, f32::NEG_INFINITY);
+            assert_eq!(isa.log_sum_exp(&x).to_bits(), expected.to_bits());
+        }
+    }
+}
+
+#[test]
+fn a_log_sum_does_not_depend_on_how_the_row_is_cut() {
+    let even = noise(4099, 22);
+    // Maxima far apart, with the highest in the middle or in the last part.
+    let mut middle = even.clone();
+    middle[1024..2048].iter_mut().for_each(|x| *x += 20.0);
+    middle[3000..].iter_mut().for_each(|x| *x -= 30.0);
+    let mut end = even.clone();
+    end[4097] = 12.0;
+    let rows = [&even, &middle, &end];
+    for (isa, x) in vector_levels().flat_map(|isa| rows.map(|x| (isa, x))) {
+        let max = micro::highest(isa, x);
+        let expected = Isa::Vector(isa).log_sum_exp(x);
+        assert!((expected - Isa::Scalar.log_sum_exp(x)).abs() < 1e-5);
+        for size in [8, 1024, 1032, 4096, 5000] {
+            assert_eq!(
+                isa.log_sum(max, x.chunks(size)).to_bits(),
+                expected.to_bits()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_part_that_shifts_the_lanes_of_the_next_is_refused() {
+    for isa in vector_levels() {
+        let sum = |parts: [&[f32]; 2]| std::panic::catch_unwind(|| isa.log_sum(0.0, parts));
+        assert!(sum([&[0.0; 8], &[0.0; 9]]).is_ok());
+        assert!(sum([&[0.0; 9], &[0.0; 8]]).is_err());
     }
 }
 

@@ -18,12 +18,22 @@
 //! product by weight rows and attention by heads and position ranges. With a long prompt the
 //! threads take separate blocks of input rows through several operations,
 //! since a loop of the pool inside a task runs in place.
+//!
+//! # Sizes
+//!
+//! Each block, tile and depth is a constant beside the loop it shapes, since its reason is what that
+//! loop keeps in the caches or registers. Loops that share the reason share the constant. The sizes
+//! of vectors, lines, groups and blocks are the layout, and the code relies on them. The pieces and
+//! position tiles of attention have a maximum each, so they are part of how its result is rounded.
+//! The rest is tiling and scheduling, which can be tuned without changing a bit of any result. What
+//! such a size still has to fit is asserted where it is defined or used.
 
 mod attention;
 mod buffer;
 mod gemm;
 mod isa;
 mod key_values;
+mod log_sum;
 mod matrix;
 mod micro;
 mod q5_0;
@@ -42,7 +52,7 @@ pub use rows::{RowLayout, Rows};
 pub use stacked::Qkv;
 use std::num::NonZeroUsize;
 
-pub(crate) use buffer::{LINE as PANEL, with_floats};
+pub(crate) use buffer::with_floats;
 pub(crate) use gemm::Inputs;
 pub(crate) use key_values::StepTable;
 pub(crate) use matrix::VectorProduct;
@@ -51,8 +61,9 @@ pub(crate) use stacked::Kv;
 use crate::error::Result;
 use crate::pool::Pool;
 
-/// What layer norm adds to the variance.
-pub const LAYER_NORM_EPSILON: f32 = 1e-5;
+/// Positions, or rows of weights, that the vector kernels keep side by side. Work that is cut at
+/// multiples of it never splits a panel.
+pub(crate) const PANEL: usize = buffer::LINE;
 
 /// A matrix and what is added to its products.
 #[derive(Debug)]
@@ -67,6 +78,11 @@ pub struct Linear {
 pub struct LayerNorm {
     pub gain: Vec<f32>,
     pub bias: Vec<f32>,
+}
+
+impl LayerNorm {
+    /// What is added to the variance. Whisper was trained with it.
+    const EPSILON: f32 = 1e-5;
 }
 
 /// What happens to each product once its bias is added. Doing it in the same loop spares another
@@ -128,6 +144,7 @@ impl Compute {
     ) {
         /// Rows that the kernels take at once. Smaller blocks would read the weights more often.
         const FEWEST: usize = 4;
+        assert!(most >= FEWEST);
 
         // Two blocks or more for each thread, so that none waits long for the others at the end.
         let share = (data.len() / width).div_ceil(2 * self.threads());
@@ -148,19 +165,40 @@ impl Compute {
         assert_eq!(norm.bias.len(), state);
         assert_eq!(input.len(), out.len());
         assert!(state > 0 && input.len().is_multiple_of(state));
-        let normalize = |input: &[f32], out: &mut [f32]| {
+        self.normalize_rows(input, state, out, state, &|input, out| {
             for (input, out) in input.chunks_exact(state).zip(out.chunks_exact_mut(state)) {
                 match self.isa {
                     Isa::Scalar => scalar::layer_norm(norm, input, out),
                     Isa::Vector(isa) => micro::layer_norm(isa, norm, input, out),
                 }
             }
-        };
-        if input.len() / state <= PRODUCT_BLOCK {
-            normalize(input, out);
+        });
+    }
+
+    /// Calls `task` for blocks of rows of `input` and the same rows of `out`, which has `per_row`
+    /// elements for each.
+    fn normalize_rows<T: Send>(
+        &self,
+        input: &[f32],
+        state: usize,
+        out: &mut [T],
+        per_row: usize,
+        task: &(dyn Fn(&[f32], &mut [T]) + Sync),
+    ) {
+        /// Rows per task.
+        const ROWS: usize = 4;
+        /// So few rows stay on the calling thread.
+        const SERIAL: usize = 12;
+
+        let count = input.len() / state;
+        assert_eq!(input.len(), count * state);
+        assert_eq!(out.len(), count * per_row);
+        if count <= SERIAL {
+            task(input, out);
         } else {
-            self.pool.for_each_chunk(out, 4 * state, &|i, out| {
-                normalize(&input[i * 4 * state..][..out.len()], out);
+            self.pool.for_each_chunk(out, ROWS * per_row, &|i, out| {
+                let count = out.len() / per_row;
+                task(&input[i * ROWS * state..][..count * state], out);
             });
         }
     }
@@ -187,31 +225,5 @@ impl Isa {
             Self::Scalar => scalar::softmax(x),
             Self::Vector(isa) => micro::softmax(isa, x, 1.0),
         }
-    }
-
-    /// The logarithm of the sum of `e^x`, without overflow. Negative infinity counts as nothing, and
-    /// is the result if there is nothing else. If a score is positive infinity or not a number, the
-    /// result is not finite.
-    ///
-    /// Subtracting it from every score gives log-probabilities.
-    pub fn log_sum_exp(self, x: &[f32]) -> f32 {
-        match self {
-            Self::Scalar => scalar::log_sum_exp(x),
-            Self::Vector(isa) => isa.log_sum_exp(x),
-        }
-    }
-}
-
-impl VectorIsa {
-    pub(crate) fn relative(self, scores: &mut [f32], max: f32) {
-        micro::relative(self, scores, max);
-    }
-
-    pub(crate) fn accumulate(self, scores: &[f32], lanes: &mut [f32; 8]) {
-        micro::accumulate(self, scores, lanes);
-    }
-
-    pub(crate) fn log_sum_exp(self, scores: &[f32]) -> f32 {
-        micro::log_sum_exp(self, scores)
     }
 }

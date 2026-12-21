@@ -1,7 +1,12 @@
 use std::arch::x86_64::*;
 
 use super::super::isa::{Avx, Avx2};
-use super::{Bf16Line, F16, Line, Simd};
+use super::{Bf16Line, F16, LANES, Line, Simd};
+
+// The loads and stores move a whole register, and the aligned ones need its alignment.
+const _: () = assert!(size_of::<__m256>() == LANES * size_of::<f32>());
+const _: () = assert!(align_of::<Line>() >= align_of::<__m256>());
+const _: () = assert!(align_of::<Bf16Line>() >= align_of::<__m256i>());
 
 /// Calls an intrinsic. Only for the methods of [`Avx`] and [`Avx2`], and the functions they call.
 macro_rules! cpu {
@@ -24,7 +29,7 @@ macro_rules! floats {
         }
 
         #[inline(always)]
-        fn load(self, x: &[f32; 8]) -> __m256 {
+        fn load(self, x: &[f32; LANES]) -> __m256 {
             cpu!(_mm256_loadu_ps(x.as_ptr()))
         }
 
@@ -32,11 +37,11 @@ macro_rules! floats {
         fn load_line(self, x: &Line) -> [__m256; 2] {
             let x = x.0.as_ptr();
             // A line is aligned to 64 bytes, and these loads need 32.
-            cpu!([_mm256_load_ps(x), _mm256_load_ps(x.add(8))])
+            cpu!([_mm256_load_ps(x), _mm256_load_ps(x.add(LANES))])
         }
 
         #[inline(always)]
-        fn load_f16_scales(self, bits: &[F16; 8]) -> __m256 {
+        fn load_f16_scales(self, bits: &[F16; LANES]) -> __m256 {
             // Put each sign in bit 31 and move the exponent and fraction
             // down three places. Multiplying by 2^(127-15) fixes the bias
             // and normalizes subnormals exactly. No F16C on Sandy Bridge.
@@ -60,7 +65,7 @@ macro_rules! floats {
         }
 
         #[inline(always)]
-        fn store(self, x: __m256, out: &mut [f32; 8]) {
+        fn store(self, x: __m256, out: &mut [f32; LANES]) {
             cpu!(_mm256_storeu_ps(out.as_mut_ptr(), x));
         }
 
@@ -163,7 +168,6 @@ fn join(low: __m128i, high: __m128i) -> __m256i {
 }
 
 impl Simd for Avx {
-    const FLOAT_INPUTS: usize = 6;
     const INTEGER_INPUTS: usize = 2;
 
     floats!();
@@ -285,7 +289,6 @@ impl Simd for Avx {
 }
 
 impl Simd for Avx2 {
-    const FLOAT_INPUTS: usize = 6;
     const INTEGER_INPUTS: usize = 4;
 
     floats!();

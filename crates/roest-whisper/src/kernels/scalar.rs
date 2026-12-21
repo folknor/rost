@@ -1,8 +1,9 @@
 //! The kernels in plain Rust. They favour being obviously right over being fast.
 
+use super::log_sum::log_sum_unit;
 use super::matrix::{Block, Matrix, Plain, ScalarProduct};
 use super::q5_0::BLOCK;
-use super::{Epilogue, LAYER_NORM_EPSILON, LayerNorm, Rows};
+use super::{Epilogue, LayerNorm, Rows};
 
 /// Output values per task.
 const TASK: usize = 256;
@@ -112,7 +113,7 @@ pub(super) fn layer_norm(norm: &LayerNorm, x: &[f32], out: &mut [f32]) {
     let count = x.len() as f32;
     let mean = x.iter().sum::<f32>() / count;
     let variance = x.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / count;
-    let scale = 1.0 / (variance + LAYER_NORM_EPSILON).sqrt();
+    let scale = 1.0 / (variance + LayerNorm::EPSILON).sqrt();
     let weights = norm.gain.iter().zip(&norm.bias);
     for ((out, x), (gain, bias)) in out.iter_mut().zip(x).zip(weights) {
         *out = (x - mean) * scale * gain + bias;
@@ -132,11 +133,8 @@ pub(super) fn softmax(x: &mut [f32]) {
 }
 
 pub(super) fn log_sum_exp(x: &[f32]) -> f32 {
-    let max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    if max == f32::NEG_INFINITY {
-        return max;
-    }
-    x.iter().map(|x| (x - max).exp()).sum::<f32>().ln() + max
+    let unit = log_sum_unit(x.iter().copied().fold(f32::NEG_INFINITY, f32::max));
+    x.iter().map(|x| (x - unit).exp()).sum::<f32>().ln() + unit
 }
 
 /// The error function from formula 7.1.26 of Abramowitz and Stegun, which is off by at most 1.5e-7. It

@@ -91,6 +91,51 @@ fn a_short_neighbour_does_not_change_a_split_softmax() {
     }
 }
 
+/// Whole and split histories in one block, split groups of several queries that do not start at
+/// the first row, and as many groups as a block can have.
+#[test]
+fn runs_in_a_block_do_not_change_each_other() {
+    let (heads, state) = (3, 60);
+    let rows = noise(2 * state * 300, 23);
+    let data = noise(24 * state, 24);
+    let queries = Rows::dense(&data, state);
+    for isa in vectors() {
+        let serial = compute(isa, 1);
+        let mut cache = serial.text_cache(CacheShape {
+            heads,
+            state,
+            capacity: 300,
+        });
+        cache.store(0, Rows::dense(&rows, 2 * state));
+        let each: Vec<Run<'_>> = (0..24).map(|i| cache.first(250 + i, 1)).collect();
+        let mixed = [
+            cache.first(9, 3),
+            cache.first(300, 4),
+            cache.causal(283, 10),
+            cache.first(256, 2),
+            cache.first(257, 5),
+        ];
+        for runs in [&each[..], &mixed] {
+            let mut expected = Vec::new();
+            for run in runs {
+                for i in 0..run.queries() {
+                    let mut row = vec![0.0; state];
+                    let query = queries.slice(expected.len() / state, 1);
+                    let alone = cache.first(run.seen(i), 1);
+                    serial.attention(query, &[alone], &mut row);
+                    expected.extend(row);
+                }
+            }
+            // From four threads on all 24 rows are one block. Heads divide evenly over three.
+            for threads in [1, 3, 4, 5, 6] {
+                let mut got = vec![0.0; expected.len()];
+                compute(isa, threads).attention(queries, runs, &mut got);
+                assert_eq!(bits(&got), bits(&expected), "{isa:?}, {threads} threads");
+            }
+        }
+    }
+}
+
 #[test]
 fn attention_of_any_shape_matches_the_scalar_kernels() {
     for (heads, width) in [(3, 20), (2, 64), (1, 1)] {

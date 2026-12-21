@@ -2,16 +2,20 @@ use super::*;
 
 use super::math::size_of;
 entry! {
-    /// Adds to `sums`, one for each input, the products of the input with the eight rows in
+    /// Adds to `sums`, one for each input, the products of the input with the rows in
     /// `groups`. The input view starts at the first block of these groups.
     integer_products => integer_products_body(
-        inputs: BlockRows<'_>, groups: &[Group], sums: &mut [[f32; 8]]
+        inputs: BlockRows<'_>, groups: &[Group], sums: &mut [[f32; GROUP]]
     )
 }
+/// The most rows that [`packed_products`] takes.
+pub(in crate::kernels) const PACKED_INPUTS: usize = 5;
+
 entry! {
-    /// A whole panel for up to five decoder rows, without writing unpacked weights.
+    /// Replaces `sums` by the products of a few decoder rows with a whole panel, without writing
+    /// unpacked weights.
     packed_products => packed_products_body(
-        inputs: &[InputBlock], panel: &[Packed], sums: &mut [[f32; 8]]
+        inputs: &[InputBlock], panel: &[Packed], sums: &mut [[f32; GROUP]]
     )
 }
 entry! {
@@ -27,21 +31,11 @@ fn integer_products_body<S: Simd>(
     s: S,
     inputs: BlockRows<'_>,
     groups: &[Group],
-    sums: &mut [[f32; 8]],
+    sums: &mut [[f32; GROUP]],
 ) {
-    let mut first = 0;
-    while first < sums.len() {
-        let rest = &mut sums[first..];
-
-        let count = rest.len().min(S::INTEGER_INPUTS);
-        match count {
-            1 => integer_tile::<S, 1>(s, inputs, first, groups, rest),
-            2 => integer_tile::<S, 2>(s, inputs, first, groups, rest),
-            3 => integer_tile::<S, 3>(s, inputs, first, groups, rest),
-            _ => integer_tile::<S, 4>(s, inputs, first, groups, rest),
-        }
-        first += count.min(4);
-    }
+    in_tiles!(sums, S::INTEGER_INPUTS, [1 2 3 4], |T, first, rest| {
+        integer_tile::<S, T>(s, inputs, first, groups, rest);
+    });
 }
 
 #[inline(always)]
@@ -50,7 +44,7 @@ fn integer_tile<S: Simd, const T: usize>(
     inputs: BlockRows<'_>,
     first: usize,
     groups: &[Group],
-    sums: &mut [[f32; 8]],
+    sums: &mut [[f32; GROUP]],
 ) {
     let sums = sums.first_chunk_mut::<T>().expect("a sum for each input");
     let mut input = [inputs.row_start(first); T];
@@ -64,7 +58,7 @@ fn integer_tile<S: Simd, const T: usize>(
         for t in 0..T {
             narrow[t] = s.integers(input[t][b].correction);
         }
-        for quad in 0..8 {
+        for quad in 0..BLOCK / 4 {
             let weights = s.bytes(&group.weights[quad]);
             for t in 0..T {
                 let x = s.repeat(input[t][b].values[quad]);
@@ -88,16 +82,11 @@ fn packed_products_body<S: Simd>(
     s: S,
     inputs: &[InputBlock],
     panel: &[Packed],
-    sums: &mut [[f32; 8]],
+    sums: &mut [[f32; GROUP]],
 ) {
-    match sums.len() {
-        1 => packed_tile::<S, 1>(s, inputs, panel, sums),
-        2 => packed_tile::<S, 2>(s, inputs, panel, sums),
-        3 => packed_tile::<S, 3>(s, inputs, panel, sums),
-        4 => packed_tile::<S, 4>(s, inputs, panel, sums),
-        5 => packed_tile::<S, 5>(s, inputs, panel, sums),
-        _ => unreachable!(),
-    }
+    sized!(sums.len(), PACKED_INPUTS, [1 2 3 4 5], |T| {
+        packed_tile::<S, T>(s, inputs, panel, sums);
+    });
 }
 
 #[inline(always)]
@@ -105,7 +94,7 @@ fn packed_tile<S: Simd, const T: usize>(
     s: S,
     inputs: &[InputBlock],
     panel: &[Packed],
-    sums: &mut [[f32; 8]],
+    sums: &mut [[f32; GROUP]],
 ) {
     let mut rows = [inputs; T];
     for t in 0..T {
@@ -185,10 +174,11 @@ fn quads<S: Simd>(s: S, packed: &Packed, mut take: impl FnMut(usize, S::I)) {
 
 #[inline(always)]
 pub(super) fn quantize_body<S: Simd>(s: S, row: &[f32], out: &mut [InputBlock]) {
+    const { assert!(BLOCK == 4 * LANES) };
     let (blocks, rest) = row.as_chunks::<BLOCK>();
     assert!(rest.is_empty() && blocks.len() == out.len());
     for (block, out) in blocks.iter().zip(out) {
-        let (parts, _) = block.as_chunks::<8>();
+        let (parts, _) = block.as_chunks::<LANES>();
         let mut x = [s.splat(0.0); 4];
         let mut largest = s.splat(0.0);
         for i in 0..4 {

@@ -38,11 +38,7 @@ impl Compute {
     }
 }
 
-/// Columns of float weights worked through at a time, so that a panel of them fits in the
-/// first-level cache with room for the inputs.
-const FLOAT_DEPTH: usize = 256;
-
-/// The same for q5_0, in blocks of 32 columns.
+/// Blocks of q5_0 weights unpacked at a time, for a single panel: 9 KiB.
 const INTEGER_DEPTH: usize = 32;
 
 impl Compute {
@@ -74,10 +70,13 @@ impl VectorProduct<'_> {
         } = self;
         let rows = layer.weight.rows();
         self.prepared(input, |panel, task| {
+            /// Ranges per thread where threads take the next one as they get done, so that one that
+            /// is late leaves little to wait for. In a region each has its own from the start.
+            const SPARE: usize = 4;
             let ranges = if pool.in_region() {
                 pool.threads()
             } else {
-                4 * pool.threads()
+                SPARE * pool.threads()
             };
             let some = rows.div_ceil(panel).div_ceil(ranges) * panel;
             pool.for_each_tile(out, rows, (input.count(), some), &|_, first, out| {
@@ -191,9 +190,10 @@ fn integers(groups: &[Packed], inputs: BlockRows<'_>, mut to: Finish<'_, '_>) {
     let per_row = inputs.per_row.count();
     buffer::with_floats(inputs.data.len() / per_row * GROUP, |sums| {
         let (sums, _) = sums.as_chunks_mut::<GROUP>();
+        let packed = sums.len() <= micro::PACKED_INPUTS;
         for at in to.panels(GROUP) {
             let panel = &groups[at / GROUP * per_row..][..per_row];
-            if sums.len() <= 5 {
+            if packed {
                 micro::packed_products(to.isa, inputs.data, panel, sums);
                 to.panel(at, sums);
                 continue;

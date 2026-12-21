@@ -2,9 +2,11 @@
 //! Only raw requests need to reassemble the full row.
 
 use super::{Groups, Output, Selection, extend_best, ids};
-use crate::kernels::{Isa, Rows, VectorIsa, VectorProduct, with_floats};
+use crate::kernels::{Isa, PANEL, Rows, VectorProduct};
 
+/// Scores per tile, in whole panels of weights since the product cannot start inside one.
 const WORDS: usize = 1024;
+const _: () = assert!(WORDS > 0 && WORDS.is_multiple_of(PANEL));
 
 #[derive(Default, Debug)]
 pub(crate) struct Tiles(Vec<Tile>);
@@ -104,6 +106,8 @@ impl Tiles {
     }
 }
 
+/// Ranks each row from its summaries and the scores of its tiles. Only the suffix of a ranked row
+/// changes on the way, so raw rows stay as they are.
 fn finish(
     product: VectorProduct<'_>,
     tiles: &mut [Tile],
@@ -112,25 +116,7 @@ fn finish(
 ) -> Vec<Output> {
     let isa = product.reductions();
     let (suffix, words) = tiles.split_last_mut().expect("suffix");
-    for (i, row) in suffix.rows.iter_mut().enumerate() {
-        for tile in &*words {
-            row.groups.max = row.groups.max.max(tile.rows[i].groups.max);
-        }
-    }
-    product.pool().for_each_chunk(words, 1, &|_, tile| {
-        for ((scores, row), request) in tile[0]
-            .scores
-            .as_chunks_mut::<WORDS>()
-            .0
-            .iter_mut()
-            .zip(&suffix.rows)
-            .zip(requests)
-        {
-            if matches!(request, Selection::Rank(_)) && row.groups.max.is_finite() {
-                isa.relative(scores, row.groups.max);
-            }
-        }
-    });
+    let words = &*words;
     let width = suffix.scores.len() / requests.len();
     let mut answers: Vec<_> = suffix
         .scores
@@ -140,35 +126,136 @@ fn finish(
     product
         .pool()
         .for_each_chunk(&mut answers, 1, &|i, answer| {
-            if let Selection::Rank(rank) = requests[i] {
-                let (tail, out) = &mut answer[0];
-                let groups = &suffix.rows[i].groups;
-                let end = &mut tail[..rank.rules.timestamps(offset)];
-                let sum = word_sum(isa, groups.max, words, i, end);
-                let prefix = words
-                    .iter()
-                    .flat_map(|tile| tile.rows[i].best.iter().copied());
-                let distribution = groups.normalise(Isa::Vector(isa), sum, end);
-                *out = Output::Ranked(distribution.map(|d| rank.finish(d, offset, tail, prefix)));
-            }
+            let Selection::Rank(rank) = requests[i] else {
+                return;
+            };
+            let (tail, out) = &mut answer[0];
+            let end = &mut tail[..rank.rules.timestamps(offset)];
+            let prefix = words.iter().map(|tile| &tile.rows[i]);
+            let last = &suffix.rows[i].groups;
+            let groups = Groups {
+                max: prefix
+                    .clone()
+                    .fold(last.max, |max, row| max.max(row.groups.max)),
+                times: last.times,
+            };
+            let parts = words.iter().map(|tile| &tile.scores[i * WORDS..][..WORDS]);
+            let sum = isa.log_sum(groups.max, parts.chain([&*end]));
+            let distribution = groups.normalise(Isa::Vector(isa), sum, end);
+            let best = prefix.flat_map(|row| row.best.iter().copied());
+            *out = Output::Ranked(distribution.map(|d| rank.finish(d, offset, tail, best)));
         });
     answers.into_iter().map(|(_, out)| out).collect()
 }
 
-/// Local log-sums cannot be added exactly. Continue the same eight
-/// sums as log_sum_exp on a whole row, in token order.
-fn word_sum(isa: VectorIsa, max: f32, tiles: &[Tile], i: usize, end: &[f32]) -> f32 {
-    if !max.is_finite() {
-        return max;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernels::tests::{bits, compute, floats};
+    use crate::kernels::{Epilogue, Linear};
+    use crate::token_model::Window;
+    use crate::token_model::scoring::{Last, Progress, RankRequest, Rules};
+    use crate::vocab::{SpecialTokens, Vocab};
+    use crate::{BeamWidth, ContextLength, Frames};
+
+    fn full_window() -> Window {
+        Window {
+            start: Frames::ZERO,
+            length: ContextLength::FULL,
+            remaining: Frames::new(3000),
+        }
     }
-    let mut lanes = [0.; 8];
-    for tile in tiles {
-        isa.accumulate(&tile.scores[i * WORDS..][..WORDS], &mut lanes);
+
+    #[test]
+    fn rows_with_different_scores_keep_to_their_own_tiles() {
+        let size = 51865;
+        let special = SpecialTokens::for_vocab_size(size).expect("vocab");
+        let vocab = Vocab::new(vec![b"a".to_vec(); 10], special);
+        let rules = Rules::new(&vocab, full_window(), true, false);
+        let rank = Selection::Rank(RankRequest {
+            rules: &rules,
+            progress: Progress {
+                last: Last::Words,
+                ..Progress::default()
+            },
+            beam: BeamWidth::GREEDY,
+        });
+        let requests = [rank, Selection::Raw, rank, Selection::Raw, rank];
+        let x = [1.0, 2.0, -3.0, -4.0, 5.0];
+        for isa in Isa::all().filter(|isa| matches!(isa, Isa::Vector(_))) {
+            let compute = compute(isa, 3);
+            let layer = floats(&compute, size, 1);
+            let input = Rows::dense(&x, 1);
+            let mut rows = vec![0.0; size * x.len()];
+            compute.linear(&layer, input, &mut rows, Epilogue::Store);
+            let product = compute.vector_product(&layer).expect("vector kernel");
+            let mut tiles = Tiles::default();
+            let answers = tiles.score(product, input, &requests).expect("ranks");
+            for (i, (row, answer)) in rows.chunks_exact_mut(size).zip(answers).enumerate() {
+                match (requests[i], answer) {
+                    (Selection::Rank(rank), Output::Ranked(got)) => {
+                        let expected = rank.raw(isa, row).expect("valid");
+                        let got = got.expect("valid");
+                        assert_eq!(got.total.to_bits(), expected.total.to_bits());
+                        assert_eq!(got.best, expected.best);
+                    }
+                    (Selection::Raw, Output::Raw) => {
+                        let mut got = vec![0.0; size];
+                        tiles.raw(i, &mut got);
+                        assert_eq!(bits(&got), bits(row));
+                    }
+                    _ => panic!("wrong row kind"),
+                }
+            }
+        }
     }
-    with_floats(end.len(), |scores| {
-        scores.copy_from_slice(end);
-        isa.relative(scores, max);
-        isa.accumulate(scores, &mut lanes);
-    });
-    lanes.iter().sum::<f32>().ln() + max
+
+    /// A tile where nothing is a number must not pass for one where every word is masked, whatever
+    /// the other tiles and the timestamps hold.
+    #[test]
+    fn a_tile_of_invalid_scores_is_an_error() {
+        let size = 51865;
+        let special = SpecialTokens::for_vocab_size(size).expect("vocab");
+        let vocab = Vocab::new(vec![b"a".to_vec(); 10], special);
+        let rules = Rules::new(&vocab, full_window(), true, false);
+        let request = RankRequest {
+            rules: &rules,
+            progress: Progress {
+                last: Last::Words,
+                ..Progress::default()
+            },
+            beam: BeamWidth::GREEDY,
+        };
+        let times = rules.timestamps(0);
+        for isa in Isa::all().filter(|isa| matches!(isa, Isa::Vector(_))) {
+            let compute = compute(isa, 2);
+            for (invalid, others) in [
+                (0..WORDS, 0..0),
+                (0..WORDS, 3 * WORDS..4 * WORDS),
+                (3 * WORDS..4 * WORDS, 0..WORDS),
+                (3 * WORDS..4 * WORDS, times + 1..size),
+                (times + 1..size, 0..WORDS),
+            ] {
+                let mut bias = vec![f32::NEG_INFINITY; size];
+                bias[others].fill(1.0);
+                bias[invalid.clone()].fill(f32::NAN);
+                let mut raw = bias.clone();
+                let layer = Linear {
+                    weight: compute
+                        .matrix_f32(size, 1, &vec![0.0; size])
+                        .expect("matrix"),
+                    bias: Some(bias),
+                };
+                let product = compute.vector_product(&layer).expect("vector kernel");
+                let answers = Tiles::default()
+                    .score(product, Rows::dense(&[1.0], 1), &[Selection::Rank(request)])
+                    .expect("a ranked request");
+                assert!(
+                    matches!(answers[..], [Output::Ranked(Err(_))]),
+                    "{isa:?}, {invalid:?}"
+                );
+                assert!(request.raw(isa, &mut raw).is_err());
+            }
+        }
+    }
 }

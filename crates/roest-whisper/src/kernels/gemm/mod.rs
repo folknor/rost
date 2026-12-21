@@ -10,6 +10,11 @@ use super::{AudioCache, Compute, Epilogue, Linear, Rows, VectorIsa, micro};
 use encoder::{Consumer, Gemm};
 pub(crate) use inputs::Inputs;
 
+/// Columns of float weights worked through at a time: 16 KiB of a panel, which fits in the first-level
+/// cache with room for the inputs. Sums go on from one slice to the next in column order, so this
+/// does not change them.
+const FLOAT_DEPTH: usize = 256;
+
 /// A count of complete q5_0 blocks, each covering 32 activations.
 #[derive(Clone, Copy)]
 pub(super) struct Blocks(usize);
