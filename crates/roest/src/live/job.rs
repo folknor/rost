@@ -2,129 +2,122 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use roest_whisper::Result;
 use roest_whisper::mel::Spectrogram;
+use roest_whisper::transcript::Work;
 
-/// One request still wanted by Live. Its identity distinguishes even a
-/// tentative and a final for exactly the same samples.
-pub(super) struct Pending(Arc<AtomicBool>);
+/// The owner keeps this until the answer arrives or the request is revoked.
+/// Identity is the allocation, even for two requests for identical audio.
+/// Only the worker's early exit depends on seeing the flag.
+pub(super) struct Pending(Option<Arc<AtomicBool>>);
 
 impl Pending {
-    pub fn matches(&self, job: &Job) -> bool {
-        Arc::ptr_eq(&self.0, &job.cancelled)
+    pub fn matches(&self, request: &Request) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|id| Arc::ptr_eq(id, &request.cancelled))
+    }
+
+    /// Disarm revocation when accepting an answer, including an error.
+    pub fn complete(&mut self) {
+        self.0.take();
     }
 }
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+        if let Some(flag) = &self.0 {
+            flag.store(true, Ordering::Relaxed);
+        }
     }
 }
 
-// Keep the first preview for a later final and the current rolling tail.
-// Each start has its own reflected edge and possibly a different frame grid.
-#[derive(Default)]
-pub(super) struct Inputs {
-    pub piece: Input,
-    pub tail: Input,
-}
-
-#[derive(Default)]
-pub(super) struct Input {
-    start: usize,
-    clip: Arc<Spectrogram>,
-}
-
-impl Input {
-    fn through(&mut self, audio: &[f32], range: &Range<usize>) -> Arc<Spectrogram> {
-        let samples = &audio[range.clone()];
-        if self.start != range.start {
-            self.start = range.start;
-            self.clip = Arc::default();
-        }
-        if samples.len() > self.clip.samples().len() {
-            // Usually the previous job is back and gone. Never wait on
-            // a worker still using its snapshot or change its samples.
-            if let Some(clip) = Arc::get_mut(&mut self.clip) {
-                clip.append(&samples[clip.samples().len()..]);
-            } else {
-                let mut clip = Spectrogram::default();
-                clip.append(samples);
-                self.clip = Arc::new(clip);
-            }
-        }
-        Arc::clone(&self.clip)
-    }
-}
-
-/// A transcription the caller should run. Return the job itself with the
-/// result so a late answer cannot satisfy another request for the same audio.
-pub struct Job {
-    range: Range<usize>,
-    pub(super) clip: Arc<Spectrogram>,
-    preview: bool,
-    pub(super) draft: Vec<u32>,
+#[cfg_attr(test, derive(Clone))]
+pub(super) struct Request {
+    pub range: Range<usize>,
+    pub clip: Arc<Spectrogram>,
     cancelled: Arc<AtomicBool>,
 }
 
-impl Job {
-    pub(super) fn request(
-        pending: &mut Option<Pending>,
-        input: &mut Input,
-        audio: &[f32],
-        range: Range<usize>,
-        preview: bool,
-    ) -> Self {
+impl Request {
+    pub fn new(range: Range<usize>, clip: Arc<Spectrogram>) -> (Pending, Self) {
         let cancelled = Arc::new(AtomicBool::new(false));
-        *pending = Some(Pending(Arc::clone(&cancelled)));
-        Self {
-            clip: input.through(audio, &range),
-            range,
-            preview,
-            draft: Vec::new(),
-            cancelled,
-        }
+        let pending = Pending(Some(Arc::clone(&cancelled)));
+        (
+            pending,
+            Self {
+                range,
+                clip,
+                cancelled,
+            },
+        )
     }
 
-    /// The sample range from the start of the recording.
-    pub fn range(&self) -> Range<usize> {
-        self.range.clone()
-    }
-
-    /// The samples to transcribe.
-    #[cfg(test)]
-    pub fn samples(&self) -> &[f32] {
-        &self.clip.samples()[..self.range.len()]
-    }
-
-    /// Whether the worker should run the short, tentative search.
-    pub fn is_preview(&self) -> bool {
-        self.preview
-    }
-
-    /// Live no longer needs this job. It is safe to abandon it.
     pub fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+pub(super) enum Job {
+    Final(Request),
+    Preview { request: Request, draft: Vec<u32> },
+}
 
-    #[test]
-    fn requests_share_a_growing_clip_without_changing_an_outstanding_job() {
-        let audio: Vec<f32> = (0..80u8).map(f32::from).collect();
-        let mut input = Input::default();
-        let first = input.through(&audio, &(5..30));
-        let ptr = Arc::as_ptr(&first);
-        drop(first);
-        let next = input.through(&audio, &(5..60));
-        assert_eq!(Arc::as_ptr(&next), ptr);
-        let cut = input.through(&audio, &(5..40));
-        assert!(Arc::ptr_eq(&next, &cut));
-        let longer = input.through(&audio, &(5..80));
-        assert_eq!(next.samples(), &audio[5..60]);
-        assert_eq!(longer.samples(), &audio[5..]);
-        assert_eq!(input.through(&audio, &(20..30)).samples(), &audio[20..30]);
+/// The display text and the tokens to verify on the next preview.
+pub(super) struct Guess {
+    pub text: String,
+    pub tokens: Vec<u32>,
+}
+
+/// Even a failure goes back to the kind of search that produced it.
+pub(super) enum Reply {
+    Final(Request, Result<(String, Work)>),
+    Preview(Request, Result<(Guess, Work)>),
+}
+
+#[cfg(test)]
+impl Job {
+    fn request(&self) -> &Request {
+        match self {
+            Self::Final(request) | Self::Preview { request, .. } => request,
+        }
+    }
+
+    pub fn range(&self) -> Range<usize> {
+        self.request().range.clone()
+    }
+
+    pub fn samples(&self) -> &[f32] {
+        &self.request().clip.samples()[..self.range().len()]
+    }
+
+    pub fn is_preview(&self) -> bool {
+        matches!(self, Self::Preview { .. })
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.request().cancelled()
+    }
+
+    pub fn answer(&self, text: String, tokens: Vec<u32>) -> Reply {
+        match self {
+            Self::Final(request) => Reply::Final(request.clone(), Ok((text, Work::default()))),
+            Self::Preview { request, .. } => Reply::Preview(
+                request.clone(),
+                Ok((Guess { text, tokens }, Work::default())),
+            ),
+        }
+    }
+
+    pub fn failed(&self) -> Reply {
+        let error = roest_whisper::Error::Scores {
+            window_start: 0,
+            step: 0,
+            row: 0,
+        };
+        match self {
+            Self::Final(request) => Reply::Final(request.clone(), Err(error)),
+            Self::Preview { request, .. } => Reply::Preview(request.clone(), Err(error)),
+        }
     }
 }

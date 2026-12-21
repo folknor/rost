@@ -41,26 +41,24 @@ dictation, with no wake word.
 ```rust,no_run
 use std::sync::Arc;
 
-use roest::listen::{EmbeddingExtractor, Listener, WakeWords, Word};
+use roest::listen::{Listener, WakeWords, Word};
 use roest::live::{Decoders, Dictation, Settings, Source, Update};
 use roest::vad::{EndpointOptions, Silero, Threshold};
+use roest::wake::FrontEnd;
 use roest_whisper::{Engine, EngineOptions, Language, TranscribeOptions};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn listener() -> Result<Listener> {
     let read = std::fs::read;
-    let extractor = EmbeddingExtractor::from_bytes(
-        &read("models/wake_word/melspectrogram.onnx")?,
-        &read("models/wake_word/embedding_model.onnx")?,
-    )?;
+    let front_end = FrontEnd::load("models/wake_word")?;
     let wake = Word::from_bytes(
         "hey_jarvis",
         &read("models/wake_word/hey_jarvis_v0.1.onnx")?,
         0.5,
     )?;
     // Optional submit and cancel words go in place of the two Nones.
-    let words = WakeWords::new(extractor, wake, None, None);
+    let words = WakeWords::new(front_end, wake, None, None);
     let vad = Silero::from_bytes(&read("models/vad/silero_vad.onnx")?)?.stream();
     let endpoint = EndpointOptions {
         threshold: Threshold::default(),

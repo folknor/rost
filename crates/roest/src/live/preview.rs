@@ -1,6 +1,7 @@
 use std::ops::Range;
 
-use crate::live::job::{Inputs, Job, Pending};
+use super::inputs::Inputs;
+use super::job::{Guess, Job, Pending, Request};
 use crate::segmentation::Boundary;
 use crate::transcribe::join;
 use crate::vad::FRAME_SAMPLES;
@@ -18,7 +19,7 @@ pub(super) struct Preview {
     // Coverage includes decodes that returned no text.
     visible_end: usize,
     range: Range<usize>,
-    pub pending: Option<Pending>,
+    pending: Option<Pending>,
 }
 
 impl Preview {
@@ -42,36 +43,45 @@ impl Preview {
         Some((open..end, text))
     }
 
-    /// `text` is what to show for the transcript, which still supplies the
-    /// tokens the next preview of the same window checks.
-    pub fn apply(&mut self, job: &Job, transcript: &roest_whisper::Transcript, text: String) {
-        if self.pending.as_ref().is_some_and(|p| p.matches(job)) {
-            self.pending = None;
-            self.draft.clone_from(&transcript.preview_tokens);
-            let range = job.range();
-            let roll = range.start >= self.range.end;
-            if roll && !self.tail.is_empty() {
-                join(&mut self.prefix, &self.tail);
-                self.prefix_end = self.range.end;
-            }
-            // Fast jobs can replace a sentence every frame. Prefer a
-            // complete guess that survived one more decode. Never hold a
-            // correction beyond the first result eight frames later,
-            // or wait for agreement on a slow worker or across a roll.
-            if roll || range.end - self.visible_end >= 8 * FRAME_SAMPLES || text == self.visible {
-                self.visible.clone_from(&text);
-                self.visible_end = range.end;
-            } else if !self.tail.is_empty()
-                && text
-                    .strip_prefix(&self.tail)
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-            {
-                self.visible.clone_from(&self.tail);
-                self.visible_end = self.range.end;
-            }
-            self.tail = text;
-            self.range = range;
+    pub fn revoke(&mut self) {
+        self.pending = None;
+    }
+
+    pub fn matches(&self, request: &Request) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.matches(request))
+    }
+
+    pub fn complete(&mut self, range: Range<usize>, guess: Option<Guess>) {
+        if let Some(mut pending) = self.pending.take() {
+            pending.complete();
         }
+        // A failed preview leaves the window eligible for another search.
+        let Some(Guess { text, tokens }) = guess else {
+            return;
+        };
+        self.draft = tokens;
+        let roll = range.start >= self.range.end;
+        if roll && !self.tail.is_empty() {
+            join(&mut self.prefix, &self.tail);
+            self.prefix_end = self.range.end;
+        }
+        // Fast jobs can replace a sentence every frame. Prefer a
+        // complete guess that survived one more decode. Never hold a
+        // correction beyond the first result eight frames later,
+        // or wait for agreement on a slow worker or across a roll.
+        if roll || range.end - self.visible_end >= 8 * FRAME_SAMPLES || text == self.visible {
+            self.visible.clone_from(&text);
+            self.visible_end = range.end;
+        } else if !self.tail.is_empty()
+            && text
+                .strip_prefix(&self.tail)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            self.visible.clone_from(&self.tail);
+            self.visible_end = self.range.end;
+        }
+        self.tail = text;
+        self.range = range;
     }
 
     pub fn job(&mut self, inputs: &mut Inputs, boundary: &Boundary) -> Option<Job> {
@@ -79,20 +89,15 @@ impl Preview {
             return None;
         }
         let range = boundary.preview(&self.range)?;
-        let start = range.start;
-        let input = if start == boundary.open() {
-            &mut inputs.piece
-        } else {
-            &mut inputs.tail
-        };
-        let mut job = Job::request(&mut self.pending, input, boundary.audio(), range, true);
+        let clip = inputs.preview(boundary, &range);
         // Only verify the last accepted preview of this same window.
-        // Rolling the display never supplies a prefix for a new window.
-        if start == self.range.start {
-            job.draft.clone_from(&self.draft);
+        let draft = if range.start == self.range.start {
+            self.draft.clone()
         } else {
-            self.draft.clear();
-        }
-        Some(job)
+            Vec::new()
+        };
+        let (pending, request) = Request::new(range, clip);
+        self.pending = Some(pending);
+        Some(Job::Preview { request, draft })
     }
 }

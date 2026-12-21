@@ -1,28 +1,33 @@
 //! The three openWakeWord networks. All weights come from the user's ONNX
-//! files. Share the mel and embedding stages between all active classifiers.
+//! files. Share one [`FrontEnd`] between all active classifiers.
 //!
 //! Some constants are from openWakeWord. `THIRD-PARTY-NOTICES.md` in this crate
 //! has its copyright notice and says which, and has to go along with every copy.
 
 mod classifier;
+mod detector;
 mod embedding;
 mod file;
+#[cfg(test)]
+pub(crate) mod fixtures;
+mod front_end;
 mod mel;
 
 pub use crate::error::{Error, Result};
 pub use crate::onnx::recognize::ModelError;
 pub use classifier::Classifier;
-pub use embedding::Encoder;
-pub use mel::Mel;
+pub use detector::{Detector, Score, Word};
+pub use front_end::{ENCODER_FILE, FrontEnd, MEL_FILE};
 
 /// Sample rate in Hz required by the openWakeWord mel model.
 pub const SAMPLE_RATE: usize = 16_000;
 
 /// Audio per call, including the 480 samples retained from the previous hop.
-pub const SAMPLES: usize = 1760;
+const SAMPLES: usize = 1760;
+/// Samples between consecutive embeddings.
 pub const HOP: usize = 1280;
-pub const BINS: usize = 32;
-pub const FRAMES: usize = 8;
+const BINS: usize = 32;
+const FRAMES: usize = 8;
 pub const DIM: usize = 96;
 pub type Embedding = [f32; DIM];
 

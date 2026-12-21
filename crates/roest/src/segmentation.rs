@@ -30,10 +30,28 @@ const MAX_WORD_FRAMES: usize = 2 * SAMPLE_RATE / FRAME_SAMPLES;
 /// A piece cut off a recording, or its last piece.
 pub(crate) struct Sealed {
     pub range: Range<usize>,
+    pub kind: Seal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Seal {
     /// Every whole frame is clearly quiet, so it gets no text.
-    pub quiet: bool,
+    Quiet,
+    Pause,
     /// There was no pause to cut in, so the cut may go through a word.
-    pub forced: bool,
+    Forced,
+    End,
+}
+
+impl Sealed {
+    /// Only audible cuts have a piece event.
+    pub(crate) fn cut_forced(&self) -> Option<bool> {
+        match self.kind {
+            Seal::Quiet | Seal::End => None,
+            Seal::Pause => Some(false),
+            Seal::Forced => Some(true),
+        }
+    }
 }
 
 /// The listener feeds and seals pieces. The live text reads only the audio
@@ -200,8 +218,13 @@ impl Boundary {
         self.check_alignment();
         Some(Sealed {
             range: start..self.open,
-            quiet,
-            forced: !cut.in_pause,
+            kind: if quiet {
+                Seal::Quiet
+            } else if cut.in_pause {
+                Seal::Pause
+            } else {
+                Seal::Forced
+            },
         })
     }
 
@@ -220,8 +243,7 @@ impl Boundary {
         self.check_alignment();
         Sealed {
             range,
-            quiet,
-            forced: false,
+            kind: if quiet { Seal::Quiet } else { Seal::End },
         }
     }
 

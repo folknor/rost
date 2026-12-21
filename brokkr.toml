@@ -124,7 +124,7 @@ message = "Use roest::fnv1a for reproducible FNV-1a fingerprints"
 
 [[textlint]]
 name = "model-tests-use-directory-overrides"
-paths = ["crates/roest/src/listen/embedding.rs","crates/roest/src/wake/tests.rs", "crates/roest/src/vad/silero.rs"]
+paths = ["crates/roest/src/wake/fixtures.rs", "crates/roest/src/listen/words.rs", "crates/roest/src/wake/tests.rs", "crates/roest/src/vad/silero.rs"]
 multiline = true
 pattern = 'env!\("CARGO_MANIFEST_DIR"\)\s*,\s*"/(?:\.\./)*models/(?:wake_word|vad)\b|models/(?:wake_word|vad)/[^"\s]+\.onnx'
 message = "Resolve ONNX fixtures from the overridable test model directory"

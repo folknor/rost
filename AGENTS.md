@@ -106,8 +106,8 @@ Runtime requires a PulseAudio server or PipeWire with `pipewire-pulse` (`crates/
 - **nb-whisper** normalizes Norwegian dialects to written standard (Bokmål)
 - **Models**: nb-whisper GGML on HuggingFace, openWakeWord ONNX, Silero VAD ONNX. `roest::vad` runs Silero itself and accepts only files whose network it knows (`KNOWN` in `crates/roest/src/vad/file.rs`)
 - **Submit/cancel words** (optional): openWakeWord detectors that end listening early or discard speech
-- **`EmbeddingExtractor`** in `crates/roest/src/listen/embedding.rs`: mel and embedding stages of openWakeWord, used by `WakeWords`. Each mel call gets 1760 samples, 480 of them history.
-- **`WakeWords`** in `crates/roest/src/listen/words.rs`: one extractor feeds the wake, submit and cancel classifiers. It gets all audio in every state and is never reset between states, so no word starts out deaf. A word is heard when its score rises across the threshold
+- **`wake::FrontEnd`** in `crates/roest/src/wake/front_end.rs`: mel and embedding stages of openWakeWord, used by `WakeWords`. Each mel call gets 1760 samples, 480 of them history.
+- **`WakeWords`** in `crates/roest/src/listen/words.rs`: one front end feeds the wake, submit and cancel classifiers. It gets all audio in every state and is never reset between states, so no word starts out deaf. A word is heard when its score rises across the threshold
 - **Output**: transcribed text is typed into whatever window has focus via `ydotool type`
 
 ## Style

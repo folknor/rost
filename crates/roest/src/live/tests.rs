@@ -95,11 +95,14 @@ impl Script {
     }
 
     fn apply(&mut self, job: &Job, transcript: &Transcript) {
-        self.text.apply(job, transcript);
+        TextState::complete(
+            std::iter::once(&mut self.text),
+            job.answer(transcript.text(), transcript.preview_tokens.clone()),
+        );
     }
 
-    fn abandon(&mut self, job: &Job) {
-        self.text.release(job);
+    fn fail(&mut self, job: &Job) {
+        TextState::complete(std::iter::once(&mut self.text), job.failed());
     }
 
     fn text(&self) -> Option<String> {
@@ -198,11 +201,11 @@ fn a_late_preview_cannot_complete_or_requeue_the_same_range() {
     let final_job = live.job().expect("the final");
     assert_eq!(preview.range(), final_job.range());
     live.apply(&preview, &said(&preview.range()));
-    live.abandon(&preview);
+    live.fail(&preview);
     assert!(!live.snapshot().done);
     assert!(live.job().is_none());
-    live.abandon(&final_job);
-    assert_eq!(run_all(&mut live), [final_job.range()]);
+    live.apply(&final_job, &said(&final_job.range()));
+    assert!(live.snapshot().done);
 }
 
 #[test]
@@ -304,7 +307,7 @@ fn previews_cover_speech_in_order_with_bounded_work() {
     live.push_frames(&[SPEECH; 5]);
     let job = live.job().expect("next preview");
     assert!(job.range().start > 0 && job.range().end == 785 * FRAME_SAMPLES);
-    live.abandon(&job);
+    live.fail(&job);
     let retry = live.job().expect("retry");
     live.apply(&job, &said(&job.range()));
     assert_eq!(live.snapshot().tentative, snapshot.tentative);
@@ -570,17 +573,16 @@ fn only_an_accepted_preview_at_the_same_start_supplies_drafts() {
     live.apply(&first, &result);
     live.push_frames(&[SPEECH; 250]);
     let next = live.job().expect("same window");
-    assert_eq!(next.draft, [1, 2, 3]);
+    assert!(matches!(&next, Job::Preview { draft, .. } if draft == &[1, 2, 3]));
     live.apply(&next, &result);
     live.push_frames(&[SPEECH; 8]);
     let rolled = live.job().expect("another window");
     assert_ne!(rolled.range().start, first.range().start);
-    assert!(rolled.draft.is_empty());
+    assert!(matches!(&rolled, Job::Preview { draft, .. } if draft.is_empty()));
     live.apply(&rolled, &result);
     live.end();
     let final_job = live.job().expect("final");
-    assert!(!final_job.is_preview());
-    assert!(final_job.draft.is_empty());
+    assert!(matches!(final_job, Job::Final(_)));
 }
 
 #[test]
@@ -594,4 +596,43 @@ fn a_recording_shorter_than_one_frame_has_no_job_without_a_detector() {
     assert_eq!(snapshot.received, samples.len());
     assert!(snapshot.done);
     assert!(snapshot.committed.is_empty());
+}
+
+#[test]
+fn a_quiet_cut_keeps_the_preview_until_the_remaining_speech_is_replaced() {
+    let mut live = live();
+    live.push_frames(&[QUIET; 640]);
+    live.push_frames(&[SPEECH; PIECE_FRAMES - 641]);
+    run_all(&mut live);
+    let before = live.snapshot();
+    assert!(!before.tentative.is_empty());
+
+    live.push_frames(&[SPEECH]);
+    assert_eq!(live.recording.boundary().open(), 320 * FRAME_SAMPLES);
+    assert!(live.text.pieces().next().is_none());
+    let held = live.snapshot();
+    assert_eq!(held.tentative, before.tentative);
+    assert_eq!(held.tentative_range, before.tentative_range);
+
+    let replacement = live.job().expect("the speech after the quiet cut");
+    assert!(replacement.is_preview());
+    live.apply(&replacement, &said(&replacement.range()));
+    assert_eq!(live.snapshot().tentative, said(&replacement.range()).text());
+    live.end();
+    let speech = 320 * FRAME_SAMPLES..PIECE_FRAMES * FRAME_SAMPLES;
+    assert_eq!(run_all(&mut live), std::slice::from_ref(&speech));
+}
+
+#[test]
+fn completing_a_request_does_not_revoke_it() {
+    let mut live = live();
+    live.push_frames(&[SPEECH; 20]);
+    let preview = live.job().expect("preview");
+    live.apply(&preview, &said(&preview.range()));
+    live.end();
+    let piece = live.job().expect("final");
+    live.apply(&piece, &said(&piece.range()));
+    drop(live);
+    assert!(!preview.cancelled());
+    assert!(!piece.cancelled());
 }

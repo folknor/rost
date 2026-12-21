@@ -1,0 +1,86 @@
+use std::ops::Range;
+
+use super::inputs::Inputs;
+use super::job::{Job, Pending, Request};
+use crate::transcribe::PieceText;
+
+/// A final search can start on a predicted boundary. Its result only
+/// becomes publishable when the listener confirms that exact range.
+pub(super) struct Piece {
+    pub range: Range<usize>,
+    state: State,
+}
+
+enum State {
+    Wanted,
+    Running(Pending),
+    /// The cut confirmed a prediction while the search was running.
+    Confirmed(Pending),
+    Done(PieceText),
+}
+
+impl Piece {
+    pub fn new(range: Range<usize>) -> Self {
+        Self {
+            range,
+            state: State::Wanted,
+        }
+    }
+
+    /// A prediction gets one search. On failure it stays done until the
+    /// cut, then gets the same final attempt as a piece we never predicted.
+    pub fn confirm(mut self) -> Self {
+        self.state = match self.state {
+            State::Running(pending) => State::Confirmed(pending),
+            State::Done(PieceText::Failed) => State::Wanted,
+            other => other,
+        };
+        self
+    }
+
+    pub fn job(&mut self, inputs: &mut Inputs, audio: &[f32]) -> Option<Job> {
+        if !matches!(self.state, State::Wanted) {
+            return None;
+        }
+        let clip = inputs.piece(audio, &self.range);
+        let (pending, request) = Request::new(self.range.clone(), clip);
+        self.state = State::Running(pending);
+        Some(Job::Final(request))
+    }
+
+    pub fn matches(&self, request: &Request) -> bool {
+        match &self.state {
+            State::Running(pending) | State::Confirmed(pending) => pending.matches(request),
+            _ => false,
+        }
+    }
+
+    pub fn complete(&mut self, text: Option<String>) {
+        let next = match &mut self.state {
+            State::Confirmed(pending) => {
+                pending.complete();
+                text.map_or(State::Wanted, |text| State::Done(PieceText::Text(text)))
+            }
+            State::Running(pending) => {
+                pending.complete();
+                State::Done(text.map_or(PieceText::Failed, PieceText::Text))
+            }
+            _ => unreachable!("only a pending request matches"),
+        };
+        self.state = next;
+    }
+
+    pub fn into_result(self) -> PieceText {
+        let State::Done(result) = self.state else {
+            unreachable!("only finished recordings give final text")
+        };
+        result
+    }
+
+    pub fn result(&self) -> Option<&PieceText> {
+        match &self.state {
+            State::Done(result) => Some(result),
+            _ => None,
+        }
+    }
+}

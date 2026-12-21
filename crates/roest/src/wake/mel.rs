@@ -5,7 +5,7 @@ const WINDOW: usize = 512;
 const FREQ: usize = WINDOW / 2 + 1;
 
 /// STFT and mel filters. Only compute frequencies used by the filter bank.
-pub struct Mel {
+pub(super) struct Mel {
     basis: Vec<f32>,
     filters: Vec<(usize, usize, f32)>,
 }

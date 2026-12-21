@@ -147,7 +147,7 @@ impl Script {
     fn run_all(&mut self) {
         while let Some(job) = self.job() {
             if job.is_preview() {
-                self.sessions.with(&job, |text| text.retry(&job));
+                self.sessions.complete(job.failed());
                 // Previews of the dictation going on would never end.
                 break;
             }
@@ -155,8 +155,7 @@ impl Script {
             let expected: Vec<f32> = job.range().map(|i| (i / FRAME_SAMPLES) as f32).collect();
             assert_eq!(job.samples(), expected);
             let text = frames(&job.range());
-            self.sessions
-                .with(&job, |state| state.apply_final(&job, text));
+            self.sessions.complete(job.answer(text, Vec::new()));
         }
     }
 
@@ -258,9 +257,9 @@ fn a_refused_piece_drops_the_dictation_before_the_next_frame() {
     assert_eq!(script.piece_events(), vec![0..410 * FRAME_SAMPLES]);
     assert!(script.recording.is_none());
     assert!(candidate.cancelled());
-    script.sessions.with(&candidate, |text| {
-        text.apply_final(&candidate, "late".into());
-    });
+    script
+        .sessions
+        .complete(candidate.answer("late".into(), Vec::new()));
     assert!(script.snapshot().is_none());
     assert!(script.job().is_none());
     // No more audio of it reaches anything, and the next wake starts afresh.
@@ -304,7 +303,7 @@ fn an_outstanding_final_survives_the_end_and_a_new_wake() {
 
     script
         .sessions
-        .with(&first, |text| text.apply_final(&first, "one".into()));
+        .complete(first.answer("one".into(), Vec::new()));
     let finished = script.sessions.pop_finished().expect("the first is done");
     assert_eq!(finished.dictation_id, 1);
     assert_eq!(finished.live.text().as_deref(), Some("one"));
@@ -327,11 +326,11 @@ fn finished_dictations_are_taken_in_the_order_they_ended() {
     let second = script.job().expect("second");
     script
         .sessions
-        .with(&second, |text| text.apply_final(&second, "two".into()));
+        .complete(second.answer("two".into(), Vec::new()));
     assert!(script.sessions.pop_finished().is_none());
     script
         .sessions
-        .with(&first, |text| text.apply_final(&first, "one".into()));
+        .complete(first.answer("one".into(), Vec::new()));
     let ids: Vec<_> = std::iter::from_fn(|| script.sessions.pop_finished())
         .map(|f| f.dictation_id)
         .collect();
@@ -371,7 +370,7 @@ fn abandoning_revokes_every_job_and_rejects_late_results() {
     for job in &jobs {
         script
             .sessions
-            .with(job, |_| panic!("an abandoned job found its text"));
+            .complete(job.answer("late".into(), Vec::new()));
     }
     let snapshot = script.snapshot().expect("the new dictation");
     assert!(snapshot.committed.is_empty());
@@ -388,9 +387,7 @@ fn a_failed_speculative_final_is_asked_again_whenever_it_fails() {
         let candidate = script.job().expect("the likely cut");
         assert!(!candidate.is_preview());
         if fail_before_the_cut {
-            script
-                .sessions
-                .with(&candidate, |text| text.fail_final(&candidate));
+            script.sessions.complete(candidate.failed());
             // Not asked again before the cut.
             assert!(script.job().is_none_or(|job| job.is_preview()));
         }
@@ -398,17 +395,13 @@ fn a_failed_speculative_final_is_asked_again_whenever_it_fails() {
         assert_eq!(script.piece_events(), vec![0..410 * FRAME_SAMPLES]);
         if !fail_before_the_cut {
             assert!(!candidate.cancelled());
-            script
-                .sessions
-                .with(&candidate, |text| text.fail_final(&candidate));
+            script.sessions.complete(candidate.failed());
         }
         let again = script.job().expect("the cut piece once more");
         assert!(!again.is_preview());
         assert_eq!(again.range(), candidate.range());
         let text = frames(&again.range());
-        script
-            .sessions
-            .with(&again, |state| state.apply_final(&again, text));
+        script.sessions.complete(again.answer(text, Vec::new()));
         script.lost(0);
         script.run_all();
         let finished = script.sessions.pop_finished().expect("done");
@@ -419,39 +412,14 @@ fn a_failed_speculative_final_is_asked_again_whenever_it_fails() {
 }
 
 #[test]
-fn abandon_gives_a_final_back_without_limit_or_gap() {
-    let mut script = Script::new();
-    script.wake();
-    script.feed(&[SPEECH; 20]);
-    script.lost(0);
-    for _ in 0..10 {
-        let job = script.job().expect("asked again");
-        script.sessions.with(&job, |text| text.release(&job));
-    }
-    let job = script.job().expect("asked again");
-    script
-        .sessions
-        .with(&job, |text| text.apply_final(&job, "hei".into()));
-    let snapshot = script
-        .sessions
-        .pop_finished()
-        .expect("done")
-        .live
-        .snapshot();
-    assert!(snapshot.done && snapshot.gaps.is_empty());
-    assert_eq!(snapshot.committed, "hei");
-}
-
-#[test]
-fn a_preview_given_as_final_is_released() {
+fn a_failed_preview_is_asked_for_again() {
     let mut script = Script::new();
     script.wake();
     script.feed(&[SPEECH; 20]);
     let preview = script.job().expect("a preview");
     assert!(preview.is_preview());
-    script
-        .sessions
-        .with(&preview, |text| text.apply_final(&preview, "no".into()));
+    script.sessions.complete(preview.failed());
+    assert!(!preview.cancelled());
     assert!(script.snapshot().expect("going on").tentative.is_empty());
     let again = script.job().expect("the preview once more");
     assert_eq!(again.range(), preview.range());
@@ -465,11 +433,13 @@ fn a_failed_final_leaves_a_gap_and_completes_the_text() {
     script.lost(0);
     let first = script.job().expect("the first piece");
     let second = script.job().expect("the second piece");
-    script.sessions.with(&first, |text| text.fail_final(&first));
+    script.sessions.complete(first.failed());
     assert!(script.sessions.pop_finished().is_none());
     script
         .sessions
-        .with(&second, |text| text.apply_final(&second, "b".into()));
+        .complete(second.answer("b".into(), Vec::new()));
+    assert!(!first.cancelled());
+    assert!(script.job().is_none());
     let finished = script
         .sessions
         .pop_finished()
@@ -479,21 +449,6 @@ fn a_failed_final_leaves_a_gap_and_completes_the_text() {
     assert_eq!(snapshot.gaps, [0]);
     assert_eq!(snapshot.committed_with("[?]"), "[?] b");
     assert_eq!(finished.live.text().as_deref(), Some("b"));
-}
-
-#[test]
-fn a_final_retried_too_often_fails() {
-    let mut script = Script::new();
-    script.wake();
-    script.feed(&[SPEECH; 30]);
-    script.lost(0);
-    for _ in 0..=crate::live::text::RETRIES {
-        let job = script.job().expect("another attempt");
-        script.sessions.with(&job, |text| text.retry(&job));
-    }
-    assert!(script.job().is_none());
-    let finished = script.sessions.pop_finished().expect("given up");
-    assert_eq!(finished.live.snapshot().gaps, [0]);
 }
 
 #[test]
@@ -599,7 +554,7 @@ fn the_public_loop_divides_chunked_audio_and_keeps_the_tail_at_a_loss() {
         let job = live.job().expect("a final");
         assert_eq!(job.range(), range);
         assert_eq!(job.samples(), &recording[range.clone()]);
-        live.apply_final(&job, frames(&range));
+        live.complete(job.answer(frames(&range), Vec::new()));
     }
     assert!(live.job().is_none());
     let finished = live.pop_finished().expect("done");

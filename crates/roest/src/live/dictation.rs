@@ -25,9 +25,10 @@ use std::time::{Duration, Instant};
 
 use roest_whisper::transcript::Work;
 use roest_whisper::{
-    Cancel, Engine, Error, PreparedOptions, PreparedPreview, Result, TranscribeOptions, Transcript,
+    Cancel, Engine, Error, PreparedOptions, PreparedPreview, Result, TranscribeOptions,
 };
 
+use super::job::{Guess, Reply};
 use crate::listen::Listener;
 use crate::live::{Job, ListenerEvent, LiveListener, Snapshot};
 use crate::transcribe::{Cleaner, FinalText, Note, policy, preview_text};
@@ -183,16 +184,31 @@ enum Message {
     Shutdown,
 }
 
-enum Outcome {
-    /// The transcript supplies the tokens of the next preview.
-    Preview(Transcript, String),
-    Final(String, Work),
+struct Completion {
+    reply: Reply,
+    took: Duration,
 }
 
-struct Completion {
-    job: Job,
-    result: Result<Outcome>,
-    took: Duration,
+impl Completion {
+    fn diagnostic(&self) -> Diagnostic {
+        fn outcome<T>(result: &Result<(T, Work)>) -> JobOutcome {
+            match result {
+                Ok((_, work)) => JobOutcome::Done(*work),
+                Err(Error::Cancelled) => JobOutcome::Cancelled,
+                Err(_) => JobOutcome::Failed,
+            }
+        }
+        let (request, preview, outcome) = match &self.reply {
+            Reply::Preview(request, result) => (request, true, outcome(result)),
+            Reply::Final(request, result) => (request, false, outcome(result)),
+        };
+        Diagnostic::Job {
+            range: request.range.clone(),
+            preview,
+            took: self.took,
+            outcome,
+        }
+    }
 }
 
 /// The handle that takes audio.
@@ -477,11 +493,7 @@ impl Owner {
             self.publish();
             self.finish();
             self.schedule(&jobs);
-            if self.input_ended
-                && self.current.is_none()
-                && self.live.finished().next().is_none()
-                && !self.busy
-            {
+            if self.input_ended && self.live.is_empty() && !self.busy {
                 break;
             }
         }
@@ -601,7 +613,7 @@ impl Owner {
             let shown = self.shown.remove(&id).flatten();
             self.send(Update::Done {
                 id,
-                text: finished.final_text(),
+                text: finished.into_final_text(),
                 shown,
             });
         }
@@ -618,35 +630,14 @@ impl Owner {
         }
     }
 
-    /// As `rost live-test` always has: a preview that failed is asked for
-    /// again, a final that failed leaves a gap.
-    fn complete(&mut self, Completion { job, result, took }: Completion) {
+    fn complete(&mut self, completion: Completion) {
         self.busy = false;
-        let outcome = match &result {
-            Ok(Outcome::Preview(transcript, _)) => JobOutcome::Done(transcript.work),
-            Ok(Outcome::Final(_, work)) => JobOutcome::Done(*work),
-            Err(Error::Cancelled) => JobOutcome::Cancelled,
-            Err(_) => JobOutcome::Failed,
-        };
-        if let Some(diagnostics) = &self.settings.diagnostics {
-            let diagnostic = Diagnostic::Job {
-                range: job.range(),
-                preview: job.is_preview(),
-                took,
-                outcome,
-            };
-            if diagnostics.try_send(diagnostic).is_err() {
-                self.dropped.fetch_add(1, Ordering::SeqCst);
-            }
+        if let Some(diagnostics) = &self.settings.diagnostics
+            && diagnostics.try_send(completion.diagnostic()).is_err()
+        {
+            self.dropped.fetch_add(1, Ordering::SeqCst);
         }
-        match result {
-            Ok(Outcome::Preview(transcript, text)) => {
-                self.live.apply_preview(&job, &transcript, text);
-            }
-            Ok(Outcome::Final(text, _)) => self.live.apply_final(&job, text),
-            Err(_) if job.is_preview() => self.live.retry(&job),
-            Err(_) => self.live.fail_final(&job),
-        }
+        self.live.complete(completion.reply);
     }
 }
 
@@ -663,12 +654,11 @@ fn worker(
         // ends every dictation before passing it on, so that nothing waits
         // for a job that never comes back.
         let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run(decoders, &job, shutdown, &mut notes)
+            run(decoders, job, shutdown, &mut notes)
         }));
         let message = match run {
-            Ok(result) => Message::Completed(Completion {
-                job,
-                result,
+            Ok(reply) => Message::Completed(Completion {
+                reply,
                 took: started.elapsed(),
             }),
             Err(panic) => {
@@ -682,28 +672,38 @@ fn worker(
     }
 }
 
-fn run(
-    decoders: &Decoders,
-    job: &Job,
-    shutdown: &AtomicBool,
-    notes: &mut fn(Note<'_>),
-) -> Result<Outcome> {
-    let stop = || job.cancelled() || shutdown.load(Ordering::SeqCst);
-    let cancel = Cancel::when(&stop);
-    let len = job.range().len();
-    if job.is_preview() {
-        // Previews are never handed out without their options.
-        let preview = decoders.preview.as_ref().ok_or(Error::Cancelled)?;
-        let report = decoders
-            .engine
-            .preview_mel(&job.clip, 0..len, preview, &job.draft, cancel)?;
-        let text = preview_text(&report.transcript, notes);
-        Ok(Outcome::Preview(report.transcript, text))
-    } else {
-        let (text, work) =
-            decoders
-                .cleaner
-                .transcribe_mel(&decoders.engine, &job.clip, len, cancel, notes)?;
-        Ok(Outcome::Final(text, work))
+fn run(decoders: &Decoders, job: Job, shutdown: &AtomicBool, notes: &mut fn(Note<'_>)) -> Reply {
+    match job {
+        Job::Preview { request, draft } => {
+            // Dictation::start enables previews only with these same decoders.
+            let options = decoders.preview.as_ref().expect("previews enabled");
+            let stop = || request.cancelled() || shutdown.load(Ordering::SeqCst);
+            let result = decoders
+                .engine
+                .preview_mel(
+                    &request.clip,
+                    0..request.range.len(),
+                    options,
+                    &draft,
+                    Cancel::when(&stop),
+                )
+                .map(|report| {
+                    let text = preview_text(&report.transcript, notes);
+                    let tokens = report.transcript.preview_tokens;
+                    (Guess { text, tokens }, report.transcript.work)
+                });
+            Reply::Preview(request, result)
+        }
+        Job::Final(request) => {
+            let stop = || request.cancelled() || shutdown.load(Ordering::SeqCst);
+            let result = decoders.cleaner.transcribe_mel(
+                &decoders.engine,
+                &request.clip,
+                request.range.len(),
+                Cancel::when(&stop),
+                notes,
+            );
+            Reply::Final(request, result)
+        }
     }
 }

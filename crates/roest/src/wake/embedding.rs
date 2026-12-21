@@ -1,6 +1,6 @@
 //! The embedding network has no padding in time. Each convolution needs
 //! either one or three rows. Each pool consumes one or two. Together they
-//! need 76 rows for the first result and advance by eight for each next one.
+//! advance by one hop for each result.
 
 use crate::error::{Context, Result, bail, ensure};
 use crate::onnx::{Graph, Node, Value};
@@ -11,7 +11,7 @@ const MEL_SCALE_DIVISOR: f32 = 10.0;
 const MEL_OFFSET: f32 = 2.0;
 const INITIAL_MEL_FRAMES_TO_SKIP: usize = 4;
 
-pub struct Encoder {
+pub(super) struct Encoder {
     layers: Vec<Layer>,
     first_hop: bool,
 }
@@ -22,6 +22,10 @@ enum Layer {
 }
 
 impl Encoder {
+    // The fixed export has a receptive field of 76 rows. After the initial
+    // skip the first result lands exactly at the end of a hop.
+    pub const HOPS_TO_FIRST_EMBEDDING: usize = (INITIAL_MEL_FRAMES_TO_SKIP + 76) / FRAMES;
+
     pub fn read(file: &[u8]) -> Result<Self> {
         let graph = file::fixed(file, 0xb1ba_7006_e304_1444, "embedding")?;
         let mut layers = Vec::new();
@@ -67,8 +71,7 @@ impl Encoder {
     }
 
     /// Feed eight consecutive mel frames from one call to Mel::compute.
-    /// The first window covers frames 4 through 79. From then
-    /// on the stride produces one result per complete hop.
+    /// After warm-up the stride produces one result per hop.
     pub fn push_hop(&mut self, frames: &[[f32; BINS]; FRAMES]) -> Result<Option<Embedding>> {
         let skip = if self.first_hop {
             INITIAL_MEL_FRAMES_TO_SKIP

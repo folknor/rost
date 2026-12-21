@@ -18,19 +18,16 @@ pub fn load(
     submit: Option<&WakeWordConfig>,
     cancel: Option<&WakeWordConfig>,
 ) -> Result<WakeWords> {
-    let extractor = crate::embedding::load(Path::new(&wake.models_dir))?;
+    let front_end = crate::embedding::load(Path::new(&wake.models_dir))?;
     let wake = word(wake)?;
     let submit = submit.map(word).transpose()?;
     let cancel = cancel.map(word).transpose()?;
-    Ok(WakeWords::new(extractor, wake, submit, cancel))
+    Ok(WakeWords::new(front_end, wake, submit, cancel))
 }
 
 fn word(config: &WakeWordConfig) -> Result<Word> {
     let classifier_path = Path::new(&config.models_dir).join(format!("{}.onnx", config.model));
-    let file = std::fs::read(&classifier_path)
-        .with_context(|| format!("Cannot read {}", classifier_path.display()))?;
-    let classifier = roest::wake::Classifier::read(&file)
-        .with_context(|| format!("Cannot load {}", classifier_path.display()))?;
+    let classifier = roest::wake::Classifier::load(&classifier_path)?;
     let threshold = classifier_threshold(&classifier_path, config.threshold)?;
     // The threshold is a Probability, so always in range.
     let word = Word::new(config.model.clone(), classifier, threshold)?;

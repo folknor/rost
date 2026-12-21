@@ -1,4 +1,5 @@
 use super::recording::{Progress, Recording};
+use super::words::Detectors;
 use crate::listen::{Heard, Observation, Role, WakeWords};
 use crate::segmentation::{Boundary, Sealed};
 use crate::vad::{EndpointOptions, FRAME_SAMPLES, FrameBuffer, Stream, Threshold};
@@ -44,7 +45,7 @@ pub(crate) type Script = Box<dyn FnMut(&[f32; FRAME_SAMPLES]) -> (Heard, Option<
 #[allow(clippy::large_enum_variant)]
 enum Ears {
     Models {
-        wake_words: WakeWords,
+        wake_words: Detectors,
         vad: Stream,
     },
     /// No words: the whole input is one recording, from its first sample to
@@ -88,7 +89,13 @@ impl Listener {
     /// `endpoint` decides when a dictation is over, and its threshold where it
     /// can be cut. The VAD starts afresh at each wake word.
     pub fn new(wake_words: WakeWords, vad: Stream, endpoint: EndpointOptions) -> Self {
-        Self::with_ears(Ears::Models { wake_words, vad }, Some(endpoint))
+        Self::with_ears(
+            Ears::Models {
+                wake_words: wake_words.detectors,
+                vad,
+            },
+            Some(endpoint),
+        )
     }
 
     /// A listener for a recording that is all one dictation, such as a file:
@@ -187,8 +194,6 @@ impl Listener {
         }
         if let Ears::Models { wake_words, .. } = &mut self.ears {
             wake_words.reset();
-            // Report it now, at the loss, rather than with the next audio.
-            wake_words.reset_reported();
         }
         self.observe(self.position, Observation::Reset);
         let tail = std::mem::take(&mut self.partial);
@@ -242,13 +247,11 @@ impl Listener {
         // In every state, so that no word starts from an empty window.
         let observer = &mut self.observer;
         let heard = match &mut self.ears {
-            Ears::Models { wake_words, .. } => {
-                wake_words.hear(frame, at, &mut |at: u64, observation: Observation<'_>| {
-                    if let Some(observer) = observer {
-                        observer(at, observation);
-                    }
-                })
-            }
+            Ears::Models { wake_words, .. } => wake_words.hear(frame, at, |at, observation| {
+                if let Some(observer) = observer {
+                    observer(at, observation);
+                }
+            }),
             Ears::Speech { .. } => Heard::default(),
             #[cfg(test)]
             Ears::Scripted { script, next } => {
@@ -319,7 +322,7 @@ pub(crate) fn record<H: RecordingHook>(
 ) -> (Option<Recording>, Option<Event>) {
     match dictation.push(frame, probability, heard, observe) {
         Progress::Continued(cut) => {
-            let forced = cut.as_ref().filter(|cut| !cut.quiet).map(|cut| cut.forced);
+            let forced = cut.as_ref().and_then(Sealed::cut_forced);
             hook.continued(dictation.boundary(), cut);
             if forced == Some(true) {
                 observe(Observation::ForcedCut);

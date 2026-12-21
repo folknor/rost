@@ -1,6 +1,12 @@
-use crate::error::Result;
+use std::path::Path;
+
+use crate::error::{Context, Result};
 use crate::onnx::recognize::{ModelError, Recognize, finite_weight};
 use crate::onnx::{Graph, data_type};
+
+pub(super) fn read(path: &Path) -> Result<Vec<u8>> {
+    std::fs::read(path).with_context(|| format!("Cannot read {}", path.display()))
+}
 
 /// Check the whole shared-network export. Only top-level raw FLOAT tensors
 /// with a dimension greater than one have their payloads zeroed.

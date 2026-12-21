@@ -1,5 +1,5 @@
 use super::*;
-use crate::segmentation::PIECE_FRAMES;
+use crate::segmentation::{PIECE_FRAMES, Seal};
 use crate::vad::{FRAME_MS, SAMPLE_RATE};
 
 const SPEECH: Option<f32> = Some(0.9);
@@ -31,7 +31,7 @@ fn feed(recording: &mut Recording, probabilities: &[Option<f32>]) -> Vec<Sealed>
         else {
             panic!("unexpected end");
         };
-        pieces.extend(cut.filter(|cut| !cut.quiet));
+        pieces.extend(cut.filter(|cut| cut.cut_forced().is_some()));
     }
     pieces
 }
@@ -46,11 +46,11 @@ fn cuts_in_the_longest_late_pause_and_loses_nothing() {
     let pieces = feed(&mut recording, &probabilities);
 
     assert_eq!(pieces.len(), 1);
-    assert!(!pieces[0].forced);
+    assert_eq!(pieces[0].kind, Seal::Pause);
     assert_eq!(pieces[0].range, 0..410 * FRAME_SAMPLES);
 
     let (boundary, rest) = recording.finish(&[1000.0; 5]);
-    assert!(!rest.quiet);
+    assert_eq!(rest.kind, Seal::End);
     assert_eq!(rest.range, 410 * FRAME_SAMPLES..1000 * FRAME_SAMPLES + 5);
     let expected: Vec<f32> = (0..1000 * FRAME_SAMPLES + 5)
         .map(|i| (i / FRAME_SAMPLES) as f32)
@@ -63,7 +63,7 @@ fn without_a_pause_it_cuts_where_speech_is_least_likely() {
     let mut probabilities = vec![SPEECH; PIECE_FRAMES];
     probabilities[500] = Some(0.2); // one frame is not a pause
     let pieces = feed(&mut recording(), &probabilities);
-    assert!(pieces[0].forced);
+    assert_eq!(pieces[0].kind, Seal::Forced);
     assert_eq!(pieces[0].range.len(), 501 * FRAME_SAMPLES);
 }
 
@@ -78,7 +78,7 @@ fn failed_frames_are_kept_and_are_not_a_pause() {
     let mut recording = recording();
     feed(&mut recording, &[QUIET, None, QUIET]);
     let (_, rest) = recording.finish(&[]);
-    assert!(!rest.quiet);
+    assert_eq!(rest.kind, Seal::End);
     assert_eq!(rest.range.len(), 3 * FRAME_SAMPLES);
 }
 
@@ -141,7 +141,7 @@ fn a_pause_that_was_cut_in_two_still_counts() {
     let mut recording = recording();
     let mut probabilities = vec![SPEECH; PIECE_FRAMES];
     probabilities[PIECE_FRAMES - 30] = Some(0.6);
-    assert!(feed(&mut recording, &probabilities)[0].forced);
+    assert_eq!(feed(&mut recording, &probabilities)[0].kind, Seal::Forced);
     assert!(!recording.boundary.remove_last_word());
 }
 
@@ -153,7 +153,7 @@ fn quiet_cuts_are_discarded_while_waiting_for_speech() {
     assert!(!recording.qualified());
     assert!(feed(&mut recording, &[SPEECH; 10]).is_empty());
     assert!(recording.qualified());
-    assert!(!recording.finish(&[]).1.quiet);
+    assert_eq!(recording.finish(&[]).1.kind, Seal::End);
 }
 
 #[test]
@@ -178,7 +178,7 @@ fn continuous_speech_ends_at_the_injected_limit() {
 fn a_quiet_rest_is_dropped() {
     let mut recording = recording();
     feed(&mut recording, &[QUIET; 50]);
-    assert!(recording.finish(&[0.0; 5]).1.quiet);
+    assert_eq!(recording.finish(&[0.0; 5]).1.kind, Seal::Quiet);
 }
 
 #[test]
@@ -189,7 +189,7 @@ fn without_endpoint_options_only_the_caller_ends_it() {
     assert_eq!(pieces[0].range, 0..PIECE_FRAMES * FRAME_SAMPLES);
     assert!(!recording.qualified());
     let (_, rest) = recording.finish(&[]);
-    assert!(rest.quiet && rest.range.is_empty());
+    assert!(rest.kind == Seal::Quiet && rest.range.is_empty());
 }
 
 #[test]
@@ -200,5 +200,5 @@ fn one_threshold_decides_speech_and_quiet_for_the_whole_recording() {
     feed(&mut recording, &[Some(0.6); 20]);
     assert!(!recording.qualified());
     assert!(recording.boundary.preview(&(0..0)).is_none());
-    assert!(recording.finish(&[]).1.quiet);
+    assert_eq!(recording.finish(&[]).1.kind, Seal::Quiet);
 }

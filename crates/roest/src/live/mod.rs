@@ -34,8 +34,10 @@
 use std::ops::Range;
 
 mod dictation;
+mod inputs;
 mod job;
 mod listener;
+mod piece;
 mod preview;
 #[cfg(test)]
 mod tests;
@@ -50,12 +52,12 @@ pub use dictation::{
     CONSUMER_LAG, Decoders, Diagnostic, Dictation, JobOutcome, OVERFLOW, Overflow, SHUTDOWN,
     Settings, Source, Update, Updates,
 };
-pub(crate) use job::Job;
+use job::Job;
 use listener::{ListenerEvent, LiveListener};
 use text::TextState;
 
 /// A recording that has ended, with jobs possibly still in flight.
-pub(crate) struct Live {
+struct Live {
     boundary: Boundary,
     text: TextState,
 }
@@ -123,15 +125,15 @@ impl Live {
     pub fn job(&mut self) -> Option<Job> {
         self.text.job(&self.boundary)
     }
-
-    pub fn snapshot(&self) -> Snapshot {
-        let received = self.boundary.audio().len();
-        self.text.snapshot(&self.boundary, received)
-    }
 }
 
 #[cfg(test)]
 impl Live {
+    pub fn snapshot(&self) -> Snapshot {
+        let received = self.boundary.audio().len();
+        self.text.snapshot(&self.boundary, received)
+    }
+
     /// The final text, once [`Snapshot::done`]. Pieces whose final failed
     /// are left out; [`Snapshot::committed_with`] marks them.
     pub fn text(&self) -> Option<String> {

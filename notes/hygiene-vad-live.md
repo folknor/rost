@@ -47,21 +47,15 @@ final options are. The rounding is CON-002 and the margin's readers CON-008 in
 Confirm whether the second program calls `speech_ranges`, uses `ClipOptions`
 or calls `Silero::speech` before changing the whole-clip API.
 
-## VL-010 - The driver's job completion keeps live-test's policy, which never retries a final
+## VL-010 - Whether a failed final should run again
 
-The dictation driver (`live/dictation.rs`, `Owner::complete`) now owns how a job
-comes back, with live-test's policy as it was: a failed preview is retried, and
-every failed final, a `Cancelled` from shutdown included, is `fail_final`, a gap.
-`TextState`'s `RETRIES = 2` budget for interrupted finals is therefore never
-used, and nothing tells a transient engine error from a permanent one. Decide
-whether a final that fails once should run again before it leaves a gap.
-`Pending` and `Job` use `Ordering::Relaxed` on the cancel flag, which is fine
-for a hint, since correctness rests on the `Arc::ptr_eq` check in `apply_final`.
+A failed preview can run again. A failed final of a cut piece leaves a gap
+regardless of the cause. Decide whether a transient engine failure should
+get another attempt before the piece is lost.
 
 Cut placement is chosen at three sites that share `cut_point` but pick
 "earliest" and the window ad hoc: `Boundary::proposed_cut` (earliest
 `MIN_PIECE_FRAMES`), `Boundary::preview` (`ROLL`) and `vad/clip.rs`.
 `Dictation::push` accepts any `&[f32]` with no rate, so audio at the wrong rate
 gives a wrong answer silently: a rate checked at `Dictation::start`, or a 16 kHz
-mono buffer type (CON-001). The job kind behind it is STR-018, the flag that
-turns true on completion BUG-113. (live 4.4, 5.1, 7.2, 11; live T2, D2, S4)
+mono buffer type (CON-001). (live 4.4, 5.1, 7.2, 11; live T2, D2, S4)

@@ -1,32 +1,8 @@
+use super::embedding::Encoder;
+use super::fixtures::{JARVIS, front_end, model, model_dir};
+use super::mel::Mel;
 use super::*;
-use std::{
-    env, fs,
-    io::ErrorKind,
-    path::{Path, PathBuf},
-};
-
-// This crate is also used without the app environment helper.
-#[allow(clippy::disallowed_methods)]
-fn model_dir() -> PathBuf {
-    env::var_os("ROST_TEST_WAKE_MODEL_DIR")
-        .filter(|value| !value.is_empty())
-        .map_or_else(
-            || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/wake_word"),
-            PathBuf::from,
-        )
-}
-
-fn model(dir: &Path, name: &str) -> Option<Vec<u8>> {
-    let path = dir.join(name);
-    match fs::read(&path) {
-        Ok(bytes) => Some(bytes),
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            eprintln!("skipping: {path:?} is missing (set ROST_TEST_WAKE_MODEL_DIR)");
-            None
-        }
-        Err(err) => panic!("{path:?}: {err}"),
-    }
-}
+use std::{fs, io::ErrorKind};
 
 #[test]
 fn unrelated_files_are_refused() {
@@ -35,6 +11,20 @@ fn unrelated_files_are_refused() {
         assert!(Encoder::read(file).is_err());
         assert!(Classifier::read(file).is_err());
     }
+}
+
+#[test]
+#[ignore = "requires the openWakeWord mel model"]
+fn word_loader_names_the_failed_model() {
+    let err = FrontEnd::from_bytes(&[], &[]).err().expect("invalid mel");
+    assert!(err.to_string().contains(MEL_FILE));
+    let Some(mel) = model(&model_dir(), MEL_FILE) else {
+        return;
+    };
+    let err = FrontEnd::from_bytes(&mel, &[])
+        .err()
+        .expect("invalid encoder");
+    assert!(err.to_string().contains(ENCODER_FILE));
 }
 
 #[test]
@@ -54,14 +44,13 @@ fn all_installed_words_give_a_score() {
         let path = entry.expect("directory entry").path();
         if path.extension().is_none_or(|ext| ext != "onnx")
             || matches!(
-                path.file_stem().and_then(|name| name.to_str()),
-                Some("melspectrogram" | "embedding_model")
+                path.file_name().and_then(|name| name.to_str()),
+                Some(MEL_FILE | ENCODER_FILE)
             )
         {
             continue;
         }
-        let file = fs::read(&path).expect("model");
-        let mut word = Classifier::read(&file).unwrap_or_else(|err| panic!("{path:?}: {err}"));
+        let mut word = Classifier::load(&path).expect("classifier");
         let score = word.score(&vec![0.0; word.window() * DIM]).expect("score");
         assert!((0.0..=1.0).contains(&score));
         count += 1;
@@ -78,18 +67,17 @@ fn all_installed_words_give_a_score() {
 #[ignore = "requires the openWakeWord v0.5.1 files"]
 fn wake_word_matches_onnx_runtime() {
     let dir = model_dir();
-    let Some(mel) = model(&dir, "melspectrogram.onnx") else {
+    let Some(mel) = model(&dir, MEL_FILE) else {
         return;
     };
-    let Some(embedding) = model(&dir, "embedding_model.onnx") else {
+    let Some(embedding) = model(&dir, ENCODER_FILE) else {
         return;
     };
-    let Some(jarvis) = model(&dir, "hey_jarvis_v0.1.onnx") else {
+    let Some(jarvis) = model(&dir, JARVIS) else {
         return;
     };
-    let mel = Mel::read(&mel).expect("mel");
-    let mut encoder = Encoder::read(&embedding).expect("embedding");
-    let mut jarvis = Classifier::read(&jarvis).expect("classifier");
+    let mut front_end = FrontEnd::from_bytes(&mel, &embedding).expect("front end");
+    let mut jarvis = Detector::new(Word::from_bytes("jarvis", &jarvis, 0.5).expect("classifier"));
     let golden: Vec<Vec<f32>> = include_str!("golden.txt")
         .lines()
         .map(|line| {
@@ -107,38 +95,71 @@ fn wake_word_matches_onnx_runtime() {
             );
         }
     };
-    let audio: Vec<_> = (0..480 + 27 * 1280u32)
+    let samples = SAMPLES + 26 * HOP;
+    let audio: Vec<_> = (0..u32::try_from(samples).expect("sample count"))
         .map(|i| {
             let noise =
                 (i.wrapping_mul(2_654_435_761) ^ i.wrapping_mul(i).wrapping_mul(987_654_321)) >> 16;
             if i < 640 { 0.0 } else { noise as f32 - 32768.0 }
         })
         .collect();
-    let mut embeddings = Vec::new();
-    for (hop, input) in audio.array_windows::<SAMPLES>().step_by(HOP).enumerate() {
-        let frames = mel.compute(input).expect("frames");
-        if hop == 0 {
-            compare(frames.as_flattened(), 0, 1e-3);
-        }
-        let next = encoder.push_hop(&frames).expect("encoder");
-        assert_eq!(next.is_some(), hop >= 9);
-        embeddings.extend(next);
+    let frames = Mel::read(&mel)
+        .expect("mel")
+        .compute(audio.first_chunk().expect("first hop"))
+        .expect("frames");
+    compare(frames.as_flattened(), 0, 1e-3);
+    let normalized: Vec<_> = audio.iter().map(|s| s / f32::from(i16::MAX)).collect();
+    let embeddings = front_end.process(&normalized).expect("embeddings");
+    assert_eq!(embeddings.len(), 18);
+    for (index, (end, _)) in embeddings.iter().enumerate() {
+        assert_eq!(*end, FrontEnd::FIRST_EMBEDDING_SAMPLES + index * HOP);
     }
-    compare(&embeddings[0], 1, 1e-3);
-    compare(&embeddings[1], 2, 1e-3);
-    compare(&embeddings[17], 3, 1e-3);
-    assert_eq!(jarvis.window(), 16);
+    compare(&embeddings[0].1, 1, 1e-3);
+    compare(&embeddings[1].1, 2, 1e-3);
+    compare(&embeddings[17].1, 3, 1e-3);
+    assert_eq!(jarvis.word().window(), 16);
     let scores: Vec<_> = embeddings
-        .windows(16)
-        .map(|w| jarvis.score(w.as_flattened()).expect("score"))
+        .iter()
+        .filter_map(|(_, embedding)| jarvis.push(embedding).expect("score"))
+        .map(|score| score.confidence)
         .collect();
     compare(&scores, 4, 1e-5);
 }
 
 #[test]
+#[ignore = "requires the two openWakeWord base models"]
+fn wake_word_chunking_and_reset_preserve_the_embedding_windows() {
+    let Some(mut front_end) = front_end(&model_dir()) else {
+        return;
+    };
+    let first = FrontEnd::FIRST_EMBEDDING_SAMPLES;
+    assert_eq!(first, 13_280);
+    let audio: Vec<_> = (0..first + 4 * HOP + 17)
+        .map(|i| (i % 179) as f32 / 90.0 - 1.0)
+        .collect();
+    let expected = front_end.process(&audio).expect("all at once");
+    assert_eq!(expected.len(), 5);
+    for chunk_size in [1, 341, HOP, 3 * HOP] {
+        front_end.reset();
+        let mut found = Vec::new();
+        for (index, chunk) in audio.chunks(chunk_size).enumerate() {
+            for (end, embedding) in front_end.process(chunk).expect("chunk") {
+                assert!((1..=chunk.len()).contains(&end));
+                let position = index * chunk_size + end;
+                assert_eq!(position, first + found.len() * HOP);
+                found.push((position, embedding));
+            }
+        }
+        assert_eq!(found, expected);
+    }
+    assert!(front_end.process(&[f32::NAN]).is_err());
+    assert_eq!(front_end.process(&audio).expect("after gap"), expected);
+}
+
+#[test]
 #[ignore = "requires the openWakeWord v0.5.1 files"]
 fn word_loader_distinguishes_weights_from_operations() {
-    let Some(mut file) = model(&model_dir(), "hey_jarvis_v0.1.onnx") else {
+    let Some(mut file) = model(&model_dir(), JARVIS) else {
         return;
     };
     let graph = crate::onnx::Model::read(&file).expect("model").graph;

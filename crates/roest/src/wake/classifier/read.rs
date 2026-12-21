@@ -3,12 +3,20 @@
 //! three matrices of the right sizes would miss changes like the verifier.
 //! These exports vary by classifier, so their structure is checked directly.
 
+use std::path::Path;
+
 use super::{Classifier, Dense, Hidden, Network};
 use crate::error::{Context, Result, bail, ensure};
 use crate::onnx::{Graph, Model, Node, Value};
 use crate::wake::{DIM, file};
 
 impl Classifier {
+    /// Load a word classifier from its ONNX file.
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        Self::read(&file::read(path)?).with_context(|| format!("Cannot parse {}", path.display()))
+    }
+
     pub fn read(file: &[u8]) -> Result<Self> {
         let model = Model::read(file)?;
         let graph = &model.graph;

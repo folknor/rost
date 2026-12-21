@@ -1,17 +1,12 @@
 use std::ops::Range;
 
-use roest_whisper::Transcript;
-
-use crate::live::Snapshot;
-use crate::live::job::{Inputs, Job, Pending};
-use crate::live::preview::Preview;
-use crate::segmentation::{Boundary, Sealed};
+use super::Snapshot;
+use super::inputs::Inputs;
+use super::job::{Job, Reply};
+use super::piece::Piece;
+use super::preview::Preview;
+use crate::segmentation::{Boundary, Seal, Sealed};
 use crate::transcribe::{FinalText, PieceText, join};
-
-/// Attempts at the final of a cut piece that [`TextState::retry`] gives
-/// again before the piece counts as failed, so that a final that always
-/// fails cannot run for ever.
-pub(super) const RETRIES: u8 = 2;
 
 /// The text of one recording, read from a [`Boundary`] that the listener
 /// feeds and cuts.
@@ -27,48 +22,6 @@ pub(super) struct TextState {
     /// Hand out preview jobs. Without them the final text is the same: the
     /// pieces and their speculative finals do not depend on previews.
     previews: bool,
-}
-
-struct Piece {
-    range: Range<usize>,
-    outcome: Outcome,
-    pending: Option<Pending>,
-    /// The request pending was made before the piece was cut. Its failure
-    /// never counts against the piece, even once the piece is cut.
-    speculative: bool,
-    /// A speculative final failed: wait for the cut before asking again.
-    hold: bool,
-    retries: u8,
-}
-
-enum Outcome {
-    Wanted,
-    Text(String),
-    /// No text will come. Only a cut piece fails.
-    Failed,
-}
-
-impl Piece {
-    fn new(range: Range<usize>) -> Self {
-        Self {
-            range,
-            outcome: Outcome::Wanted,
-            pending: None,
-            speculative: false,
-            hold: false,
-            retries: 0,
-        }
-    }
-
-    /// Give up the request pending, which may be asked for again.
-    fn release(&mut self) {
-        self.pending = None;
-        self.speculative = false;
-    }
-
-    fn matches(&self, job: &Job) -> bool {
-        self.pending.as_ref().is_some_and(|p| p.matches(job))
-    }
 }
 
 impl TextState {
@@ -93,24 +46,14 @@ impl TextState {
         self.previews = false;
     }
 
-    /// The text of every piece, in order. Meaningful once the snapshot is
-    /// done; before that, pieces still waiting are left out.
-    pub fn final_text(&self) -> FinalText {
-        let pieces = self
-            .pieces
-            .iter()
-            .filter_map(|piece| match &piece.outcome {
-                Outcome::Wanted => None,
-                Outcome::Text(text) => Some(PieceText::Text(text.clone())),
-                Outcome::Failed => Some(PieceText::Failed),
-            })
-            .collect();
-        FinalText { pieces }
+    pub fn is_done(&self, boundary: &Boundary) -> bool {
+        boundary.ended() && self.pieces.iter().all(|piece| piece.result().is_some())
     }
 
-    /// Revoke the preview pending, if any.
-    fn cancel_preview(&mut self) {
-        self.preview.pending = None;
+    /// Called only after the finished recording has been taken from the queue.
+    pub fn into_final_text(self) -> FinalText {
+        let pieces = self.pieces.into_iter().map(Piece::into_result).collect();
+        FinalText { pieces }
     }
 
     // A forced boundary can split a word. The final contract calls for
@@ -138,25 +81,22 @@ impl TextState {
             // Dropping the old candidate revokes its request.
             self.candidate = range.map(Piece::new);
             if self.candidate.is_some() {
-                self.cancel_preview();
+                self.preview.revoke();
             }
         }
     }
 
-    fn seal(&mut self, Sealed { range, quiet, .. }: Sealed) {
-        // A candidate that is not kept is dropped, which revokes its request.
+    fn seal(&mut self, Sealed { range, kind }: Sealed) {
+        // Dropping a discarded candidate revokes its request.
         let candidate = self.candidate.take();
-        if quiet {
-            // A quiet piece gets no text.
-        } else if candidate.as_ref().is_some_and(|piece| piece.range == range) {
-            // A request still pending keeps its speculative mark.
-            self.pieces.extend(candidate.map(|mut piece| {
-                piece.hold = false;
-                piece
-            }));
-        } else {
-            self.pieces.push(Piece::new(range));
+        if kind == Seal::Quiet {
+            return;
         }
+        let piece = match candidate {
+            Some(piece) if piece.range == range => piece.confirm(),
+            _ => Piece::new(range),
+        };
+        self.pieces.push(piece);
     }
 
     /// The recording ended with `piece`.
@@ -164,7 +104,7 @@ impl TextState {
         if word_removed {
             // Nothing shown of the submit word may survive its removal.
             self.held = None;
-        } else if !piece.quiet
+        } else if piece.kind != Seal::Quiet
             && let Some(shown) = self.preview.shown(piece.range.start)
         {
             self.held = Some(shown);
@@ -175,19 +115,13 @@ impl TextState {
 
     /// Cut pieces and possible finals take priority over a fresh preview.
     pub fn job(&mut self, boundary: &Boundary) -> Option<Job> {
-        let cut = self.pieces.iter_mut().map(|piece| (piece, false));
-        let candidate = self.candidate.iter_mut().filter(|piece| !piece.hold);
-        for (piece, speculative) in cut.chain(candidate.map(|piece| (piece, true))) {
-            if matches!(piece.outcome, Outcome::Wanted) && piece.pending.is_none() {
-                piece.speculative = speculative;
-                return Some(Job::request(
-                    &mut piece.pending,
-                    &mut self.inputs.piece,
-                    boundary.audio(),
-                    piece.range.clone(),
-                    false,
-                ));
-            }
+        if let Some(job) = self
+            .pieces
+            .iter_mut()
+            .chain(&mut self.candidate)
+            .find_map(|piece| piece.job(&mut self.inputs, boundary.audio()))
+        {
+            return Some(job);
         }
         if boundary.ended() || !self.previews {
             return None;
@@ -195,100 +129,25 @@ impl TextState {
         self.preview.job(&mut self.inputs, boundary)
     }
 
-    /// Whether `job` is a request still outstanding here.
-    pub fn owns(&self, job: &Job) -> bool {
-        self.preview
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.matches(job))
-            || self.piece(job).is_some()
-    }
-
-    fn piece(&self, job: &Job) -> Option<&Piece> {
-        self.pieces
-            .iter()
-            .chain(&self.candidate)
-            .find(|piece| piece.matches(job))
-    }
-
-    fn piece_mut(&mut self, job: &Job) -> Option<&mut Piece> {
-        self.pieces
-            .iter_mut()
-            .chain(&mut self.candidate)
-            .find(|piece| piece.matches(job))
-    }
-
-    /// The text as the model wrote it, for tests of the text's rules.
-    #[cfg(test)]
-    pub fn apply(&mut self, job: &Job, transcript: &Transcript) {
-        if job.is_preview() {
-            self.preview.apply(job, transcript, transcript.text());
-        } else {
-            self.apply_final(job, transcript.text());
-        }
-    }
-
-    /// A preview's result, shown as `text`. Given a final, the same as
-    /// [`Self::apply_final`] with `text`.
-    pub fn apply_preview(&mut self, job: &Job, transcript: &Transcript, text: String) {
-        if job.is_preview() {
-            self.preview.apply(job, transcript, text);
-        } else {
-            self.apply_final(job, text);
-        }
-    }
-
-    /// A preview's request is released, as by [`Self::release`], since a
-    /// preview has no final text.
-    pub fn apply_final(&mut self, job: &Job, text: String) {
-        if job.is_preview() {
-            self.release(job);
-        } else if let Some(piece) = self.piece_mut(job) {
-            piece.outcome = Outcome::Text(text);
-            piece.release();
-        }
-    }
-
-    /// A speculative final that fails leaves its piece wanted: once cut, the
-    /// piece is asked for again, whether the cut came before the failure or
-    /// after it.
-    pub fn fail_final(&mut self, job: &Job) {
-        if job.is_preview() {
-            self.release(job);
-        } else if let Some(piece) = self.piece_mut(job) {
-            if piece.speculative {
-                piece.hold = true;
-            } else {
-                piece.outcome = Outcome::Failed;
+    /// Deliver an answer only to its original request. A revoked job
+    /// finds no match, even if the same audio has been requested again.
+    pub fn complete<'a>(mut states: impl Iterator<Item = &'a mut Self>, reply: Reply) {
+        match reply {
+            Reply::Preview(request, result) => {
+                if let Some(state) = states.find(|state| state.preview.matches(&request)) {
+                    state
+                        .preview
+                        .complete(request.range, result.ok().map(|(guess, _)| guess));
+                }
             }
-            piece.release();
-        }
-    }
-
-    /// Counts against a cut piece, unless the request was speculative.
-    pub fn retry(&mut self, job: &Job) {
-        if let Some(piece) = self.piece_mut(job)
-            && !piece.speculative
-        {
-            piece.retries += 1;
-            if piece.retries > RETRIES {
-                piece.outcome = Outcome::Failed;
+            Reply::Final(request, result) => {
+                if let Some(piece) = states
+                    .flat_map(|state| state.pieces.iter_mut().chain(&mut state.candidate))
+                    .find(|piece| piece.matches(&request))
+                {
+                    piece.complete(result.ok().map(|(text, _)| text));
+                }
             }
-        }
-        self.release(job);
-    }
-
-    /// Give up a request with no limit and no failure.
-    pub fn release(&mut self, job: &Job) {
-        if self
-            .preview
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.matches(job))
-        {
-            self.preview.pending = None;
-        } else if let Some(piece) = self.piece_mut(job) {
-            piece.release();
         }
     }
 
@@ -298,35 +157,41 @@ impl TextState {
         let mut committed_range = None;
         let mut gaps = Vec::new();
         let mut pending = None;
+        // A quiet cut has no stored piece. Its preview still covers
+        // speech in the open piece until the replacement catches up.
+        let held = self
+            .held
+            .as_ref()
+            .filter(|(range, _)| !boundary.ended() && self.preview.missing(range.end, boundary));
         for piece in &self.pieces {
-            // Publish a cut that would take words off the screen together
-            // with its replacement preview. Keep what was already visible
-            // meanwhile, never accepting another result across the cut.
-            if !boundary.ended()
-                && self.held.as_ref().is_some_and(|(r, _)| {
-                    r.start == piece.range.start && self.preview.missing(r.end, boundary)
-                })
-            {
+            // Publish a cut together with its replacement preview.
+            if held.is_some_and(|(range, _)| range.start == piece.range.start) {
                 pending = Some(piece.range.start);
                 break;
             }
-            match &piece.outcome {
-                Outcome::Wanted => {
+            match piece.result() {
+                None => {
                     pending = Some(piece.range.start);
                     break;
                 }
-                Outcome::Text(text) => {
+                Some(PieceText::Text(text)) => {
                     if !text.is_empty() {
                         join(&mut committed, text);
                         committed_range = Some(piece.range.clone());
                     }
                 }
-                Outcome::Failed => gaps.push(committed.len()),
+                Some(PieceText::Failed) => gaps.push(committed.len()),
             }
         }
         let shown = match pending {
-            Some(start) => self.held.clone().filter(|(range, _)| range.start == start),
-            None => self.preview.shown(boundary.open()),
+            Some(start) => self
+                .held
+                .as_ref()
+                .filter(|(range, _)| range.start == start)
+                .cloned(),
+            None => held
+                .cloned()
+                .or_else(|| self.preview.shown(boundary.open())),
         };
         let (tentative_range, tentative) = match shown {
             Some((range, text)) => (Some(range), text),
@@ -339,7 +204,7 @@ impl TextState {
             tentative,
             tentative_range,
             received,
-            done: boundary.ended() && pending.is_none(),
+            done: self.is_done(boundary),
         }
     }
 

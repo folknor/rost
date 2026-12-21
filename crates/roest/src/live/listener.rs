@@ -1,8 +1,7 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 
-use roest_whisper::Transcript;
-
+use super::job::Reply;
 use crate::listen::{self, Listener, RecordingHook};
 use crate::live::{Job, Live, Snapshot, TextState};
 use crate::segmentation::{Boundary, Sealed};
@@ -34,8 +33,8 @@ pub struct Finished {
 
 impl Finished {
     /// The text of each piece, once [`Snapshot::done`].
-    pub fn final_text(&self) -> FinalText {
-        self.live.text.final_text()
+    pub fn into_final_text(self) -> FinalText {
+        self.live.text.into_final_text()
     }
 }
 
@@ -46,8 +45,7 @@ impl Finished {
 /// them, so the text gets the pieces the listener's caller gets, with sample
 /// ranges from the start of the dictation.
 ///
-/// Hand out jobs with [`Self::job`] and return them with [`Self::apply_preview`],
-/// [`Self::apply_final`], [`Self::fail_final`] or [`Self::retry`], between
+/// Hand out jobs with [`Self::job`] and return them with [`Self::complete`] between
 /// calls with audio. A dictation that ends moves to [`Self::finished`] with
 /// its jobs still outstanding, while a new one can start. Take them in the
 /// order they ended with [`Self::pop_finished`].
@@ -143,28 +141,12 @@ impl LiveListener {
         self.sessions.job(self.listener.recording())
     }
 
-    /// A preview's result, shown as `text`.
-    pub fn apply_preview(&mut self, job: &Job, transcript: &Transcript, text: String) {
-        self.sessions
-            .with(job, |state| state.apply_preview(job, transcript, text));
+    pub fn complete(&mut self, reply: Reply) {
+        self.sessions.complete(reply);
     }
 
-    /// The final text of a piece. Ignored for a job no longer wanted.
-    pub fn apply_final(&mut self, job: &Job, text: String) {
-        self.sessions
-            .with(job, |state| state.apply_final(job, text));
-    }
-
-    /// A final failed for good, which leaves a gap. A final run before its
-    /// piece was cut is asked for again once it is cut.
-    pub fn fail_final(&mut self, job: &Job) {
-        self.sessions.with(job, |text| text.fail_final(job));
-    }
-
-    /// Give up an interrupted job, which is handed out again if still
-    /// needed. The final of a cut piece retried too often fails.
-    pub fn retry(&mut self, job: &Job) {
-        self.sessions.with(job, |text| text.retry(job));
+    pub fn is_empty(&self) -> bool {
+        self.sessions.active.is_none() && self.sessions.finished.is_empty()
     }
 
     /// Dictations that are over, in the order they ended.
@@ -224,22 +206,18 @@ impl Sessions {
         active.text.job(boundary)
     }
 
-    /// Hand `job` to the text that asked for it. A job of an abandoned or
-    /// refused dictation finds none.
-    fn with(&mut self, job: &Job, f: impl FnOnce(&mut TextState)) {
-        let text = self
+    fn complete(&mut self, reply: Reply) {
+        let states = self
             .finished
             .iter_mut()
             .map(|f| &mut f.live.text)
-            .chain(self.active.as_mut().map(|a| &mut a.text))
-            .find(|text| text.owns(job));
-        if let Some(text) = text {
-            f(text);
-        }
+            .chain(self.active.as_mut().map(|a| &mut a.text));
+        TextState::complete(states, reply);
     }
 
     fn pop_finished(&mut self) -> Option<Finished> {
-        if self.finished.front()?.live.snapshot().done {
+        let live = &self.finished.front()?.live;
+        if live.text.is_done(&live.boundary) {
             self.finished.pop_front()
         } else {
             None
@@ -272,9 +250,11 @@ impl<F: FnMut(ListenerEvent) -> bool> RecordingHook for Driver<'_, F> {
     fn continued(&mut self, boundary: &Boundary, cut: Option<Sealed>) {
         // The listener's recording and the active text start and stop together.
         let active = self.sessions.active.as_mut().expect("an active dictation");
-        if let Some(piece) = cut.as_ref().filter(|piece| !piece.quiet) {
-            self.cut = Some((piece.range.clone(), piece.forced));
-        }
+        self.cut = cut.as_ref().and_then(|piece| {
+            piece
+                .cut_forced()
+                .map(|forced| (piece.range.clone(), forced))
+        });
         active.text.continued(boundary, cut);
     }
 
