@@ -3,7 +3,8 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use rost_whisper::{
     AudioContext, Cancel, Engine, EngineOptions, Error, FRAMES_PER_POSITION,
-    MAX_LETTERS_PER_SECOND, SAMPLE_RATE, SAMPLES_PER_FRAME, Search, Segment, TranscribeOptions,
+    MAX_LETTERS_PER_SECOND, PreparedOptions, SAMPLE_RATE, SAMPLES_PER_FRAME, Search, Segment,
+    TranscribeOptions,
 };
 use tracing::{debug, info, warn};
 
@@ -70,7 +71,8 @@ const MAX_REPETITIONS: usize = 2;
 /// Speech-to-text with the engine in `rost-whisper`, and røst's own filters.
 pub struct Transcriber {
     engine: Engine,
-    options: TranscribeOptions,
+    options: PreparedOptions,
+    full_context_options: PreparedOptions,
 }
 
 impl Transcriber {
@@ -85,7 +87,20 @@ impl Transcriber {
         info!("Loading whisper model from {model_path}");
         let engine = Engine::load(Path::new(model_path), &EngineOptions::default())
             .context("Failed to load whisper model")?;
-        let transcriber = Self { engine, options };
+        let full_context_options = engine
+            .prepare_options(TranscribeOptions {
+                audio_context: AudioContext::Full,
+                ..options.clone()
+            })
+            .context("Cannot prepare full-context whisper retry")?;
+        let options = engine
+            .prepare_options(options)
+            .context("Cannot prepare whisper options")?;
+        let transcriber = Self {
+            engine,
+            options,
+            full_context_options,
+        };
 
         info!("Warming up whisper model with 1s of silence");
         transcriber
@@ -112,11 +127,7 @@ impl Transcriber {
             // Reserve the extra full decode for this symptom. Changing
             // context can break a loop, but can also lose real speech.
             warn!("More text than fits in the audio, transcribing it again");
-            let options = TranscribeOptions {
-                audio_context: AudioContext::Full,
-                ..self.options.clone()
-            };
-            match self.decode(audio, &options, cancel) {
+            match self.decode(audio, &self.full_context_options, cancel) {
                 Ok(second) => text = better_of(text, second, audio.len()),
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
                 Err(e) => warn!("The second transcription failed: {e}"),
@@ -130,11 +141,11 @@ impl Transcriber {
     fn decode(
         &self,
         audio: &[f32],
-        options: &TranscribeOptions,
+        options: &PreparedOptions,
         cancel: Cancel<'_>,
     ) -> rost_whisper::Result<String> {
-        let transcript = self.engine.transcribe(audio, options, cancel)?;
-        Ok(join_and_filter(&transcript.segments))
+        let report = self.engine.transcribe_prepared(audio, options, cancel)?;
+        Ok(join_and_filter(&report.transcript.segments))
     }
 }
 

@@ -5,7 +5,9 @@
 use crate::decoding::DecodedWindow;
 use crate::error::{Error, Result};
 use crate::transcript::{Segment, Work};
-use crate::{FRAMES_PER_SECOND, MAX_LETTERS_PER_SECOND, SAMPLES_PER_FRAME, frame_time, time_frame};
+use crate::{
+    FRAMES_PER_SECOND, MAX_LETTERS_PER_SECOND, Recovery, SAMPLES_PER_FRAME, frame_time, time_frame,
+};
 
 #[cfg(test)]
 mod tests;
@@ -27,36 +29,36 @@ pub(super) fn retry(
     samples: &[f32],
     work: &mut Work,
     mut decode: impl FnMut(usize, usize) -> Result<(DecodedWindow, DecodedWindow, usize)>,
-) -> Result<()> {
+) -> Result<Recovery> {
     let frames = samples.len() / SAMPLES_PER_FRAME;
     let Some(last) = original.last() else {
-        return Ok(());
+        return Ok(Recovery::NotAttempted);
     };
     let Some(end) = time_frame(last.end) else {
-        return Ok(());
+        return Ok(Recovery::NotAttempted);
     };
     // Short gaps also occur when the model heard the ending. On npsc-long the
     // small model left 1.04 s. Splitting at a pause lost 29 consecutive words
     // in the middle even though both pieces passed credible(). Keep the gap
     // and word checks independent. See reference/whisper-omissions.md.
     if frames < 3 * GAP || frames.saturating_sub(end) < GAP {
-        return Ok(());
+        return Ok(Recovery::NotAttempted);
     }
     let Some(cut) = pause(samples, end) else {
-        return Ok(());
+        return Ok(Recovery::NotAttempted);
     };
     let (left, right, fallbacks) = match decode(cut, frames - cut) {
         Ok(pair) => pair,
         Err(Error::Cancelled) => return Err(Error::Cancelled),
         Err(_) => {
             work.recovery_failures += 1;
-            return Ok(());
+            return Ok(Recovery::DecodeFailed);
         }
     };
     work.recovery_halves += 2;
     work.fallbacks += fallbacks;
     if !credible(&left, cut) || !credible(&right, frames - cut) {
-        return Ok(());
+        return Ok(Recovery::UncredibleHalf);
     }
     let mut replacement = left.segments;
     let offset = frame_time(cut);
@@ -65,10 +67,11 @@ pub(super) fn retry(
         segment.end += offset;
         segment
     }));
-    if recovers(original, &replacement) {
+    let outcome = recovers(original, &replacement);
+    if outcome == Recovery::Accepted {
         *original = replacement;
     }
-    Ok(())
+    Ok(outcome)
 }
 
 /// Look for modulated sound well past the timestamp, allowing a second for timing error.
@@ -144,21 +147,25 @@ fn words(segments: &[Segment]) -> Vec<String> {
 
 /// Require more words and substantial agreement. Decline a retry with a long
 /// repeated passage, even across the cut. Never remove repetitions from the original.
-fn recovers(original: &[Segment], replacement: &[Segment]) -> bool {
+fn recovers(original: &[Segment], replacement: &[Segment]) -> Recovery {
     let before = words(original);
     let after = words(replacement);
     if before.is_empty() || after.len() < before.len() + MIN_ADDED_WORDS {
-        return false;
+        return Recovery::InsufficientNewWords;
     }
     for (i, span) in after.windows(REPEATED_WORD_SPAN).enumerate() {
         if after[i + REPEATED_WORD_SPAN..]
             .windows(REPEATED_WORD_SPAN)
             .any(|next| next == span)
         {
-            return false;
+            return Recovery::RepeatedPassage;
         }
     }
-    retains(&before, &after)
+    if retains(&before, &after) {
+        Recovery::Accepted
+    } else {
+        Recovery::MissingOriginalWords
+    }
 }
 
 /// The longest common subsequence must account for at least half the old words and

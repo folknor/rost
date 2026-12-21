@@ -42,11 +42,13 @@ pub mod transcript;
 pub mod vocab;
 
 pub use cancel::Cancel;
-pub use engine::{Engine, EngineOptions, WeightFormat};
+pub use engine::{Engine, EngineOptions, PreparedOptions, WeightFormat};
 pub use error::{Error, Result};
 pub use language::Language;
 pub use options::{AudioContext, Search, Thresholds, TranscribeOptions};
-pub use transcript::{Segment, Transcript};
+pub use transcript::{
+    Recovery, Segment, StopReason, Transcript, TranscriptionReport, WindowReport,
+};
 
 /// Samples per second of the input audio.
 pub const SAMPLE_RATE: usize = 16_000;

@@ -31,6 +31,51 @@ impl std::ops::AddAssign for Work {
     }
 }
 
+/// A transcription and the decisions made while producing it.
+#[derive(Debug)]
+pub struct TranscriptionReport {
+    pub transcript: Transcript,
+    /// One entry per ordinary window, in decode order.
+    pub windows: Vec<WindowReport>,
+    /// The spectrogram cache could not be locked, so all frames were recomputed.
+    pub mel_cache_bypassed: bool,
+}
+
+/// How the chosen search for an ordinary window ended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StopReason {
+    #[default]
+    EndToken,
+    TokenLimit,
+    ContextLimit,
+    ClipEnd,
+    Repetition,
+}
+
+/// What happened when the engine considered splitting a window to recover speech.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Recovery {
+    #[default]
+    NotAttempted,
+    DecodeFailed,
+    UncredibleHalf,
+    InsufficientNewWords,
+    RepeatedPassage,
+    MissingOriginalWords,
+    Accepted,
+}
+
+/// Diagnostics for the ordinary window before any replacement by recovery.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WindowReport {
+    pub start: Duration,
+    pub dropped_as_silence: bool,
+    pub stop: StopReason,
+    /// Zero for the initial greedy or beam search.
+    pub winning_temperature: f32,
+    pub recovery: Recovery,
+}
+
 /// What was said in a clip.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Transcript {

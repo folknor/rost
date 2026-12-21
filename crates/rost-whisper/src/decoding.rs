@@ -66,6 +66,7 @@ impl Window {
 /// The text of a window.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecodedWindow {
+    pub(crate) report: crate::WindowReport,
     /// Empty if the window was judged to be silence. Times here are from the start of the window,
     /// not of the clip: the caller adds where the window starts.
     pub segments: Vec<Segment>,
@@ -133,7 +134,7 @@ pub(crate) fn decode_window_with_draft(
 ) -> Result<DecodedWindow> {
     let prepared = Prepared {
         options,
-        prompt: prompt(vocab, options, model.context_limit())?,
+        prompt: std::sync::Arc::new(prompt(vocab, options, model.context_limit())?),
     };
     decode_one(model, vocab, isa, &prepared, window, draft, cancel).map(|(text, _)| text)
 }
@@ -183,7 +184,7 @@ pub(crate) fn decode_one(
 
 pub(crate) struct Prepared<'a> {
     pub options: &'a TranscribeOptions,
-    pub prompt: Prompt,
+    pub prompt: std::sync::Arc<Prompt>,
 }
 
 /// What the model is given before its first token of text.

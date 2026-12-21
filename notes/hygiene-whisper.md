@@ -96,13 +96,12 @@ on the avx monomorphisations of a Sandy Bridge build and grep for `vpbroadcast`,
 `cargo check --target aarch64-unknown-linux-gnu` step. (whisper-kernels 6.2,
 10.4, 11.1, 11.4, 11.5)
 
-## WSP-007 - Callers prepare the same Whisper options on each transcription
+## WSP-007 - Live jobs still prepare Whisper options for every decode
 
-The app and rost-live still pass raw options for each transcription, including
-previews and the app's full-context retry. Introduce engine-bound prepared
-options that callers can build at startup for each option set and reuse across
-calls. Ensure unsupported options surface during startup and that prepared
-options can only be used with the model that validated them.
+`rost-live/src/job.rs` uses raw options in both branches of `Job::run` and
+constructs preview options for every preview job. Prepare the final and
+preview sets once for the loaded engine using `Engine::prepare_options` and
+`Engine::prepare_preview_options`, then reuse them across jobs.
 
 ## WSP-008 - The ISA cannot be chosen, has many owners per process, and is layered by coincidence
 

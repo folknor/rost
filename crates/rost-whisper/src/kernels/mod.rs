@@ -162,6 +162,12 @@ pub struct Compute {
     pool: Pool,
 }
 
+impl std::fmt::Display for Compute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}, {} threads", self.isa().level(), self.threads())
+    }
+}
+
 impl Compute {
     pub fn new(isa: Isa, threads: NonZeroUsize) -> Result<Self> {
         Ok(Self {

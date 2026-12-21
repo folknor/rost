@@ -247,6 +247,7 @@ fn a_timestamp_at_the_end_of_the_clip_ends_the_text() {
     ] {
         let decoded = decode(&mut Scripted::new(says(said)), &options(), window);
         assert_eq!(decoded.tokens, said[..kept]);
+        assert_eq!(decoded.report.stop, crate::StopReason::ClipEnd);
         assert_eq!(pieces(&decoded), [(0, end, " a")]);
         assert_eq!(decoded.advance, 61);
     }
@@ -405,12 +406,15 @@ fn limits_keep_the_token_that_reached_them() {
         };
         let decoded = decode(&mut Scripted::new(endless), &limited, WINDOW);
         assert_eq!(decoded.tokens, [A, B, A]);
+        assert_eq!(decoded.report.stop, crate::StopReason::TokenLimit);
         assert_eq!(decoded.advance, 300);
 
         // Three of the prompt and four more fit, and the last scores still give one.
         let mut model = Scripted::new(endless);
         model.context = 7;
-        assert_eq!(decode(&mut model, &beam(width), WINDOW).tokens.len(), 5);
+        let decoded = decode(&mut model, &beam(width), WINDOW);
+        assert_eq!(decoded.tokens.len(), 5);
+        assert_eq!(decoded.report.stop, crate::StopReason::ContextLimit);
         model.context = 3;
         assert_eq!(decode(&mut model, &beam(width), WINDOW).tokens, [A]);
     }
@@ -589,6 +593,11 @@ fn a_bad_text_is_tried_again_at_each_temperature() {
     let mut model = Scripted::new(better_when_sampled);
     let decoded = decode(&mut model, &retries, WINDOW);
     assert_eq!(decoded.tokens, [B, C, END]);
+    assert_eq!(decoded.report.stop, crate::StopReason::EndToken);
+    assert_eq!(
+        decoded.report.winning_temperature.to_bits(),
+        1.0f32.to_bits()
+    );
     assert!(decoded.segments[0].avg_logprob > -1.0);
     assert_eq!(model.prompts.len(), 1);
     assert_eq!(model.widest, 5);
@@ -612,6 +621,7 @@ fn silence_needs_both_signs() {
     model.no_speech = 0.7;
     let decoded = decode(&mut model, &retries, WINDOW);
     assert_eq!((decoded.segments.len(), decoded.advance), (0, 300));
+    assert!(decoded.report.dropped_as_silence);
     assert_eq!(decoded.tokens[0], A);
     assert_eq!(model.prompts.len(), 1);
 
@@ -628,6 +638,7 @@ fn repetition_stops_early_and_is_tried_again() {
     let mut model = Scripted::new(endless);
     let decoded = decode(&mut model, &options(), WINDOW);
     assert_eq!((decoded.tokens.len(), model.steps), (33, 32));
+    assert_eq!(decoded.report.stop, crate::StopReason::Repetition);
 
     let retries = TranscribeOptions {
         fallback_temperatures: vec![0.5, 1.0],

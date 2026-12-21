@@ -10,6 +10,7 @@
 
 use super::head::{Ranked, Selection};
 use super::rules::{Last, Progress, Rules, index};
+use crate::StopReason;
 use crate::error::Result;
 use crate::kernels::Isa;
 use crate::options::TranscribeOptions;
@@ -32,6 +33,8 @@ const LONGEST_PHRASE: usize = 8;
 /// A completed text, materialized only for ranking and output.
 #[derive(Default)]
 pub(super) struct Text {
+    pub stop: StopReason,
+    pub temperature: f32,
     /// Every token chosen, the end token included.
     pub tokens: Vec<u32>,
     /// The log-probabilities of the tokens, added up.
@@ -115,11 +118,13 @@ impl Path {
         }
     }
 
-    fn finish(&self, arena: &[Node], len: usize) -> Text {
+    fn finish(&self, arena: &[Node], len: usize, stop: StopReason) -> Text {
         let mut tokens = vec![0; len];
         self.suffix(arena, &mut tokens);
         Text {
             tokens,
+            stop,
+            temperature: 0.0,
             sum: self.sum,
             progress: self.progress,
         }
@@ -242,8 +247,13 @@ impl Attempt {
             if !end {
                 text.progress.push(search.rules.time(candidate.token));
             }
-            if end || search.ends(&text, self.depth, &self.arena) {
-                self.ended.push(text.finish(&self.arena, self.depth));
+            let stop = if end {
+                Some(StopReason::EndToken)
+            } else {
+                search.stop(&text, self.depth, &self.arena)
+            };
+            if let Some(stop) = stop {
+                self.ended.push(text.finish(&self.arena, self.depth, stop));
             } else {
                 step.parents.push(self.row + candidate.parent);
                 step.tokens.push(candidate.token);
@@ -253,7 +263,11 @@ impl Attempt {
         if next.is_empty() || self.ended.len() >= width {
             step.parents.truncate(first);
             step.tokens.truncate(first);
-            return Ok(Some(search.best(std::mem::take(&mut self.ended))));
+            let mut text = search.best(std::mem::take(&mut self.ended));
+            if let Choice::Draw { temperature, .. } = self.choice {
+                text.temperature = temperature;
+            }
+            return Ok(Some(text));
         }
         self.row = first;
         self.live = next;
@@ -263,21 +277,29 @@ impl Attempt {
 
 impl Search<'_> {
     /// Whether nothing may follow the last token of `text`.
-    fn ends(&self, text: &Path, count: usize, arena: &[Node]) -> bool {
-        if count > self.room || self.options.max_tokens.is_some_and(|most| count >= most) {
-            return true;
+    fn stop(&self, text: &Path, count: usize, arena: &[Node]) -> Option<StopReason> {
+        if count > self.room {
+            return Some(StopReason::ContextLimit);
+        }
+        if self.options.max_tokens.is_some_and(|most| count >= most) {
+            return Some(StopReason::TokenLimit);
         }
         let progress = &text.progress;
         // Not if the first token is such a timestamp: it can be wrong, and the words come after it.
         let at_clip_end = count > 1
             && matches!(progress.last, Last::Opening | Last::Closing)
             && self.rules.is_clip_end(progress.time);
-        at_clip_end
-            || (self.options.stop_on_repetition && count > TAIL && {
-                let mut tail = [0; TAIL];
-                text.suffix(arena, &mut tail);
-                repeats_tail(&tail)
-            })
+        if at_clip_end {
+            return Some(StopReason::ClipEnd);
+        }
+        if self.options.stop_on_repetition && count > TAIL {
+            let mut tail = [0; TAIL];
+            text.suffix(arena, &mut tail);
+            if repeats_tail(&tail) {
+                return Some(StopReason::Repetition);
+            }
+        }
+        None
     }
 
     /// Whether `text` fails the entropy threshold.

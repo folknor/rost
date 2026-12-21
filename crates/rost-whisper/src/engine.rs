@@ -1,10 +1,10 @@
 use std::num::NonZeroUsize;
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::cancel::Cancel;
 use crate::decoder::{self, Decoder};
-use crate::decoding::{self, DecodedWindow, Prepared, TOO_SHORT, Window};
+use crate::decoding::{self, DecodedWindow, Prepared, Prompt, TOO_SHORT, Window};
 use crate::encoder::{EncoderState, encode};
 use crate::error::Result;
 use crate::frame_time;
@@ -49,6 +49,7 @@ pub enum WeightFormat {
 /// It can be shared between threads. Transcriptions share nothing but the weights and the thread
 /// pool, so one never affects another's text, only its speed.
 pub struct Engine {
+    identity: Arc<()>,
     model: Model,
     compute: Compute,
     audio_cache: Format,
@@ -67,7 +68,88 @@ struct Workspace {
     right: decoder::Storage,
 }
 
+/// Validated options and tokenized prompt for a particular loaded engine.
+pub struct PreparedOptions {
+    identity: Arc<()>,
+    options: TranscribeOptions,
+    prompt: Arc<Prompt>,
+}
+
 impl Engine {
+    /// Validate options and tokenize the prompt for repeated transcription.
+    pub fn prepare_options(&self, options: TranscribeOptions) -> Result<PreparedOptions> {
+        let prompt = self.prepare(&options, Cancel::never())?.prompt;
+        Ok(PreparedOptions {
+            identity: Arc::clone(&self.identity),
+            options,
+            prompt,
+        })
+    }
+
+    fn checked_options<'a>(&self, prepared: &'a PreparedOptions) -> Result<Prepared<'a>> {
+        if !Arc::ptr_eq(&self.identity, &prepared.identity) {
+            return Err(crate::Error::Options(
+                "options belong to another engine".into(),
+            ));
+        }
+        Ok(Prepared {
+            options: &prepared.options,
+            prompt: Arc::clone(&prepared.prompt),
+        })
+    }
+
+    /// Transcribe 16 kHz mono samples with previously validated options.
+    pub fn transcribe_prepared(
+        &self,
+        samples: &[f32],
+        options: &PreparedOptions,
+        cancel: Cancel<'_>,
+    ) -> Result<crate::TranscriptionReport> {
+        self.decode_audio(samples, &self.checked_options(options)?, cancel)
+    }
+
+    /// Transcribe a spectrogram range with previously validated options.
+    pub fn transcribe_mel_prepared(
+        &self,
+        spectrogram: &Spectrogram,
+        range: std::ops::Range<usize>,
+        options: &PreparedOptions,
+        cancel: Cancel<'_>,
+    ) -> Result<crate::TranscriptionReport> {
+        self.section(
+            spectrogram,
+            range,
+            &self.checked_options(options)?,
+            None,
+            cancel,
+        )
+    }
+
+    /// Validate options for repeated speculative previews.
+    pub fn prepare_preview_options(&self, options: TranscribeOptions) -> Result<PreparedOptions> {
+        Self::check_preview(&options)?;
+        self.prepare_options(options)
+    }
+
+    /// Preview a spectrogram range with previously validated options.
+    pub fn preview_mel_prepared(
+        &self,
+        spectrogram: &Spectrogram,
+        range: std::ops::Range<usize>,
+        options: &PreparedOptions,
+        draft: &[u32],
+        cancel: Cancel<'_>,
+    ) -> Result<crate::TranscriptionReport> {
+        Self::check_preview(&options.options)?;
+        self.section(
+            spectrogram,
+            range,
+            &self.checked_options(options)?,
+            Some(draft),
+            cancel,
+        )
+    }
+
     pub fn load(path: &Path, options: &EngineOptions) -> Result<Self> {
         let isa = Isa::detect();
         let threads = options.threads.unwrap_or_else(physical_cores);
@@ -78,6 +160,7 @@ impl Engine {
             compute,
             audio_cache: options.audio_cache,
             spare: Mutex::default(),
+            identity: Arc::new(()),
         })
     }
 
@@ -110,8 +193,18 @@ impl Engine {
         cancel: Cancel<'_>,
     ) -> Result<Transcript> {
         let prepared = self.prepare(options, cancel)?;
+        self.decode_audio(samples, &prepared, cancel)
+            .map(|report| report.transcript)
+    }
+
+    fn decode_audio(
+        &self,
+        samples: &[f32],
+        prepared: &Prepared<'_>,
+        cancel: Cancel<'_>,
+    ) -> Result<crate::TranscriptionReport> {
         let mel = log_mel(&self.model.mel_filters, &self.compute, samples, cancel)?;
-        self.transcribe_mel_in_workspace(&mel, samples, &prepared, None, cancel)
+        self.transcribe_mel_in_workspace(&mel, samples, prepared, None, cancel)
     }
 
     /// Transcribe a sample range of a growing spectrogram as an independent clip.
@@ -124,7 +217,14 @@ impl Engine {
         options: &TranscribeOptions,
         cancel: Cancel<'_>,
     ) -> Result<Transcript> {
-        self.section(spectrogram, range, options, None, cancel)
+        self.section(
+            spectrogram,
+            range,
+            &self.prepare(options, cancel)?,
+            None,
+            cancel,
+        )
+        .map(|report| report.transcript)
     }
 
     /// Tentative text from a growing clip. Only the first window can
@@ -138,6 +238,18 @@ impl Engine {
         draft: &[u32],
         cancel: Cancel<'_>,
     ) -> Result<Transcript> {
+        Self::check_preview(options)?;
+        self.section(
+            spectrogram,
+            range,
+            &self.prepare(options, cancel)?,
+            Some(draft),
+            cancel,
+        )
+        .map(|report| report.transcript)
+    }
+
+    fn check_preview(options: &TranscribeOptions) -> Result<()> {
         if options.search.width() != 1
             || options.timestamps
             || !options.fallback_temperatures.is_empty()
@@ -146,24 +258,24 @@ impl Engine {
                 "a preview requires untimed greedy decoding without fallback".into(),
             ));
         }
-        self.section(spectrogram, range, options, Some(draft), cancel)
+        Ok(())
     }
 
     fn section(
         &self,
         spectrogram: &Spectrogram,
         range: std::ops::Range<usize>,
-        options: &TranscribeOptions,
+        prepared: &Prepared<'_>,
         draft: Option<&[u32]>,
         cancel: Cancel<'_>,
-    ) -> Result<Transcript> {
-        let prepared = self.prepare(options, cancel)?;
-        let (mel, reused, samples) =
+    ) -> Result<crate::TranscriptionReport> {
+        let (mel, reused, samples, cache_bypassed) =
             spectrogram.section(range, &self.model.mel_filters, &self.compute, cancel)?;
         let mut transcript =
-            self.transcribe_mel_in_workspace(&mel, samples, &prepared, draft, cancel)?;
-        transcript.work.reused_frames = reused;
-        transcript.work.computed_frames -= reused;
+            self.transcribe_mel_in_workspace(&mel, samples, prepared, draft, cancel)?;
+        transcript.mel_cache_bypassed = cache_bypassed;
+        transcript.transcript.work.reused_frames = reused;
+        transcript.transcript.work.computed_frames -= reused;
         Ok(transcript)
     }
 
@@ -178,7 +290,10 @@ impl Engine {
             .audio_context
             .positions(0, self.model.dims.audio_context)?;
         let prompt = decoding::prompt(&self.model.vocab, options, self.model.dims.text_context)?;
-        Ok(Prepared { options, prompt })
+        Ok(Prepared {
+            options,
+            prompt: Arc::new(prompt),
+        })
     }
 
     fn transcribe_mel_in_workspace(
@@ -188,14 +303,14 @@ impl Engine {
         prepared: &Prepared<'_>,
         draft: Option<&[u32]>,
         cancel: Cancel<'_>,
-    ) -> Result<Transcript> {
+    ) -> Result<crate::TranscriptionReport> {
         // A panic drops the workspace with it, so a half-written one is never used again.
         let spare = || self.spare.lock().unwrap_or_else(PoisonError::into_inner);
         let mut workspace = spare().pop().unwrap_or_default();
         let result = self.transcribe_in(&mut workspace, mel, samples, prepared, draft, cancel);
         spare().push(workspace);
         let mut transcript = result?;
-        transcript.work.computed_frames = mel.stored_frames();
+        transcript.transcript.work.computed_frames = mel.stored_frames();
         Ok(transcript)
     }
 
@@ -207,7 +322,7 @@ impl Engine {
         prepared: &Prepared<'_>,
         draft: Option<&[u32]>,
         cancel: Cancel<'_>,
-    ) -> Result<Transcript> {
+    ) -> Result<crate::TranscriptionReport> {
         let options = prepared.options;
         let model = &self.model;
         let full = model.dims.audio_context;
@@ -222,6 +337,7 @@ impl Engine {
             cancel,
         };
         let mut preview_tokens = Vec::new();
+        let mut windows = Vec::new();
         let mut transcript = transcribe_windows(
             mel.audio_frames(),
             options.audio_context,
@@ -250,7 +366,7 @@ impl Engine {
                 {
                     let start = first * crate::SAMPLES_PER_FRAME;
                     let end = start + decoded.advance * crate::SAMPLES_PER_FRAME;
-                    recovery::retry(
+                    decoded.report.recovery = recovery::retry(
                         &mut decoded.segments,
                         &samples[start..end],
                         work,
@@ -264,11 +380,17 @@ impl Engine {
                         },
                     )?;
                 }
+                decoded.report.start = frame_time(first);
+                windows.push(decoded.report);
                 Ok(decoded)
             },
         )?;
         transcript.preview_tokens = preview_tokens;
-        Ok(transcript)
+        Ok(crate::TranscriptionReport {
+            transcript,
+            windows,
+            mel_cache_bypassed: false,
+        })
     }
 }
 
@@ -426,6 +548,7 @@ mod tests {
                 avg_logprob: 0.0,
             });
             Ok(DecodedWindow {
+                report: Default::default(),
                 segments: segments.collect(),
                 tokens: Vec::new(),
                 advance,
@@ -489,6 +612,7 @@ mod tests {
                 return Err(Error::Cancelled);
             }
             Ok(DecodedWindow {
+                report: Default::default(),
                 segments: Vec::new(),
                 tokens: Vec::new(),
                 advance: window.longest_advance(),
@@ -505,7 +629,27 @@ mod tests {
             audio_cache: Format::F32,
             compute: Compute::new(Isa::detect(), threads).expect("threads"),
             spare: Mutex::default(),
+            identity: Arc::new(()),
         }
+    }
+
+    #[test]
+    fn prepared_options_are_bound_to_the_loading_engine() {
+        let first = engine(1);
+        let second = engine(1);
+        let prepared = first.prepare_options(options(FIT)).expect("valid options");
+        let report = first
+            .transcribe_prepared(&[], &prepared, Cancel::never())
+            .expect("empty clip");
+        assert!(report.transcript.segments.is_empty());
+        assert!(matches!(
+            second.transcribe_prepared(&[], &prepared, Cancel::never()),
+            Err(Error::Options(_))
+        ));
+        assert!(matches!(
+            first.prepare_options(options(AudioContext::Positions(usize::MAX))),
+            Err(Error::Options(_))
+        ));
     }
 
     /// A tone that changes all the time.
@@ -753,6 +897,7 @@ mod tests {
     fn overlap_counts_real_frames_seen_again_but_never_silence() {
         let transcript = transcribe_windows(205, AudioContext::Full, 50, |first, window, _| {
             Ok(DecodedWindow {
+                report: Default::default(),
                 segments: Vec::new(),
                 tokens: Vec::new(),
                 advance: if first == 0 {

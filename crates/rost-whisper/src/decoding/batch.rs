@@ -209,7 +209,8 @@ impl<'a> Session<'a> {
         let text = self.winner.take().expect("a finished search")?;
         let window = self.window;
         let rules = &self.search.rules;
-        let (segments, advance) = if self.silent() && self.unlikely(&text) {
+        let dropped_as_silence = self.silent() && self.unlikely(&text);
+        let (segments, advance) = if dropped_as_silence {
             (Vec::new(), window.longest_advance())
         } else {
             #[allow(clippy::cast_possible_truncation)]
@@ -230,6 +231,12 @@ impl<'a> Session<'a> {
         };
         Ok((
             DecodedWindow {
+                report: crate::WindowReport {
+                    dropped_as_silence,
+                    stop: text.stop,
+                    winning_temperature: text.temperature,
+                    ..Default::default()
+                },
                 segments,
                 tokens: text.tokens,
                 advance,

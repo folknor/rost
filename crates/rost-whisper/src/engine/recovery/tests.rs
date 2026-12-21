@@ -4,6 +4,7 @@ use super::*;
 
 fn piece(frames: usize, text: &str) -> DecodedWindow {
     DecodedWindow {
+        report: Default::default(),
         segments: vec![Segment {
             start: Duration::ZERO,
             end: frame_time(frames),
@@ -114,7 +115,7 @@ fn rejects_a_partial_uncertain_or_runaway_piece() {
 #[test]
 fn requires_agreement_and_rejects_a_copied_passage() {
     let original = piece(300, " One, two!").segments;
-    let accepts = |text| recovers(&original, &piece(1200, text).segments);
+    let accepts = |text| recovers(&original, &piece(1200, text).segments) == Recovery::Accepted;
     assert!(accepts(" one two three four five"));
     assert!(!accepts(" one two three four"));
     assert!(!accepts(" a b c d e f"));
@@ -126,7 +127,7 @@ fn requires_agreement_and_rejects_a_copied_passage() {
 #[test]
 fn extra_words_cannot_pay_for_a_lost_phrase() {
     let original = piece(300, " a b c d e f g").segments;
-    let accepts = |text| recovers(&original, &piece(1200, text).segments);
+    let accepts = |text| recovers(&original, &piece(1200, text).segments) == Recovery::Accepted;
     assert!(accepts(" a b c d e h i j k l"));
     assert!(!accepts(" a b c d h i j k l m"));
     assert!(!accepts(" g f e d c b a h i j"));
