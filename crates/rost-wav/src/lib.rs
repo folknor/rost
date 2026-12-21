@@ -5,6 +5,8 @@ const SAMPLE_RATE: u32 = 16_000;
 
 pub const MAX_MONO_SAMPLES: u32 = (u32::MAX - 36) / 2;
 
+// Recording dumps and probes use symmetric full scale. Keep this conversion
+// paired with the dump writer to preserve existing recordings.
 pub const PCM_FULL_SCALE: f32 = i16::MAX as f32;
 
 /// Reads a 16 kHz mono PCM-16 WAV file, using the same full scale as the dump writer.
@@ -63,11 +65,15 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<f32>> {
 
 /// Builds the PCM-16 mono header for a recording at the supplied sample rate.
 pub fn wav_header(num_samples: u32, sample_rate: u32) -> [u8; 44] {
-    let channels: u16 = 1;
+    pcm16_header(num_samples, sample_rate, 1)
+}
+
+/// Builds a PCM-16 header. The sample count includes all channels.
+pub fn pcm16_header(num_samples: u32, sample_rate: u32, channels: u16) -> [u8; 44] {
     let bits: u16 = 16;
-    let byte_rate = sample_rate * u32::from(channels) * u32::from(bits) / 8;
-    let block_align = channels * bits / 8;
-    let data_size = num_samples.min(MAX_MONO_SAMPLES) * u32::from(block_align);
+    let byte_rate = sample_rate * u32::from(channels) * 2;
+    let block_align = channels * 2;
+    let data_size = num_samples.min(MAX_MONO_SAMPLES) * 2;
     let riff_size = 36 + data_size;
 
     let mut h = [0u8; 44];

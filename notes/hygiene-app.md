@@ -208,13 +208,10 @@ structurally. A brokkr text rule can flag `{e}"` inside `error!`/`warn!`. A test
 with a failing input stream covers flooding. (app-host 3.3, 3.4; app-pipeline
 3.3, 4.2; wake 3; vad-onnx 3.2)
 
-## APP-012 - WAV writing and sample scaling are still separate
+## APP-012 - Whisper reference inputs use a different PCM scale
 
-The shared recording WAV module and the playback-test fixture each construct a
-PCM-16 header. The strict recording reader and dump writer use 32767 as
-full scale, while the kernel benchmark and Whisper reference inputs use
-32768. Decide which scaling contracts should be shared before changing
-numerical inputs or combining the writers.
+Whisper reference inputs use 32768 for full scale. Review that contract
+independently of recording dumps and probes, which use 32767.
 
 ## APP-013 - VAD frame assembly and tail handling are separate across callers
 
