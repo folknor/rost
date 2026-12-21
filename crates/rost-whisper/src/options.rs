@@ -136,6 +136,9 @@ impl AudioContext {
     /// Positions to encode for `frames` mel frames of remaining audio, with a model whose full
     /// context is `full`.
     pub fn positions(self, frames: usize, full: usize) -> Result<usize> {
+        if full == 0 {
+            return Err(Error::Options("a full audio context of 0".to_owned()));
+        }
         match self {
             Self::Full => Ok(full),
             Self::Fit { margin, minimum } => Ok(frames
@@ -200,6 +203,9 @@ mod tests {
         assert_eq!(AudioContext::Full.positions(1, 1500).ok(), Some(1500));
         assert_eq!(AudioContext::Positions(7).positions(1, 1500).ok(), Some(7));
         assert!(AudioContext::Positions(1501).positions(1, 1500).is_err());
+        for context in [AudioContext::Full, fit, AudioContext::Positions(1)] {
+            assert!(matches!(context.positions(1, 0), Err(Error::Options(_))));
+        }
     }
 
     #[test]
