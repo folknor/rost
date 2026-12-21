@@ -25,7 +25,13 @@ use rules::{Rules, index, not_numbers};
 /// ends the text, and [`crate::Engine::transcribe`] starts no window for so little.
 pub(crate) const TOO_SHORT: usize = 10;
 
+/// Maximum candidate tokens verified in one causal pass.
+const DRAFT_TOKENS: usize = 32;
+
 /// The audio a window covers, in mel frames of 10 ms.
+/// Encoded frames come from whole encoder positions. Remaining frames may end
+/// between positions. Production windows use `for_remaining`; decoder tests can
+/// supply frame counts directly to exercise timestamp boundaries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Window {
     /// Frames the encoder saw.
@@ -36,6 +42,21 @@ pub struct Window {
 }
 
 impl Window {
+    pub(crate) fn for_remaining(
+        context: crate::AudioContext,
+        remaining: usize,
+        full: usize,
+    ) -> Result<Self> {
+        Ok(Self {
+            encoded: crate::FRAMES_PER_POSITION * context.positions(remaining, full)?,
+            remaining,
+        })
+    }
+
+    pub(crate) fn positions(&self) -> usize {
+        self.encoded / crate::FRAMES_PER_POSITION
+    }
+
     /// The furthest a window can move the clip on: never past audio the encoder has not seen.
     pub fn longest_advance(&self) -> usize {
         self.encoded.min(self.remaining)
@@ -83,7 +104,8 @@ pub struct DecodedWindow {
 ///
 /// `options` must pass [`TranscribeOptions::validate`], `window` must have encoded audio, and `model`
 /// must know the tokens of `vocab` and allow as many beams as the search is wide. `isa` is for the vector functions over the scores.
-pub fn decode_window(
+#[cfg(test)]
+pub(crate) fn decode_window(
     model: &mut dyn TokenModel,
     vocab: &Vocab,
     isa: Isa,
@@ -99,7 +121,8 @@ pub fn decode_window(
 /// one causal pass. Forcing even an agreed prefix would feed guesses
 /// back into the model, so every token is chosen anew. Wider beams and
 /// searches with fallback ignore the draft.
-pub fn decode_window_with_draft(
+#[cfg(test)]
+pub(crate) fn decode_window_with_draft(
     model: &mut dyn TokenModel,
     vocab: &Vocab,
     isa: Isa,
@@ -131,7 +154,7 @@ pub(crate) fn decode_one(
             draft
                 .iter()
                 .copied()
-                .take(room.min(32))
+                .take(room.min(DRAFT_TOKENS))
                 .take_while(|&id| id < vocab.special().end_of_text),
         );
         want.extend(len..prompt.tokens.len());

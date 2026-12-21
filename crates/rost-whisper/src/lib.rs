@@ -57,3 +57,18 @@ pub const SAMPLES_PER_FRAME: usize = 160;
 /// Mel frames per encoder position, so a position covers 20 ms. The unit of a model's audio
 /// context is positions, not frames.
 pub const FRAMES_PER_POSITION: usize = 2;
+
+/// Plausibility ceiling for alphanumeric characters per second of speech.
+pub const MAX_LETTERS_PER_SECOND: usize = 20;
+
+const FRAMES_PER_SECOND: usize = SAMPLE_RATE / SAMPLES_PER_FRAME;
+const FRAME_MILLIS: u64 = 1_000 / FRAMES_PER_SECOND as u64;
+
+fn frame_time(frames: usize) -> std::time::Duration {
+    std::time::Duration::from_millis(frames as u64 * FRAME_MILLIS)
+}
+
+/// Round down when mapping a timestamp to its containing frame.
+fn time_frame(time: std::time::Duration) -> usize {
+    usize::try_from(time.as_millis() / u128::from(FRAME_MILLIS)).expect("within one window")
+}

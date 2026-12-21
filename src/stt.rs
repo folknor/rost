@@ -2,8 +2,8 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use rost_whisper::{
-    AudioContext, Cancel, Engine, EngineOptions, Error, FRAMES_PER_POSITION, SAMPLE_RATE,
-    SAMPLES_PER_FRAME, Search, Segment, TranscribeOptions,
+    AudioContext, Cancel, Engine, EngineOptions, Error, FRAMES_PER_POSITION,
+    MAX_LETTERS_PER_SECOND, SAMPLE_RATE, SAMPLES_PER_FRAME, Search, Segment, TranscribeOptions,
 };
 use tracing::{debug, info, warn};
 
@@ -11,33 +11,21 @@ use crate::config::SttConfig;
 
 /// Known Whisper hallucination phrases that appear in silent or noisy audio.
 const HALLUCINATION_PHRASES: &[&str] = &[
-    "[MUSIC]",
-    "[music]",
-    "[Music]",
-    "[BLANK_AUDIO]",
-    "[Blank Audio]",
-    "[blank_audio]",
-    "[SOUND]",
-    "[sound]",
-    "(music)",
-    "(Music)",
-    "Thank you.",
-    "Thank you!",
-    "Thank you for watching.",
-    "Thank you for watching!",
-    "Thanks for watching.",
-    "Thanks for watching!",
-    "Subscribe",
+    "thank you.",
+    "thank you!",
+    "thank you for watching.",
+    "thank you for watching!",
+    "thanks for watching.",
+    "thanks for watching!",
     "subscribe",
-    "Like and subscribe",
-    "Please subscribe",
-    "Takk for at du så på.",
-    "Takk for at du så på!",
-    "Teksting av Nicolai Winther",
-    "Undertekster av Ai-Media",
+    "like and subscribe",
+    "please subscribe",
+    "takk for at du så på.",
+    "takk for at du så på!",
+    "teksting av nicolai winther",
+    "undertekster av ai-media",
     "...",
     "you",
-    "You",
 ];
 
 /// Samples covered by one encoder position (20 ms).
@@ -73,12 +61,11 @@ pub const LONGEST_CLIP: usize = (FULL_CONTEXT - CONTEXT_MARGIN) * SAMPLES_PER_PO
 /// Minimum N-gram size for repetition detection.
 const NGRAM_SIZE: usize = 3;
 
+/// Maximum word-group size considered by the final text filter.
+const MAX_NGRAM_SIZE: usize = 10;
+
 /// Maximum consecutive repetitions before truncating.
 const MAX_REPETITIONS: usize = 2;
-
-/// Letters and digits per second of audio that nobody says. The fastest clips
-/// behind `CONTEXT_MARGIN` had about 16.
-const MAX_LETTERS_PER_SECOND: usize = 20;
 
 /// Speech-to-text with the engine in `rost-whisper`, and røst's own filters.
 pub struct Transcriber {
@@ -136,9 +123,7 @@ impl Transcriber {
             }
         }
 
-        let text = remove_repetition_loops(&text);
-        debug!("Transcribed: {text:?}");
-        Ok(text)
+        Ok(remove_repetition_loops(&text))
     }
 
     /// Run whisper once and return the text of the segments that pass the filter.
@@ -162,7 +147,7 @@ fn options(config: &SttConfig) -> Result<TranscribeOptions> {
         .language
         .parse()
         .context("Cannot use the language in [stt]")?;
-    Ok(TranscribeOptions {
+    let options = TranscribeOptions {
         search: Search::Beam {
             width: config.beam_size.get().into(),
         },
@@ -173,7 +158,11 @@ fn options(config: &SttConfig) -> Result<TranscribeOptions> {
         suppress_non_speech: true,
         prompt: prompt(&config.vocabulary),
         ..TranscribeOptions::new(language)
-    })
+    };
+    options
+        .validate()
+        .context("Cannot use the options in [stt]")?;
+    Ok(options)
 }
 
 /// The text whisper reads before every window: the names and words of
@@ -216,7 +205,7 @@ fn join_and_filter(segments: &[Segment]) -> String {
 
 /// Whether a text has more letters and digits than can be said in a clip.
 fn is_impossibly_long(text: &str, n_samples: usize) -> bool {
-    letters(text) * 16_000 > MAX_LETTERS_PER_SECOND * n_samples
+    letters(text) * SAMPLE_RATE > MAX_LETTERS_PER_SECOND * n_samples
 }
 
 fn letters(text: &str) -> usize {
@@ -239,14 +228,14 @@ fn is_hallucination(text: &str) -> bool {
             return true;
         }
     }
-    // Also catch bracket-enclosed patterns like [anything]
-    if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() < 30 {
-        return true;
-    }
-    if trimmed.starts_with('(') && trimmed.ends_with(')') && trimmed.len() < 30 {
-        return true;
-    }
-    false
+    is_short_sound_label(trimmed)
+}
+
+// Decoder suppression masks specific tokens. This checks complete rendered segments.
+fn is_short_sound_label(text: &str) -> bool {
+    text.len() < 30
+        && ((text.starts_with('[') && text.ends_with(']'))
+            || (text.starts_with('(') && text.ends_with(')')))
 }
 
 /// Detect and remove repetition loops in transcribed text.
@@ -268,7 +257,7 @@ fn remove_repetition_loops(text: &str) -> String {
         let mut found_loop = false;
 
         // Try different N-gram sizes from NGRAM_SIZE up to half the remaining text
-        let max_n = ((words.len() - i) / 2).min(10);
+        let max_n = ((words.len() - i) / 2).min(MAX_NGRAM_SIZE);
         for n in NGRAM_SIZE..=max_n {
             let ngram = &words[i..i + n];
             let mut reps = 1;
@@ -299,7 +288,11 @@ fn remove_repetition_loops(text: &str) -> String {
         }
     }
 
-    result_words.join(" ")
+    if result_words.len() == words.len() {
+        text.to_owned()
+    } else {
+        result_words.join(" ")
+    }
 }
 
 #[cfg(test)]
@@ -396,7 +389,21 @@ mod tests {
     }
 
     #[test]
+    fn hallucination_phrases_are_distinct_and_needed() {
+        for (index, phrase) in HALLUCINATION_PHRASES.iter().enumerate() {
+            assert!(!is_short_sound_label(phrase));
+            assert!(
+                !HALLUCINATION_PHRASES[..index]
+                    .iter()
+                    .any(|other| other.eq_ignore_ascii_case(phrase))
+            );
+        }
+    }
+
+    #[test]
     fn test_repetition_loop_removal() {
+        let spaced = "one two  three\nfour five six";
+        assert_eq!(remove_repetition_loops(spaced), spaced);
         // Simple repetition: "word word word" repeated 3+ times
         let input = "hello world foo hello world foo hello world foo hello world foo bar";
         let result = remove_repetition_loops(input);

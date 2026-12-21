@@ -2,33 +2,31 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
-use std::time::Duration;
-
-use crate::FRAMES_PER_POSITION;
 use crate::cancel::Cancel;
 use crate::decoder::{self, Decoder};
 use crate::decoding::{self, DecodedWindow, TOO_SHORT, Window};
 use crate::encoder::{EncoderState, encode};
 use crate::error::Result;
+use crate::frame_time;
 use crate::kernels::{Compute, Format, Isa};
 use crate::loader;
 use crate::mel::{Mel, Spectrogram, log_mel};
 use crate::model::Model;
-use crate::options::{AudioContext, TranscribeOptions};
+use crate::options::{AudioContext, FALLBACK_BATCH_CAP, TranscribeOptions};
 use crate::pool::physical_cores;
 use crate::transcript::Transcript;
 
 mod recovery;
 
-/// How to load and run a model.
+/// How to load and run a model. The app uses defaults; rost-bench can override
+/// thread count, encoder and decoder weight formats, and audio cache format.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EngineOptions {
     /// Threads that compute, the calling one included. By default one per physical core: a second
     /// thread on a core adds nothing to kernels that keep its arithmetic units busy.
     pub threads: Option<NonZeroUsize>,
     /// Defaults to the stored format on every CPU. Expanding q5_0 also skips
-    /// activation quantization and can change the text. Choosing f32 on AVX
-    /// needs timings and a text comparison on that CPU.
+    /// activation quantization and can change the text. Explicit formats are exercised by rost-bench.
     pub encoder_weights: WeightFormat,
     pub decoder_weights: WeightFormat,
     /// Storage for decoder cross-attention keys and values. Defaults to [`Format::F32`].
@@ -95,13 +93,14 @@ impl Engine {
     ///
     /// The clip is worked through in windows. Each starts where the one before says, and encodes the
     /// audio context that [`TranscribeOptions::audio_context`] gives for what is left of the clip.
-    /// What is left counts in complete frames of 10 ms, and ten or fewer are too short to hold speech:
+    /// What is left counts in complete frames of 10 ms, and the minimum window length is set by `TOO_SHORT`:
     /// they give no text, whether they are a whole clip or its end.
     ///
     /// If a timed text ends early with substantial sound left, the engine may try the window
     /// once more in two independent parts. Each uses the configured audio context. This does
     /// not change where the next window starts. Disabling timestamps or setting an
-    /// explicit token limit disables this retry.
+    /// explicit token limit disables this retry. It can also be disabled with
+    /// [`TranscribeOptions::recover_missed_speech`].
     ///
     /// Options that the model cannot follow are refused whatever the length of the clip.
     pub fn transcribe(
@@ -241,7 +240,8 @@ impl Engine {
                 if hints.is_some() {
                     preview_tokens = std::mem::take(&mut decoded.tokens);
                 }
-                if options.timestamps
+                if options.recover_missed_speech
+                    && options.timestamps
                     && options.max_tokens.is_none()
                     && decoded.advance == window.longest_advance()
                     && decoded.tokens.last() == Some(&model.vocab.special().end_of_text)
@@ -251,15 +251,14 @@ impl Engine {
                     recovery::retry(
                         &mut decoded.segments,
                         &samples[start..end],
+                        work,
                         |cut, remaining| {
                             let parts =
                                 [mel.section(first, cut), mel.section(first + cut, remaining)];
                             let pair =
                                 pass.pair([decoder, right], audio, &parts, [cut, remaining])?;
                             let [(left, a), (right, b)] = pair;
-                            work.fallbacks += a + b;
-                            work.recovery_halves += 2;
-                            Ok((left, right))
+                            Ok((left, right, a + b))
                         },
                     )?;
                 }
@@ -294,17 +293,18 @@ impl Pass<'_> {
             &engine.compute,
             mel,
             first,
-            window.encoded / FRAMES_PER_POSITION,
+            window.positions(),
             audio,
             self.cancel,
         )?;
         // The default ladder fits in one batch. Bound extra storage
         // even for arbitrarily long caller-supplied ladders.
-        let capacity = self
-            .options
-            .search
-            .width()
-            .max(self.options.fallback_temperatures.len().min(8));
+        let capacity = self.options.search.width().max(
+            self.options
+                .fallback_temperatures
+                .len()
+                .min(FALLBACK_BATCH_CAP),
+        );
         Decoder::new(
             &engine.model.decoder,
             &engine.compute,
@@ -323,14 +323,8 @@ impl Pass<'_> {
         parts: &[Mel; 2],
         lengths: [usize; 2],
     ) -> Result<[(DecodedWindow, usize); 2]> {
-        let window = |remaining| {
-            let full = self.engine.model.dims.audio_context;
-            let positions = self.options.audio_context.positions(remaining, full)?;
-            Ok::<_, crate::Error>(Window {
-                encoded: FRAMES_PER_POSITION * positions,
-                remaining,
-            })
-        };
+        let full = self.engine.model.dims.audio_context;
+        let window = |remaining| Window::for_remaining(self.options.audio_context, remaining, full);
         let windows = [window(lengths[0])?, window(lengths[1])?];
         let [left, right] = storage;
         let mut streams = [
@@ -367,10 +361,7 @@ fn transcribe_windows(
     let mut seen = 0usize;
     while frames - first > TOO_SHORT {
         let remaining = frames - first;
-        let window = Window {
-            encoded: FRAMES_PER_POSITION * context.positions(remaining, full)?,
-            remaining,
-        };
+        let window = Window::for_remaining(context, remaining, full)?;
         let end = first + window.longest_advance();
         transcript.work.windows += 1;
         // An unfinished segment can move the next start back into audio already encoded.
@@ -381,7 +372,7 @@ fn transcribe_windows(
         let decoded = transcribe(first, window, &mut transcript.work)?;
         // Anything else would repeat audio for ever, skip some, or run past the end.
         assert!((1..=window.longest_advance()).contains(&decoded.advance));
-        let start = Duration::from_millis(10 * first as u64);
+        let start = frame_time(first);
         transcript
             .segments
             .extend(decoded.segments.into_iter().map(|mut segment| {
@@ -412,7 +403,7 @@ mod tests {
     };
 
     /// What a scripted window gives: its segments in frames from its start, and its advance.
-    type Scripted<'a> = (&'a [(u64, u64, &'a str)], usize);
+    type Scripted<'a> = (&'a [(usize, usize, &'a str)], usize);
 
     /// The windows that were asked for, as first frame, frames encoded and frames remaining, and the
     /// segments of the clip in frames.
@@ -424,8 +415,8 @@ mod tests {
             let (segments, advance) = script[asked.len()];
             asked.push((first, window.encoded, window.remaining));
             let segments = segments.iter().map(|&(start, end, text)| Segment {
-                start: Duration::from_millis(10 * start),
-                end: Duration::from_millis(10 * end),
+                start: frame_time(start),
+                end: frame_time(end),
                 text: text.to_owned(),
                 no_speech_prob: 0.0,
                 avg_logprob: 0.0,
@@ -438,7 +429,7 @@ mod tests {
         })
         .expect("it decodes");
         assert_eq!(asked.len(), script.len(), "windows");
-        let frames = |time: Duration| time.as_millis() / 10;
+        let frames = |time| crate::time_frame(time) as u128;
         let segments = transcript.segments.into_iter();
         let segments = segments.map(|s| (frames(s.start), frames(s.end), s.text));
         (asked, segments.collect())
@@ -550,7 +541,7 @@ mod tests {
         let context = options.audio_context;
         transcribe_windows(mel.audio_frames(), context, full, |first, window, _| {
             let mut audio = EncoderState::default();
-            let positions = window.encoded / 2;
+            let positions = window.positions();
             encode(
                 &model.encoder,
                 compute,
@@ -613,7 +604,7 @@ mod tests {
             heard.dedup();
             assert_eq!(heard.len(), windows);
             let end = found.segments.last().expect("not empty").end;
-            assert!(end <= Duration::from_millis(10 * frames as u64));
+            assert!(end <= frame_time(frames));
         }
     }
 

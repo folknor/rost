@@ -26,6 +26,9 @@ const SPIN: Duration = Duration::from_millis(2);
 /// How long it, or a caller waiting for the last worker, does so without yielding its core.
 const SPIN_HARD: Duration = Duration::from_micros(50);
 
+// These waits bridge work on the same pool. Tune them together against worker
+// wake latency and idle CPU use before exposing independent caller controls.
+
 type Task<'a> = dyn Fn(usize) + Sync + 'a;
 
 /// A parallel loop. Valid only while the pool's word says it is open or workers are inside.

@@ -2,6 +2,13 @@ use crate::FRAMES_PER_POSITION;
 use crate::error::{Error, Result};
 use crate::language::Language;
 
+/// Maximum beam width accepted by the engine, to bound its decoder cache.
+pub const MAX_BEAM_WIDTH: usize = 8;
+
+pub(crate) const FALLBACK_BATCH_CAP: usize = 8;
+const DEFAULT_FALLBACK_TEMPERATURES: [f32; 5] = [0.2, 0.4, 0.6, 0.8, 1.0];
+const _: () = assert!(DEFAULT_FALLBACK_TEMPERATURES.len() <= FALLBACK_BATCH_CAP);
+
 /// How to transcribe one clip.
 ///
 /// Text is never carried from one window of a clip to the next, nor between clips: that spreads
@@ -23,6 +30,8 @@ pub struct TranscribeOptions {
     /// Let the model time its text. Without it a window gives one segment
     /// and the engine does not retry a window for missed speech.
     pub timestamps: bool,
+    /// Retry timed windows that may have omitted speech. Requires timestamps and no token limit.
+    pub recover_missed_speech: bool,
     /// Never produce tokens that only describe sounds, such as brackets and music notes.
     pub suppress_non_speech: bool,
     /// The most tokens to decode per window. Text and timestamps count, the prompt and the token
@@ -32,9 +41,8 @@ pub struct TranscribeOptions {
     pub stop_on_repetition: bool,
     /// When a window decodes badly by [`Thresholds`], decode it again by sampling one sequence at
     /// each of these temperatures. Keep the first good one in list order, or the last.
-    /// Empty disables temperature fallback. By itself it leaves the engine's check for
-    /// missed speech enabled on timed text with no token limit. Each ladder index seeds its own sampler, independent
-    /// of other attempts, batch size and thread count.
+    /// Empty disables temperature fallback. Each ladder index seeds its own sampler,
+    /// independent of other attempts, batch size and thread count.
     pub fallback_temperatures: Vec<f32>,
     pub thresholds: Thresholds,
 }
@@ -48,18 +56,22 @@ impl TranscribeOptions {
             search: Search::Greedy,
             audio_context: AudioContext::Full,
             timestamps: true,
+            recover_missed_speech: true,
             suppress_non_speech: false,
             max_tokens: None,
             stop_on_repetition: true,
-            fallback_temperatures: vec![0.2, 0.4, 0.6, 0.8, 1.0],
+            fallback_temperatures: DEFAULT_FALLBACK_TEMPERATURES.to_vec(),
             thresholds: Thresholds::default(),
         }
     }
 
     /// Refuses values that cannot work with any model.
     pub fn validate(&self) -> Result<()> {
-        if self.search.width() == 0 {
-            return Err(Error::Options("a beam width of 0".to_owned()));
+        let width = self.search.width();
+        if !(1..=MAX_BEAM_WIDTH).contains(&width) {
+            return Err(Error::Options(format!(
+                "a beam width of {width}, expected 1 to {MAX_BEAM_WIDTH}"
+            )));
         }
         if self.max_tokens == Some(0) {
             return Err(Error::Options("a token limit of 0".to_owned()));
@@ -89,7 +101,8 @@ impl TranscribeOptions {
 pub enum Search {
     /// Take the likeliest token each time.
     Greedy,
-    /// Keep the `width` likeliest texts so far. Candidates are the likeliest continuations, not
+    /// Keep the `width` likeliest texts so far, up to [`MAX_BEAM_WIDTH`]. Candidates are the
+    /// likeliest continuations, not
     /// random draws as in whisper.cpp.
     Beam { width: usize },
 }
@@ -194,6 +207,12 @@ mod tests {
         let good = TranscribeOptions::new(Language::NORWEGIAN);
         assert!(good.validate().is_ok());
         let bad = [
+            TranscribeOptions {
+                search: Search::Beam {
+                    width: MAX_BEAM_WIDTH + 1,
+                },
+                ..good.clone()
+            },
             TranscribeOptions {
                 search: Search::Beam { width: 0 },
                 ..good.clone()

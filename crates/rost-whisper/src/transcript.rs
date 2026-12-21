@@ -11,6 +11,8 @@ pub struct Work {
     pub fallbacks: usize,
     /// Independent halves decoded, including discarded pairs.
     pub recovery_halves: usize,
+    /// Recovery pairs abandoned after a decode error.
+    pub recovery_failures: usize,
     /// Log-mel frames taken from an earlier job, before scaling.
     pub reused_frames: usize,
     /// Log-mel frames transformed for this job, including the right edge.
@@ -23,6 +25,7 @@ impl std::ops::AddAssign for Work {
         self.overlap_frames += other.overlap_frames;
         self.fallbacks += other.fallbacks;
         self.recovery_halves += other.recovery_halves;
+        self.recovery_failures += other.recovery_failures;
         self.reused_frames += other.reused_frames;
         self.computed_frames += other.computed_frames;
     }

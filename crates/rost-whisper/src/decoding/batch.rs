@@ -71,7 +71,12 @@ impl<'a> Session<'a> {
     ) -> Result<Self> {
         assert!(window.longest_advance() > 0);
         let width = options.search.width();
-        assert!((1..=model.max_beams()).contains(&width));
+        if !(1..=model.max_beams()).contains(&width) {
+            return Err(crate::Error::Options(format!(
+                "beam width {width} exceeds model capacity or is zero (capacity {})",
+                model.max_beams()
+            )));
+        }
         let first = if options.fallback_temperatures.is_empty() {
             Vec::new()
         } else {

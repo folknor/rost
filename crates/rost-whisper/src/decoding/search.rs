@@ -21,9 +21,8 @@ use crate::token_model::Step;
 /// look the same. "Hallo, hører du meg?" said three times and then a closing sentence is about 25
 /// tokens, and must survive. Lowering this limit for short texts was considered and refused.
 ///
-/// So a short, confident repetition gets through here. What can catch it is time, not tokens: røst
-/// decodes a whole clip again at the full context when it has more letters than can be said in its
-/// length. A repetition that fits under that rate is not caught by either.
+/// A short, confident loop can pass this check. The speech-rate ceiling in
+/// [`crate::MAX_LETTERS_PER_SECOND`] can flag some of these loops.
 const TAIL: usize = 32;
 
 /// The longest phrase whose repetition stops a text. A tail of at most this many different tokens
@@ -310,14 +309,6 @@ impl Search<'_> {
 
 /// Whether the tail is one short phrase over and over. Timestamps count as tokens, and they only go
 /// up. So something that is really said many times can be told from a loop if the model times it.
-#[cfg(test)]
-fn repeats(tokens: &[u32]) -> bool {
-    if tokens.len() <= TAIL {
-        return false;
-    }
-    repeats_tail(&tokens[tokens.len() - TAIL..])
-}
-
 fn repeats_tail(tail: &[u32]) -> bool {
     (1..=LONGEST_PHRASE).any(|phrase| tail[phrase..] == tail[..TAIL - phrase])
 }
@@ -471,15 +462,14 @@ mod tests {
     }
 
     #[test]
-    fn only_long_exact_repetition_counts() {
+    fn tail_detects_exact_repetition() {
         let cycle =
             |phrase: u32, count: usize| -> Vec<u32> { (0..phrase).cycle().take(count).collect() };
-        assert!(repeats(&cycle(1, 33)));
-        assert!(repeats(&cycle(8, 33)));
-        assert!(!repeats(&cycle(8, 32)));
-        assert!(!repeats(&cycle(9, 60)));
+        assert!(repeats_tail(&cycle(1, TAIL)));
+        assert!(repeats_tail(&cycle(8, TAIL)));
+        assert!(!repeats_tail(&cycle(9, TAIL)));
         let mut broken = cycle(4, 40);
         broken[30] = 99;
-        assert!(!repeats(&broken));
+        assert!(!repeats_tail(&broken[broken.len() - TAIL..]));
     }
 }

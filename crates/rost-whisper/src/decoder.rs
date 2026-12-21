@@ -310,11 +310,13 @@ impl<'a> Decoder<'a> {
     }
 }
 
-impl TokenModel for Decoder<'_> {
+impl Decoder<'_> {
     fn vocab_size(&self) -> usize {
         self.weights.embedding.weight.rows()
     }
+}
 
+impl TokenModel for Decoder<'_> {
     fn context_limit(&self) -> usize {
         self.text_ref().capacity()
     }

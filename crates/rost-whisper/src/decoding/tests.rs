@@ -91,10 +91,6 @@ impl<F: Fn(&[u32]) -> Vec<(u32, f32)>> Scripted<F> {
 }
 
 impl<F: Fn(&[u32]) -> Vec<(u32, f32)>> TokenModel for Scripted<F> {
-    fn vocab_size(&self) -> usize {
-        VOCAB
-    }
-
     fn context_limit(&self) -> usize {
         self.context
     }
@@ -797,4 +793,19 @@ fn draft_verification_uses_the_greedy_rules_and_stops_at_the_first_mismatch() {
         );
         assert!(matches!(result, Err(Error::Cancelled)));
     }
+}
+
+#[test]
+fn beam_width_beyond_model_capacity_returns_an_options_error() {
+    let mut model = Scripted::new(|_| vec![]);
+    model.capacity = 1;
+    let result = decode_window(
+        &mut model,
+        &vocab(),
+        Isa::detect(),
+        &beam(2),
+        WINDOW,
+        Cancel::never(),
+    );
+    assert!(matches!(result, Err(Error::Options(_))));
 }

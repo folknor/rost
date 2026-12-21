@@ -2,29 +2,37 @@
 //! for. The words can even be from the *end* of the recording, timed much too early.
 //! Appending a decode from the timestamp would then repeat them. See reference/whisper-omissions.md.
 
-use std::time::Duration;
-
-use crate::SAMPLES_PER_FRAME;
 use crate::decoding::DecodedWindow;
-use crate::error::Result;
-use crate::transcript::Segment;
+use crate::error::{Error, Result};
+use crate::transcript::{Segment, Work};
+use crate::{FRAMES_PER_SECOND, MAX_LETTERS_PER_SECOND, SAMPLES_PER_FRAME, frame_time, time_frame};
 
 #[cfg(test)]
 mod tests;
 
 const GAP: usize = 300; // Three seconds in mel frames.
+const TIMING_SLACK: usize = FRAMES_PER_SECOND;
+const PAUSE_HALF_WIDTH: usize = FRAMES_PER_SECOND / 10;
+const MIN_ACTIVITY_CONTRAST: f32 = 16.0;
+const MAX_ACTIVITY_ATTENUATION: f32 = 100.0;
+const MIN_PAUSE_ATTENUATION: f32 = 10.0;
+const MIN_LOGPROB: f32 = -0.5;
+const MIN_ADDED_WORDS: usize = 3;
+const MAX_MISSING_WORDS: usize = 2;
+const REPEATED_WORD_SPAN: usize = 8;
 
 /// Try two disjoint pieces once. Neither can itself retry or move the next window.
 pub(super) fn retry(
     original: &mut Vec<Segment>,
     samples: &[f32],
-    mut decode: impl FnMut(usize, usize) -> Result<(DecodedWindow, DecodedWindow)>,
+    work: &mut Work,
+    mut decode: impl FnMut(usize, usize) -> Result<(DecodedWindow, DecodedWindow, usize)>,
 ) -> Result<()> {
     let frames = samples.len() / SAMPLES_PER_FRAME;
     let Some(last) = original.last() else {
         return Ok(());
     };
-    let end = frame(last.end);
+    let end = time_frame(last.end);
     // Short gaps also occur when the model heard the ending. On npsc-long the
     // small model left 1.04 s. Splitting at a pause lost 29 consecutive words
     // in the middle even though both pieces passed credible(). Keep the gap
@@ -35,12 +43,21 @@ pub(super) fn retry(
     let Some(cut) = pause(samples, end) else {
         return Ok(());
     };
-    let (left, right) = decode(cut, frames - cut)?;
+    let (left, right, fallbacks) = match decode(cut, frames - cut) {
+        Ok(pair) => pair,
+        Err(Error::Cancelled) => return Err(Error::Cancelled),
+        Err(_) => {
+            work.recovery_failures += 1;
+            return Ok(());
+        }
+    };
+    work.recovery_halves += 2;
+    work.fallbacks += fallbacks;
     if !credible(&left, cut) || !credible(&right, frames - cut) {
         return Ok(());
     }
     let mut replacement = left.segments;
-    let offset = Duration::from_millis(cut as u64 * 10);
+    let offset = frame_time(cut);
     replacement.extend(right.segments.into_iter().map(|mut segment| {
         segment.start += offset;
         segment.end += offset;
@@ -50,10 +67,6 @@ pub(super) fn retry(
         *original = replacement;
     }
     Ok(())
-}
-
-fn frame(time: Duration) -> usize {
-    usize::try_from(time.as_millis() / 10).expect("within one window")
 }
 
 /// Look for modulated sound well past the timestamp, allowing a second for timing error.
@@ -70,18 +83,24 @@ fn pause(samples: &[f32], end: usize) -> Option<usize> {
     let loud = levels(&power).1;
     let active = |part: &[f32]| {
         let (low, high) = levels(part);
-        high > low * 16.0 && high * 100.0 >= loud
+        high > low * MIN_ACTIVITY_CONTRAST && high * MAX_ACTIVITY_ATTENUATION >= loud
     };
-    if !active(&power[end + 100..]) {
+    if !active(&power[end + TIMING_SLACK..]) {
         return None;
     }
 
     // Quietest 200 ms in the middle third. Both pieces must contain activity and the
     // pause must be at least 10 dB down from the louder frames.
-    let energy = |i: usize| power[i - 10..i + 10].iter().sum::<f32>();
+    let energy = |i: usize| {
+        power[i - PAUSE_HALF_WIDTH..i + PAUSE_HALF_WIDTH]
+            .iter()
+            .sum::<f32>()
+    };
     let cut = (frames / 3..2 * frames / 3).min_by_key(|&i| energy(i).to_bits())?;
-    (energy(cut) / 20.0 <= loud / 10.0 && active(&power[..cut]) && active(&power[cut..]))
-        .then_some(cut)
+    (energy(cut) / (2 * PAUSE_HALF_WIDTH) as f32 <= loud / MIN_PAUSE_ATTENUATION
+        && active(&power[..cut])
+        && active(&power[cut..]))
+    .then_some(cut)
 }
 
 /// Tenth and ninetieth percentiles, insensitive to an isolated click.
@@ -104,10 +123,10 @@ fn credible(piece: &DecodedWindow, frames: usize) -> bool {
         .filter(|c| c.is_alphanumeric())
         .count();
     piece.advance == frames
-        && frames - frame(last.end) < GAP
-        && last.avg_logprob >= -0.5
+        && frames - time_frame(last.end) < GAP
+        && last.avg_logprob >= MIN_LOGPROB
         && letters > 0
-        && letters * 100 <= frames * 20
+        && letters * FRAMES_PER_SECOND <= frames * MAX_LETTERS_PER_SECOND
 }
 
 fn words(segments: &[Segment]) -> Vec<String> {
@@ -124,12 +143,14 @@ fn words(segments: &[Segment]) -> Vec<String> {
 fn recovers(original: &[Segment], replacement: &[Segment]) -> bool {
     let before = words(original);
     let after = words(replacement);
-    if before.is_empty() || after.len() < before.len() + 3 {
+    if before.is_empty() || after.len() < before.len() + MIN_ADDED_WORDS {
         return false;
     }
-    const SPAN: usize = 8;
-    for (i, span) in after.windows(SPAN).enumerate() {
-        if after[i + SPAN..].windows(SPAN).any(|next| next == span) {
+    for (i, span) in after.windows(REPEATED_WORD_SPAN).enumerate() {
+        if after[i + REPEATED_WORD_SPAN..]
+            .windows(REPEATED_WORD_SPAN)
+            .any(|next| next == span)
+        {
             return false;
         }
     }
@@ -153,5 +174,5 @@ fn retains(before: &[String], after: &[String]) -> bool {
         }
     }
     let kept = lengths[before.len()];
-    kept * 2 >= before.len() && before.len() - kept <= 2
+    kept * 2 >= before.len() && before.len() - kept <= MAX_MISSING_WORDS
 }

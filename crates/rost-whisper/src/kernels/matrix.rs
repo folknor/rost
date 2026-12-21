@@ -158,6 +158,8 @@ impl Matrix {
     }
 
     /// Writes row `row` to `out` as floats, whatever the layout.
+    /// Token embeddings also serve as output projection weights, so this reads
+    /// the existing product layout without storing a second matrix.
     pub fn read_row(&self, row: usize, out: &mut [f32]) {
         assert!(row < self.rows);
         assert_eq!(out.len(), self.cols);

@@ -88,7 +88,7 @@ pub struct Mel {
 
 impl Mel {
     /// `data` is `[stored_frames][bins]`. Every frame after those must be `silence` in all bins.
-    pub fn new(bins: usize, audio_frames: usize, silence: f32, data: Vec<f32>) -> Self {
+    pub(crate) fn new(bins: usize, audio_frames: usize, silence: f32, data: Vec<f32>) -> Self {
         assert!(bins > 0 && data.len().is_multiple_of(bins));
         Self {
             bins,

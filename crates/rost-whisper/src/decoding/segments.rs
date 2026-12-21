@@ -25,7 +25,7 @@ pub(super) fn cut(
     let mut segments = Vec::new();
     let mut add = |start: usize, end: usize, text: String| {
         if !text.trim().is_empty() {
-            let time = |frames: usize| Duration::from_millis(10 * frames.min(whole) as u64);
+            let time = |frames: usize| crate::frame_time(frames.min(whole));
             segments.push(describe(time(start), time(end), text));
         }
     };

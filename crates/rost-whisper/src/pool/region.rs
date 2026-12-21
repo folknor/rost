@@ -143,6 +143,8 @@ impl Region {
     }
 }
 
+const YIELD_AFTER_SPINS: usize = 4096;
+
 fn changed(line: &Signal, last: usize) -> usize {
     let mut spins = 0;
     loop {
@@ -151,7 +153,7 @@ fn changed(line: &Signal, last: usize) -> usize {
             return value;
         }
         // Give a preempted peer a turn even on an oversubscribed host.
-        if spins == 4096 {
+        if spins == YIELD_AFTER_SPINS {
             thread::yield_now();
             spins = 0;
         }

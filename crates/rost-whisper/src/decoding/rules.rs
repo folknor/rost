@@ -143,9 +143,7 @@ impl Rules {
             special,
             suppressed,
             blank,
-            latest_step: options
-                .timestamps
-                .then_some(window.encoded / FRAMES_PER_POSITION),
+            latest_step: options.timestamps.then_some(window.positions()),
             remaining: window.remaining,
         }
     }

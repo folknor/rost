@@ -220,7 +220,9 @@ of the audio and the missing speech comes *before* them.
 
 ### Recovery in Engine::transcribe
 
-Only consider a whole advance with the end token, timestamps enabled
+Recovery is enabled by default and can be disabled with
+`TranscribeOptions::recover_missed_speech`. With recovery enabled, only
+consider a whole advance with the end token, timestamps enabled
 and no explicit token limit. Require at least nine seconds of audio in
 the window and three seconds after the last segment. Allow one second
 of timestamp error before checking the remaining signal. Use the tenth
@@ -235,7 +237,8 @@ the original mel scale and the caller's context policy. No overlap,
 recursion or change of advance. Each part must finish its window, leave
 less than three seconds, score at least -0.5 and have at most 20 letters
 and digits per second. These are selection rules for an optional retry.
-They never discard an original transcription.
+If the paired decode errors, keep the original and increment
+`Work::recovery_failures`. Cancellation still stops the transcription.
 
 Require at least three additional words and reject a repeated passage
 of eight words or more. Keep at least half of the original words in order
