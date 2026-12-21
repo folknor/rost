@@ -12,15 +12,15 @@ const MAX_SAMPLE: f32 = 100.0;
 
 /// A loaded Silero VAD network. Clones share its weights.
 ///
-/// With version 6.2.1 the probabilities are within 0.0001 of those ONNX Runtime gives. That is
-/// rounding: both are about as far from what the network gives in double precision.
+/// The golden test `silero_gives_what_onnx_runtime_gave` checks numerical
+/// agreement with ONNX Runtime.
 #[derive(Clone)]
 pub struct Silero {
     network: Arc<Network>,
 }
 
 impl Silero {
-    /// Loads `silero_vad.onnx`, version 5 or 6, and tries it on silence.
+    /// Loads a supported Silero VAD ONNX file and tries it on silence.
     ///
     /// Only files with a network that is known to be the one implemented here are accepted.
     pub fn load(path: &Path) -> Result<Self> {
@@ -28,7 +28,12 @@ impl Silero {
             path: path.to_owned(),
             source,
         })?;
-        let network = Arc::new(file::read(&bytes, &file::KNOWN)?);
+        Self::from_bytes(&bytes)
+    }
+
+    /// Loads a supported Silero VAD ONNX model from memory and tries it on silence.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let network = Arc::new(file::read(bytes, &file::KNOWN)?);
         let silero = Self { network };
         // Twice, so that the second frame follows another.
         let mut stream = silero.stream();

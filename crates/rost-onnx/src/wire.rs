@@ -173,6 +173,8 @@ mod tests {
         let mut too_many = minus_one;
         too_many[9] = 0x02;
         assert!(Field::Bytes(&too_many).ints(&mut ints).is_err());
+        too_many[9] = 0x80;
+        assert!(Field::Bytes(&too_many).ints(&mut ints).is_err());
         assert!(Field::Bytes(&[0x80; 11]).ints(&mut ints).is_err());
     }
 

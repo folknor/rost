@@ -30,22 +30,26 @@ const WEIGHTS: [&str; 15] = [
 /// Before one is added, its probabilities and states have to be compared with ONNX Runtime's, frame
 /// by frame, over recordings and signals at many levels. These have been. The test
 /// `silero_gives_what_onnx_runtime_gave` says how far apart they were.
-pub const KNOWN: [u64; 4] = [
-    0x3034_e8f2_c62d_cdfb, // 5.0
-    0xf1f5_d315_aa77_10fb, // 5.1 to 6.2.1
-    0x629d_23fe_cdda_7b72, // 6.3
-    0x9e10_29bf_5210_1007, // 6.3, silero_vad_16k_op15.onnx
+pub(super) const KNOWN: [(u64, &str); 4] = [
+    (0x3034_e8f2_c62d_cdfb, "5.0"),
+    (0xf1f5_d315_aa77_10fb, "5.1 to 6.2.1"),
+    (0x629d_23fe_cdda_7b72, "6.3"),
+    (0x9e10_29bf_5210_1007, "6.3 (silero_vad_16k_op15.onnx)"),
 ];
 
 /// Reads a network whose file has one of the fingerprints in `known`.
-pub fn read(file: &[u8], known: &[u64]) -> Result<Network> {
+pub fn read(file: &[u8], known: &[(u64, &str)]) -> Result<Network> {
     let model = Model::read(file).map_err(|e| Error::Model(e.to_string()))?;
     let graphs = model.graph.all();
     let found = fingerprint(file, &graphs);
-    if !known.contains(&found) {
+    if !known.iter().any(|&(fingerprint, _)| fingerprint == found) {
+        let versions = known
+            .iter()
+            .map(|&(_, label)| label)
+            .collect::<Vec<_>>()
+            .join(", ");
         return Err(Error::Model(format!(
-            "this is not a Silero VAD file that is known to work. Version 6.2.1 is one, and version 4 \
-             cannot be. The file's network has the fingerprint {found:#018x}"
+            "this is not a Silero VAD file that is known to work. Supported versions: {versions}. The file's network has the fingerprint {found:#018x}"
         )));
     }
 
@@ -193,7 +197,7 @@ mod tests {
     #[test]
     fn other_weights_load_but_another_network_does_not() {
         let original = file("reflect", BRANCHES, 0.0);
-        let known = [1, fingerprint_of(&original)];
+        let known = [(1, "unused"), (fingerprint_of(&original), "test model")];
         let trained = file("reflect", BRANCHES, 0.001);
         let [before, after] = [&original, &trained].map(|file| {
             let mut state = State::START;
@@ -210,14 +214,17 @@ mod tests {
             file("reflect", [b, a], 0.0),
         ] {
             let error = read(&other, &known).err().expect("unknown").to_string();
-            assert!(error.contains("6.2.1"), "{error}");
+            assert!(
+                error.contains("Supported versions: unused, test model"),
+                "{error}"
+            );
         }
     }
 
     #[test]
     fn weights_that_cannot_work_are_refused() {
         let file = file("reflect", BRANCHES, f32::NAN);
-        let error = read(&file, &[fingerprint_of(&file)])
+        let error = read(&file, &[(fingerprint_of(&file), "test model")])
             .err()
             .expect("not finite");
         assert!(error.to_string().contains("not finite"), "{error}");
@@ -226,9 +233,15 @@ mod tests {
     #[test]
     fn damaged_and_unrelated_files_are_refused() {
         let good = file("reflect", BRANCHES, 0.0);
-        let known = [fingerprint_of(&good)];
+        let known = [(fingerprint_of(&good), "test model")];
         assert!(read(&good[..good.len() - 1], &known).is_err());
         assert!(read(&[], &known).is_err());
-        assert!(read(&field(7, &[]), &[fingerprint_of(&field(7, &[]))]).is_err());
+        assert!(
+            read(
+                &field(7, &[]),
+                &[(fingerprint_of(&field(7, &[])), "test model")]
+            )
+            .is_err()
+        );
     }
 }

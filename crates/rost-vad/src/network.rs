@@ -1,4 +1,4 @@
-//! The 16 kHz network of Silero VAD, versions 5 and 6.
+//! The 16 kHz network used by the Silero VAD models accepted by the loader.
 //!
 //! A short-time Fourier transform, four small convolutions, a recurrent cell (LSTM) and a sigmoid:
 //! 0.7 million multiply-adds per frame. These are plain loops without instructions for particular
@@ -121,7 +121,7 @@ impl Network {
         if probability.is_finite() && remembered.copied().all(f32::is_finite) {
             Ok(probability)
         } else {
-            Err(Error::Audio)
+            Err(Error::Diverged)
         }
     }
 

@@ -43,7 +43,7 @@ impl SileroVad {
 
     /// Returns the probability (0.0-1.0) that the next frame is speech.
     ///
-    /// On error it forgets the earlier audio.
+    /// Error recovery follows the contract of [`Stream::push`].
     pub fn process(&mut self, frame: &[f32; FRAME_SAMPLES]) -> rost_vad::Result<f32> {
         let prob = self.stream.push(frame)?;
 

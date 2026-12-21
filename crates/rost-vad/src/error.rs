@@ -17,6 +17,8 @@ pub enum Error {
     Options(String),
     /// The samples cannot be audio with a full scale of 1.
     Audio,
+    /// The detector produced a non-finite result or state.
+    Diverged,
 }
 
 impl fmt::Display for Error {
@@ -25,6 +27,9 @@ impl fmt::Display for Error {
             Self::Io { path, source } => write!(f, "cannot read {}: {source}", path.display()),
             Self::Model(what) => write!(f, "unusable speech detection model: {what}"),
             Self::Options(what) => write!(f, "invalid option: {what}"),
+            Self::Diverged => {
+                f.write_str("the speech detector produced a non-finite result or state")
+            }
             Self::Audio => {
                 f.write_str("the audio has samples that are not finite or far too large")
             }
@@ -36,7 +41,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
-            Self::Model(_) | Self::Options(_) | Self::Audio => None,
+            Self::Model(_) | Self::Options(_) | Self::Audio | Self::Diverged => None,
         }
     }
 }

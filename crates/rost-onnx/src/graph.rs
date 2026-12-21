@@ -11,6 +11,7 @@ const MAX_DEPTH: usize = 32;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Model<'a> {
     /// The versions of the operator sets that the nodes use.
+    /// Declared operator sets for consumers that interpret the graph.
     pub opsets: Vec<Opset<'a>>,
     pub graph: Graph<'a>,
 }
@@ -18,6 +19,7 @@ pub struct Model<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Opset<'a> {
     /// Empty for ONNX's own operators.
+    /// Operator namespace. The empty domain denotes standard ONNX operators.
     pub domain: &'a str,
     pub version: i64,
 }
@@ -39,6 +41,7 @@ pub struct Graph<'a> {
 pub struct Node<'a> {
     pub op: &'a str,
     /// Empty for ONNX's own operators.
+    /// Operator namespace. The empty domain denotes standard ONNX operators.
     pub domain: &'a str,
     pub name: &'a str,
     /// Names of values. An empty one stands for an optional input that is left out.

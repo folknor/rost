@@ -1,6 +1,9 @@
 use crate::attempt::Attempt;
 use crate::{Threshold, frames};
 
+/// The recording ends after this many failed frames without intervening speech.
+const FAULT_LIMIT: usize = frames(2000);
+
 /// Why a recording ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum End {
@@ -27,6 +30,7 @@ pub struct EndpointOptions {
     /// The recording ends when no speech has begun after this long.
     pub no_speech_timeout_ms: u32,
     /// The recording ends here whatever is in it.
+    /// This cap can end a recording before the no-speech timeout.
     pub max_ms: u32,
 }
 
@@ -81,6 +85,7 @@ impl Endpointer {
     /// A failed frame is neither speech nor silence. Both kinds of count are
     /// reset by speech only, so a mix of silence and failures ends too.
     pub fn push(&mut self, probability: Option<f32>) -> Option<End> {
+        // Callers own the recording lifecycle and may drop it before an end.
         // Before the frame is counted, so that an attempt already under way at
         // the timeout may finish, but no new one can start.
         if !self.qualified && self.attempt.speech() == 0 && self.frames >= self.onset_limit {
@@ -100,7 +105,7 @@ impl Endpointer {
             self.unknown += 1;
         }
 
-        if self.unknown >= self.silence_limit {
+        if self.unknown >= FAULT_LIMIT {
             Some(End::Fault)
         } else if self.qualified && self.quiet >= self.silence_limit {
             Some(End::Silence)
@@ -186,7 +191,13 @@ mod tests {
         let one = frames(&[(SPEECH, 7), (QUIET, 61), (FAILED, 1), (QUIET, 99)]);
         assert_eq!(run(one), Some((End::Silence, 7 + 61 + 1 + 1)));
         let all = frames(&[(SPEECH, 7), (FAILED, 99)]);
-        assert_eq!(run(all), Some((End::Fault, 7 + 62)));
+        let mut long_silence = endpointer();
+        long_silence.silence_limit = crate::frames(10_000);
+        assert_eq!(
+            all.into_iter().find_map(|p| long_silence.push(p)),
+            Some(End::Fault)
+        );
+        assert_eq!(long_silence.frames, 7 + 62);
         assert_eq!(run(frames(&[(FAILED, 99)])), Some((End::Fault, 62)));
         let every_other = frames(&[(SPEECH, 7)])
             .into_iter()

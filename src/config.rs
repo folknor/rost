@@ -76,7 +76,7 @@ impl VadConfig {
             silence_ms: self.silence_duration_ms,
             min_speech_ms: self.min_speech_duration_ms,
             no_speech_timeout_ms: self.no_speech_timeout_ms,
-            max_ms: max_seconds * 1000,
+            max_ms: max_seconds.saturating_mul(1000),
         }
     }
 }

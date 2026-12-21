@@ -1,11 +1,11 @@
 use std::ops::Range;
 
 use crate::attempt::Attempt;
-use crate::{Error, FRAME_SAMPLES, Result, Threshold, cut_point, frames};
+use crate::{Error, FRAME_SAMPLES, Result, Threshold, cut_point, frames, whole_frames};
 
 /// What counts as speech in a clip, and how to divide it.
 ///
-/// Times are counted in whole frames, rounded down, but at least one.
+/// Times are counted in whole frames, rounded down, with a minimum of one except for padding.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClipOptions {
     pub threshold: Threshold,
@@ -77,7 +77,7 @@ pub fn speech_ranges(
     }
 
     let stretches = stretches(probabilities, options);
-    let padding = (options.padding_ms / crate::FRAME_MS) as usize;
+    let padding = whole_frames(options.padding_ms);
     let scored: Vec<Option<f32>> = probabilities.iter().copied().map(Some).collect();
     let mut ranges = Vec::new();
     for (i, stretch) in stretches.iter().enumerate() {

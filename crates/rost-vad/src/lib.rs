@@ -41,6 +41,12 @@ pub const FRAME_SAMPLES: usize = 512;
 pub const FRAME_MS: u32 = 32;
 
 /// The whole frames in a time, but at least one.
-fn frames(ms: u32) -> usize {
-    (ms / FRAME_MS).max(1) as usize
+const fn frames(ms: u32) -> usize {
+    let whole = whole_frames(ms);
+    if whole == 0 { 1 } else { whole }
+}
+
+/// The whole frames in a time, including zero for sub-frame durations.
+const fn whole_frames(ms: u32) -> usize {
+    (ms / FRAME_MS) as usize
 }
