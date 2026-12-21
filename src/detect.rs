@@ -47,7 +47,7 @@ pub fn run(
 
     let mut last_detection: Option<Instant> = None;
     let refractory_period = std::time::Duration::from_millis(1500);
-    let mut check_counter = 0u32;
+    let mut verbose_phase = 0;
 
     loop {
         let chunk = audio_stream.recv()?;
@@ -61,10 +61,10 @@ pub fn run(
                 window.remove(0);
             }
 
-            check_counter += 1;
+            verbose_phase = (verbose_phase + 1) % 6;
 
             if let Some(best_dist) = matcher.distance(&window) {
-                if verbose && check_counter.is_multiple_of(6) {
+                if verbose && verbose_phase == 0 {
                     println!("  distance: {best_dist:.4}");
                 }
 
