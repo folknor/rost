@@ -101,3 +101,9 @@ The whisper models (190 MB to 1 GB) and the Silero detector are pinned by digest
 and must be at the same path on every machine, but they are not in git, and nothing fetches them. The
 user's decision: write a download tool that fetches each model and checks its digest. Not now, there is
 more important work first.
+
+The hygiene hunt (bench-tooling scope) adds: nothing in the repository says where the pinned files come
+from, since the xxhashes say which bytes and not where from, so on a host without them brokkr's data check
+refuses with a digest rather than a source. Put the download source (HuggingFace repo and revision) next
+to each `[data.models.*]` entry in the meantime. A fetch tool should write into `models/` (ignored, owned
+by the project), not into a HuggingFace cache.
