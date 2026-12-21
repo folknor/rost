@@ -1,3 +1,4 @@
+use super::ModelError;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -6,19 +7,13 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// What can go wrong for a caller.
 #[derive(Debug)]
 pub enum Error {
-    /// The model file could not be read.
+    /// Only the path-based Silero loader opens a file.
     Io {
         path: PathBuf,
         source: std::io::Error,
     },
-    /// The model uses an unrecognized network.
-    UnknownNetwork { fingerprint: u64, supported: String },
-    /// The ONNX structure or tensor data cannot be read.
-    Damaged(crate::onnx::Error),
-    /// A model weight contains a non-finite value.
-    NonFiniteWeight { name: String },
-    /// The model violates a requirement of the Silero implementation.
-    Model(String),
+    /// The model could not be loaded.
+    Model(ModelError),
     /// An option has a value that cannot work.
     Options(OptionError),
     /// The samples cannot be audio with a full scale of 1.
@@ -27,20 +22,17 @@ pub enum Error {
     Diverged,
 }
 
+impl From<ModelError> for Error {
+    fn from(source: ModelError) -> Self {
+        Self::Model(source)
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io { path, source } => write!(f, "cannot read {}: {source}", path.display()),
-            Self::Model(what) => write!(f, "unusable speech detection model: {what}"),
-            Self::UnknownNetwork {
-                fingerprint,
-                supported,
-            } => write!(
-                f,
-                "unsupported Silero VAD network {fingerprint:#018x}. Supported versions: {supported}"
-            ),
-            Self::Damaged(source) => write!(f, "damaged speech detection model: {source}"),
-            Self::NonFiniteWeight { name } => write!(f, "{name} has values that are not finite"),
+            Self::Model(source) => fmt::Display::fmt(source, f),
             Self::Options(what) => write!(f, "invalid option: {what}"),
             Self::Diverged => {
                 f.write_str("the speech detector produced a non-finite result or state")
@@ -56,7 +48,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
-            Self::Damaged(source) => Some(source),
+            Self::Model(source) => Some(source),
             _ => None,
         }
     }

@@ -1,6 +1,7 @@
 //! Read the PyTorch and tf2onnx exports by following the inputs of each
 //! operation. Names and layer widths vary with the word. Merely finding
 //! three matrices of the right sizes would miss changes like the verifier.
+//! These exports vary by classifier, so their structure is checked directly.
 
 use super::{Classifier, Dense, Hidden, Network};
 use crate::error::{Context, Result, bail, ensure};

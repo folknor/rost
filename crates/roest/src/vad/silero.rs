@@ -4,7 +4,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::vad::network::{Network, State};
-use crate::vad::{ClipOptions, Error, FRAME_SAMPLES, FrameBuffer, Result, file, speech_ranges};
+use crate::vad::{
+    ClipOptions, Error, FRAME_SAMPLES, FrameBuffer, ModelError, Result, file, speech_ranges,
+};
 
 /// No audio with a full scale of 1 has samples beyond this. Far beyond it the network's numbers
 /// overflow. Loud audio in whole numbers of 16 bits, not scaled down, also ends up here.
@@ -44,7 +46,7 @@ impl Silero {
         for _ in 0..2 {
             stream
                 .push(&[0.0; FRAME_SAMPLES])
-                .map_err(|_| Error::Model("it cannot even tell silence".into()))?;
+                .map_err(|_| ModelError::FailedSilenceCheck)?;
         }
         Ok(silero)
     }

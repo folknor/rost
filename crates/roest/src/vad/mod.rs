@@ -25,6 +25,7 @@ mod network;
 mod silero;
 mod threshold;
 
+pub use crate::onnx::recognize::ModelError;
 pub use clip::{ClipOptions, speech_ranges};
 pub use cut::{Cut, cut_point};
 pub use endpoint::{End, EndpointOptions, Endpointer};

@@ -1,31 +1,12 @@
 //! Gets the network out of an ONNX file.
 
-use crate::onnx::{Graph, Model, Tensor, data_type};
+use crate::onnx::recognize::{Recognize, finite_weight, suffix_weight};
+use crate::onnx::{Tensor, data_type};
 
-use crate::vad::network::{BASIS, Network};
-use crate::vad::{Error, Result};
+use crate::vad::network::{BASIS, Network, WEIGHTS};
+use crate::vad::{ModelError, Result};
 
-/// The ends of the names of all weights. Each file has them twice, under different beginnings: for
-/// 16 kHz audio and for 8 kHz.
-const WEIGHTS: [&str; 15] = [
-    BASIS.0,
-    "encoder.0.reparam_conv.weight",
-    "encoder.0.reparam_conv.bias",
-    "encoder.1.reparam_conv.weight",
-    "encoder.1.reparam_conv.bias",
-    "encoder.2.reparam_conv.weight",
-    "encoder.2.reparam_conv.bias",
-    "encoder.3.reparam_conv.weight",
-    "encoder.3.reparam_conv.bias",
-    "decoder.rnn.weight_ih",
-    "decoder.rnn.weight_hh",
-    "decoder.rnn.bias_ih",
-    "decoder.rnn.bias_hh",
-    "decoder.decoder.2.weight",
-    "decoder.decoder.2.bias",
-];
-
-/// The [`fingerprint`]s of the files whose network is the one in [`crate::vad::network`].
+/// The fingerprints of the files whose network is the one in [`crate::vad::network`].
 ///
 /// Before one is added, its probabilities and states have to be compared with ONNX Runtime's, frame
 /// by frame, over recordings and signals at many levels. These have been. The test
@@ -38,65 +19,35 @@ pub(super) const KNOWN: [(u64, &str); 4] = [
 ];
 
 /// Reads a network whose file has one of the fingerprints in `known`.
-pub fn read(file: &[u8], known: &[(u64, &str)]) -> Result<(Network, u64)> {
-    let model = Model::read(file).map_err(Error::Damaged)?;
-    let found = fingerprint(&model).map_err(Error::Damaged)?;
-    if !known.iter().any(|&(fingerprint, _)| fingerprint == found) {
-        let versions = known
-            .iter()
-            .map(|&(_, label)| label)
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(Error::UnknownNetwork {
-            fingerprint: found,
-            supported: versions,
-        });
+pub fn read(file: &[u8], known: &[(u64, &'static str)]) -> Result<(Network, u64)> {
+    let (model, found) = Recognize {
+        network: "Silero VAD",
+        nested: true,
+        known,
+        blank,
     }
-
+    .read(file)?;
     let graph = model
         .graph
         .all()
         .into_iter()
-        .find(|graph| weight(graph, BASIS.0).is_ok_and(|basis| basis.shape == BASIS.1));
-    let Some(graph) = graph else {
-        return Err(Error::Model("it has no network for 16 kHz audio".into()));
-    };
-    Network::load(|name, shape| {
-        weight(graph, name)?
-            .finite_floats(name, shape)
-            .map_err(|error| match error.kind {
-                crate::onnx::ErrorKind::NonFinite => Error::NonFiniteWeight {
-                    name: name.to_owned(),
-                },
-                crate::onnx::ErrorKind::Invalid => Error::Damaged(error),
-            })
-    })
-    .map(|network| (network, found))
+        .find(|graph| suffix_weight(graph, BASIS.0).is_ok_and(|basis| basis.shape == BASIS.1))
+        .ok_or(ModelError::Missing16KhzGraph)?;
+    Network::load(|name, shape| Ok(finite_weight(suffix_weight(graph, name)?, name, shape)?))
+        .map(|network| (network, found))
 }
 
-/// The one constant of a graph whose name ends like this.
-fn weight<'g, 'a>(graph: &'g Graph<'a>, name: &str) -> Result<&'g Tensor<'a>> {
-    let mut found = graph
-        .tensors()
-        .filter_map(|(full, tensor)| full.ends_with(name).then_some(tensor));
-    match (found.next(), found.next()) {
-        (Some(tensor), None) => Ok(tensor),
-        (None, _) => Err(Error::Model(format!("{name} is missing"))),
-        _ => Err(Error::Model(format!("it has more than one {name}"))),
-    }
-}
-
-/// Keep the entire export, including both sample-rate branches and their framing,
-/// except for raw FLOAT payloads selected by the known weight names.
-fn fingerprint(model: &Model<'_>) -> crate::onnx::Result<u64> {
-    model.fingerprint(true, |name, tensor| {
-        tensor.data_type == data_type::FLOAT && WEIGHTS.iter().any(|weight| name.ends_with(weight))
-    })
+/// Keep both sample-rate branches and their framing, omitting only the raw FLOAT weight payloads.
+fn blank(name: &str, tensor: &Tensor<'_>) -> bool {
+    tensor.data_type == data_type::FLOAT
+        && WEIGHTS.iter().any(|&(suffix, _)| name.ends_with(suffix))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::onnx::Model;
+    use crate::vad::Error;
     use crate::vad::FRAME_SAMPLES;
     use crate::vad::network::State;
 
@@ -120,16 +71,8 @@ mod tests {
     /// Only as much of a graph as the reader looks at: the weights, and one node that stands for
     /// how they are used.
     fn graph(prefix: &str, basis: &[usize], mode: &str, value: f32) -> Vec<u8> {
-        let mut shapes = vec![(BASIS.0.to_owned(), basis.to_vec())];
-        // The network says itself what else it wants.
-        let asked = Network::load(|name, shape| {
-            if name != BASIS.0 {
-                shapes.push((name.to_owned(), shape.to_vec()));
-            }
-            Ok(vec![0.0; shape.iter().product()])
-        });
-        assert!(asked.is_ok());
-        assert!(shapes.iter().map(|(name, _)| name).eq(WEIGHTS.iter()));
+        let shapes =
+            WEIGHTS.map(|(name, shape)| (name, if name == BASIS.0 { basis } else { shape }));
         let mut graph = field(1, &[field(4, b"Pad"), field(3, mode.as_bytes())].concat());
         for (name, shape) in shapes {
             let len = shape.iter().product::<usize>();
@@ -167,7 +110,10 @@ mod tests {
     const BRANCHES: [&str; 2] = ["else_branch", "then_branch"];
 
     fn fingerprint_of(file: &[u8]) -> u64 {
-        fingerprint(&Model::read(file).expect("a model")).expect("a fingerprint")
+        Model::read(file)
+            .expect("a model")
+            .fingerprint(true, blank)
+            .expect("a fingerprint")
     }
 
     #[test]
@@ -192,7 +138,7 @@ mod tests {
         ] {
             let error = read(&other, &known).err().expect("unknown").to_string();
             assert!(
-                error.contains("Supported versions: unused, test model"),
+                error.contains("Supported versions: unused (0x0000000000000001), test model"),
                 "{error}"
             );
         }
@@ -204,7 +150,10 @@ mod tests {
         let error = read(&file, &[(fingerprint_of(&file), "test model")])
             .err()
             .expect("not finite");
-        assert!(matches!(error, Error::NonFiniteWeight { .. }), "{error}");
+        assert!(
+            matches!(error, Error::Model(ModelError::NonFiniteWeight { .. })),
+            "{error}"
+        );
     }
 
     #[test]
@@ -214,7 +163,10 @@ mod tests {
         let error = read(&good[..good.len() - 1], &known)
             .err()
             .expect("damaged file");
-        assert!(matches!(error, Error::Damaged(_)), "{error}");
+        assert!(
+            matches!(error, Error::Model(ModelError::Damaged(_))),
+            "{error}"
+        );
         assert!(std::error::Error::source(&error).is_some());
         assert!(read(&[], &known).is_err());
         assert!(

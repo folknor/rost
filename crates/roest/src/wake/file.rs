@@ -1,23 +1,47 @@
-use crate::error::{Context, Result, ensure};
-use crate::onnx::{Graph, Model, data_type};
+use crate::error::Result;
+use crate::onnx::recognize::{ModelError, Recognize, finite_weight};
+use crate::onnx::{Graph, data_type};
 
 /// Check the whole shared-network export. Only top-level raw FLOAT tensors
 /// with a dimension greater than one have their payloads zeroed.
-pub fn fixed<'a>(file: &'a [u8], expected: u64, name: &str) -> Result<Graph<'a>> {
-    let model = Model::read(file)?;
-    let found = model.fingerprint(false, |_, tensor| {
-        tensor.data_type == data_type::FLOAT && tensor.shape.iter().any(|&d| d > 1)
-    })?;
-    ensure!(
-        found == expected,
-        "unsupported {name} network (found {found:#018x}, expected {expected:#018x}), use the openWakeWord v0.5.1 file"
-    );
+pub fn fixed<'a>(file: &'a [u8], expected: u64, name: &'static str) -> Result<Graph<'a>> {
+    let (model, _) = Recognize {
+        network: name,
+        nested: false,
+        known: &[(expected, "openWakeWord v0.5.1")],
+        blank: |_, tensor| {
+            tensor.data_type == data_type::FLOAT && tensor.shape.iter().any(|&d| d > 1)
+        },
+    }
+    .read(file)?;
     Ok(model.graph)
 }
 
 pub fn weights(graph: &Graph<'_>, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
-    Ok(graph
+    let tensor = graph
         .tensor(name)
-        .with_context(|| format!("missing tensor {name}"))?
-        .finite_floats(name, shape)?)
+        .ok_or_else(|| ModelError::MissingWeight(name.to_owned()))?;
+    Ok(finite_weight(tensor, name, shape)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error as _;
+
+    #[test]
+    fn fixed_exports_distinguish_unknown_networks_from_parse_errors() {
+        let unknown = fixed(&[0x3a, 0], 0, "test").expect_err("unknown network");
+        assert!(matches!(
+            unknown.source().and_then(|source| source.downcast_ref::<ModelError>()),
+            Some(ModelError::UnknownNetwork { supported, .. })
+                if supported == &[(0, "openWakeWord v0.5.1")]
+        ));
+
+        let damaged = fixed(&[0x3a, 1], 0, "test").expect_err("truncated file");
+        assert!(matches!(
+            damaged.source().and_then(|source| source.downcast_ref::<ModelError>()),
+            Some(ModelError::Damaged(error)) if error.offset.is_some()
+        ));
+    }
 }

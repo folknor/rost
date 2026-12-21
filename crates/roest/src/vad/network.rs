@@ -33,6 +33,39 @@ const CONVOLUTIONS: [(usize, usize, usize); 4] =
 /// What the weights are called at the end of their names, and their shapes.
 pub const BASIS: (&str, &[usize]) = ("stft.forward_basis_buffer", &[2 * BINS, 1, WINDOW]);
 
+const GATES: usize = 4 * HIDDEN;
+
+/// In load order. File exports can prefix these names independently for each sample rate.
+pub(super) const WEIGHTS: [(&str, &[usize]); 15] = [
+    BASIS,
+    (
+        "encoder.0.reparam_conv.weight",
+        &[CONVOLUTIONS[0].1, CONVOLUTIONS[0].0, KERNEL],
+    ),
+    ("encoder.0.reparam_conv.bias", &[CONVOLUTIONS[0].1]),
+    (
+        "encoder.1.reparam_conv.weight",
+        &[CONVOLUTIONS[1].1, CONVOLUTIONS[1].0, KERNEL],
+    ),
+    ("encoder.1.reparam_conv.bias", &[CONVOLUTIONS[1].1]),
+    (
+        "encoder.2.reparam_conv.weight",
+        &[CONVOLUTIONS[2].1, CONVOLUTIONS[2].0, KERNEL],
+    ),
+    ("encoder.2.reparam_conv.bias", &[CONVOLUTIONS[2].1]),
+    (
+        "encoder.3.reparam_conv.weight",
+        &[CONVOLUTIONS[3].1, CONVOLUTIONS[3].0, KERNEL],
+    ),
+    ("encoder.3.reparam_conv.bias", &[CONVOLUTIONS[3].1]),
+    ("decoder.rnn.weight_ih", &[GATES, HIDDEN]),
+    ("decoder.rnn.weight_hh", &[GATES, HIDDEN]),
+    ("decoder.rnn.bias_ih", &[GATES]),
+    ("decoder.rnn.bias_hh", &[GATES]),
+    ("decoder.decoder.2.weight", &[1, HIDDEN, 1]),
+    ("decoder.decoder.2.bias", &[1]),
+];
+
 pub struct Network {
     /// `[2 * BINS, WINDOW]`: the cosines of all frequencies, then the sines.
     basis: Vec<f32>,
@@ -74,30 +107,50 @@ struct Convolution {
 impl Network {
     /// Takes the weights from `get`, which gives the one with a name and shape.
     pub fn load(mut get: impl FnMut(&str, &[usize]) -> Result<Vec<f32>>) -> Result<Self> {
-        let basis = get(BASIS.0, BASIS.1)?;
-        let convolutions = CONVOLUTIONS
-            .iter()
-            .enumerate()
-            .map(|(i, &(inputs, outputs, stride))| {
-                let name = |part| format!("encoder.{i}.reparam_conv.{part}");
-                let weight = get(&name("weight"), &[outputs, inputs, KERNEL])?;
-                let bias = get(&name("bias"), &[outputs])?;
-                Ok(Convolution::new(&weight, bias, inputs, stride))
-            })
-            .collect::<Result<_>>()?;
-        let gates = 4 * HIDDEN;
-        let from_input = get("decoder.rnn.weight_ih", &[gates, HIDDEN])?;
-        let from_hidden = get("decoder.rnn.weight_hh", &[gates, HIDDEN])?;
-        let input_bias = get("decoder.rnn.bias_ih", &[gates])?;
-        let hidden_bias = get("decoder.rnn.bias_hh", &[gates])?;
+        let [
+            basis,
+            conv0,
+            bias0,
+            conv1,
+            bias1,
+            conv2,
+            bias2,
+            conv3,
+            bias3,
+            from_input,
+            from_hidden,
+            input_bias,
+            hidden_bias,
+            output,
+            output_bias,
+        ] = WEIGHTS;
+        let mut load = |(name, shape)| get(name, shape);
+        let basis = load(basis)?;
+        let convolutions = [
+            (conv0, bias0),
+            (conv1, bias1),
+            (conv2, bias2),
+            (conv3, bias3),
+        ]
+        .into_iter()
+        .zip(CONVOLUTIONS)
+        .map(|((weight, bias), (inputs, _, stride))| {
+            Ok(Convolution::new(
+                &load(weight)?,
+                load(bias)?,
+                inputs,
+                stride,
+            ))
+        })
+        .collect::<Result<_>>()?;
         Ok(Self {
             basis,
             convolutions,
-            from_input,
-            from_hidden,
-            gate_bias: add(&input_bias, &hidden_bias),
-            output: get("decoder.decoder.2.weight", &[1, HIDDEN, 1])?,
-            output_bias: get("decoder.decoder.2.bias", &[1])?[0],
+            from_input: load(from_input)?,
+            from_hidden: load(from_hidden)?,
+            gate_bias: add(&load(input_bias)?, &load(hidden_bias)?),
+            output: load(output)?,
+            output_bias: load(output_bias)?[0],
         })
     }
 

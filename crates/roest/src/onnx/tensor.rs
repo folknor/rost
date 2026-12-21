@@ -1,5 +1,5 @@
 use crate::onnx::wire::Fields;
-use crate::onnx::{Error, ErrorKind, Result, error};
+use crate::onnx::{Result, error};
 
 /// ONNX's numbers for the types of a tensor's elements that can be read here.
 pub mod data_type {
@@ -93,27 +93,6 @@ impl<'a> Tensor<'a> {
             Data::Floats(values) => Some(values),
             _ => None,
         })
-    }
-
-    /// Reads a weight with the expected shape and rejects non-finite values.
-    pub fn finite_floats(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
-        if self.shape != shape {
-            return error(format!(
-                "{name} has shape {:?}, expected {shape:?}",
-                self.shape
-            ));
-        }
-        let values = self.floats()?;
-        if values.iter().all(|value| value.is_finite()) {
-            Ok(values)
-        } else {
-            Err(Error {
-                message: format!("{name} has values that are not finite"),
-                kind: ErrorKind::NonFinite,
-                offset: None,
-                field_path: Vec::new(),
-            })
-        }
     }
 
     /// The elements of a tensor of 64-bit integers, in row-major order.

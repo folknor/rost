@@ -10,6 +10,7 @@ mod file;
 mod mel;
 
 pub use crate::error::{Error, Result};
+pub use crate::onnx::recognize::ModelError;
 pub use classifier::Classifier;
 pub use embedding::Encoder;
 pub use mel::Mel;

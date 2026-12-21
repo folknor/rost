@@ -15,6 +15,7 @@
 //! copyright notice, and has to go along with every copy.
 
 mod graph;
+pub(crate) mod recognize;
 mod tensor;
 mod wire;
 
@@ -27,17 +28,10 @@ use std::fmt;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error {
     pub message: String,
-    pub kind: ErrorKind,
     /// Zero-based byte offset of the field, when available.
     pub offset: Option<usize>,
     /// Protobuf field numbers from the outermost message to the failing field.
     pub field_path: Vec<u64>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ErrorKind {
-    Invalid,
-    NonFinite,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -60,7 +54,6 @@ impl std::error::Error for Error {}
 fn error<T>(what: impl Into<String>) -> Result<T> {
     Err(Error {
         message: what.into(),
-        kind: ErrorKind::Invalid,
         offset: None,
         field_path: Vec::new(),
     })
