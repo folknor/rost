@@ -338,15 +338,12 @@ an enrollment and drives `Listener`. Until then, nothing. (wake "the big one",
 
 ## APP-021 - Protect voice data outside the live transcription logger
 
-- `src/main.rs` logs the transcript from the explicit `transcribe` command
-  as well as printing it to stdout. Drop the log copy.
 - `ROST_DUMP_WAV` records outside dictations and uses default file permissions
   under the umask. Create dumps privately, including when replacing files.
-- Enrollment files contain voice embeddings and are written in plaintext
-  relative to the working directory. Create them privately in an owned location.
 - An invalid `PULSE_SERVER` setting can echo a hostname in the error.
-- Bench text output is intentional for manual use. Prevent bench scripts from
-  selecting text-printing modes and test the Lua argv contract.
+- Add explicit coverage that both live benchmark scripts omit `--show-text`.
+  The scripts already construct fixed argument sets without the flag, and the
+  transcribe benchmark test already checks its entire argument list.
 
 ## APP-025 - Wake sound and embedding conversion comments need updating
 

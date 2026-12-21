@@ -1,4 +1,5 @@
-use std::io::Write;
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -30,8 +31,41 @@ impl<'a> WordName<'a> {
         Ok(Self(name))
     }
 
-    pub(crate) fn path(&self) -> PathBuf {
+    fn legacy_path(&self) -> PathBuf {
         Path::new("enrollments").join(format!("{}.json", self.0))
+    }
+
+    fn path(&self) -> Result<PathBuf> {
+        let base = crate::audio::env::var("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| {
+                let home = PathBuf::from(crate::audio::env::var("HOME")?);
+                home.is_absolute().then(|| home.join(".local/share"))
+            })
+            .context("Set XDG_DATA_HOME or HOME to an absolute path")?;
+        Ok(base
+            .join("rost/enrollments")
+            .join(format!("{}.json", self.0)))
+    }
+
+    pub(crate) fn load(&self) -> Result<(PathBuf, EnrollmentData)> {
+        let path = self.path()?;
+        match std::fs::read_to_string(&path) {
+            Ok(contents) => {
+                let data = EnrollmentData::parse(&contents)
+                    .with_context(|| format!("Cannot use enrollment file {path:?}"))?;
+                Ok((path, data))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let path = self.legacy_path();
+                let data = EnrollmentData::load(&path)?;
+                Ok((path, data))
+            }
+            Err(error) => {
+                Err(error).with_context(|| format!("Failed to read enrollment file: {path:?}"))
+            }
+        }
     }
 }
 
@@ -174,8 +208,18 @@ impl EnrollmentData {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent)
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
             .with_context(|| format!("Failed to create directory: {parent:?}"))?;
+        let metadata = std::fs::symlink_metadata(parent)?;
+        // The private directory must belong to the effective user creating the file.
+        let uid = unsafe { libc::geteuid() };
+        ensure!(
+            metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o077 == 0,
+            "Enrollment directory must be owned by the current user and private: {parent:?}"
+        );
         let json =
             serde_json::to_string_pretty(self).context("Failed to serialize enrollment data")?;
         let mut tmp = tempfile::NamedTempFile::new_in(parent)
@@ -197,7 +241,7 @@ pub fn run(
     vad_model_path: &str,
     audio_config: &AudioConfig,
 ) -> Result<()> {
-    let path = WordName::parse(name)?.path();
+    let path = WordName::parse(name)?.path()?;
     ensure!(num_samples >= 2, "Enrollment requires at least two samples");
     let mut extractor =
         EmbeddingExtractor::new(models_dir).context("Failed to initialize embedding extractor")?;
@@ -339,7 +383,7 @@ mod tests {
             assert!(WordName::parse(name).is_err(), "{name:?}");
         }
         assert_eq!(
-            WordName::parse("word_1-ok")?.path(),
+            WordName::parse("word_1-ok")?.legacy_path(),
             Path::new("enrollments/word_1-ok.json")
         );
         Ok(())
@@ -388,50 +432,6 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_saves_leave_one_complete_enrollment() -> Result<()> {
-        let dir = tempfile::tempdir_in(".")?;
-        let path = dir.path().join("word.json");
-        let first = EnrollmentData::from_arrays(
-            "word".into(),
-            vec![vec![[0.5; EMBEDDING_DIM]; 3]; 2],
-            MODELS,
-        )?;
-        let second = EnrollmentData::from_arrays(
-            "word".into(),
-            vec![vec![[0.25; EMBEDDING_DIM]; 16]; 2],
-            MODELS,
-        )?;
-        let start = std::sync::Barrier::new(2);
-        std::thread::scope(|scope| -> Result<()> {
-            let (start_ref, path_ref, first_ref) = (&start, &path, &first);
-            let writer = scope.spawn(move || {
-                start_ref.wait();
-                first_ref.save(path_ref)
-            });
-            start.wait();
-            let result = second.save(&path);
-            writer
-                .join()
-                .map_err(|_| anyhow::anyhow!("Enrollment writer panicked"))??;
-            result
-        })?;
-        let saved = std::fs::read_to_string(&path)?;
-        assert!(
-            saved == serde_json::to_string_pretty(&first)?
-                || saved == serde_json::to_string_pretty(&second)?
-        );
-        assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn current_version_round_trips() -> Result<()> {
-        let samples = vec![vec![[0.5; EMBEDDING_DIM]; 3]; 2];
-        let data = EnrollmentData::from_arrays("submit".into(), samples.clone(), MODELS)?;
-        let parsed = EnrollmentData::parse(&serde_json::to_string(&data)?)?;
-        assert_eq!(parsed.name, "submit");
-        assert_eq!(parsed.models, MODELS);
-    #[test]
     fn recording_stops_at_the_same_frame_across_receive_boundaries() -> Result<()> {
         let mut config = VadConfig::for_enrollment("");
         config.min_speech_duration_ms = 32;
@@ -466,6 +466,57 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn concurrent_saves_leave_one_complete_enrollment() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir_in(".")?;
+        let private = dir.path().join("private");
+        let path = private.join("word.json");
+        std::fs::DirBuilder::new().mode(0o700).create(&private)?;
+        std::fs::write(&path, "old enrollment")?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+        let first = EnrollmentData::from_arrays(
+            "word".into(),
+            vec![vec![[0.5; EMBEDDING_DIM]; 3]; 2],
+            MODELS,
+        )?;
+        let second = EnrollmentData::from_arrays(
+            "word".into(),
+            vec![vec![[0.25; EMBEDDING_DIM]; 16]; 2],
+            MODELS,
+        )?;
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| -> Result<()> {
+            let (start_ref, path_ref, first_ref) = (&start, &path, &first);
+            let writer = scope.spawn(move || {
+                start_ref.wait();
+                first_ref.save(path_ref)
+            });
+            start.wait();
+            let result = second.save(&path);
+            writer
+                .join()
+                .map_err(|_| anyhow::anyhow!("Enrollment writer panicked"))??;
+            result
+        })?;
+        assert_eq!(std::fs::metadata(&path)?.mode() & 0o777, 0o600);
+        let saved = std::fs::read_to_string(&path)?;
+        assert!(
+            saved == serde_json::to_string_pretty(&first)?
+                || saved == serde_json::to_string_pretty(&second)?
+        );
+        assert_eq!(std::fs::read_dir(private)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn current_version_round_trips() -> Result<()> {
+        let samples = vec![vec![[0.5; EMBEDDING_DIM]; 3]; 2];
+        let data = EnrollmentData::from_arrays("submit".into(), samples.clone(), MODELS)?;
+        let parsed = EnrollmentData::parse(&serde_json::to_string(&data)?)?;
+        assert_eq!(parsed.name, "submit");
+        assert_eq!(parsed.models, MODELS);
         assert_eq!(parsed.threshold, data.threshold);
         assert!((parsed.threshold - 0.05).abs() < 1e-6);
         assert_eq!(parsed.to_arrays(), samples);

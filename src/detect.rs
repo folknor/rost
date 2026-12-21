@@ -7,7 +7,7 @@ use crate::audio::AudioStream;
 use crate::config::AudioConfig;
 use crate::dtw;
 use crate::embedding::{EMBEDDING_DIM, EmbeddingExtractor};
-use crate::enroll::{EnrollmentData, WordName};
+use crate::enroll::WordName;
 
 /// Run live detection against enrolled templates.
 pub fn run(
@@ -17,8 +17,7 @@ pub fn run(
     audio_config: &AudioConfig,
     verbose: bool,
 ) -> Result<()> {
-    let path = WordName::parse(name)?.path();
-    let enrollment = EnrollmentData::load(&path)?;
+    let (path, enrollment) = WordName::parse(name)?.load()?;
     let mut extractor =
         EmbeddingExtractor::new(models_dir).context("Failed to initialize embedding extractor")?;
     ensure!(
