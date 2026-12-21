@@ -373,6 +373,9 @@ fn transcribe_windows(
         };
         let end = first + window.longest_advance();
         transcript.work.windows += 1;
+        // An unfinished segment can move the next start back into audio already encoded.
+        // With small and medium q5_0, the transcribe bench's long and npsc-long clips
+        // each took two windows with zero overlap. Advancing farther could drop speech.
         transcript.work.overlap_frames += seen.min(end).saturating_sub(first);
         seen = seen.max(end);
         let decoded = transcribe(first, window, &mut transcript.work)?;
