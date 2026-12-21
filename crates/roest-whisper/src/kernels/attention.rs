@@ -52,8 +52,8 @@ pub(super) fn compute(
         }
     }
     let groups = &groups[..n];
-    let heads = groups[0].1.prefix().heads();
-    let width = queries.width() / heads;
+    let heads = groups[0].1.shape.heads;
+    let width = groups[0].1.shape.width;
     let batch = Batch {
         queries,
         groups,

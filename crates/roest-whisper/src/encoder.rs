@@ -6,7 +6,7 @@ pub(crate) mod reference;
 use crate::FRAMES_PER_POSITION;
 use crate::cancel::Cancel;
 use crate::error::Result;
-use crate::kernels::{AudioInputs, Compute, Format, KeyValues, Rows, Window};
+use crate::kernels::{AudioCache, AudioInputs, Compute, Format, Rows, Window, WindowCache};
 use crate::mel::Mel;
 use crate::model::{CONV_KERNEL, DecoderWeights, EncoderWeights};
 
@@ -23,7 +23,7 @@ pub struct EncoderState {
     pub(crate) rows: Vec<f32>,
     window: Window,
     /// The keys and values of one layer at a time, with room for the model's whole audio context.
-    keys_values: Option<KeyValues>,
+    keys_values: Option<WindowCache>,
     /// The model's audio context, once a window was encoded.
     context: usize,
 }
@@ -34,7 +34,7 @@ pub struct EncoderState {
 #[derive(Debug, Default)]
 pub(crate) struct Audio {
     inputs: AudioInputs,
-    pub layers: Vec<KeyValues>,
+    pub layers: Vec<AudioCache>,
 }
 
 impl EncoderState {
@@ -53,17 +53,11 @@ impl EncoderState {
         assert!(self.positions > 0, "no encoded window");
         assert_eq!(self.rows.len(), self.positions * state);
         assert_eq!(weights.audio.norm.gain.len(), state);
-        let fits = |c: &KeyValues| {
-            compute.accepts(c)
-                && c.heads() == heads
-                && c.state() == state
-                && c.format() == format
-                && c.capacity() >= context
-        };
+        let fits = |c: &AudioCache| c.fits(compute, heads, state, context, format);
         if audio.layers.len() != layers || !audio.layers.iter().all(fits) {
             audio.layers.clear();
             audio.layers.resize_with(layers, || {
-                compute.key_values_with_format(heads, state, context, format)
+                compute.audio_cache(heads, state, context, format)
             });
         }
         audio
@@ -130,15 +124,10 @@ pub fn encode(
     }
 
     state.context = most;
-    let fits = |cache: &KeyValues| {
-        compute.accepts(cache)
-            && cache.heads() == weights.heads
-            && cache.state() == width
-            && cache.capacity() >= most
-    };
+    let fits = |cache: &WindowCache| cache.fits(compute, weights.heads, width, most);
     if !state.keys_values.as_ref().is_some_and(fits) {
         // Reserved, not touched: only what windows write is ever initialized.
-        state.keys_values = Some(compute.key_values(weights.heads, width, most));
+        state.keys_values = Some(compute.window_cache(weights.heads, width, most));
     }
     let keys_values = state.keys_values.as_mut().expect("made above");
     for layer in &weights.layers {

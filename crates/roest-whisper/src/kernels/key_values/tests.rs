@@ -1,0 +1,227 @@
+use super::super::{Isa, tests::compute};
+use super::*;
+
+/// Rows of 8 values, all different.
+fn rows(count: u8) -> Vec<f32> {
+    (0..count * 8).map(f32::from).collect()
+}
+
+/// What `cache`, with two heads of two values, holds at `position`, laid out as it was stored.
+fn read(run: Run<'_>, position: usize) -> Vec<f32> {
+    let shape = *run.shape;
+    let lane = position % shape.lanes();
+    let get = |i: usize, offset| {
+        let at: usize = shape.head(i / 2, position) + offset;
+        match run.source {
+            Source::Rows(data) => data[at],
+            Source::Floats(data) => data[at / LINE].0[at % LINE],
+            Source::Halves(data) => from_half(data[at / LINE].get(at % LINE)),
+        }
+    };
+    let keys = (0..4).map(|i| get(i, shape.key(lane, i % 2)));
+    let values = (0..4).map(|i| get(i, shape.value(lane, i % 2)));
+    keys.chain(values).collect()
+}
+
+/// What the cache keeps of `rows`.
+fn kept(format: Format, rows: &[f32]) -> Vec<f32> {
+    match format {
+        Format::F32 => rows.to_vec(),
+        Format::Bf16 => rows.iter().map(|&x| from_half(to_half(x))).collect(),
+    }
+}
+
+#[test]
+fn halves_round_to_nearest_even_and_keep_what_is_not_a_number() {
+    assert_eq!(to_half(1.0), 0x3f80);
+    // Halfway between two: to the even one, either way.
+    assert_eq!(to_half(f32::from_bits(0x3f80_8000)), 0x3f80);
+    assert_eq!(to_half(f32::from_bits(0x3f81_8000)), 0x3f82);
+    assert_eq!(to_half(f32::from_bits(0x3f80_8001)), 0x3f81);
+    assert_eq!(to_half(-0.0), 0x8000);
+    assert_eq!(to_half(f32::INFINITY), 0x7f80);
+    assert_eq!(to_half(f32::MAX), 0x7f80);
+    assert!(from_half(to_half(f32::from_bits(0x7f80_0001))).is_nan());
+    assert!(from_half(to_half(f32::NAN)).is_nan());
+    let mut half = Half::default();
+    half.set(3, 0x1234);
+    half.set(11, 0xabcd);
+    assert_eq!(
+        (half.get(3), half.get(11), half.0[3]),
+        (0x1234, 0xabcd, 0x1234_abcd)
+    );
+}
+
+#[test]
+fn rows_come_back_rounded_in_halves() {
+    let rows: Vec<f32> = rows(31).iter().map(|x| x * 1.001 + 0.3).collect();
+    for isa in Isa::all() {
+        for (first, count) in [(0, 31), (16, 15), (5, 7), (14, 17), (17, 1)] {
+            let mut cache = compute(isa, 1).audio_cache(2, 4, 33, Format::Bf16);
+            cache.store(0, Rows::dense(&rows[..8 * first.max(1)], 8));
+            let new: Vec<f32> = rows[..8 * count].iter().map(|x| -x).collect();
+            cache.store(first, Rows::dense(&new, 8));
+            let expected = [&rows[..8 * first], &new[..]].concat();
+            check(cache.all(1), &[&kept(Format::Bf16, &expected)]);
+        }
+    }
+}
+
+fn check(cache: Run<'_>, expected: &[&[f32]]) {
+    let expected = expected.concat();
+    assert_eq!(cache.len * 8, expected.len());
+    for (i, expected) in expected.as_chunks::<8>().0.iter().enumerate() {
+        assert_eq!(read(cache, i), expected, "position {i}");
+    }
+}
+
+#[test]
+fn rows_come_back_wherever_the_chunks_are_cut() {
+    let rows = rows(31);
+    for isa in Isa::all() {
+        for (first, count) in [(0, 31), (16, 15), (5, 7), (14, 17), (17, 1)] {
+            let mut cache = compute(isa, 1).text_cache(2, 4, 33);
+            cache.store(0, Rows::dense(&rows[..8 * first.max(1)], 8));
+            let new: Vec<f32> = rows[..8 * count].iter().map(|x| -x).collect();
+            cache.store(first, Rows::dense(&new, 8));
+            check(cache.first(cache.len(), 1), &[&rows[..8 * first], &new]);
+        }
+    }
+}
+
+#[test]
+fn abandoned_writes_hide_the_suffix_and_can_be_retried() {
+    let rows = rows(20);
+    for isa in Isa::all() {
+        let mut cache = compute(isa, 1).text_cache(2, 4, 33);
+        cache.store(0, Rows::dense(&rows, 8));
+        {
+            let _abandoned = cache.0.begin(18, 15);
+        }
+        check(cache.first(cache.len(), 1), &[&rows[..8 * 18]]);
+        cache.store(18, Rows::dense(&rows[..8], 8));
+        check(cache.first(cache.len(), 1), &[&rows[..8 * 18], &rows[..8]]);
+        cache.store(1, Rows::dense(&rows[..8], 8));
+        check(cache.first(cache.len(), 1), &[&rows[..8], &rows[..8]]);
+    }
+}
+
+#[test]
+fn runs_can_be_cut_anywhere() {
+    let mut cache = compute(Isa::detect(), 1).text_cache(1, 2, 9);
+    cache.store(0, Rows::dense(&[0.; 36], 4));
+    let runs = [cache.causal(4, 3), cache.first(9, 0), cache.first(7, 2)];
+    let seen = |runs: &[Run<'_>]| -> Vec<usize> {
+        let each = runs
+            .iter()
+            .flat_map(|run| (0..run.queries).map(|i| run.seen(i)));
+        each.collect()
+    };
+    for first in 0..5 {
+        for end in first..=5 {
+            let mut buf = runs;
+            let some = Run::slice(&runs, first, end - first, &mut buf);
+            assert_eq!(seen(some), [5, 6, 7, 7, 7][first..end]);
+        }
+    }
+}
+
+/// Lines that are initialized.
+fn touched(cache: &AudioCache) -> usize {
+    match cache.source() {
+        Source::Rows(data) => data.len().div_ceil(LINE),
+        Source::Floats(data) => data.len(),
+        Source::Halves(data) => data.len(),
+    }
+}
+
+#[test]
+fn only_chunks_that_were_written_are_initialized() {
+    let rows = rows(20);
+    for isa in Isa::all() {
+        for format in [Format::F32, Format::Bf16] {
+            let mut cache = compute(isa, 1).audio_cache(2, 4, 1000, format);
+            assert_eq!(touched(&cache), 0);
+            cache.store(0, Rows::dense(&rows, 8));
+            let lines = cache.shape().size(20).div_ceil(LINE);
+            assert_eq!(touched(&cache), lines);
+            // Used again, it keeps what it has and shows only what is written now.
+            let other: Vec<f32> = rows[..24].iter().map(|x| -x).collect();
+            cache.store(0, Rows::dense(&other, 8));
+            assert_eq!(touched(&cache), lines);
+            check(cache.all(1), &[&kept(format, &other)]);
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "cannot fit")]
+fn sizes_that_wrap_are_refused() {
+    compute(Isa::detect(), 1).text_cache(1, usize::MAX, 1);
+}
+
+#[test]
+#[should_panic(expected = "missing")]
+fn gaps_are_refused() {
+    let mut cache = compute(Isa::detect(), 1).text_cache(1, 2, 3);
+    cache.store(1, Rows::dense(&[0.0; 4], 4));
+}
+
+#[test]
+fn audio_strips_can_start_inside_a_line_and_leave_padding() {
+    const WIDTH: usize = 19;
+    const HEADS: usize = 2;
+    const STATE: usize = HEADS * WIDTH;
+    const COUNT: usize = LINE + 1;
+    let rows: Vec<_> = (0..COUNT * 2 * STATE)
+        .map(|i| f32::from(u16::try_from(i).expect("small")) / 3.0)
+        .collect();
+    for isa in Isa::all().filter(|isa| matches!(isa, Isa::Vector(_))) {
+        let compute = compute(isa, 2);
+        for format in [Format::F32, Format::Bf16] {
+            let mut cache = compute.audio_cache(HEADS, STATE, COUNT, format);
+            AudioCache::write_heads(
+                std::slice::from_mut(&mut cache),
+                COUNT,
+                compute.pool(),
+                |h, dst| {
+                    for (position, row) in rows.as_chunks::<{ 2 * STATE }>().0.iter().enumerate() {
+                        for (offset, key) in [(0, true), (STATE, false)] {
+                            let head = &row[offset + h * WIDTH..][..WIDTH];
+                            dst.write(position, 0, key, &head[..7]);
+                            dst.write(position, 7, key, &head[7..]);
+                        }
+                    }
+                },
+            );
+            let run = cache.all(1);
+            let get = |line: usize, lane: usize| match run.source {
+                Source::Rows(_) => panic!("expected panels"),
+                Source::Floats(data) => data[line].0[lane],
+                Source::Halves(data) => from_half(data[line].get(lane)),
+            };
+            for (position, row) in kept(format, &rows)
+                .as_chunks::<{ 2 * STATE }>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                for h in 0..HEADS {
+                    let lane = position % LINE;
+                    let keys = run.shape.key_lines(h, position - lane);
+                    for col in 0..WIDTH {
+                        let value = run.shape.value_line(h, position, col / LINE);
+                        assert_eq!(
+                            get(keys.start + col, lane).to_bits(),
+                            row[h * WIDTH + col].to_bits()
+                        );
+                        assert_eq!(
+                            get(value, col % LINE).to_bits(),
+                            row[STATE + h * WIDTH + col].to_bits()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

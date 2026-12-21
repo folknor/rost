@@ -115,21 +115,19 @@ pub(super) fn attention(pool: &Pool, queries: Rows<'_>, runs: &[Run<'_>], out: &
         .collect();
     pool.for_each_chunk(out, queries.width(), &|i, out| {
         let (run, index, seen) = rows[i];
-        let heads = run.prefix().heads();
-        let width = queries.width() / heads;
-        // At most a few thousand, so the conversion is exact.
-        #[allow(clippy::cast_precision_loss)]
-        let scale = 1.0 / (width as f32).sqrt();
+        let width = run.shape.width;
+        let scale = run.shape.attention_scale();
+        let row = run.rows(index);
         let query = queries.row(i);
         for (head, out) in out.chunks_exact_mut(width).enumerate() {
             let query = &query[head * width..][..width];
             let mut scores: Vec<f32> = (0..seen)
-                .map(|at| dot(query, run.row(head, index, at).0) * scale)
+                .map(|at| dot(query, row(head, at).0) * scale)
                 .collect();
             softmax(&mut scores);
             out.fill(0.0);
             for (at, score) in scores.iter().enumerate() {
-                for (out, value) in out.iter_mut().zip(run.row(head, index, at).1) {
+                for (out, value) in out.iter_mut().zip(row(head, at).1) {
                     *out += score * value;
                 }
             }

@@ -7,7 +7,7 @@ use super::buffer::{self, LINE, Line};
 use super::matrix::{GROUP, Packed, Panels, Product, ScalarProduct, VectorProduct};
 use super::products::InputBlock;
 use super::q5_0::BLOCK;
-use super::{Compute, Epilogue, KeyValues, Linear, Rows, VectorIsa, vector};
+use super::{AudioCache, Compute, Epilogue, Linear, Rows, VectorIsa, vector};
 
 /// One strip is a whole quantization block. No two tasks can own part of the
 /// same block, even when expand and contract use different weight formats.
@@ -77,7 +77,7 @@ impl<'a> Gemm<'a> {
         }
     }
 
-    pub(super) fn audio(&self, caches: &mut [KeyValues]) {
+    pub(super) fn audio(&self, caches: &mut [AudioCache]) {
         match self {
             Self::Scalar(product, rows) => {
                 audio_rows(product.layer, rows.count(), caches, |first, count, out| {
@@ -94,7 +94,7 @@ impl<'a> Gemm<'a> {
 fn audio_rows(
     layer: &Linear,
     positions: usize,
-    caches: &mut [KeyValues],
+    caches: &mut [AudioCache],
     write: impl Fn(usize, usize, &mut [f32]),
 ) {
     let width = layer.weight.rows();
@@ -152,10 +152,10 @@ impl<'a> VectorGemm<'a> {
     /// One stacked product. Each task owns one head of one layer,
     /// both K and V, for the whole window. The only f32 intermediate
     /// is a strip of sums, even when the caches are bf16.
-    fn audio(&self, caches: &mut [KeyValues]) {
+    fn audio(&self, caches: &mut [AudioCache]) {
         let state = self.layer.weight.cols();
-        let width = caches[0].width();
-        let heads = caches[0].heads();
+        let width = caches[0].shape().width;
+        let heads = caches[0].shape().heads;
         assert_eq!(self.layer.weight.rows(), caches.len() * 2 * state);
         if !width.is_multiple_of(STRIP) {
             return audio_rows(self.layer, self.count, caches, |first, count, out| {
@@ -174,26 +174,18 @@ impl<'a> VectorGemm<'a> {
                 .write(out, Epilogue::Store);
             });
         }
-        let mut destinations: Vec<_> = caches
-            .iter_mut()
-            .flat_map(|cache| cache.audio_heads(self.count))
-            .collect();
-        self.pool.for_each_chunk(&mut destinations, 1, &|i, dst| {
+        AudioCache::write_heads(caches, self.count, self.pool, |i, dst| {
             let first = i / heads * 2 * state + i % heads * width;
             for offset in [0, state] {
                 for col in (0..width).step_by(STRIP) {
                     self.strip(first + offset + col, |pos, sums, bias| {
                         let mut row = [0.0; STRIP];
                         vector::finish(self.isa, sums, bias, Epilogue::Store, &mut row);
-                        dst[0].write(pos, col, offset == 0, &row);
+                        dst.write(pos, col, offset == 0, &row);
                     });
                 }
             }
         });
-        drop(destinations);
-        for cache in caches {
-            cache.finish(self.count);
-        }
     }
 
     pub(super) fn gelu_blocks(&self, out: &mut [InputBlock]) {

@@ -1,7 +1,7 @@
 //! The arithmetic: everything that gains from vector instructions goes through here.
 //!
 //! [`Compute`] has the operations that spread over threads, [`Isa`] the ones on a single slice.
-//! Build weights ([`Matrix`]) and caches ([`KeyValues`]) through the same [`Compute`].
+//! Build weights ([`Matrix`]) and caches ([`TextCache`], [`AudioCache`]) through the same [`Compute`].
 //! AVX and AVX2 share a panel layout. Scalar kernels require plain rows.
 //! Dispatch on the checked enum at the operation boundary. Only the vector
 //! arm can enter the SIMD kernels, which share one implementation per operation.
@@ -38,13 +38,14 @@ pub(crate) use window::{Inputs as AudioInputs, Window};
 use std::num::NonZeroUsize;
 
 pub use isa::{Isa, Level, VectorIsa};
-pub use key_values::{Branches, Format, KeyValues, Run, Seen};
+use key_values::Seen;
+pub use key_values::{AudioCache, Format, Run, TextCache};
 pub use matrix::Matrix;
 use matrix::Product;
 pub use q5_0::{BLOCK as Q5_0_BLOCK, BLOCK_BYTES as Q5_0_BLOCK_BYTES, dequantize, f16_to_f32};
 
 pub(crate) use buffer::{LINE as PANEL, with_floats};
-pub(crate) use key_values::Part;
+pub(crate) use key_values::{StepTable, WindowCache};
 
 use crate::error::Result;
 use crate::pool::Pool;
@@ -253,7 +254,7 @@ impl Compute {
     pub fn attention(&self, queries: Rows<'_>, runs: &[Run<'_>], out: &mut [f32]) {
         let state = queries.width();
         assert_eq!(Some(out.len()), queries.count().checked_mul(state));
-        self.check_runs(queries, runs);
+        Self::check_runs(queries, runs);
         self.for_blocks(out, state, ATTENTION_BLOCK, &|first, out| {
             let count = out.len() / state;
             let mut block = [runs[0]; ATTENTION_BLOCK];
@@ -262,27 +263,16 @@ impl Compute {
         });
     }
 
-    fn check_runs(&self, queries: Rows<'_>, runs: &[Run<'_>]) {
+    fn check_runs(queries: Rows<'_>, runs: &[Run<'_>]) {
         let total = runs
             .iter()
             .fold(0usize, |sum, run| sum.saturating_add(run.queries));
         assert_eq!(total, queries.count(), "runs do not cover the queries");
         // So that the threads can divide the rows of all runs by heads.
-        let heads = runs.first().map(|run| run.prefix().heads());
+        let heads = runs.first().map(|run| run.shape.heads);
         for run in runs {
-            assert!(self.accepts(run.prefix()), "incompatible cache layout");
-            assert_eq!(run.prefix().state(), queries.width());
-            assert_eq!(Some(run.prefix().heads()), heads);
-            if let Seen::Branches(branches) = run.seen {
-                branches.check(run.source, run.queries);
-                continue;
-            }
-            let most = run.most_seen();
-            assert!(
-                (1..=run.source.len()).contains(&most) && run.seen(0) > 0,
-                "a query sees {most} of {} positions",
-                run.source.len()
-            );
+            assert_eq!(run.shape.state(), queries.width());
+            assert_eq!(Some(run.shape.heads), heads);
         }
     }
 
@@ -351,7 +341,7 @@ impl Compute {
     ) {
         let state = queries.width();
         assert_eq!(Some(rows.len()), queries.count().checked_mul(state));
-        self.check_runs(queries, runs);
+        Self::check_runs(queries, runs);
         self.for_blocks(rows, state, ATTENTION_BLOCK, &|first, rows| {
             let count = rows.len() / state;
             let mut block = [runs[0]; ATTENTION_BLOCK];
@@ -364,15 +354,15 @@ impl Compute {
     }
 
     /// Normalizes and projects decoder self-attention rows into queries
-    /// and the corresponding cache parts.
-    pub(crate) fn project<'a>(
+    /// and passes the corresponding key and value rows to the cache writers.
+    pub(crate) fn project<T>(
         &self,
         norm: &LayerNorm,
         layer: &Linear,
         input: Rows<'_>,
         queries: &mut [f32],
-        parts: impl Iterator<Item = Part<'a>>,
-    ) {
+        store: impl FnOnce(Rows<'_>) -> T,
+    ) -> T {
         let (wide, count, state) = (layer.weight.rows(), input.count(), input.width());
         assert_eq!(wide, 3 * state);
         assert_eq!(queries.len(), count * state);
@@ -390,15 +380,8 @@ impl Compute {
             {
                 to.copy_from_slice(&from[..state]);
             }
-            let keys_values = Rows::dense(products, wide).columns(state, 2 * state);
-            let mut first = 0;
-            for part in parts {
-                let n = part.count();
-                part.write(keys_values.slice(first, n));
-                first += n;
-            }
-            assert_eq!(first, count);
-        });
+            store(Rows::dense(products, wide).columns(state, 2 * state))
+        })
     }
 }
 

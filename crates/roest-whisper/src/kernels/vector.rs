@@ -10,12 +10,13 @@
 
 use super::buffer::{Half, LINE, Line};
 use super::isa::{Avx, Avx2, VectorIsa};
-use super::key_values::{Branches, KeyValues, Lines};
+use super::key_values::{Shape, Source, TextCache, WindowCache};
 use super::matrix::{Group, Matrix, Packed};
 use super::products::InputBlock;
 use super::q5_0::BLOCK;
 use super::simd::Simd;
 use super::{Epilogue, LAYER_NORM_EPSILON, LayerNorm, Rows};
+use crate::beams::Branches;
 
 /// Defines a function that takes a [`VectorIsa`] and calls `body` compiled for it.
 ///
@@ -692,7 +693,7 @@ fn sum_values<S: Simd, U: Unit>(
     s: S,
     scores: &[f32],
     stride: usize,
-    source: &KeyValues,
+    source: &Shape,
     lines_of: &[U],
     head: usize,
     seen: usize,
@@ -703,7 +704,7 @@ fn sum_values<S: Simd, U: Unit>(
     const TOGETHER: usize = 4 * LINE;
 
     let count = scores.len() / stride;
-    let step = source.padded_width() / LINE;
+    let step = source.value_stride();
     for first in (0..seen).step_by(TOGETHER) {
         let some = (seen - first).min(TOGETHER);
         let whole = some / LINE;
@@ -717,7 +718,7 @@ fn sum_values<S: Simd, U: Unit>(
             let scores = Rows::new(&scores[at..], count, depth * segments, stride);
             for (strip, sums) in sums.chunks_exact_mut(count).enumerate() {
                 let panel = Panel {
-                    data: &lines_of[source.line(head, at) + source.width() + strip..],
+                    data: &lines_of[source.value_line(head, at, strip)..],
                     depth,
                     step,
                     segments,

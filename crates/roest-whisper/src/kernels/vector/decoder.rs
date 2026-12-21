@@ -54,11 +54,12 @@ fn attention_body<S: Simd>(
     scores: &mut [[f32; LINE]],
     result: &mut [[f32; LINE]],
 ) {
-    match run.prefix().lines() {
-        Lines::Floats(lines) => {
+    match run.source {
+        Source::Rows(_) => panic!("incompatible cache layout"),
+        Source::Floats(lines) => {
             attention_in(s, queries, run, lines, head, positions, scores, result);
         }
-        Lines::Halves(lines) => {
+        Source::Halves(lines) => {
             attention_in(s, queries, run, lines, head, positions, scores, result);
         }
     }
@@ -78,10 +79,10 @@ fn attention_in<S: Simd, U: Unit>(
     scores: &mut [[f32; LINE]],
     result: &mut [[f32; LINE]],
 ) {
-    let source = run.prefix();
+    let source = run.shape;
     let start = positions.start;
     let len = positions.len();
-    let seen = len.min(source.len().saturating_sub(start));
+    let seen = len.min(run.len.saturating_sub(start));
     let count = queries.count();
     let (stats, sums) = result.split_at_mut(count);
     let suffix = match run.seen {
@@ -89,19 +90,17 @@ fn attention_in<S: Simd, U: Unit>(
         _ => None,
     };
     let lines_of = if seen > 0 {
-        &lines_of[start / LINE * source.chunk_lines()..]
+        &lines_of[source.chunk_line(start)..]
     } else {
         lines_of
     };
-    // At most a few thousand, so the conversion is exact.
-    #[allow(clippy::cast_precision_loss)]
-    let scale = 1.0 / (queries.width() as f32).sqrt();
+    let scale = source.attention_scale();
     // The last panel can have positions that are not seen. They get scores, which nothing reads.
     let lines = len.div_ceil(LINE);
     let tile = &mut sums[..count];
     for line in 0..seen.div_ceil(LINE) {
         tile.fill([0.0; LINE]);
-        let keys = &lines_of[source.line(head, line * LINE)..][..source.width()];
+        let keys = &lines_of[source.key_lines(head, line * LINE)];
         float_tiles(s, queries, Panel::dense(keys), tile);
         for (scores, tile) in scores[line..].iter_mut().step_by(lines).zip(&*tile) {
             *scores = *tile;
@@ -118,7 +117,7 @@ fn attention_in<S: Simd, U: Unit>(
         if let Some(branches) = suffix {
             let query = queries.row(i);
             for (j, score) in scores[recent..len].iter_mut().enumerate() {
-                let (key, _) = branches.row(run.source, head, i, start + recent - source.len() + j);
+                let (key, _) = branches.row(head, i, start + recent - run.len + j);
                 let mut dot = 0.0;
                 for (&q, &k) in query.iter().zip(key) {
                     dot = s.mul_add_scalar(q, k, dot);
@@ -161,8 +160,7 @@ fn attention_in<S: Simd, U: Unit>(
         );
         for (i, scores) in scores.chunks_exact(stride).enumerate() {
             for (j, &weight) in scores[recent..len].iter().enumerate() {
-                let (_, value) =
-                    branches.row(run.source, head, i, start + recent - source.len() + j);
+                let (_, value) = branches.row(head, i, start + recent - run.len + j);
                 for (sum, value) in sums[i..].iter_mut().step_by(count).zip(value.chunks(LINE)) {
                     let (chunks, tail) = value.as_chunks::<8>();
                     for (sum, chunk) in sum.as_chunks_mut().0.iter_mut().zip(chunks) {
@@ -180,7 +178,7 @@ fn attention_in<S: Simd, U: Unit>(
 #[inline(always)]
 fn causal_values<S: Simd, U: Unit>(
     s: S,
-    source: &KeyValues,
+    source: &Shape,
     head: usize,
     lines_of: &[U],
     scores: Rows<'_>,
@@ -191,7 +189,7 @@ fn causal_values<S: Simd, U: Unit>(
     // Never multiply a masked weight by a future value, even by zero.
     // Continue the same dot product over the short triangular fringe.
 
-    let step = source.padded_width() / LINE;
+    let step = source.value_stride();
     for i in 1..count {
         let mut at = common;
         let end = scores.width().min(common + i);
@@ -200,7 +198,7 @@ fn causal_values<S: Simd, U: Unit>(
             let depth = (end - at).min(LINE - lane);
             let row = Rows::dense(&scores.row(i)[at..][..depth], depth);
             for (strip, sum) in sums[i..].iter_mut().step_by(count).enumerate() {
-                let base = source.line(head, at - lane) + source.width() + lane * step + strip;
+                let base = source.value_line(head, at, strip);
                 let panel = Panel {
                     data: &lines_of[base..],
                     depth,
@@ -226,8 +224,8 @@ impl Panels {
     #[inline(always)]
     fn new(branches: Branches<'_>, start: usize, len: usize) -> Self {
         Self {
-            offset: start.saturating_sub(branches.prefix.len()),
-            end: (start + len - branches.prefix.len()).min(branches.panels.len() * LINE),
+            offset: start.saturating_sub(branches.prefix_len),
+            end: (start + len - branches.prefix_len).min(branches.panels.len() * LINE),
         }
     }
 
@@ -260,18 +258,15 @@ fn score_panels<S: Simd>(
     len: usize,
 ) -> usize {
     let count = queries.count();
-    let source = branches.prefix;
-    let mut recent = source.len().saturating_sub(start);
+    let mut recent = branches.prefix_len.saturating_sub(start);
     let panels = Panels::new(branches, start, len);
     for block in panels.blocks() {
         let (lo, hi) = panels.lanes(block);
         let mut first = 0;
         while first < count {
             let (panel, stop) = panel_group(branches, block, first, count);
-            let Lines::Floats(data) = panel.lines() else {
-                unreachable!()
-            };
-            let keys = &data[panel.line(head, 0)..][..source.width()];
+            let data = panel.lines();
+            let keys = &data[panel.shape().key_lines(head, 0)];
             let local = &mut tile[..stop - first];
             local.fill([0.; LINE]);
             float_tiles(
@@ -308,16 +303,14 @@ fn sum_panels<S: Simd>(
         let mut first = 0;
         while first < count {
             let (panel, end) = panel_group(branches, block, first, count);
-            let Lines::Floats(data) = panel.lines() else {
-                unreachable!()
-            };
+            let data = panel.lines();
             let weights = scores
                 .slice(first, end - first)
-                .columns(branches.prefix.len() + block * LINE + lo - start, hi - lo);
-            let step = panel.padded_width() / LINE;
+                .columns(branches.prefix_len + block * LINE + lo - start, hi - lo);
+            let step = panel.shape().value_stride();
             for (strip, out) in sums.chunks_exact_mut(count).enumerate() {
                 let values = Panel {
-                    data: &data[panel.line(head, 0) + panel.width() + lo * step + strip..],
+                    data: &data[panel.shape().value_line(head, lo, strip)..],
                     depth: hi - lo,
                     step,
                     segments: 1,
@@ -337,7 +330,7 @@ fn panel_group(
     block: usize,
     first: usize,
     count: usize,
-) -> (&KeyValues, usize) {
+) -> (&TextCache, usize) {
     let panel = branches.panel(first, block);
     let mut end = first + 1;
     while end < count && std::ptr::eq(branches.panel(end, block), panel) {

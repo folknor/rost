@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 use roest_whisper::kernels::{
-    Compute, Epilogue, Format, Isa, KeyValues, LayerNorm, Level, Linear, Matrix, Q5_0_BLOCK,
-    Q5_0_BLOCK_BYTES, Rows, Run, Seen,
+    Compute, Epilogue, Format, Isa, LayerNorm, Level, Linear, Matrix, Q5_0_BLOCK, Q5_0_BLOCK_BYTES,
+    Rows, Run, TextCache,
 };
 use serde_json::json;
 
@@ -190,35 +190,15 @@ fn measure(kernel: Kernel, count: u32, compute: &Compute) -> Result<Timed> {
             let weight = compute.matrix_f32(VOCAB, STATE, &noise(VOCAB * STATE, 1))?;
             linear(compute, count, weight, BEAMS, Epilogue::Store)
         }
-        Kernel::AttentionEncoder => {
-            let source = cache(compute, AUDIO, 3);
-            let run = Run {
-                source: &source,
-                queries: AUDIO,
-                seen: Seen::First(AUDIO),
-            };
-            attention(compute, count, &[run])
-        }
+        Kernel::AttentionEncoder => attention_audio(compute, count, AUDIO),
         Kernel::AttentionText => attention_text(compute, count, TEXT),
         Kernel::AttentionTextLong => attention_text(compute, count, LONG_TEXT),
         Kernel::AttentionPrefill => {
             let source = cache(compute, PROMPT, 3);
-            let run = Run {
-                source: &source,
-                queries: PROMPT,
-                seen: Seen::Causal { before: 0 },
-            };
+            let run = source.causal(0, PROMPT);
             attention(compute, count, &[run])
         }
-        Kernel::AttentionAudio => {
-            let source = cache(compute, AUDIO, 3);
-            let run = Run {
-                source: &source,
-                queries: BEAMS,
-                seen: Seen::First(AUDIO),
-            };
-            attention(compute, count, &[run])
-        }
+        Kernel::AttentionAudio => attention_audio(compute, count, BEAMS),
         Kernel::AttentionAudioSmallBeam1F32 => audio_layers(SMALL, 1, Format::F32),
         Kernel::AttentionAudioSmallBeam1Bf16 => audio_layers(SMALL, 1, Format::Bf16),
         Kernel::AttentionAudioSmallBeam5F32 => audio_layers(SMALL, 5, Format::F32),
@@ -287,7 +267,7 @@ fn linear(compute: &Compute, count: u32, weight: Matrix, rows: usize, epilogue: 
 }
 
 fn attention(compute: &Compute, count: u32, runs: &[Run<'_>]) -> Timed {
-    let rows: usize = runs.iter().map(|run| run.queries).sum();
+    let rows: usize = runs.iter().map(Run::queries).sum();
     let queries = noise(rows * STATE, 2);
     let queries = Rows::dense(&queries, STATE);
     repeat(count, rows * STATE, |out| {
@@ -297,16 +277,20 @@ fn attention(compute: &Compute, count: u32, runs: &[Run<'_>]) -> Timed {
 
 /// One step of every beam, each with `text` tokens of its own behind it.
 fn attention_text(compute: &Compute, count: u32, text: usize) -> Timed {
-    let sources: Vec<KeyValues> = (3..).take(BEAMS).map(|s| cache(compute, text, s)).collect();
+    let sources: Vec<TextCache> = (3..).take(BEAMS).map(|s| cache(compute, text, s)).collect();
     let runs: Vec<Run<'_>> = sources
         .iter()
-        .map(|source| Run {
-            source,
-            queries: 1,
-            seen: Seen::Causal { before: text - 1 },
-        })
+        .map(|source| source.causal(text - 1, 1))
         .collect();
     attention(compute, count, &runs)
+}
+
+/// All queries see the same full window, with one layer of f32 keys and values.
+fn attention_audio(compute: &Compute, count: u32, queries: usize) -> Timed {
+    let mut source = compute.audio_cache(HEADS, STATE, AUDIO, Format::F32);
+    let rows = noise(AUDIO * 2 * STATE, 3);
+    source.store(0, Rows::dense(&rows, 2 * STATE));
+    attention(compute, count, &[source.all(queries)])
 }
 
 /// A full decoder step's worth of cross-attention, with independently populated layer caches.
@@ -323,7 +307,7 @@ fn attention_audio_layers(
 ) -> Timed {
     let caches: Vec<_> = (3..layers + 3)
         .map(|seed| {
-            let mut cache = compute.key_values_with_format(heads, state, AUDIO, format);
+            let mut cache = compute.audio_cache(heads, state, AUDIO, format);
             let rows = noise(AUDIO * 2 * state, seed);
             cache.store(0, Rows::dense(&rows, 2 * state));
             cache
@@ -336,19 +320,15 @@ fn attention_audio_layers(
             .zip(queries.chunks_exact(beams * state))
             .zip(out.chunks_exact_mut(beams * state))
         {
-            let run = Run {
-                source,
-                queries: beams,
-                seen: Seen::First(AUDIO),
-            };
+            let run = source.all(beams);
             compute.attention(Rows::dense(black_box(queries), state), &[run], out);
         }
     })
 }
 
 /// Keys and values for `positions` positions.
-fn cache(compute: &Compute, positions: usize, seed: u32) -> KeyValues {
-    let mut cache = compute.key_values(HEADS, STATE, positions);
+fn cache(compute: &Compute, positions: usize, seed: u32) -> TextCache {
+    let mut cache = compute.text_cache(HEADS, STATE, positions);
     let rows = noise(positions * 2 * STATE, seed);
     cache.store(0, Rows::dense(&rows, 2 * STATE));
     cache

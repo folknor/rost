@@ -23,6 +23,7 @@ pub struct Line(pub [f32; LINE]);
 pub struct Half(pub [u32; LINE / 2]);
 
 impl Half {
+    #[cfg(test)]
     pub fn get(&self, i: usize) -> u16 {
         let word = self.0[i % 8];
         // The cast keeps the half that is asked for.

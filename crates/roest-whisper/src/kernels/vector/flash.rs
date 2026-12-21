@@ -9,7 +9,7 @@ const POSITIONS: usize = 64;
 entry! {
     /// One head, with the result in strips of 16 columns, all queries per strip.
     flash => flash_body(
-        queries: Rows<'_>, source: &KeyValues, head: usize, sums: &mut [[f32; LINE]]
+        queries: Rows<'_>, source: &WindowCache, head: usize, sums: &mut [[f32; LINE]]
     )
 }
 
@@ -17,13 +17,12 @@ entry! {
 fn flash_body<S: Simd>(
     s: S,
     queries: Rows<'_>,
-    source: &KeyValues,
+    source: &WindowCache,
     head: usize,
     sums: &mut [[f32; LINE]],
 ) {
-    let Lines::Floats(data) = source.lines() else {
-        unreachable!("encoder self-attention uses f32")
-    };
+    let data = source.lines();
+    let shape = source.shape();
     let count = queries.count();
     assert!(count <= QUERIES);
     sums.fill([0.0; LINE]);
@@ -34,15 +33,14 @@ fn flash_body<S: Simd>(
     // stale lanes, which are excluded from both softmax and the product.
     let mut scores = [[0.0; LINE]; QUERIES * POSITIONS / LINE];
     let mut dots = [[0.0; LINE]; QUERIES];
-    #[allow(clippy::cast_precision_loss)]
-    let scale = 1.0 / (queries.width() as f32).sqrt();
+    let scale = shape.attention_scale();
     for first in (0..source.len()).step_by(POSITIONS) {
         let seen = POSITIONS.min(source.len() - first);
         let panels = seen.div_ceil(LINE);
-        let data = &data[first / LINE * source.chunk_lines()..];
+        let data = &data[shape.chunk_line(first)..];
         let scores = &mut scores[..count * panels];
         for panel in 0..panels {
-            let keys = &data[source.line(head, panel * LINE)..][..source.width()];
+            let keys = &data[shape.key_lines(head, panel * LINE)];
             let dots = &mut dots[..count];
             dots.fill([0.0; LINE]);
             float_tiles(s, queries, Panel::dense(keys), dots);
@@ -71,7 +69,7 @@ fn flash_body<S: Simd>(
             maxima[i] = max;
             totals[i] = powers(s, row, max, totals[i]);
         }
-        sum_values(s, scores, stride, source, data, head, seen, sums);
+        sum_values(s, scores, stride, &shape, data, head, seen, sums);
     }
     if source.len() > POSITIONS {
         for i in 0..count {

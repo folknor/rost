@@ -7,7 +7,7 @@ use super::gemm::{Gemm, Input};
 use super::products::InputBlock;
 use super::q5_0::BLOCK;
 use super::{
-    Compute, Epilogue, Isa, KeyValues, LayerNorm, Linear, Rows, Run, Seen, VectorIsa, vector,
+    AudioCache, Compute, Epilogue, Isa, LayerNorm, Linear, Rows, VectorIsa, WindowCache, vector,
 };
 use crate::model::{FeedForward, SelfAttention};
 
@@ -70,7 +70,7 @@ impl Inputs {
         compute: &Compute,
         projection: &crate::model::AudioProjection,
         rows: &[f32],
-        mut caches: &mut [KeyValues],
+        mut caches: &mut [AudioCache],
     ) {
         let state = projection.norm.gain.len();
         let stacks = &projection.stacks;
@@ -108,22 +108,19 @@ impl Inputs {
         &mut self,
         compute: &Compute,
         queries: Rows<'_>,
-        source: &KeyValues,
+        source: &WindowCache,
         next: &Linear,
     ) -> Input<'_> {
         let state = queries.width();
         assert_eq!(state, next.weight.cols());
-        assert_eq!(state, source.state());
-        assert!(compute.accepts(source), "incompatible cache layout");
+        let shape = source.shape();
+        assert_eq!(state, shape.state());
+        assert!(shape.accepts(compute), "incompatible cache layout");
         let len = queries.count() * state;
-        let width = source.width();
+        let width = shape.width;
         let Isa::Vector(isa) = compute.isa() else {
             let out = self.floats(len);
-            let run = Run {
-                source,
-                queries: queries.count(),
-                seen: Seen::First(source.len()),
-            };
+            let run = source.all(queries.count());
             compute.attention(queries, &[run], out);
             return Input::Floats(Rows::dense(out, state));
         };
@@ -169,20 +166,21 @@ fn heads<T: Send>(
     pool: &crate::pool::Pool,
     isa: VectorIsa,
     queries: Rows<'_>,
-    source: &KeyValues,
+    source: &WindowCache,
     out: &mut [T],
     per_head: usize,
     emit: impl Fn(&[f32], &mut [T]) + Sync,
 ) {
     use vector::flash::{QUERIES, flash};
     let count = queries.count();
-    let width = source.width();
+    let shape = source.shape();
+    let width = shape.width;
     let padded = count.next_multiple_of(QUERIES);
     // Transpose just the row references. Each task can then write directly
     // to its disjoint columns in the row-major input of the next GEMM.
     let mut rows: Vec<&mut [T]> = Vec::new();
-    rows.resize_with(source.heads() * padded, || &mut []);
-    for (i, row) in out.chunks_exact_mut(per_head * source.heads()).enumerate() {
+    rows.resize_with(shape.heads * padded, || &mut []);
+    for (i, row) in out.chunks_exact_mut(per_head * shape.heads).enumerate() {
         for (h, dst) in row.chunks_exact_mut(per_head).enumerate() {
             rows[h * padded + i] = dst;
         }
@@ -192,8 +190,8 @@ fn heads<T: Send>(
         let first = task * QUERIES % padded;
         let n = QUERIES.min(count - first);
         let q = queries.slice(first, n).columns(head * width, width);
-        buffer::with_floats(n * source.padded_width() + width, |scratch| {
-            let (sums, row) = scratch.split_at_mut(n * source.padded_width());
+        buffer::with_floats(n * shape.padded + width, |scratch| {
+            let (sums, row) = scratch.split_at_mut(n * shape.padded);
             let sums = sums.as_chunks_mut().0;
             flash(isa, q, source, head, sums);
             for (i, dst) in out[..n].iter_mut().enumerate() {
@@ -224,7 +222,7 @@ impl Window {
         norm: &LayerNorm,
         layer: &SelfAttention,
         rows: &mut [f32],
-        cache: &mut KeyValues,
+        cache: &mut WindowCache,
     ) {
         let state = norm.gain.len();
         let qkv = &layer.query_key_value;
@@ -232,7 +230,7 @@ impl Window {
         let products = self.wide.floats(3 * rows.len());
         Gemm::new(compute, qkv, x).write(products, Epilogue::Store);
         let products = Rows::dense(products, 3 * state);
-        cache.store_window(compute.pool(), products.columns(state, 2 * state));
+        cache.store(compute.pool(), products.columns(state, 2 * state));
         let queries = products.columns(0, state);
         let found = self.narrow.attend(compute, queries, cache, &layer.out);
         Gemm::new(compute, &layer.out, found).write(rows, Epilogue::Add);

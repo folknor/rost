@@ -1,16 +1,16 @@
 //! The self-attention cache of several texts that keep branching off each other.
 
-use crate::kernels::{Branches, Compute, KeyValues, Part, Seen};
+use crate::kernels::{Compute, PANEL, Rows, Run, StepTable, TextCache};
 
 /// One packed prefix, then packed panels, then up to one panel of recent positions.
 /// Each recent position holds the beams in the order they were projected in, however
 /// often they have since been selected, dropped or reordered. Unused storage is spare.
 #[derive(Debug)]
 struct Layer {
-    prefix: KeyValues,
-    steps: Vec<KeyValues>,
+    prefix: TextCache,
+    steps: Vec<StepTable>,
     /// Full panels after the prefix, one per distinct surviving ancestry.
-    panels: Vec<Vec<KeyValues>>,
+    panels: Vec<Vec<TextCache>>,
 }
 
 /// Keys and values for up to `max_beams` texts of equal length, in every decoder layer.
@@ -58,7 +58,7 @@ impl Compute {
         BeamCache {
             layers: (0..layers)
                 .map(|_| Layer {
-                    prefix: self.key_values(heads, state, capacity),
+                    prefix: self.text_cache(heads, state, capacity),
                     steps: Vec::new(),
                     panels: Vec::new(),
                 })
@@ -93,12 +93,7 @@ impl BeamCache {
         state: usize,
         capacity: usize,
     ) -> bool {
-        let cache = &self.layers[0].prefix;
-        self.capacity() == capacity
-            && self.layers.len() == layers
-            && compute.accepts(cache)
-            && cache.heads() == heads
-            && cache.state() == state
+        self.layers.len() == layers && self.layers[0].prefix.fits(compute, heads, state, capacity)
     }
 
     /// Keeps the storage for a new search, which may have a different width.
@@ -129,7 +124,7 @@ impl BeamCache {
     /// Forgets everything and starts a step with one empty text, for a prompt of any length.
     pub fn reset(&mut self) {
         for layer in &mut self.layers {
-            layer.prefix.clear();
+            layer.prefix.truncate(0);
         }
         // With no path, none of the step tables are reachable.
         self.paths[0].clear();
@@ -144,9 +139,7 @@ impl BeamCache {
     pub(crate) fn rewind(&mut self, len: usize) {
         assert!(!self.stepping && (1..=self.layers[0].prefix.len()).contains(&len));
         for layer in &mut self.layers {
-            // A zero-row write forgets the suffix without touching the kept rows.
-            assert_eq!(layer.prefix.parts(len, 0).count(), 0);
-            layer.prefix.finish(len);
+            layer.prefix.truncate(len);
         }
         self.paths[0].clear();
         self.packed = 0;
@@ -176,7 +169,7 @@ impl BeamCache {
             0
         };
         let recent = first.len() - self.packed;
-        let pack = recent - common == crate::kernels::PANEL;
+        let pack = recent - common == PANEL;
         let depth = if pack { 0 } else { recent - common };
         let branching = parents.len() > 1 || self.packed > 0;
         let mut representatives = Vec::new();
@@ -216,7 +209,7 @@ impl BeamCache {
                         panels.push(layer.prefix.panel());
                     }
                     let panel = &mut panels[slot];
-                    panel.clear();
+                    panel.truncate(0);
                     for (table, &row) in layer.steps.iter().zip(&self.paths[p][self.packed..]) {
                         panel.append_row(table, row);
                     }
@@ -238,30 +231,32 @@ impl BeamCache {
         std::mem::swap(&mut self.paths, &mut self.next);
     }
 
-    /// One destination for the batch. A prompt or greedy search extends the
-    /// prefix. With paths, each beam writes one row of the newest table.
-    pub fn layer(&mut self, layer: usize) -> (Tail<'_>, Seen<'_>) {
+    /// Store one layer's projected rows. A prompt or greedy search extends
+    /// the prefix. With paths each beam writes one row of the newest table.
+    pub fn layer(&mut self, layer: usize, rows: Rows<'_>) -> Run<'_> {
         assert!(self.stepping, "no step to write for");
         let Layer {
             prefix,
             steps,
             panels,
         } = &mut self.layers[layer];
-        let (cache, first, seen) = if self.paths[0].is_empty() {
-            (prefix, self.len, Seen::Causal { before: self.len })
+        if self.paths[0].is_empty() {
+            assert_eq!(prefix.len(), self.len, "this step has already written here");
+            prefix.store(self.len, rows);
+            prefix.causal(self.len, rows.count())
         } else {
-            let depth = self.paths[0].len() - self.packed - 1;
-            let (past, current) = steps.split_at_mut(depth);
-            let branches = Branches::new(
-                prefix,
-                &panels[..self.packed],
-                past,
-                &self.paths[..self.live],
-            );
-            (&mut current[0], 0, Seen::Branches(branches))
-        };
-        assert_eq!(cache.len(), first, "this step has already written here");
-        (Tail { cache, first }, seen)
+            let depth = self.paths[0].len() - self.packed;
+            let steps = &mut steps[..depth];
+            let current = &mut steps[depth - 1];
+            assert_eq!(current.len(), 0, "this step has already written here");
+            current.store(rows);
+            prefix.branching(Branches {
+                prefix_len: prefix.len(),
+                panels: &panels[..self.packed],
+                steps,
+                paths: &self.paths[..self.live][..rows.count()],
+            })
+        }
     }
 
     /// Ends a prompt or one step of every live text. Nothing can continue a partial write.
@@ -284,33 +279,43 @@ impl BeamCache {
     }
 }
 
-/// The end of a cache, where new positions go.
-///
-/// It can be finished once, and only that gives access to the cache. So positions that were complete
-/// before cannot change, and attention sees the new ones as they will stay.
-#[derive(Debug)]
-pub struct Tail<'a> {
-    cache: &'a mut KeyValues,
-    first: usize,
+/// Positions after a shared prefix. Each path selects one panel per
+/// complete block and one row per recent step, including the newest.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Branches<'a> {
+    pub(crate) prefix_len: usize,
+    pub(crate) panels: &'a [Vec<TextCache>],
+    steps: &'a [StepTable],
+    pub(crate) paths: &'a [Vec<usize>],
 }
 
-impl<'a> Tail<'a> {
-    /// For new contents, in place of all that `cache` holds.
-    pub fn replacing(cache: &'a mut KeyValues) -> Self {
-        Self { cache, first: 0 }
+impl<'a> Branches<'a> {
+    pub(crate) fn len(self) -> usize {
+        self.panels.len() * PANEL + self.steps.len()
     }
 
-    /// The places of `count` new positions, in order, for [`Compute::project`] to write.
-    ///
-    /// [`Compute::project`]: crate::kernels::Compute
-    pub(crate) fn parts(&mut self, count: usize) -> impl Iterator<Item = Part<'_>> {
-        self.cache.parts(self.first, count)
+    pub(crate) fn slice(self, range: std::ops::Range<usize>) -> Self {
+        Self {
+            paths: &self.paths[range],
+            ..self
+        }
     }
 
-    /// The whole cache, once all [`Self::parts`] are written.
-    pub(crate) fn finish(self, count: usize) -> &'a KeyValues {
-        self.cache.finish(self.first + count);
-        self.cache
+    #[inline(always)]
+    pub(crate) fn panel(self, query: usize, block: usize) -> &'a TextCache {
+        &self.panels[block][self.paths[query][block]]
+    }
+
+    #[inline(always)]
+    pub(crate) fn row(self, head: usize, query: usize, position: usize) -> (&'a [f32], &'a [f32]) {
+        let packed = self.panels.len() * PANEL;
+        if position < packed {
+            return self
+                .panel(query, position / PANEL)
+                .row(head, position % PANEL);
+        }
+        let i = position - packed;
+        self.steps[i].row(head, self.paths[query][self.panels.len() + i])
     }
 }
 
@@ -319,7 +324,7 @@ mod tests {
     use std::num::NonZeroUsize;
 
     use super::*;
-    use crate::kernels::{Isa, Rows, Run, Seen};
+    use crate::kernels::Isa;
 
     const LAYERS: usize = 2;
 
@@ -338,7 +343,7 @@ mod tests {
             cache.reset();
             for layer in 0..LAYERS {
                 let rows: Vec<f32> = prompt.iter().flat_map(|&t| row(layer, t)).collect();
-                add(cache.layer(layer).0, &rows);
+                cache.layer(layer, Rows::dense(&rows, 4));
             }
             cache.commit(prompt.len());
             Self {
@@ -370,24 +375,14 @@ mod tests {
                     for len in 1..=tokens.len() {
                         let mut out = [0.0; 2];
                         let run = if len <= cache.prefix.len() {
-                            Run {
-                                source: &cache.prefix,
-                                queries: 1,
-                                seen: Seen::First(len),
-                            }
+                            cache.prefix.first(len, 1)
                         } else {
-                            let i = len - cache.prefix.len() - 1;
-                            let branches = Branches::new(
-                                &cache.prefix,
-                                &[],
-                                &cache.steps[..i],
-                                &self.cache.paths[text..=text],
-                            );
-                            Run {
-                                source: &cache.steps[i],
-                                queries: 1,
-                                seen: Seen::Branches(branches),
-                            }
+                            cache.prefix.branching(Branches {
+                                prefix_len: cache.prefix.len(),
+                                panels: &[],
+                                steps: &cache.steps[..len - cache.prefix.len()],
+                                paths: &self.cache.paths[text..=text],
+                            })
                         };
                         self.compute
                             .attention(Rows::dense(&[0.0; 2], 2), &[run], &mut out);
@@ -408,22 +403,10 @@ mod tests {
         [value(layer, token); 4]
     }
 
-    /// Adds rows of four values to a tail.
-    fn add(mut tail: Tail<'_>, rows: &[f32]) {
-        let rows = Rows::dense(rows, 4);
-        let mut done = 0;
-        for part in tail.parts(rows.count()) {
-            let count = part.count();
-            part.write(rows.slice(done, count));
-            done += count;
-        }
-        tail.finish(rows.count());
-    }
-
     /// Adds one position to the first texts, as many as there are `tokens`.
     fn write(cache: &mut BeamCache, layer: usize, tokens: &[u8]) {
         let rows: Vec<f32> = tokens.iter().flat_map(|&token| row(layer, token)).collect();
-        add(cache.layer(layer).0, &rows);
+        cache.layer(layer, Rows::dense(&rows, 4));
     }
 
     #[test]
@@ -480,7 +463,7 @@ mod tests {
     fn a_partial_write_after_packing_cannot_commit_or_escape_reset() {
         let mut t = Checked::new(2, &[1]);
         t.step(&[0, 0], &[2, 3]);
-        for _ in 1..crate::kernels::PANEL {
+        for _ in 1..PANEL {
             t.step(&[0, 1], &[4, 5]);
         }
         t.cache.begin(&[1, 0]);

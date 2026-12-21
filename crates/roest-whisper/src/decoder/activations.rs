@@ -1,8 +1,8 @@
 //! The rows of a prompt or a decoding step.
 
 use super::Decoder;
-use crate::beams::Tail;
-use crate::kernels::{Compute, Epilogue, LayerNorm, Rows, Run, Seen};
+use crate::beams::BeamCache;
+use crate::kernels::{Compute, Epilogue, LayerNorm, Rows, Run};
 use crate::model::{CrossAttention, DecoderWeights, FeedForward, SelfAttention};
 use crate::{Cancel, Result};
 
@@ -27,17 +27,33 @@ fn part(buffer: &mut Vec<f32>, len: usize) -> &mut [f32] {
 }
 
 /// One search or the two halves of a recovery fit on the stack.
-fn with_streams<T>(mut items: impl Iterator<Item = T>, use_all: impl FnOnce(&mut [T])) {
-    let first = items.next().expect("a live stream");
-    let Some(second) = items.next() else {
-        return use_all(&mut [first]);
-    };
-    let Some(third) = items.next() else {
-        return use_all(&mut [first, second]);
-    };
-    let mut all = vec![first, second, third];
-    all.extend(items);
-    use_all(&mut all);
+enum Streams<T> {
+    One([T; 1]),
+    Two([T; 2]),
+    Many(Vec<T>),
+}
+
+impl<T> Streams<T> {
+    fn collect(mut items: impl Iterator<Item = T>) -> Self {
+        let first = items.next().expect("a live stream");
+        let Some(second) = items.next() else {
+            return Self::One([first]);
+        };
+        let Some(third) = items.next() else {
+            return Self::Two([first, second]);
+        };
+        let mut all = vec![first, second, third];
+        all.extend(items);
+        Self::Many(all)
+    }
+
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::One(one) => one,
+            Self::Two(two) => two,
+            Self::Many(all) => all,
+        }
+    }
 }
 
 impl Activations {
@@ -74,72 +90,60 @@ impl Activations {
         }
         for (i, layer) in weights.layers.iter().enumerate() {
             cancel.check()?;
-            let tails = models
+            let texts = models
                 .iter_mut()
                 .zip(inputs)
                 .filter(|(_, tokens)| !tokens.is_empty())
-                .map(|(model, tokens)| {
-                    let (tail, seen) = model.text().layer(i);
-                    (Some(tail), seen, tokens.len())
-                });
-            with_streams(tails, |tails| {
-                self.self_attention(
-                    compute,
-                    &layer.self_attention_norm,
-                    &layer.self_attention,
-                    tails,
-                );
-            });
-            let audio = models
-                .iter()
-                .zip(inputs)
-                .filter(|(_, tokens)| !tokens.is_empty())
-                .map(|(model, tokens)| {
-                    let source = &model.storage.cross.layers[i];
-                    Run {
-                        source,
-                        queries: tokens.len(),
-                        seen: Seen::First(source.len()),
-                    }
-                });
-            with_streams(audio, |audio| {
-                self.cross_attention(
-                    compute,
-                    &layer.cross_attention_norm,
-                    &layer.cross_attention,
-                    audio,
-                );
-            });
+                .map(|(model, tokens)| (model.text(), tokens.len()));
+            self.self_attention(
+                compute,
+                &layer.self_attention_norm,
+                &layer.self_attention,
+                i,
+                texts,
+            );
+            let audio = Streams::collect(
+                models
+                    .iter()
+                    .zip(inputs)
+                    .filter(|(_, tokens)| !tokens.is_empty())
+                    .map(|(model, tokens)| model.storage.cross.layers[i].all(tokens.len())),
+            );
+            self.cross_attention(
+                compute,
+                &layer.cross_attention_norm,
+                &layer.cross_attention,
+                audio.as_slice(),
+            );
             self.feed_forward(compute, &layer.feed_forward_norm, &layer.feed_forward);
         }
         Ok(())
     }
 
     /// Each stream writes and reads only its own history.
-    fn self_attention(
+    fn self_attention<'a>(
         &mut self,
         compute: &Compute,
         norm: &LayerNorm,
         weights: &SelfAttention,
-        tails: &mut [(Option<Tail<'_>>, Seen<'_>, usize)],
+        layer: usize,
+        texts: impl Iterator<Item = (&'a mut BeamCache, usize)>,
     ) {
         let state = norm.gain.len();
         let queries = part(&mut self.queries, self.rows.len());
-        let parts = tails
-            .iter_mut()
-            .flat_map(|(tail, _, count)| tail.as_mut().expect("open").parts(*count));
         let input = Rows::dense(&self.rows, state);
-        // Each row of the product is a query, then its key and value.
-        compute.project(norm, &weights.query_key_value, input, queries, parts);
-        let runs = tails.iter_mut().map(|(tail, seen, each)| Run {
-            source: tail.take().expect("open").finish(*each),
-            queries: *each,
-            seen: *seen,
+        let runs = compute.project(norm, &weights.query_key_value, input, queries, |rows| {
+            let mut first = 0;
+            let runs = Streams::collect(texts.map(|(text, count)| {
+                let run = text.layer(layer, rows.slice(first, count));
+                first += count;
+                run
+            }));
+            assert_eq!(first, rows.count());
+            runs
         });
         let queries = Rows::dense(queries, state);
-        with_streams(runs, |runs| {
-            compute.add_attention(queries, runs, &weights.out, &mut self.rows);
-        });
+        compute.add_attention(queries, runs.as_slice(), &weights.out, &mut self.rows);
     }
 
     /// A single run per audio, however many texts share it.
