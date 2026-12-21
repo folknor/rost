@@ -4,12 +4,12 @@ mod activations;
 
 use crate::beams::BeamCache;
 use crate::cancel::Cancel;
-use crate::decoding::{Selection, Tiles};
 use crate::encoder::{Audio, EncoderState};
 use crate::error::Result;
 use crate::kernels::{Compute, Epilogue, Format, Rows};
 use crate::model::DecoderWeights;
-use crate::token_model::{Step, TokenModel};
+use crate::token_model::scoring::{Output, Tiles};
+use crate::token_model::{Scored, Selection, Step, TokenModel};
 use activations::Activations;
 
 /// What a decoder computes in, kept from one transcription to the next so that it is allocated,
@@ -22,9 +22,10 @@ pub struct Storage {
     /// The keys and values of the text.
     text: Option<BeamCache>,
     activations: Activations,
-    /// `[scored][vocab]` of the last call, and possibly more that means nothing.
+    /// Raw rows keep their position in the batch, including in a mixed step.
     logits: Vec<f32>,
     tiles: Tiles,
+    rows: Vec<Output>,
 }
 
 /// The decoder over one encoded window.
@@ -39,8 +40,6 @@ pub struct Decoder<'a> {
     storage: &'a mut Storage,
     /// Storage for the audio's keys and values.
     audio_cache: Format,
-    /// How many rows of `storage.logits` are good.
-    scored: usize,
 }
 
 impl<'a> Decoder<'a> {
@@ -75,7 +74,6 @@ impl<'a> Decoder<'a> {
             compute,
             storage,
             audio_cache,
-            scored: 0,
         };
         decoder.next_window(audio, cancel)
     }
@@ -87,7 +85,7 @@ impl<'a> Decoder<'a> {
     ///
     /// `audio` is as for [`Self::new`].
     pub fn next_window(mut self, audio: &EncoderState, cancel: Cancel<'_>) -> Result<Self> {
-        self.scored = 0;
+        self.storage.rows.clear();
         self.text().reset();
         audio.finish(
             self.compute,
@@ -119,10 +117,14 @@ impl<'a> Decoder<'a> {
     pub(crate) fn step_batch(
         models: &mut [Self],
         steps: &[Step],
-        requests: &mut [Selection<'_>],
+        requests: &[Selection<'_>],
         cancel: Cancel<'_>,
     ) -> Result<()> {
         assert_eq!(models.len(), steps.len());
+        assert_eq!(
+            requests.len(),
+            steps.iter().map(|s| s.tokens.len()).sum::<usize>()
+        );
         for (model, step) in models.iter().zip(steps) {
             if !step.tokens.is_empty() {
                 model.check_step(&step.parents, &step.tokens);
@@ -130,7 +132,7 @@ impl<'a> Decoder<'a> {
         }
         for (model, step) in models.iter_mut().zip(steps) {
             if !step.tokens.is_empty() {
-                model.scored = 0;
+                model.storage.rows.clear();
                 model.text().begin(&step.parents);
             }
         }
@@ -148,16 +150,10 @@ impl<'a> Decoder<'a> {
             model.check_prompt(prompt, want);
         }
         for model in models.iter_mut() {
-            model.scored = 0;
+            model.storage.rows.clear();
             model.text().reset();
         }
-        Self::advance(
-            models,
-            &vec![prompt; models.len()],
-            Some(want),
-            &mut [],
-            cancel,
-        )
+        Self::advance(models, &vec![prompt; models.len()], Some(want), &[], cancel)
     }
 
     /// Finish the open steps. During prefill, score the same positions
@@ -166,7 +162,7 @@ impl<'a> Decoder<'a> {
         models: &mut [Self],
         inputs: &[&[u32]],
         want: Option<&[usize]>,
-        requests: &mut [Selection<'_>],
+        requests: &[Selection<'_>],
         cancel: Cancel<'_>,
     ) -> Result<()> {
         models[0]
@@ -178,7 +174,7 @@ impl<'a> Decoder<'a> {
         models: &mut [Self],
         inputs: &[&[u32]],
         want: Option<&[usize]>,
-        requests: &mut [Selection<'_>],
+        requests: &[Selection<'_>],
         cancel: Cancel<'_>,
     ) -> Result<()> {
         let weights = models[0].weights;
@@ -197,13 +193,11 @@ impl<'a> Decoder<'a> {
             activations,
             logits,
             tiles,
+            rows: first_rows,
             ..
         } = &mut *first.storage;
         let scored = want.map_or(total, |positions| positions.len() * inputs.len());
-        // Raw and fused scores use this same decoder's reductions.
-        let fused = compute
-            .vector_product(&weights.embedding)
-            .filter(|_| requests.iter().any(|r| !r.sampling()));
+        let mut fused = None;
         if scored > 0 {
             let len = scored * vocab;
 
@@ -215,15 +209,17 @@ impl<'a> Decoder<'a> {
             } else {
                 activations.finish_some(compute, &weights.norm, 0..total)
             };
-            if let Some(product) = fused {
-                tiles.score(product, Rows::dense(rows, state), requests);
-            } else {
+            let rows = Rows::dense(rows, state);
+            fused = compute
+                .vector_product(&weights.embedding)
+                .and_then(|product| tiles.score(product, rows, requests));
+            if fused.is_none() {
                 if logits.len() < len {
                     logits.resize(len, 0.0);
                 }
                 compute.linear(
                     &weights.embedding,
-                    Rows::dense(rows, state),
+                    rows,
                     &mut logits[..len],
                     Epilogue::Store,
                 );
@@ -231,19 +227,24 @@ impl<'a> Decoder<'a> {
         }
 
         let count = |tokens: &[u32]| want.map_or(tokens.len(), <[usize]>::len);
-        if fused.is_some() {
-            let mut offset = 0;
-            for (storage, tokens) in std::iter::once(logits)
-                .chain(rest.iter_mut().map(|model| &mut model.storage.logits))
+        if let Some(outputs) = fused {
+            let mut outputs = outputs.into_iter().enumerate();
+            for ((rows, storage), tokens) in std::iter::once((first_rows, logits))
+                .chain(
+                    rest.iter_mut()
+                        .map(|model| (&mut model.storage.rows, &mut model.storage.logits)),
+                )
                 .zip(inputs)
             {
-                if !tokens.is_empty() && requests[offset].sampling() {
-                    storage.resize(tokens.len() * vocab, 0.0);
-                    for (i, row) in storage.chunks_exact_mut(vocab).enumerate() {
-                        tiles.raw(offset + i, row);
+                rows.clear();
+                for (i, output) in outputs.by_ref().take(tokens.len()) {
+                    if matches!(output, Output::Raw) {
+                        let start = rows.len() * vocab;
+                        storage.resize(start + vocab, 0.0);
+                        tiles.raw(i, &mut storage[start..]);
                     }
+                    rows.push(output);
                 }
-                offset += tokens.len();
             }
         } else {
             let mut offset = count(inputs[0]) * vocab;
@@ -256,21 +257,18 @@ impl<'a> Decoder<'a> {
                     .extend_from_slice(&logits[offset..offset + len]);
                 offset += len;
             }
+            for (model, tokens) in models.iter_mut().zip(inputs) {
+                model
+                    .storage
+                    .rows
+                    .resize_with(count(tokens), || Output::Raw);
+            }
         }
-        let mut offset = 0;
         for (model, tokens) in models.iter_mut().zip(inputs) {
             if !tokens.is_empty() {
                 let text = model.text();
                 text.commit(tokens.len() / text.beams());
             }
-            let rows = count(tokens);
-            // Only raw rows can be retrieved with TokenModel::logits.
-            model.scored = if fused.is_some() && rows > 0 && !requests[offset].sampling() {
-                0
-            } else {
-                rows
-            };
-            offset += rows;
         }
         Ok(())
     }
@@ -326,35 +324,32 @@ impl TokenModel for Decoder<'_> {
 
     fn prefill(&mut self, prompt: &[u32], want: &[usize], cancel: Cancel<'_>) -> Result<()> {
         self.check_prompt(prompt, want);
-        self.scored = 0;
+        self.storage.rows.clear();
         self.text().reset();
         Self::advance(
             std::slice::from_mut(self),
             &[prompt],
             Some(want),
-            &mut [],
+            &[],
             cancel,
         )
     }
 
     fn rewind(&mut self, len: usize) {
         self.text().rewind(len);
-        self.scored = 0;
+        self.storage.rows.clear();
     }
 
-    fn step(&mut self, parents: &[usize], tokens: &[u32], cancel: Cancel<'_>) -> Result<()> {
-        self.step_search(parents, tokens, &mut [], cancel)
-    }
-
-    fn step_search(
+    fn step(
         &mut self,
         parents: &[usize],
         tokens: &[u32],
-        requests: &mut [Selection<'_>],
+        requests: &[Selection<'_>],
         cancel: Cancel<'_>,
     ) -> Result<()> {
+        assert_eq!(requests.len(), tokens.len());
         self.check_step(parents, tokens);
-        self.scored = 0;
+        self.storage.rows.clear();
         self.text().begin(parents);
         Self::advance(
             std::slice::from_mut(self),
@@ -365,15 +360,25 @@ impl TokenModel for Decoder<'_> {
         )
     }
 
-    fn logits(&self, row: usize) -> &[f32] {
-        assert!(row < self.scored, "row {row} of {}", self.scored);
-        let vocab = self.vocab_size();
-        &self.storage.logits[row * vocab..][..vocab]
+    fn scores(&self, row: usize) -> Scored<'_> {
+        match &self.storage.rows[row] {
+            Output::Ranked(ranked) => Scored::Ranked(ranked),
+            Output::Raw => {
+                let vocab = self.vocab_size();
+                Scored::Raw(&self.storage.logits[row * vocab..][..vocab])
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    impl Decoder<'_> {
+        fn logits(&self, row: usize) -> &[f32] {
+            self.scores(row).raw()
+        }
+    }
+
     use std::cell::Cell;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -433,7 +438,12 @@ mod tests {
 
     fn step(decoder: &mut Decoder<'_>, parents: &[usize], tokens: &[u32]) {
         decoder
-            .step(parents, tokens, Cancel::never())
+            .step(
+                parents,
+                tokens,
+                &vec![Selection::Raw; tokens.len()],
+                Cancel::never(),
+            )
             .expect("not cancelled");
     }
 
@@ -513,6 +523,70 @@ mod tests {
     }
 
     #[test]
+    fn a_single_stream_can_request_both_ranked_and_raw_rows() {
+        use crate::token_model::Window;
+        use crate::token_model::scoring::{Progress, RankRequest, Ranking, Rules};
+        use crate::vocab::{SpecialTokens, Vocab};
+
+        let compute = compute(2);
+        let tiny = Tiny::new(&compute, Format::F32);
+        let mut model = decoder(&tiny, &compute, &audio(4, 22));
+        let special = SpecialTokens {
+            end_of_text: 20,
+            start_of_transcript: 21,
+            languages: 0,
+            translate: 22,
+            transcribe: 23,
+            start_of_lm: 24,
+            previous_text: 25,
+            no_speech: 26,
+            no_timestamps: 27,
+            timestamp_begin: 28,
+        };
+        let vocab = Vocab::new(Vec::new(), special);
+        let options = crate::TranscribeOptions::new(crate::Language::ENGLISH);
+        let rules = Rules::new(
+            &vocab,
+            &options,
+            Window {
+                start: 0,
+                encoded: 8,
+                remaining: 8,
+            },
+        );
+        let rank = RankRequest {
+            rules: &rules,
+            progress: Progress::default(),
+            ranking: Ranking::Greedy,
+        };
+        let (parents, tokens) = ([0, 0, 0], [4, 5, 6]);
+        prefill(&mut model, &[1, 2], &[]);
+        step(&mut model, &parents, &tokens);
+        let mut raw: Vec<_> = (0..3).map(|i| model.logits(i).to_vec()).collect();
+
+        prefill(&mut model, &[1, 2], &[]);
+        let requests = [Selection::Rank(rank), Selection::Raw, Selection::Rank(rank)];
+        model
+            .step(&parents, &tokens, &requests, Cancel::never())
+            .expect("step");
+        assert_eq!(bits(model.logits(1)), bits(&raw[1]));
+        for i in [0, 2] {
+            match model.scores(i) {
+                Scored::Ranked(answer) => {
+                    let expected = rank.raw(compute.isa(), &mut raw[i]).expect("raw");
+                    let got = answer.as_ref().expect("ranked");
+                    assert_eq!(expected.total.to_bits(), got.total.to_bits());
+                    assert_eq!(expected.best, got.best);
+                }
+                Scored::Raw(scores) => {
+                    assert_eq!(compute.isa(), crate::kernels::Isa::Scalar);
+                    assert_eq!(bits(scores), bits(&raw[i]));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_prompt_can_go_unscored() {
         let compute = compute(2);
         let tiny = Tiny::new(&compute, Format::F32);
@@ -586,7 +660,8 @@ mod tests {
                             tokens: vec![i],
                         },
                     ];
-                    Decoder::step_batch(&mut models, &steps, &mut [], cancel).expect("step");
+                    let requests = vec![Selection::Raw; steps.iter().map(|s| s.tokens.len()).sum()];
+                    Decoder::step_batch(&mut models, &steps, &requests, cancel).expect("step");
                     for ((batch, single), input) in models.iter().zip(&mut alone).zip(&steps) {
                         if !input.tokens.is_empty() {
                             step(single, &input.parents, &input.tokens);
@@ -743,7 +818,10 @@ mod tests {
                 assert_eq!(found, expected);
                 // Left half way through a step, as a cancelled transcription leaves it.
                 let stop = || true;
-                assert!(used.step(&[0, 0], &[6, 7], Cancel::when(&stop)).is_err());
+                assert!(
+                    used.step(&[0, 0], &[6, 7], &[Selection::Raw; 2], Cancel::when(&stop))
+                        .is_err()
+                );
             }
             // A window cancelled at the end of the stacked product.
             let long = audio(AUDIO_CONTEXT, 32);
@@ -817,7 +895,7 @@ mod tests {
                 let result = if prompt {
                     decoder.prefill(&[9, 9], &[1], cancel)
                 } else {
-                    decoder.step(&[1, 1, 0], &[9, 8, 7], cancel)
+                    decoder.step(&[1, 1, 0], &[9, 8, 7], &[Selection::Raw; 3], cancel)
                 };
                 if result.is_err() {
                     let logits = catch_unwind(AssertUnwindSafe(|| decoder.logits(0).len()));

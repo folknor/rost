@@ -8,8 +8,8 @@ Paths in the table are relative to `crates/roest-whisper/src`.
 | Fallback temperatures | 0.2, 0.4, 0.6, 0.8, 1.0 | `options.rs`, `DEFAULT_FALLBACK_TEMPERATURES` |
 | Beam width and fallback batch capacity | 8 each. Longer temperature ladders span multiple batches | `options.rs`, `MAX_BEAM_WIDTH` and `FALLBACK_BATCH_CAP` |
 | Search repetition | Last 32 tokens, repeated phrases up to 8 tokens | `decoding/search.rs`, `TAIL` and `LONGEST_PHRASE` |
-| Latest first timestamp | 50 encoder positions (1 s) | `decoding/rules.rs`, `LATEST_FIRST_STEP` |
-| Minimum window | 10 frames or fewer produce no text | `decoding.rs`, `TOO_SHORT` |
+| Latest first timestamp | 50 encoder positions (1 s) | `token_model/scoring/rules.rs`, `LATEST_FIRST_STEP` |
+| Minimum window | 10 frames or fewer produce no text | `token_model/window.rs`, `TOO_SHORT` |
 | Draft verification | Up to 32 candidate tokens per pass | `decoding.rs`, `DRAFT_TOKENS` |
 | Omission recovery | Enabled by default. The selection constants and their rationale are in [Omissions](whisper-omissions.md) | `options.rs`, `recover_missed_speech`, and `engine/recovery.rs` |
 | Mel scheduling | 16 frames per task, 3000 per batch | `mel.rs`, `TASK_FRAMES` and `BATCH_FRAMES` |

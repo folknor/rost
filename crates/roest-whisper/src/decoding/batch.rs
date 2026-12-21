@@ -5,7 +5,8 @@
 use super::search::{Attempt, Choice, Random, Search, Text};
 use super::{DecodedWindow, Prepared, Rules, Window, probability, segments};
 use crate::decoder::Decoder;
-use crate::token_model::{Step, TokenModel};
+use crate::token_model::scoring::Ranking;
+use crate::token_model::{Scored, Selection, Step, TokenModel};
 use crate::{Cancel, Result, Segment, TranscribeOptions, vocab::Vocab};
 
 /// Independent audio with a common model and options. A short search
@@ -35,8 +36,8 @@ pub(crate) fn decode_batch(
         if steps.iter().all(|s| s.tokens.is_empty()) {
             break;
         }
-        let mut requests: Vec<_> = sessions.iter_mut().flat_map(Session::selections).collect();
-        Decoder::step_batch(models, &steps, &mut requests, cancel)?;
+        let requests: Vec<_> = sessions.iter().flat_map(Session::selections).collect();
+        Decoder::step_batch(models, &steps, &requests, cancel)?;
     }
     sessions
         .into_iter()
@@ -46,7 +47,6 @@ pub(crate) fn decode_batch(
 
 pub(super) struct Session<'a> {
     search: Search<'a>,
-    window: Window,
     no_speech_prob: f32,
     prompt: usize,
     // First-token scores survive the first attempt, just like the
@@ -77,7 +77,7 @@ impl<'a> Session<'a> {
         let first = if options.fallback_temperatures.is_empty() {
             Vec::new()
         } else {
-            model.logits(0).to_vec()
+            model.scores(0).raw().to_vec()
         };
         let reductions = model.reductions();
         Ok(Self {
@@ -87,15 +87,18 @@ impl<'a> Session<'a> {
                 options,
                 room: model.context_limit() - prompt,
             },
-            window,
             // Row one scores the start-of-transcript position, after
             // the static vocabulary prompt and before any draft.
-            no_speech_prob: probability(reductions, model.logits(1), vocab.special().no_speech)
-                .map_err(|error| error.at(window.start, 0, 1))?,
+            no_speech_prob: probability(
+                reductions,
+                model.scores(1).raw(),
+                vocab.special().no_speech,
+            )
+            .map_err(|error| error.at(window.start, 0, 1))?,
             prompt,
             first,
             scores: Vec::new(),
-            active: vec![Attempt::new(Choice::Likeliest { width })],
+            active: vec![Attempt::new(Choice::Likeliest(Ranking::new(width)))],
             started: 0,
             winner: None,
         })
@@ -120,7 +123,7 @@ impl<'a> Session<'a> {
             if let Some(text) = self.active[0].pick(
                 &self.search,
                 row,
-                |_| model.logits(row),
+                |_| model.scores(row),
                 &mut self.scores,
                 &mut step,
             )? {
@@ -136,9 +139,9 @@ impl<'a> Session<'a> {
         unreachable!("one more score than draft tokens")
     }
 
-    pub fn selections(&mut self) -> impl Iterator<Item = super::Selection<'_>> {
+    pub fn selections(&self) -> impl Iterator<Item = Selection<'_>> {
         self.active
-            .iter_mut()
+            .iter()
             .flat_map(|a| a.selections(&self.search.rules))
     }
 
@@ -163,9 +166,9 @@ impl<'a> Session<'a> {
                 let row = attempt.row;
                 let scores = |parent| {
                     if restarting {
-                        &self.first[..]
+                        Scored::Raw(&self.first)
                     } else {
-                        model.logits(row + parent)
+                        model.scores(row + parent)
                     }
                 };
                 match attempt.pick(
@@ -213,27 +216,20 @@ impl<'a> Session<'a> {
 
     pub fn finish(mut self, vocab: &Vocab) -> Result<(DecodedWindow, usize)> {
         let text = self.winner.take().expect("a finished search")?;
-        let window = self.window;
-        let rules = &self.search.rules;
+        let window = self.search.rules.window;
         let dropped_as_silence = self.silent() && self.unlikely(&text);
         let (segments, advance) = if dropped_as_silence {
             (Vec::new(), window.longest_advance())
         } else {
             #[allow(clippy::cast_possible_truncation)]
             let avg_logprob = text.avg_logprob() as f32;
-            segments::cut(
-                text.counted(rules),
-                rules,
-                vocab,
-                window,
-                |start, end, text| Segment {
-                    start,
-                    end,
-                    text,
-                    no_speech_prob: self.no_speech_prob,
-                    avg_logprob,
-                },
-            )
+            segments::cut(text.counted(), vocab, window, |start, end, text| Segment {
+                start,
+                end,
+                text,
+                no_speech_prob: self.no_speech_prob,
+                avg_logprob,
+            })
         };
         Ok((
             DecodedWindow {

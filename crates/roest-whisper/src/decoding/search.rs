@@ -5,16 +5,16 @@
 //! the search stops when `width` of them have. With a width of 1 that is greedy decoding, and
 //! sampling differs only in how it picks the next token.
 //!
-//! The loop is adapted from svod, `likeliest` and its unit test from oxinfer. That low entropy of the
-//! last 32 tokens means repetition follows whisper.cpp. See `THIRD-PARTY-NOTICES.md`.
+//! The loop is adapted from svod. The repetition check on the last 32 tokens follows
+//! whisper.cpp. See `THIRD-PARTY-NOTICES.md`.
 
-use super::head::{Ranked, Selection};
-use super::rules::{Last, Progress, Rules, index};
 use crate::StopReason;
 use crate::error::Result;
 use crate::kernels::Isa;
 use crate::options::TranscribeOptions;
-use crate::token_model::Step;
+use crate::token_model::scoring::{Last, Progress, RankRequest, Ranking, Rules, index};
+use crate::token_model::{InvalidScores, Ranked, Scored, Selection, Step};
+use crate::vocab::Token;
 
 /// The last tokens of a text, where repetition is looked for. A text of 32 counted tokens or fewer
 /// passes both the repetition stop and the entropy test, and that is on purpose: token repetition
@@ -63,9 +63,9 @@ impl Text {
     }
 
     /// The tokens without the end token.
-    pub fn counted(&self, rules: &Rules<'_>) -> &[u32] {
+    pub fn counted(&self) -> &[u32] {
         match self.tokens.split_last() {
-            Some((&last, rest)) if last == rules.end_of_text() => rest,
+            Some((_, rest)) if self.stop == StopReason::EndToken => rest,
             _ => &self.tokens,
         }
     }
@@ -74,9 +74,40 @@ impl Text {
 /// How an attempt picks tokens.
 pub(super) enum Choice {
     /// The likeliest, for this many texts side by side.
-    Likeliest { width: usize },
+    Likeliest(Ranking),
     /// At random, for a single text.
     Draw { temperature: f32, random: Random },
+}
+
+impl Choice {
+    fn pick_raw(
+        &mut self,
+        search: &Search<'_>,
+        progress: Progress,
+        scores: &mut [f32],
+    ) -> std::result::Result<Ranked, InvalidScores> {
+        let rules = &search.rules;
+        let isa = search.reductions;
+        match self {
+            Self::Likeliest(ranking) => RankRequest {
+                rules,
+                progress,
+                ranking: *ranking,
+            }
+            .raw(isa, scores),
+            Self::Draw {
+                temperature,
+                random,
+            } => {
+                let distribution = rules.restrict(isa, scores, &progress)?;
+                let token = draw(isa, scores, *temperature, random)?;
+                Ok(Ranked {
+                    total: distribution.total,
+                    best: vec![(scores[index(token)], token)],
+                })
+            }
+        }
+    }
 }
 
 /// A way to continue a live text.
@@ -105,7 +136,6 @@ struct Path {
     last: Option<usize>,
     sum: f64,
     progress: Progress,
-    ranked: Option<std::result::Result<Ranked, super::rules::InvalidScores>>,
 }
 
 impl Path {
@@ -154,19 +184,14 @@ impl Attempt {
         }
     }
 
-    pub fn selections<'a>(
-        &'a mut self,
-        rules: &'a Rules<'_>,
-    ) -> impl Iterator<Item = Selection<'a>> {
-        let width = match self.choice {
-            Choice::Likeliest { width } => width,
-            Choice::Draw { .. } => 0,
-        };
-        self.live.iter_mut().map(move |path| Selection {
-            rules,
-            progress: path.progress,
-            width,
-            answer: &mut path.ranked,
+    pub fn selections<'a>(&'a self, rules: &'a Rules<'_>) -> impl Iterator<Item = Selection<'a>> {
+        self.live.iter().map(move |path| match self.choice {
+            Choice::Likeliest(ranking) => Selection::Rank(RankRequest {
+                rules,
+                progress: path.progress,
+                ranking,
+            }),
+            Choice::Draw { .. } => Selection::Raw,
         })
     }
 
@@ -176,50 +201,36 @@ impl Attempt {
         &mut self,
         search: &Search<'_>,
         first_row: usize,
-        logits: impl Fn(usize) -> &'a [f32],
+        row: impl Fn(usize) -> Scored<'a>,
         scores: &mut Vec<f32>,
         step: &mut Step,
     ) -> Result<Option<Text>> {
         let width = match self.choice {
-            Choice::Likeliest { width } => width,
+            Choice::Likeliest(ranking) => ranking.width(),
             Choice::Draw { .. } => 1,
         };
         let mut candidates = Vec::new();
-        for (parent, text) in self.live.iter_mut().enumerate() {
-            let locate = |error: super::rules::InvalidScores| {
-                error.at(search.rules.window_start, self.depth, first_row + parent)
+        for (parent, text) in self.live.iter().enumerate() {
+            let locate = |error: InvalidScores| {
+                error.at(search.rules.window.start, self.depth, first_row + parent)
             };
-            if let Some(ranked) = text.ranked.take() {
-                let Ranked { total, best } = ranked.map_err(locate)?;
-                candidates.extend(best.into_iter().map(|(score, token)| Candidate {
-                    parent,
-                    token,
-                    sum: text.sum + f64::from(score) - f64::from(total),
-                }));
-                continue;
-            }
-            scores.clear();
-            scores.extend_from_slice(logits(parent));
-            let total = search
-                .rules
-                .restrict(search.reductions, scores, &text.progress)
-                .map_err(locate)?;
-            let picked = match &mut self.choice {
-                Choice::Likeliest { width: 1 } => likeliest(scores, 1),
-                Choice::Likeliest { width } => {
-                    search.rules.merge_endings(0, scores, &text.progress);
-                    // One more than needed, as one of them can be the end token.
-                    likeliest(scores, *width + 1)
+            let raw;
+            let ranked = match row(parent) {
+                Scored::Ranked(answer) => answer.as_ref().map_err(|&error| locate(error))?,
+                Scored::Raw(logits) => {
+                    scores.clear();
+                    scores.extend_from_slice(logits);
+                    raw = self
+                        .choice
+                        .pick_raw(search, text.progress, scores)
+                        .map_err(locate)?;
+                    &raw
                 }
-                Choice::Draw {
-                    temperature,
-                    random,
-                } => vec![draw(search.reductions, scores, *temperature, random).map_err(locate)?],
             };
-            candidates.extend(picked.into_iter().map(|token| Candidate {
+            candidates.extend(ranked.best.iter().map(|&(score, token)| Candidate {
                 parent,
                 token,
-                sum: text.sum + f64::from(scores[index(token)]) - f64::from(total),
+                sum: text.sum + f64::from(score) - f64::from(ranked.total),
             }));
         }
         // Timestamps compete for places just like words. Even a near tie for the first
@@ -242,19 +253,16 @@ impl Attempt {
                 last: Some(self.arena.len()),
                 sum: candidate.sum,
                 progress: parent.progress,
-                ranked: None,
             };
             self.arena.push(Node {
                 parent: parent.last,
                 token: candidate.token,
             });
-            let end = candidate.token == search.rules.end_of_text();
-            if !end {
-                text.progress.push(search.rules.time(candidate.token));
-            }
-            let stop = if end {
+            let token = search.rules.special.classify(candidate.token);
+            let stop = if token == Token::EndOfText {
                 Some(StopReason::EndToken)
             } else {
+                text.progress.push(token);
                 search.stop(&text, self.depth, &self.arena)
             };
             if let Some(stop) = stop {
@@ -293,7 +301,7 @@ impl Search<'_> {
         // Not if the first token is such a timestamp: it can be wrong, and the words come after it.
         let at_clip_end = count > 1
             && matches!(progress.last, Last::Opening | Last::Closing)
-            && self.rules.is_clip_end(progress.time);
+            && self.rules.window.is_clip_end(progress.time);
         if at_clip_end {
             return Some(StopReason::ClipEnd);
         }
@@ -309,7 +317,7 @@ impl Search<'_> {
 
     /// Whether `text` fails the entropy threshold.
     pub fn is_loop(&self, text: &Text) -> bool {
-        let counted = text.counted(&self.rules);
+        let counted = text.counted();
         counted.len() > TAIL
             && entropy(&counted[counted.len() - TAIL..])
                 < f64::from(self.options.thresholds.entropy)
@@ -354,45 +362,13 @@ fn entropy(tokens: &[u32]) -> f64 {
         .sum()
 }
 
-/// The tokens with the `count` highest scores, highest first, and among equals the lowest id first.
-/// Fewer if the others are negative infinity.
-fn likeliest(scores: &[f32], count: usize) -> Vec<u32> {
-    let mut best = Vec::with_capacity(count + 1);
-    extend_best(&mut best, count, scores.iter().copied().zip(0..));
-    best.into_iter().map(|(_, id)| id).collect()
-}
-
-/// Tiles arrive in token order. Inserting after equals preserves the
-/// lower token id on a tie, including across a tile boundary.
-pub(super) fn extend_best(
-    best: &mut Vec<(f32, u32)>,
-    count: usize,
-    scores: impl Iterator<Item = (f32, u32)>,
-) {
-    let mut lowest = if best.len() == count {
-        best[count - 1].0
-    } else {
-        f32::NEG_INFINITY
-    };
-    for (score, id) in scores {
-        if score > lowest {
-            let at = best.partition_point(|&(other, _)| other >= score);
-            best.insert(at, (score, id));
-            best.truncate(count);
-            if best.len() == count {
-                lowest = best[count - 1].0;
-            }
-        }
-    }
-}
-
 /// A random token, as likely as its score at `temperature` makes it.
 fn draw(
     isa: Isa,
     scores: &[f32],
     temperature: f32,
     random: &mut Random,
-) -> std::result::Result<u32, super::rules::InvalidScores> {
+) -> std::result::Result<u32, InvalidScores> {
     let highest = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     // The difference first, so that a low temperature cannot overflow the highest score.
     let mut weights: Vec<f32> = scores
@@ -409,7 +385,7 @@ fn draw(
             break;
         }
     }
-    token.ok_or(super::rules::InvalidScores)
+    token.ok_or(InvalidScores)
 }
 
 /// Random numbers that are the same every time: the splitmix64 generator.
@@ -456,15 +432,6 @@ mod tests {
                 assert_eq!(attempt.next().to_bits(), sequence.next().to_bits());
             }
         }
-    }
-
-    #[test]
-    fn the_likeliest_tokens_come_in_order() {
-        let none = f32::NEG_INFINITY;
-        let scores = [0.5, none, 2.0, 0.5, -1.0, 2.0];
-        assert_eq!(likeliest(&scores, 1), [2]);
-        assert_eq!(likeliest(&scores, 3), [2, 5, 0]);
-        assert_eq!(likeliest(&scores, 6), [2, 5, 0, 3, 4]);
     }
 
     #[test]

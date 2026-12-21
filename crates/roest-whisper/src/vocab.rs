@@ -22,7 +22,36 @@ pub struct SpecialTokens {
     pub timestamp_begin: u32,
 }
 
+/// Classification of an id in this vocabulary. Timestamp offsets are in encoder positions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Token {
+    Text,
+    EndOfText,
+    Timestamp(usize),
+    Other,
+}
+
 impl SpecialTokens {
+    fn text_ids(&self) -> std::ops::Range<u32> {
+        0..self.end_of_text
+    }
+
+    pub(crate) fn is_text(&self, id: u32) -> bool {
+        self.text_ids().contains(&id)
+    }
+
+    pub(crate) fn classify(&self, id: u32) -> Token {
+        if self.is_text(id) {
+            Token::Text
+        } else if id == self.end_of_text {
+            Token::EndOfText
+        } else if let Some(step) = id.checked_sub(self.timestamp_begin) {
+            Token::Timestamp(step as usize)
+        } else {
+            Token::Other
+        }
+    }
+
     /// The special tokens of a model with `vocab` tokens. They follow from that number alone, and
     /// only the three sizes that Whisper models have are known.
     pub fn for_vocab_size(vocab: usize) -> Result<Self> {
@@ -173,10 +202,10 @@ impl Vocab {
     /// `pieces[id]` is the text of token `id`. Pieces are bytes, since a character can be split
     /// over several tokens. Files can leave out special tokens at the end, which then have no text.
     pub fn new(pieces: Vec<Vec<u8>>, special: SpecialTokens) -> Self {
-        let ids = encoder(&pieces, special.end_of_text);
+        let ids = encoder(&pieces, special.text_ids());
         let mut blank = None;
         let mut suppressed = Vec::new();
-        for (id, piece) in (0..special.end_of_text).zip(&pieces) {
+        for (id, piece) in special.text_ids().zip(&pieces) {
             if piece == b" " {
                 blank = Some(id);
             } else if is_non_speech(piece) {
@@ -231,7 +260,7 @@ impl Vocab {
 
     /// The bytes of a text token, or nothing for a special one.
     pub fn piece(&self, id: u32) -> &[u8] {
-        if id >= self.special.end_of_text {
+        if !self.special.is_text(id) {
             return &[];
         }
         usize::try_from(id)
@@ -243,7 +272,8 @@ impl Vocab {
     /// The text token with exactly these bytes. It searches the whole vocabulary, so look tokens up
     /// once and keep the ids.
     pub fn find(&self, piece: &[u8]) -> Option<u32> {
-        (0..self.special.end_of_text)
+        self.special
+            .text_ids()
             .zip(&self.pieces)
             .find(|(_, known)| known.as_slice() == piece)
             .map(|(id, _)| id)
@@ -259,9 +289,9 @@ impl Vocab {
 
 /// The id of every text piece, if they are all different and every byte is one. Empty pieces are
 /// left out: multilingual models have one, where GPT-2's end token was.
-fn encoder(pieces: &[Vec<u8>], end_of_text: u32) -> Option<HashMap<Vec<u8>, u32>> {
+fn encoder(pieces: &[Vec<u8>], text_ids: std::ops::Range<u32>) -> Option<HashMap<Vec<u8>, u32>> {
     let mut ids = HashMap::with_capacity(pieces.len());
-    for (id, piece) in (0..end_of_text).zip(pieces) {
+    for (id, piece) in text_ids.zip(pieces) {
         if !piece.is_empty() && ids.insert(piece.clone(), id).is_some() {
             return None;
         }
@@ -435,6 +465,17 @@ mod tests {
     fn special_tokens_follow_from_the_vocabulary_size() {
         let ids = |vocab| {
             let special = SpecialTokens::for_vocab_size(vocab).expect("a Whisper size");
+            assert_eq!(special.classify(special.end_of_text - 1), Token::Text);
+            assert_eq!(special.classify(special.end_of_text), Token::EndOfText);
+            assert_eq!(special.classify(special.no_timestamps), Token::Other);
+            assert_eq!(
+                special.classify(special.timestamp_begin),
+                Token::Timestamp(0)
+            );
+            assert_eq!(
+                special.classify(special.timestamp_begin + 1500),
+                Token::Timestamp(1500)
+            );
             // Timestamps from 0 to 30 s in steps of 20 ms fill the rest.
             assert_eq!(special.timestamp_begin as usize + 1501, vocab);
             [

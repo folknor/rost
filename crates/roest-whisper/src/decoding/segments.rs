@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use super::Window;
-use super::rules::{Last, Progress, Rules};
+use crate::token_model::scoring::{Last, Progress};
 use crate::transcript::Segment;
 use crate::vocab::Vocab;
 
@@ -16,7 +16,6 @@ use crate::vocab::Vocab;
 /// starts a segment, there is nothing to decode again, and the whole window is done.
 pub(super) fn cut(
     tokens: &[u32],
-    rules: &Rules<'_>,
     vocab: &Vocab,
     window: Window,
     describe: impl Fn(Duration, Duration, String) -> Segment,
@@ -34,9 +33,8 @@ pub(super) fn cut(
     let mut words = Vec::new();
     for &token in tokens {
         let start = progress.time;
-        let time = rules.time(token);
-        progress.push(time);
-        if time.is_none() {
+        progress.push(vocab.special().classify(token));
+        if progress.last == Last::Words {
             words.push(token);
         }
         if progress.last == Last::Closing {
@@ -45,7 +43,7 @@ pub(super) fn cut(
         }
     }
     let advance = match progress.finished {
-        Some(end) if progress.last != Last::Closing && !rules.is_clip_end(progress.time) => end,
+        Some(end) if progress.last != Last::Closing && !window.is_clip_end(progress.time) => end,
         _ => {
             // A limit can stop the text in the middle of a character.
             let text = vocab.text(&words);

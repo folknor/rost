@@ -1,10 +1,6 @@
 //! The search for the text of one window.
 
 mod batch;
-mod head;
-pub use head::Selection;
-pub(crate) use head::Tiles;
-mod rules;
 mod search;
 mod segments;
 #[cfg(test)]
@@ -14,58 +10,17 @@ use crate::cancel::Cancel;
 use crate::error::{Error, OptionError, Result};
 use crate::kernels::Isa;
 use crate::options::TranscribeOptions;
+pub(crate) use crate::token_model::TOO_SHORT;
 use crate::token_model::TokenModel;
+pub use crate::token_model::Window;
+use crate::token_model::scoring::{InvalidScores, Rules, index};
 use crate::transcript::Segment;
 use crate::vocab::Vocab;
 use batch::Session;
 pub(crate) use batch::decode_batch;
-use rules::{InvalidScores, Rules, index};
-
-/// This many frames or fewer are too short to hold speech. A timestamp that leaves no more of the clip
-/// ends the text, and [`crate::Engine::transcribe`] starts no window for so little.
-pub(crate) const TOO_SHORT: usize = 10;
 
 /// Maximum candidate tokens verified in one causal pass.
 const DRAFT_TOKENS: usize = 32;
-
-/// The audio a window covers, in mel frames of 10 ms.
-/// Encoded frames come from whole encoder positions. Remaining frames may end
-/// between positions. Production windows use `for_remaining`; decoder tests can
-/// supply frame counts directly to exercise timestamp boundaries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Window {
-    /// Start of the window, in clip-relative mel frames.
-    pub start: usize,
-    /// Frames the encoder saw.
-    pub encoded: usize,
-    /// Frames of audio from the start of the window to the end of the clip. More than `encoded` if
-    /// other windows follow, fewer if the window ends in silence.
-    pub remaining: usize,
-}
-
-impl Window {
-    pub(crate) fn for_remaining(
-        start: usize,
-        context: crate::AudioContext,
-        remaining: usize,
-        full: usize,
-    ) -> Result<Self> {
-        Ok(Self {
-            start,
-            encoded: crate::FRAMES_PER_POSITION * context.positions(remaining, full)?,
-            remaining,
-        })
-    }
-
-    pub(crate) fn positions(&self) -> usize {
-        self.encoded / crate::FRAMES_PER_POSITION
-    }
-
-    /// The furthest a window can move the clip on: never past audio the encoder has not seen.
-    pub fn longest_advance(&self) -> usize {
-        self.encoded.min(self.remaining)
-    }
-}
 
 /// The text of a window.
 #[derive(Clone, Debug, PartialEq)]
@@ -165,7 +120,7 @@ pub(crate) fn decode_one(
                 .iter()
                 .copied()
                 .take(room.min(DRAFT_TOKENS))
-                .take_while(|&id| id < vocab.special().end_of_text),
+                .take_while(|&id| vocab.special().is_text(id)),
         );
         want.extend(len..tokens.len());
     }
@@ -173,10 +128,10 @@ pub(crate) fn decode_one(
     let mut session = Session::new(model, vocab, options, window, len)?;
     let mut step = session.verify(model, &tokens[len..], cancel)?;
     while !step.tokens.is_empty() {
-        model.step_search(
+        model.step(
             &step.parents,
             &step.tokens,
-            &mut session.selections().collect::<Vec<_>>(),
+            &session.selections().collect::<Vec<_>>(),
             cancel,
         )?;
         step = session.next(model, cancel)?;

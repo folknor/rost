@@ -4,6 +4,8 @@ use std::time::Duration;
 use super::*;
 use crate::language::Language;
 use crate::options::Search as Width;
+use crate::token_model::scoring::Progress;
+use crate::token_model::{Scored, Selection};
 use crate::vocab::SpecialTokens;
 
 const BLANK: u32 = 0;
@@ -132,7 +134,13 @@ impl<F: Fn(&[u32]) -> Vec<(u32, f32)>> TokenModel for Scripted<F> {
         self.logits.clear();
     }
 
-    fn step(&mut self, parents: &[usize], tokens: &[u32], cancel: Cancel<'_>) -> Result<()> {
+    fn step(
+        &mut self,
+        parents: &[usize],
+        tokens: &[u32],
+        _requests: &[Selection<'_>],
+        cancel: Cancel<'_>,
+    ) -> Result<()> {
         cancel.check()?;
         assert_eq!(parents.len(), tokens.len());
         assert!((1..=5).contains(&parents.len()));
@@ -153,8 +161,8 @@ impl<F: Fn(&[u32]) -> Vec<(u32, f32)>> TokenModel for Scripted<F> {
         Ok(())
     }
 
-    fn logits(&self, row: usize) -> &[f32] {
-        &self.logits[row]
+    fn scores(&self, row: usize) -> Scored<'_> {
+        Scored::Raw(&self.logits[row])
     }
 }
 
@@ -567,9 +575,9 @@ fn an_ending_that_finishes_the_segment_stays_next_to_one_that_does_not() {
     };
     let vocab = vocab();
     let rules = Rules::new(&vocab, &options(), window);
-    let mut progress = rules::Progress::default();
+    let mut progress = Progress::default();
     for token in said {
-        progress.push(rules.time(token));
+        progress.push(SPECIAL.classify(token));
     }
     let mut scores = Scripted::<fn(&[u32]) -> Vec<(u32, f32)>>::scores(&script(&said));
     rules.merge_endings(0, &mut scores, &progress);
