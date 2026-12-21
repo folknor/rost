@@ -3,7 +3,7 @@
 //! together and use the same cache layout as branching beams.
 
 use super::search::{Attempt, Choice, Random, Search, Text};
-use super::{DecodedWindow, Rules, Window, probability, prompt, segments};
+use super::{DecodedWindow, Prepared, Rules, Window, probability, segments};
 use crate::decoder::Decoder;
 use crate::kernels::Isa;
 use crate::token_model::{Step, TokenModel};
@@ -15,18 +15,18 @@ pub(crate) fn decode_batch(
     models: &mut [Decoder<'_>],
     vocab: &Vocab,
     isa: Isa,
-    options: &TranscribeOptions,
+    prepared: &Prepared<'_>,
     windows: &[Window],
     cancel: Cancel<'_>,
 ) -> Result<Vec<(DecodedWindow, usize)>> {
     assert_eq!(models.len(), windows.len());
-    let prompt = prompt(vocab, options, models[0].context_limit())?;
+    let prompt = &prepared.prompt;
     let len = prompt.tokens.len();
     Decoder::prefill_batch(models, &prompt.tokens, &[len - 1, prompt.start], cancel)?;
     let mut sessions = models
         .iter()
         .zip(windows)
-        .map(|(model, &window)| Session::new(model, vocab, isa, options, window, len))
+        .map(|(model, &window)| Session::new(model, vocab, isa, prepared.options, window, len))
         .collect::<Result<Vec<_>>>()?;
     loop {
         let steps = sessions
@@ -63,7 +63,7 @@ pub(super) struct Session<'a> {
 impl<'a> Session<'a> {
     pub fn new(
         model: &dyn TokenModel,
-        vocab: &Vocab,
+        vocab: &'a Vocab,
         isa: Isa,
         options: &'a TranscribeOptions,
         window: Window,

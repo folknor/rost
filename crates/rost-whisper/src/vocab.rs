@@ -74,10 +74,86 @@ impl SpecialTokens {
     }
 }
 
+/// What only describes sounds, on its own or after a space. This is OpenAI's list, which
+/// whisper.cpp has too, in the form kjarni gives it. See `THIRD-PARTY-NOTICES.md`.
+const SYMBOLS: &[&str] = &[
+    "\"",
+    "#",
+    "(",
+    ")",
+    "*",
+    "+",
+    "/",
+    ":",
+    ";",
+    "<",
+    "=",
+    ">",
+    "@",
+    "[",
+    "\\",
+    "]",
+    "^",
+    "_",
+    "`",
+    "{",
+    "|",
+    "}",
+    "~",
+    "「",
+    "」",
+    "『",
+    "』",
+    "<<",
+    ">>",
+    "<<<",
+    ">>>",
+    "--",
+    "---",
+    "-(",
+    "-[",
+    "('",
+    "(\"",
+    "((",
+    "))",
+    "(((",
+    ")))",
+    "[[",
+    "]]",
+    "{{",
+    "}}",
+    "\u{266a}\u{266a}",
+    "\u{266a}\u{266a}\u{266a}",
+    "\u{2669}",
+    "\u{266a}",
+    "\u{266b}",
+    "\u{266c}",
+    "\u{266d}",
+    "\u{266e}",
+    "\u{266f}",
+];
+
+/// Music notes can be split over two tokens, and this is the first of them. OpenAI suppresses it,
+/// whisper.cpp does not.
+const HALF_A_NOTE: &[u8] = b"\xe2\x99";
+
+fn is_non_speech(piece: &[u8]) -> bool {
+    // These two are fine inside a word, but not at the start of one.
+    if piece == b" -" || piece == b" '" {
+        return true;
+    }
+    let symbol = piece.strip_prefix(b" ").unwrap_or(piece);
+    // Nearly every piece is a word, and needs no search.
+    !symbol.first().is_none_or(u8::is_ascii_alphanumeric)
+        && (symbol == HALF_A_NOTE || SYMBOLS.iter().any(|known| known.as_bytes() == symbol))
+}
+
 /// The text of each token, and which tokens are special.
 #[derive(Clone, Debug)]
 pub struct Vocab {
     pieces: Vec<Vec<u8>>,
+    blank: Option<u32>,
+    suppressed: Vec<u32>,
     special: SpecialTokens,
     /// The id of each text piece, or `None` if the pieces cannot be used to encode text: one is
     /// empty or there twice, or a single byte has no piece of its own.
@@ -89,8 +165,19 @@ impl Vocab {
     /// over several tokens. Files can leave out special tokens at the end, which then have no text.
     pub fn new(pieces: Vec<Vec<u8>>, special: SpecialTokens) -> Self {
         let ids = encoder(&pieces, special.end_of_text);
+        let mut blank = None;
+        let mut suppressed = Vec::new();
+        for (id, piece) in (0..special.end_of_text).zip(&pieces) {
+            if piece == b" " {
+                blank = Some(id);
+            } else if is_non_speech(piece) {
+                suppressed.push(id);
+            }
+        }
         Self {
             pieces,
+            blank,
+            suppressed,
             special,
             ids,
         }
@@ -113,6 +200,14 @@ impl Vocab {
             merge(part.as_bytes(), ids, &mut tokens);
         }
         Ok(tokens)
+    }
+
+    pub(crate) fn blank(&self) -> Option<u32> {
+        self.blank
+    }
+
+    pub(crate) fn suppressed(&self, enabled: bool) -> &[u32] {
+        if enabled { &self.suppressed } else { &[] }
     }
 
     pub fn special(&self) -> &SpecialTokens {

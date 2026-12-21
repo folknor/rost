@@ -60,7 +60,7 @@ impl Text {
     }
 
     /// The tokens without the end token.
-    pub fn counted(&self, rules: &Rules) -> &[u32] {
+    pub fn counted(&self, rules: &Rules<'_>) -> &[u32] {
         match self.tokens.split_last() {
             Some((&last, rest)) if last == rules.end_of_text() => rest,
             _ => &self.tokens,
@@ -85,7 +85,7 @@ struct Candidate {
 
 pub(super) struct Search<'a> {
     pub isa: Isa,
-    pub rules: Rules,
+    pub rules: Rules<'a>,
     pub options: &'a TranscribeOptions,
     pub room: usize,
 }
@@ -151,7 +151,7 @@ impl Attempt {
 
     pub fn selections<'a>(
         &'a mut self,
-        rules: &'a Rules,
+        rules: &'a Rules<'_>,
         isa: Isa,
     ) -> impl Iterator<Item = Selection<'a>> {
         let width = match self.choice {

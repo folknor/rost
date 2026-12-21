@@ -131,37 +131,44 @@ pub(crate) fn decode_window_with_draft(
     draft: &[u32],
     cancel: Cancel<'_>,
 ) -> Result<DecodedWindow> {
-    decode_one(model, vocab, isa, options, window, draft, cancel).map(|(text, _)| text)
+    let prepared = Prepared {
+        options,
+        prompt: prompt(vocab, options, model.context_limit())?,
+    };
+    decode_one(model, vocab, isa, &prepared, window, draft, cancel).map(|(text, _)| text)
 }
 
 pub(crate) fn decode_one(
     model: &mut dyn TokenModel,
     vocab: &Vocab,
     isa: Isa,
-    options: &TranscribeOptions,
+    prepared: &Prepared<'_>,
     window: Window,
     draft: &[u32],
     cancel: Cancel<'_>,
 ) -> Result<(DecodedWindow, usize)> {
-    let mut prompt = prompt(vocab, options, model.context_limit())?;
+    let options = prepared.options;
+    let prompt = &prepared.prompt;
+    let mut tokens = std::borrow::Cow::Borrowed(prompt.tokens.as_slice());
     let len = prompt.tokens.len();
     let mut want = vec![len - 1, prompt.start];
-    if options.search.width() == 1 && options.fallback_temperatures.is_empty() {
+    if !draft.is_empty() && options.search.width() == 1 && options.fallback_temperatures.is_empty()
+    {
         // No score after the end token is useful. Bound speculative
         // work even if the caller hands us a whole long transcript.
         let room = (model.context_limit() - len).min(options.max_tokens.unwrap_or(usize::MAX));
-        prompt.tokens.extend(
+        tokens.to_mut().extend(
             draft
                 .iter()
                 .copied()
                 .take(room.min(DRAFT_TOKENS))
                 .take_while(|&id| id < vocab.special().end_of_text),
         );
-        want.extend(len..prompt.tokens.len());
+        want.extend(len..tokens.len());
     }
-    model.prefill(&prompt.tokens, &want, cancel)?;
+    model.prefill(&tokens, &want, cancel)?;
     let mut session = Session::new(model, vocab, isa, options, window, len)?;
-    let mut step = session.verify(model, &prompt.tokens[len..], cancel)?;
+    let mut step = session.verify(model, &tokens[len..], cancel)?;
     while !step.tokens.is_empty() {
         model.step_search(
             &step.parents,
@@ -172,6 +179,11 @@ pub(crate) fn decode_one(
         step = session.next(model, cancel)?;
     }
     session.finish(vocab)
+}
+
+pub(crate) struct Prepared<'a> {
+    pub options: &'a TranscribeOptions,
+    pub prompt: Prompt,
 }
 
 /// What the model is given before its first token of text.

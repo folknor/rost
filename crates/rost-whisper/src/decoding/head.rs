@@ -13,7 +13,7 @@ pub(super) struct Ranked {
 /// Optional decoder work for one live row. Models that only supply
 /// raw logits can use the default TokenModel implementation.
 pub struct Selection<'a> {
-    pub(super) rules: &'a Rules,
+    pub(super) rules: &'a Rules<'a>,
     pub(crate) isa: Isa,
     pub(super) progress: Progress,
     pub(super) width: usize,

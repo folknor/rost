@@ -347,6 +347,8 @@ fn the_callers_text_comes_first_and_alone() {
     assert!(longest.tokens.len() <= 448);
     assert!(matches!(
         with(&"a".repeat(223), 448),
+        Err(Error::Options(_))
+    ));
     // A vocabulary that cannot encode refuses a prompt, but not the lack of one.
     assert!(with("", 448).is_ok());
     let prompted = TranscribeOptions {
@@ -550,7 +552,8 @@ fn an_ending_that_finishes_the_segment_stays_next_to_one_that_does_not() {
         Some(&next) => vec![(next, 0.99)],
         None => vec![(END, 0.55), (t(92), 0.44)],
     };
-    let rules = Rules::new(&vocab(), &options(), window);
+    let vocab = vocab();
+    let rules = Rules::new(&vocab, &options(), window);
     let mut progress = rules::Progress::default();
     for token in said {
         progress.push(rules.time(token));

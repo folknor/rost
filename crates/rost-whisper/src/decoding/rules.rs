@@ -10,69 +10,6 @@ use crate::vocab::{SpecialTokens, Vocab};
 /// The latest timestamp a text can begin with: one second.
 const LATEST_FIRST_STEP: usize = 50;
 
-/// What only describes sounds, on its own or after a space. This is OpenAI's list, which
-/// whisper.cpp has too, in the form kjarni gives it. See `THIRD-PARTY-NOTICES.md`.
-const SYMBOLS: &[&str] = &[
-    "\"",
-    "#",
-    "(",
-    ")",
-    "*",
-    "+",
-    "/",
-    ":",
-    ";",
-    "<",
-    "=",
-    ">",
-    "@",
-    "[",
-    "\\",
-    "]",
-    "^",
-    "_",
-    "`",
-    "{",
-    "|",
-    "}",
-    "~",
-    "「",
-    "」",
-    "『",
-    "』",
-    "<<",
-    ">>",
-    "<<<",
-    ">>>",
-    "--",
-    "---",
-    "-(",
-    "-[",
-    "('",
-    "(\"",
-    "((",
-    "))",
-    "(((",
-    ")))",
-    "[[",
-    "]]",
-    "{{",
-    "}}",
-    "\u{266a}\u{266a}",
-    "\u{266a}\u{266a}\u{266a}",
-    "\u{2669}",
-    "\u{266a}",
-    "\u{266b}",
-    "\u{266c}",
-    "\u{266d}",
-    "\u{266e}",
-    "\u{266f}",
-];
-
-/// Music notes can be split over two tokens, and this is the first of them. OpenAI suppresses it,
-/// whisper.cpp does not.
-const HALF_A_NOTE: &[u8] = b"\xe2\x99";
-
 /// What the last token of a text is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Last {
@@ -113,10 +50,10 @@ impl Progress {
 }
 
 /// The rules for one window.
-pub(super) struct Rules {
+pub(super) struct Rules<'a> {
     special: SpecialTokens,
     /// Text tokens that are never chosen.
-    suppressed: Vec<u32>,
+    suppressed: &'a [u32],
     /// The token that is a lone space.
     blank: Option<u32>,
     /// The latest timestamp in steps of 20 ms, or `None` to do without timestamps.
@@ -125,24 +62,12 @@ pub(super) struct Rules {
     remaining: usize,
 }
 
-impl Rules {
-    pub fn new(vocab: &Vocab, options: &TranscribeOptions, window: Window) -> Self {
-        let special = *vocab.special();
-        let mut blank = None;
-        let mut suppressed = Vec::new();
-        // One pass, since looking up each symbol would go through the vocabulary a hundred times.
-        for id in 0..special.end_of_text {
-            let piece = vocab.piece(id);
-            if piece == b" " {
-                blank = Some(id);
-            } else if options.suppress_non_speech && is_non_speech(piece) {
-                suppressed.push(id);
-            }
-        }
+impl<'a> Rules<'a> {
+    pub fn new(vocab: &'a Vocab, options: &TranscribeOptions, window: Window) -> Self {
         Self {
-            special,
-            suppressed,
-            blank,
+            special: *vocab.special(),
+            suppressed: vocab.suppressed(options.suppress_non_speech),
+            blank: vocab.blank(),
             latest_step: options.timestamps.then_some(window.positions()),
             remaining: window.remaining,
         }
@@ -218,12 +143,12 @@ impl Rules {
     }
 
     /// Last product tile, or the whole raw row for sampling and prefill.
-    pub fn mask_suffix<'a>(
+    pub fn mask_suffix<'scores>(
         &self,
         first: usize,
-        scores: &'a mut [f32],
+        scores: &'scores mut [f32],
         progress: &Progress,
-    ) -> (&'a mut [f32], &'a mut [f32]) {
+    ) -> (&'scores mut [f32], &'scores mut [f32]) {
         let end = index(self.special.end_of_text) - first;
         let (words, times) = scores.split_at_mut(self.timestamps() - first);
         self.mask_words(first, &mut words[..end], progress);
@@ -266,17 +191,6 @@ impl Rules {
         scores[first..].fill(f32::NEG_INFINITY);
         scores[best] = kept;
     }
-}
-
-fn is_non_speech(piece: &[u8]) -> bool {
-    // These two are fine inside a word, but not at the start of one.
-    if piece == b" -" || piece == b" '" {
-        return true;
-    }
-    let symbol = piece.strip_prefix(b" ").unwrap_or(piece);
-    // Nearly every piece is a word, and needs no search.
-    !symbol.first().is_none_or(u8::is_ascii_alphanumeric)
-        && (symbol == HALF_A_NOTE || SYMBOLS.iter().any(|known| known.as_bytes() == symbol))
 }
 
 pub(super) fn not_numbers() -> Error {

@@ -4,7 +4,7 @@ use std::sync::{Mutex, PoisonError};
 
 use crate::cancel::Cancel;
 use crate::decoder::{self, Decoder};
-use crate::decoding::{self, DecodedWindow, TOO_SHORT, Window};
+use crate::decoding::{self, DecodedWindow, Prepared, TOO_SHORT, Window};
 use crate::encoder::{EncoderState, encode};
 use crate::error::Result;
 use crate::frame_time;
@@ -109,9 +109,9 @@ impl Engine {
         options: &TranscribeOptions,
         cancel: Cancel<'_>,
     ) -> Result<Transcript> {
-        self.validate(options, cancel)?;
+        let prepared = self.prepare(options, cancel)?;
         let mel = log_mel(&self.model.mel_filters, &self.compute, samples, cancel)?;
-        self.prepared(&mel, samples, options, None, cancel)
+        self.transcribe_mel_in_workspace(&mel, samples, &prepared, None, cancel)
     }
 
     /// Transcribe a sample range of a growing spectrogram as an independent clip.
@@ -157,37 +157,42 @@ impl Engine {
         draft: Option<&[u32]>,
         cancel: Cancel<'_>,
     ) -> Result<Transcript> {
-        self.validate(options, cancel)?;
+        let prepared = self.prepare(options, cancel)?;
         let (mel, reused, samples) =
             spectrogram.section(range, &self.model.mel_filters, &self.compute, cancel)?;
-        let mut transcript = self.prepared(&mel, samples, options, draft, cancel)?;
+        let mut transcript =
+            self.transcribe_mel_in_workspace(&mel, samples, &prepared, draft, cancel)?;
         transcript.work.reused_frames = reused;
         transcript.work.computed_frames -= reused;
         Ok(transcript)
     }
 
-    fn validate(&self, options: &TranscribeOptions, cancel: Cancel<'_>) -> Result<()> {
+    fn prepare<'a>(
+        &self,
+        options: &'a TranscribeOptions,
+        cancel: Cancel<'_>,
+    ) -> Result<Prepared<'a>> {
         options.validate()?;
         cancel.check()?;
         options
             .audio_context
             .positions(0, self.model.dims.audio_context)?;
-        decoding::prompt(&self.model.vocab, options, self.model.dims.text_context)?;
-        Ok(())
+        let prompt = decoding::prompt(&self.model.vocab, options, self.model.dims.text_context)?;
+        Ok(Prepared { options, prompt })
     }
 
-    fn prepared(
+    fn transcribe_mel_in_workspace(
         &self,
         mel: &Mel,
         samples: &[f32],
-        options: &TranscribeOptions,
+        prepared: &Prepared<'_>,
         draft: Option<&[u32]>,
         cancel: Cancel<'_>,
     ) -> Result<Transcript> {
         // A panic drops the workspace with it, so a half-written one is never used again.
         let spare = || self.spare.lock().unwrap_or_else(PoisonError::into_inner);
         let mut workspace = spare().pop().unwrap_or_default();
-        let result = self.transcribe_in(&mut workspace, mel, samples, options, draft, cancel);
+        let result = self.transcribe_in(&mut workspace, mel, samples, prepared, draft, cancel);
         spare().push(workspace);
         let mut transcript = result?;
         transcript.work.computed_frames = mel.stored_frames();
@@ -199,10 +204,11 @@ impl Engine {
         workspace: &mut Workspace,
         mel: &Mel,
         samples: &[f32],
-        options: &TranscribeOptions,
+        prepared: &Prepared<'_>,
         draft: Option<&[u32]>,
         cancel: Cancel<'_>,
     ) -> Result<Transcript> {
+        let options = prepared.options;
         let model = &self.model;
         let full = model.dims.audio_context;
         let Workspace {
@@ -212,7 +218,7 @@ impl Engine {
         } = workspace;
         let pass = Pass {
             engine: self,
-            options,
+            prepared,
             cancel,
         };
         let mut preview_tokens = Vec::new();
@@ -227,7 +233,7 @@ impl Engine {
                     &mut stream,
                     &model.vocab,
                     self.compute.isa(),
-                    options,
+                    prepared,
                     window,
                     hints.unwrap_or_default(),
                     cancel,
@@ -268,7 +274,7 @@ impl Engine {
 
 struct Pass<'a> {
     engine: &'a Engine,
-    options: &'a TranscribeOptions,
+    prepared: &'a Prepared<'a>,
     cancel: Cancel<'a>,
 }
 
@@ -295,8 +301,9 @@ impl Pass<'_> {
         )?;
         // The default ladder fits in one batch. Bound extra storage
         // even for arbitrarily long caller-supplied ladders.
-        let capacity = self.options.search.width().max(
-            self.options
+        let capacity = self.prepared.options.search.width().max(
+            self.prepared
+                .options
                 .fallback_temperatures
                 .len()
                 .min(FALLBACK_BATCH_CAP),
@@ -320,7 +327,8 @@ impl Pass<'_> {
         lengths: [usize; 2],
     ) -> Result<[(DecodedWindow, usize); 2]> {
         let full = self.engine.model.dims.audio_context;
-        let window = |remaining| Window::for_remaining(self.options.audio_context, remaining, full);
+        let window =
+            |remaining| Window::for_remaining(self.prepared.options.audio_context, remaining, full);
         let windows = [window(lengths[0])?, window(lengths[1])?];
         let [left, right] = storage;
         let mut streams = [
@@ -331,7 +339,7 @@ impl Pass<'_> {
             &mut streams,
             &self.engine.model.vocab,
             self.engine.compute.isa(),
-            self.options,
+            self.prepared,
             &windows,
             self.cancel,
         )?;
@@ -671,9 +679,10 @@ mod tests {
                 } else {
                     options.fallback_temperatures.clear();
                 }
+                let prepared = engine.prepare(&options, cancel).expect("options");
                 let pass = Pass {
                     engine: &engine,
-                    options: &options,
+                    prepared: &prepared,
                     cancel,
                 };
                 let Workspace {

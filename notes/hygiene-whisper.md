@@ -116,22 +116,13 @@ on the avx monomorphisations of a Sandy Bridge build and grep for `vpbroadcast`,
 `cargo check --target aarch64-unknown-linux-gnu` step. (whisper-kernels 6.2,
 10.4, 11.1, 11.4, 11.5)
 
-## WSP-007 - What depends only on the engine and the options is recomputed for every window and call
+## WSP-007 - Callers prepare the same Whisper options on each transcription
 
-`Rules::new` walks all of the roughly 50k vocabulary pieces and runs
-`is_non_speech` on each, once per `Session`, which means per window, per
-recovery half and per batch member. The suppressed list depends only on the
-vocabulary and `suppress_non_speech`. `Engine::validate` runs
-`options.validate()`, `audio_context.positions(0, full)` and builds the whole
-prompt (tokenizing the user's prompt) to check its length, on every call.
-`prompt()` then runs again in `decode_one` for every window and in
-`decode_batch`, and again for the app's second, full-context decode. Nothing has
-the type "options valid for this model". Suggested: compute the suppressed set
-and `blank` once in `Vocab`, and add an `Engine::prepare(&TranscribeOptions) -> Result<Prepared>`
-holding the validated options, prompt tokens and rule sets, which is the only
-thing `transcribe` accepts. rost-live and stt would build it once at startup,
-which also moves the refusal to startup, where the operator sees it.
-Enforcement: the type. (whisper-engine 1.8, 2.5)
+The app and rost-live still pass raw options for each transcription, including
+previews and the app's full-context retry. Introduce engine-bound prepared
+options that callers can build at startup for each option set and reuse across
+calls. Ensure unsupported options surface during startup and that prepared
+options can only be used with the model that validated them.
 
 ## WSP-008 - The ISA cannot be chosen, has many owners per process, and is layered by coincidence
 

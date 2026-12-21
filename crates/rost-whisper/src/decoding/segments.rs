@@ -16,7 +16,7 @@ use crate::vocab::Vocab;
 /// starts a segment, there is nothing to decode again, and the whole window is done.
 pub(super) fn cut(
     tokens: &[u32],
-    rules: &Rules,
+    rules: &Rules<'_>,
     vocab: &Vocab,
     window: Window,
     describe: impl Fn(Duration, Duration, String) -> Segment,
