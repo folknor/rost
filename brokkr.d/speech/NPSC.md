@@ -14,3 +14,10 @@ joined with spaces.
 
 The other clips here (`short`, `window`, `long`, `repeat`) are synthetic English from flite; see
 `make.sh`.
+
+`rost-bench score --folder brokkr.d/speech` reads the language and clip list
+from `fasit.json`. Each clip's `digest` is the 16-digit lowercase hexadecimal
+FNV-1a 64-bit hash of the complete WAV file. Update it when replacing a
+recording. Scoring stops before loading a model if any listed file is missing,
+differs from its digest, or cannot be decoded. Supply `--model` for each model
+to score, and `--live` with a Silero model to score through the live pipeline.

@@ -22,8 +22,7 @@ Filed from the hygiene hunt. This file covers `crates/rost-bench`, `brokkr.d/`, 
   `Search::Beam { width: 5 }` in `score::options()`, which `live` also uses
   (`live` has no `--beam`).
 - Language: `transcribe.rs` has `const LANGUAGE: &str = "no"`, parsed at run
-  time. `score.rs` uses `Language::NORWEGIAN`, `src/config.rs` has
-  `default_language`, and `fasit.json` has `"language": "no"` (BUG-019).
+  time. Score reads its language from fasit.json, and live uses Norwegian.
   whisper.cpp gets the string, and rost a typed constant from a parse.
 - Threads: `transcribe.rs` says every engine gets røst's settings, but røst
   loads with one thread per physical core and every bench defaults to
@@ -58,87 +57,19 @@ Suggested: the policy item of VL-002, read by all four subcommands through one
 calibration thread count recorded once next to `passes` and made the default;
 encode calls `transcribe::audio_context`; a `cli.rs` with shared `ValueEnum`s
 that implement `From` into engine types, one `search(beam)`, one
-`build(compute)` and one `micros`. Enforcement: the policy-object test from
+`micros`. Enforcement: the policy-object test from
 VL-002. The prose claim needs a human. (bench-tooling 1.2, 1.3, 1.11, 1.12,
 5.1, 10.6)
 
-## BEN-002 - The Rust-to-Lua contract is restated by hand and stores unstable spellings
+## BEN-002 - Bench contract tests duplicate pass counts and the work schema can drift
 
-- The work-counter field list exists four times: `rost-bench/src/main.rs`
-  `work()`, `brokkr.d/transcribe.lua`, `brokkr.d/live.lua` (inline lists), and
-  the prose in `bench.toml`. Adding a counter to `rost_whisper::transcript::Work`
-  takes four edits, and forgetting a Lua one silently drops the field from stored
-  records. The Lua allowlist is right by design, for privacy.
-- Each Lua script hand-rolls its "field must be non-nil" loops, and `live.lua`
-  has three tolerance policies (required fields, optional new counters, and a
-  conditionally required `cancelled`).
-- `format!("rost-whisper, {:?}", compute.isa().level())` stores the Debug output
-  of an enum in every record and compares it across commits, so renaming a
-  `Level` variant changes stored data with no version bump. `IsaLevel` in the
-  kernel bench is a third enum mirroring `Level`.
-- `bench_tests/transcribe.lua` restates `PASSES = 50`, `"--passes" == "50"`,
-  `pass_list(800)` for `short` and `#call.argv == 21`, and `encode.lua` restates
-  `report(130)`, `"130"` and `#call.argv == 19`. Commit 80d09bc ("Raise benchmark
-  passes") is exactly the change that forces edits here. The tests are meant to
-  pin the contract (the recording decides the passes), not the number.
+The transcribe and encode fixtures still duplicate the pass counts from
+bench.toml. Expose resolved project data to contract test scripts so they
+can construct fixture reports from the configured counts for each recording.
 
-Suggested: one shared Lua module for the field lists and a
-`require_fields`/`optional_fields` helper, if brokkr's Lua supports `require`; a
-Rust test that serialises a `Work` and asserts its key set equals a const list
-the Lua tests also assert, or `Serialize` on `Work` behind a feature so the key
-set is structural; a stable `Level::name()`, by exhaustive match, used by the
-kernel bench's `--isa` as well; tests that read `passes.transcribe` from the data
-table and assert the argv set rather than its length. Enforcement: the tests and
-the type. (bench-tooling 1.4, 1.9, 3.4, 5.2)
-
-## BEN-003 - Two independent default sets for the same bench commands
-
-- `bench.toml` params have defaults, and the clap definitions in four Rust files
-  have their own.
-- Several clap defaults are never reached through brokkr, because the Lua always
-  passes the flag: `transcribe --context`, `--margin`, `--prompt` and
-  `--encoder-weights`, `encode --margin`, `live --passes`, `--silero` and
-  `--slowdown`. They apply only to hand runs, a second set of defaults nothing
-  checks.
-- `encode` has no clap default for `--context`, `--encoder-weights` or
-  `--audio-cache`, but has one for `--margin`. `transcribe` has defaults for
-  those, and `score` has its own.
-- `live --threads` is optional, while `bench.toml` forces 4.
-
-`params.clock = { choices = ["independent"] }` is a switch with one value since
-it was added, there only to make `live.lua` add `--clocked`, although the bench
-name `live-clock` already says so. One test,
-`revisions_count_words_even_when_text_grows_or_changes_status`, sits at module
-level in `live.rs`, outside a `cfg(test)` module, unlike every other file.
-`transcribe` keeps every pass's text (`texts: Vec<String>`, up to 1300 passes on
-`short`) only to compare with the first. `score` loads every clip up front for
-all models. `bench.toml` has one comment line over 200 characters, and
-`live.rs::report` prints about 300 characters with fourteen numbers on one line.
-whisper.cpp's `FullParams` are built inside the timed loop while rost's options
-are built outside, so the two engines' timed regions differ in shape (the cost
-is tiny). `encode` checks `audio.positions == positions` after a
-`Decoder::new` that has already consumed the window. `kernel.rs` `q5_0` sizes its
-PRNG bytes with an integer division that would quietly under-allocate for
-columns that are not a multiple of the block (fine for 768, a trap for a new
-shape). Suggested: the Rust binary has no defaults for bench-facing subcommands
-and `bench.toml` is the single owner (`score`, used outside brokkr, takes its
-defaults from the policy item); branch on the bench name if brokkr exposes it;
-compare passes on the fly. Enforcement: a test that every `#[arg]` in
-bench-facing subcommands is required. (bench-tooling 2.1, 3.3, 8, 10.3, 10.4,
-10.5, lateral)
-
-## BEN-004 - The kernel bench's model shapes are a frozen copy that says nothing about being frozen
-
-`kernel.rs` has `STATE 768`, `HEADS 12`, `VOCAB 51_865` and `AUDIO 1500`, and
-`attention_audio_layers` writes `(12, 12, 768)` and `(24, 16, 1024)` for small
-and medium instead of using `HEADS`/`STATE`. `src/stt.rs` has its own
-`FULL_CONTEXT = 1500` (VL-002). The kernel bench runs without a model, and a
-case name promises a shape that does not change, so this copy must exist. What
-is missing is a statement that it is frozen. Suggested: a
-`const SMALL: Dims` and `const MEDIUM: Dims` table with a comment that the case
-names freeze it, which the attention-audio cases read. Enforcement: an ignored
-test that the table matches a loaded model's `dims` when `models/` is present.
-(bench-tooling 1.7)
+The Rust report and Lua allowlist still declare the work-counter keys
+separately. Add a check that detects drift across the language boundary
+without building an engine or loading a model.
 
 ## BEN-005 - Bench calibration is tied to named hosts, and nothing checks the 30 s floor or the threads behind a run
 
@@ -188,16 +119,3 @@ so the feature split is the real answer; at the least, document the override in
 AGENTS.md next to "Its BLAS include path is set in `.cargo/config.toml`".
 Enforcement: the feature split is structural, and a brokkr check could verify
 the configured path exists before building. (bench-tooling 11.1)
-
-## BEN-007 - `score` reads fixtures nobody pins
-
-`bench.toml` pins every recording and model by xxhash, but `score` reads the
-same files without a digest, and the `npsc-short-south` and `npsc-short-east`
-clips are not in `bench.toml` at all, so nothing pins them. `fasit.json`'s clip
-field `tests` is used by nobody. serde ignores it silently because there is no
-`deny_unknown_fields`, so a misspelled optional key would be ignored as well
-(`accept` and `ignore` are required, so misspelling those fails). Suggested:
-`fasit.json` carries the digests, or `score` reads them from `bench.toml`; add
-`deny_unknown_fields`, or document `tests` as a comment field. Enforcement: a
-check in `score` and the serde attribute. Fetching the models themselves is F331
-in `notes/findings.md`. (bench-tooling 4.2, 10.2)

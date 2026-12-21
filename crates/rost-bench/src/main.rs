@@ -53,12 +53,65 @@ fn micros(time: Duration) -> u64 {
 }
 
 fn work(counts: rost_whisper::transcript::Work) -> serde_json::Value {
+    // The stored record deliberately names each public counter it exposes.
+    let rost_whisper::transcript::Work {
+        windows,
+        overlap_frames,
+        fallbacks,
+        recovery_halves,
+        reused_frames,
+        computed_frames,
+        ..
+    } = counts;
     serde_json::json!({
-        "windows": counts.windows,
-        "overlap_frames": counts.overlap_frames,
-        "fallbacks": counts.fallbacks,
-        "recovery_halves": counts.recovery_halves,
-        "reused_frames": counts.reused_frames,
-        "computed_frames": counts.computed_frames,
+        "windows": windows,
+        "overlap_frames": overlap_frames,
+        "fallbacks": fallbacks,
+        "recovery_halves": recovery_halves,
+        "reused_frames": reused_frames,
+        "computed_frames": computed_frames,
     })
+}
+
+fn build(isa: rost_whisper::kernels::Isa) -> String {
+    use rost_whisper::kernels::Level;
+    // Keep the spellings used by historical records independent of Debug.
+    let name = match isa.level() {
+        Level::Scalar => "Scalar",
+        Level::Avx => "Avx",
+        Level::Avx2 => "Avx2",
+    };
+    format!("rost-whisper, {name}")
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    #[test]
+    fn benchmark_inputs_are_required() {
+        let cli = super::Cli::command();
+        for bench in cli
+            .get_subcommands()
+            .filter(|bench| bench.get_name() != "score")
+        {
+            for arg in bench
+                .get_arguments()
+                .filter(|arg| arg.get_action().takes_values())
+            {
+                assert!(
+                    arg.is_required_set(),
+                    "{} --{} must be explicit",
+                    bench.get_name(),
+                    arg.get_id()
+                );
+                assert!(
+                    arg.get_default_values().is_empty(),
+                    "{} --{} has a default",
+                    bench.get_name(),
+                    arg.get_id()
+                );
+            }
+        }
+    }
 }

@@ -29,16 +29,16 @@ pub struct Args {
     #[arg(long)]
     model: PathBuf,
     /// The Silero VAD model
-    #[arg(long, default_value = "models/vad/silero_vad.onnx")]
+    #[arg(long)]
     silero: PathBuf,
     /// 16 kHz mono PCM-16 WAV files
     #[arg(long, required = true)]
     recording: Vec<PathBuf>,
-    /// Threads for the engine. By default one per physical core
+    /// Threads for the engine
     #[arg(long)]
-    threads: Option<NonZeroUsize>,
+    threads: NonZeroUsize,
     /// How many times longer each job takes on the clock than here
-    #[arg(long, default_value_t = 1.0)]
+    #[arg(long)]
     slowdown: f64,
     /// Deliver audio on its own clock while a worker transcribes
     #[arg(long)]
@@ -50,7 +50,7 @@ pub struct Args {
     #[arg(long)]
     json: bool,
     /// How many times to replay each recording
-    #[arg(long, default_value = "1")]
+    #[arg(long)]
     passes: NonZeroU32,
 }
 
@@ -60,13 +60,11 @@ const RATE: f64 = 16_000.0;
 struct Update {
     at: f64,
     /// The end of the audio its text is from, in seconds.
-    shown_to: f64,
+    shown_to: Option<f64>,
     /// Byte count decreased, including punctuation.
     withdrawn: bool,
     /// Old whitespace-delimited words absent from the new text in order.
     erased: usize,
-    /// Whether the text on screen changed.
-    changed: bool,
 }
 
 /// One replay of a recording.
@@ -90,7 +88,7 @@ impl Replay {
     fn live(&self) -> Vec<&Update> {
         self.updates
             .iter()
-            .filter(|u| u.at <= self.length && u.changed)
+            .filter(|u| u.at <= self.length)
             .collect()
     }
 
@@ -101,8 +99,7 @@ impl Replay {
     fn ages(&self) -> Vec<f64> {
         self.live()
             .iter()
-            .filter(|u| u.shown_to.is_finite())
-            .map(|u| u.at - u.shown_to)
+            .filter_map(|u| u.shown_to.map(|shown| u.at - shown))
             .collect()
     }
 
@@ -119,7 +116,7 @@ pub fn run(args: &Args) -> Result<()> {
     let engine = Engine::load(
         &args.model,
         &EngineOptions {
-            threads: args.threads,
+            threads: Some(args.threads),
             ..EngineOptions::default()
         },
     )
@@ -183,11 +180,11 @@ fn json_report(
             "cancelled": replay.cancelled,
             "busy_us": micros(replay.busy),
             "updates": replay.live().len(),
-            "first_update_us": micros(replay.live().first().map_or(f64::NAN, |u| u.at)),
-            "gap_median_us": micros(median(&mut gaps)),
-            "gap_max_us": micros(max(&gaps)),
-            "age_median_us": micros(median(&mut ages)),
-            "age_max_us": micros(max(&ages)),
+            "first_update_us": replay.live().first().map(|u| micros(u.at)),
+            "gap_median_us": median(&mut gaps).map(micros),
+            "gap_max_us": max(&gaps).map(micros),
+            "age_median_us": median(&mut ages).map(micros),
+            "age_max_us": max(&ages).map(micros),
             "final_after_end_us": micros(replay.done - replay.length),
             "pieces": replay.pieces,
             "withdrawals": replay.withdrawals(),
@@ -199,7 +196,7 @@ fn json_report(
     }
     let text = text.unwrap_or_default();
     let report = json!({
-        "build": format!("rost-whisper, {:?}", engine.compute().isa().level()),
+        "build": crate::build(engine.compute().isa()),
         "threads": engine.compute().threads(),
         "slowdown": args.slowdown,
         "samples": samples.len(),
@@ -225,7 +222,7 @@ fn replay(
     let mut clock = 0.0f64;
     let mut pushed = 0;
     let mut updates: Vec<Update> = Vec::new();
-    let mut shown = 0.0f64;
+    let mut before = live.snapshot();
     let mut busy = 0.0f64;
     let mut jobs = 0;
     let mut work = rost_whisper::transcript::Work::default();
@@ -241,8 +238,11 @@ fn replay(
         if pushed == samples.len() {
             live.end();
         }
+        let after = live.snapshot();
+        observe(&mut updates, &before, &after, &live, clock, args.show_text);
+        before = after;
         let Some(job) = live.job() else {
-            if live.snapshot().done {
+            if before.done {
                 break;
             }
             // Wait for the next frame of audio.
@@ -256,29 +256,10 @@ fn replay(
         busy += took;
         jobs += 1;
         clock += took * args.slowdown;
-        let before = live.snapshot();
         live.apply(&job, &transcript);
         let after = live.snapshot();
-        let had = before.committed.len() + before.tentative.len();
-        let has = after.committed.len() + after.tentative.len();
-        if let Some(range) = &after.tentative_range {
-            shown = range.end as f64 / RATE;
-        } else if after.committed != before.committed {
-            shown = live.pieces().map(|p| p.end).max().unwrap_or(0) as f64 / RATE;
-        }
-        updates.push(Update {
-            at: clock,
-            shown_to: shown,
-            erased: erased(&before, &after),
-            withdrawn: has < had,
-            changed: after.committed != before.committed || after.tentative != before.tentative,
-        });
-        if args.show_text {
-            println!(
-                "  {clock:6.2} s, audio to {shown:6.2} s: [{}] {}",
-                after.committed, after.tentative
-            );
-        }
+        observe(&mut updates, &before, &after, &live, clock, args.show_text);
+        before = after;
     }
     Ok(Replay {
         length,
@@ -364,7 +345,14 @@ fn clocked(
                 running = false;
             }
             let after = live.snapshot();
-            replay.observe(&before, &after, &live, clock(), args.show_text);
+            observe(
+                &mut replay.updates,
+                &before,
+                &after,
+                &live,
+                clock(),
+                args.show_text,
+            );
             before = after;
             if before.done {
                 replay.done = clock();
@@ -417,34 +405,48 @@ impl Replay {
         }
         Ok(())
     }
+}
 
-    fn observe(&mut self, before: &Snapshot, after: &Snapshot, live: &Live, at: f64, show: bool) {
-        if after.committed == before.committed && after.tentative == before.tentative {
-            return;
-        }
-        // A withdrawal to a blank screen still counts as a change, but
-        // no audio is visible then. A cut alone has published no words.
-        let shown_to = if let Some(range) = &after.tentative_range {
-            range.end as f64 / RATE
-        } else if after.committed.is_empty() {
-            f64::NAN
-        } else {
-            live.pieces().last().map_or(0, |p| p.end) as f64 / RATE
-        };
-        self.updates.push(Update {
-            at,
-            shown_to,
-            erased: erased(before, after),
-            withdrawn: after.committed.len() + after.tentative.len()
-                < before.committed.len() + before.tentative.len(),
-            changed: true,
-        });
-        if show {
-            println!(
-                "  {at:6.2} s, audio to {shown_to:6.2} s: [{}] {}",
-                after.committed, after.tentative
-            );
-        }
+fn observe(
+    updates: &mut Vec<Update>,
+    before: &Snapshot,
+    after: &Snapshot,
+    live: &Live,
+    at: f64,
+    show: bool,
+) {
+    if after.committed == before.committed && after.tentative == before.tentative {
+        return;
+    }
+    // A withdrawal to a blank screen still counts as a change, but
+    // no audio is visible then. A cut alone has published no words.
+    let shown_to = after
+        .tentative_range
+        .as_ref()
+        .filter(|_| !after.tentative.is_empty())
+        .map(|range| range.end)
+        .or_else(|| {
+            if after.committed.is_empty() {
+                None
+            } else {
+                live.pieces().map(|piece| piece.end).max()
+            }
+        })
+        .map(|end| end as f64 / RATE);
+    updates.push(Update {
+        at,
+        shown_to,
+        erased: erased(before, after),
+        withdrawn: after.committed.len() + after.tentative.len()
+            < before.committed.len() + before.tentative.len(),
+    });
+    if show {
+        println!(
+            "  {at:6.2} s, audio to {:6.2} s: [{}] {}",
+            shown_to.unwrap_or(f64::NAN),
+            after.committed,
+            after.tentative
+        );
     }
 }
 
@@ -480,26 +482,13 @@ fn erased(before: &Snapshot, after: &Snapshot) -> usize {
     old - matched[new.len()]
 }
 
-#[test]
-fn revisions_count_words_even_when_text_grows_or_changes_status() {
-    let screen = |committed: &str, tentative: &str| Snapshot {
-        committed: committed.into(),
-        tentative: tentative.into(),
-        ..Snapshot::default()
-    };
-    let first = screen("", "Så går jeg jeg hjem");
-    assert_eq!(erased(&first, &screen("Så går", "jeg jeg hjem")), 0);
-    assert_eq!(erased(&first, &screen("Så", "gikk jeg hjem igjen nå")), 2);
-    assert_eq!(erased(&first, &screen("", "")), 5);
-}
-
 fn report(path: &Path, replay: &Replay, same: bool, whole: f64) {
     let (mut gaps, mut ages) = (replay.gaps(), replay.ages());
     let live = replay.live();
     let first = live.first().map_or(f64::NAN, |u| u.at);
     println!(
-        "{}: {:.1} s, {} jobs ({} cancelled), {} updates while speaking, first at {first:.2} s, \
-         gap median {:.2} max {:.2} s, age of newest shown audio median {:.2} max {:.2} s, \
+        "{}: {:.1} s, {} jobs ({} cancelled), {} updates while speaking, first at {first:.2} s\n\
+         gap median {:.2} max {:.2} s, age of newest shown audio median {:.2} max {:.2} s\n\
          final {:.2} s after the end, busy {:.0}%, {} pieces, {} withdrawals, \
          final {} the whole transcription ({whole:.2} s)",
         path.display(),
@@ -507,10 +496,10 @@ fn report(path: &Path, replay: &Replay, same: bool, whole: f64) {
         replay.jobs,
         replay.cancelled,
         live.len(),
-        median(&mut gaps),
-        max(&gaps),
-        median(&mut ages),
-        max(&ages),
+        median(&mut gaps).unwrap_or(f64::NAN),
+        max(&gaps).unwrap_or(f64::NAN),
+        median(&mut ages).unwrap_or(f64::NAN),
+        max(&ages).unwrap_or(f64::NAN),
         replay.done - replay.length,
         100.0 * replay.busy * replay.slowdown / replay.done.max(replay.length),
         replay.pieces,
@@ -519,11 +508,48 @@ fn report(path: &Path, replay: &Replay, same: bool, whole: f64) {
     );
 }
 
-fn median(values: &mut [f64]) -> f64 {
+fn median(values: &mut [f64]) -> Option<f64> {
     values.sort_by(f64::total_cmp);
-    values.get(values.len() / 2).copied().unwrap_or(f64::NAN)
+    values.get(values.len() / 2).copied()
 }
 
-fn max(values: &[f64]) -> f64 {
-    values.iter().copied().fold(f64::NAN, f64::max)
+fn max(values: &[f64]) -> Option<f64> {
+    values.iter().copied().reduce(f64::max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn revisions_count_words_even_when_text_grows_or_changes_status() {
+        let screen = |committed: &str, tentative: &str| Snapshot {
+            committed: committed.into(),
+            tentative: tentative.into(),
+            ..Snapshot::default()
+        };
+        let first = screen("", "Så går jeg jeg hjem");
+        assert_eq!(erased(&first, &screen("Så går", "jeg jeg hjem")), 0);
+        assert_eq!(erased(&first, &screen("Så", "gikk jeg hjem igjen nå")), 2);
+        assert_eq!(erased(&first, &screen("", "")), 5);
+    }
+
+    #[test]
+    fn observes_preview_and_withdrawal_without_aging_a_blank_screen() {
+        let live = Live::new(None, Threshold::default());
+        let blank = Snapshot::default();
+        let preview = Snapshot {
+            tentative: "hei".into(),
+            tentative_range: Some(0..16_000),
+            ..Snapshot::default()
+        };
+        let mut updates = Vec::new();
+        observe(&mut updates, &blank, &preview, &live, 1.25, false);
+        observe(&mut updates, &preview, &preview, &live, 1.5, false);
+        observe(&mut updates, &preview, &blank, &live, 1.75, false);
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0].shown_to, Some(1.0));
+        assert_eq!(updates[1].shown_to, None);
+        assert!(updates[1].withdrawn);
+    }
 }

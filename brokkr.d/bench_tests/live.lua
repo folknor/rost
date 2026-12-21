@@ -82,3 +82,20 @@ test("only counts of work and changed words are stored, per replay", function()
     all.passes[2].work.windows = nil
     assert(live({ stdout = json.encode(all) }).outcome == "failed")
 end)
+
+test("zero and one update can leave timings null", function()
+    local all = report(2)
+    for i, pass in ipairs(all.passes) do
+        pass.updates = i - 1
+        pass.gap_median_us = json.null
+        pass.gap_max_us = json.null
+    end
+    all.passes[1].first_update_us = json.null
+    all.passes[1].age_median_us = json.null
+    all.passes[1].age_max_us = json.null
+    local r = live({ stdout = json.encode(all) })
+    assert(r.outcome == "completed", r.reason)
+    assert(r.record.passes[1].first_update_us == json.null)
+    assert(r.record.passes[2].gap_median_us == json.null)
+    assert(r.record.passes[2].age_median_us == all.passes[2].age_median_us)
+end)

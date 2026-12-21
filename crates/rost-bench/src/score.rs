@@ -60,14 +60,14 @@ fn name(value: &impl ValueEnum) -> String {
 }
 
 /// The options of one prompt's run, from the command line.
-fn run_options(args: &Args, prompt: String) -> TranscribeOptions {
+fn run_options(args: &Args, prompt: String, language: Language) -> TranscribeOptions {
     let search = match args.beam.get() {
         1 => Search::Greedy,
         beams => Search::Beam {
             width: beams.into(),
         },
     };
-    let mut options = with_search(prompt, search, args.margin);
+    let mut options = with_search(prompt, search, args.margin, language);
     if args.fallback == Switch::Off {
         options.fallback_temperatures.clear();
     }
@@ -76,34 +76,48 @@ fn run_options(args: &Args, prompt: String) -> TranscribeOptions {
 
 /// How every clip is transcribed in `live`, and here at the defaults: beam 5 with fallback.
 pub fn options(prompt: String) -> TranscribeOptions {
-    with_search(prompt, Search::Beam { width: 5 }, DEFAULT_MARGIN)
+    with_search(
+        prompt,
+        Search::Beam { width: 5 },
+        DEFAULT_MARGIN,
+        Language::NORWEGIAN,
+    )
 }
 
-fn with_search(prompt: String, search: Search, margin: u16) -> TranscribeOptions {
+fn with_search(
+    prompt: String,
+    search: Search,
+    margin: u16,
+    language: Language,
+) -> TranscribeOptions {
     TranscribeOptions {
         search,
         audio_context: fit(margin),
         suppress_non_speech: true,
         prompt,
-        ..TranscribeOptions::new(Language::NORWEGIAN)
+        ..TranscribeOptions::new(language)
     }
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Key {
     language: String,
     clips: Vec<Clip>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Clip {
     file: PathBuf,
+    digest: String,
     text: String,
     accept: Vec<Accept>,
     ignore: Vec<String>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Accept {
     span: String,
     forms: Vec<String>,
@@ -244,6 +258,31 @@ fn align(mut row: Vec<Counts>, form: &[String], heard: &[String]) -> Vec<Counts>
     row
 }
 
+fn load_clip<'a>(
+    folder: &std::path::Path,
+    clip: &'a Clip,
+) -> Result<(&'a Clip, Vec<f32>, Reference)> {
+    let name = clip.file.display();
+    ensure!(
+        matches!(
+            clip.file.components().collect::<Vec<_>>().as_slice(),
+            [Component::Normal(_)]
+        ),
+        "expected a WAV file name, got {name}"
+    );
+    let path = folder.join(&clip.file);
+    let bytes = std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
+    let actual = crate::digest::digest(bytes.iter().copied());
+    ensure!(
+        actual == clip.digest,
+        "digest mismatch for {name}: expected {}, got {actual}",
+        clip.digest
+    );
+    let reference = reference(clip).with_context(|| format!("invalid answer for {name}"))?;
+    let samples = wav::parse(&bytes).with_context(|| format!("cannot use {}", path.display()))?;
+    Ok((clip, samples, reference))
+}
+
 pub fn run(args: &Args) -> Result<()> {
     let key_path = args.folder.join("fasit.json");
     let bytes =
@@ -251,6 +290,10 @@ pub fn run(args: &Args) -> Result<()> {
     let key: Key = serde_json::from_slice(&bytes)
         .with_context(|| format!("cannot parse {}", key_path.display()))?;
 
+    let language = key
+        .language
+        .parse::<Language>()
+        .with_context(|| format!("invalid language in {}", key_path.display()))?;
     println!("Language: {}", key.language);
     println!(
         "Beam {}, fallback {}, audio cache {}, margin {}",
@@ -259,28 +302,12 @@ pub fn run(args: &Args) -> Result<()> {
         name(&args.audio_cache),
         args.margin
     );
-    let mut available = Vec::new();
-    for clip in &key.clips {
-        let name = clip.file.display();
-        ensure!(
-            matches!(
-                clip.file.components().collect::<Vec<_>>().as_slice(),
-                [Component::Normal(_)]
-            ),
-            "expected a WAV file name, got {name}"
-        );
-        let path = args.folder.join(&clip.file);
-        if path
-            .try_exists()
-            .with_context(|| format!("cannot inspect {}", path.display()))?
-        {
-            let reference =
-                reference(clip).with_context(|| format!("invalid answer for {name}"))?;
-            available.push((clip, wav::read(&path)?, reference));
-        } else {
-            println!("Missing clip: {name}");
-        }
-    }
+    // Verify once and reuse the decoded corpus across every model and prompt.
+    let clips = key
+        .clips
+        .iter()
+        .map(|clip| load_clip(&args.folder, clip))
+        .collect::<Result<Vec<_>>>()?;
 
     let silero = match &args.live {
         Some(path) => Some(
@@ -296,7 +323,7 @@ pub fn run(args: &Args) -> Result<()> {
     };
     for model in &args.model {
         println!("\nModel: {}", model.display());
-        let engine = if available.is_empty() {
+        let engine = if clips.is_empty() {
             None
         } else {
             let options = EngineOptions {
@@ -312,11 +339,11 @@ pub fn run(args: &Args) -> Result<()> {
         };
         for prompt in &prompts {
             println!("\nPrompt: {prompt:?}");
-            let options = run_options(args, prompt.clone());
+            let options = run_options(args, prompt.clone(), language);
             let mut total = Counts::default();
             for (engine, (clip, samples, reference)) in engine
                 .iter()
-                .flat_map(|e| available.iter().map(move |clip| (e, clip)))
+                .flat_map(|e| clips.iter().map(move |clip| (e, clip)))
             {
                 let transcript = match &silero {
                     Some(silero) => rost_live::transcribe(
@@ -340,7 +367,7 @@ pub fn run(args: &Args) -> Result<()> {
                 );
                 total = total.add(counts);
             }
-            total.print(&format!("Total ({} clips)", available.len()));
+            total.print(&format!("Total ({} clips)", clips.len()));
         }
     }
     Ok(())
@@ -359,7 +386,7 @@ mod tests {
             let crate::Command::Score(args) = cli.command else {
                 panic!("expected score");
             };
-            run_options(&args, String::new())
+            run_options(&args, String::new(), Language::NORWEGIAN)
         };
         let defaults = parse(&[]);
         assert_eq!(defaults, options(String::new()));
@@ -380,14 +407,13 @@ mod tests {
     #[test]
     fn accepted_spans_combine_and_keep_the_original() {
         let clip = r#"{
-            "file": "synthetic.wav",
+            "file":"synthetic.wav","digest":"unused",
             "text": "Brygga åpner klokka ni. Prisen er tre komma sju.",
             "accept": [
                 {"span": "tre komma sju", "forms": ["3,7"]},
                 {"span": "klokka ni", "forms": ["9.00", "ni"]}
             ],
-            "ignore": ["eh"],
-            "tests": "independent accepted forms"
+            "ignore": ["eh"]
         }"#;
         for transcript in [
             "Eh, brygga åpner 9.00\nprisen er 3,7",
@@ -400,7 +426,7 @@ mod tests {
 
     #[test]
     fn separates_the_three_edits() {
-        let clip = r#"{"file":"synthetic.wav","text":"a b c d e f","accept":[],"ignore":[]}"#;
+        let clip = r#"{"file":"synthetic.wav","digest":"unused","text":"a b c d e f","accept":[],"ignore":[]}"#;
         assert_eq!(
             score(clip, "a x c e f z"),
             Counts {
@@ -413,7 +439,8 @@ mod tests {
 
     #[test]
     fn silence_counts_all_words_after_ignores_as_inventions() {
-        let clip = r#"{"file":"synthetic.wav","text":"","accept":[],"ignore":["eh"]}"#;
+        let clip =
+            r#"{"file":"synthetic.wav","digest":"unused","text":"","accept":[],"ignore":["eh"]}"#;
         assert_eq!(
             score(clip, "EH! noe nytt"),
             Counts {

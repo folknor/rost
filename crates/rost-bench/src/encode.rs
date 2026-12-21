@@ -40,7 +40,7 @@ pub struct Args {
     #[arg(long)]
     context: Context,
     /// Positions of silence after the audio with `--context fit`
-    #[arg(long, default_value_t = 100)]
+    #[arg(long)]
     margin: u16,
     #[arg(long)]
     encoder_weights: Weights,
@@ -99,6 +99,7 @@ pub fn run(args: &Args) -> Result<()> {
             &mut audio,
             cancel,
         )?;
+        ensure!(audio.positions == positions, "the window was not encoded");
         let decoder = Decoder::new(
             &model.decoder,
             compute,
@@ -108,7 +109,6 @@ pub fn run(args: &Args) -> Result<()> {
             format,
             cancel,
         )?;
-        ensure!(audio.positions == positions, "the window was not encoded");
         // The handle and the spectrogram end with the pass, as in a transcription; the buffers they
         // computed in stay for the next.
         drop((decoder, mel));
@@ -117,7 +117,7 @@ pub fn run(args: &Args) -> Result<()> {
     let pass_us: Vec<u64> = passes.into_iter().map(micros).collect();
     let mel_us: Vec<u64> = mel_times.into_iter().map(micros).collect();
     let report = json!({
-        "build": format!("rost-whisper, {:?}", compute.isa().level()),
+        "build": crate::build(compute.isa()),
         "threads": compute.threads(),
         "positions": positions,
         "frames": positions * FRAMES_PER_POSITION,

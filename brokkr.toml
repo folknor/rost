@@ -1,5 +1,6 @@
 project = "røst"
 include = ["brokkr.d/bench.toml"]
+bench_lib = "brokkr.d/bench_lib"
 
 # The program itself, which `brokkr run` starts. rost-bench is for `brokkr bench`.
 [bin]

@@ -43,6 +43,7 @@ capture_env = ["OPENBLAS*", "GGML*", "WHISPER*"]
 # once and keeps.
 #
 # For rost builds reporting work, `work` counts one pass (both calls for fit-then-full).
+# For rost, threads is the engine count. For whisper.cpp, it is the configured count.
 # The harness verifies the counts repeat. `windows` excludes recovery, `overlap_frames`
 # counts real 10 ms frames encoded again in later windows, and `recovery_halves`
 # counts halves actually tried, even if discarded. `fallbacks` counts searches
@@ -86,10 +87,11 @@ capture_env = ["OPENBLAS*", "GGML*", "WHISPER*"]
 [bench.transcribe]
 script_file = "transcribe.lua"
 description = "Load a speech-to-text model and transcribe a recording many times"
-version = 3
+version = 4
 changelog = [
   { version = 2, note = "Committed made-up speech instead of dump.wav, passes per recording, and the context, margin, prompt and encoder weights as params" },
   { version = 3, note = "More passes for recordings that ran below 30 seconds on bygg" },
+  { version = 4, note = "Actual rost thread count and whisper.cpp parameter setup outside pass timing" },
 ]
 target = "rost-bench"
 profile = "release"
@@ -145,7 +147,8 @@ params.audio-cache = { choices = ["f32", "bf16"], default = "f32", help = "the s
 # `busy_us` (time in jobs on this machine), `jobs` and `withdrawals`. `--slowdown 4` makes every job
 # take four times as long on the clock, to guess at a slower machine; on kdbrain use 1. The verdict
 # is a digest of the final text, which does not depend on timing. One job runs to its end before
-# the audio after it arrives. Use live-clock below to measure cancellation.
+# the audio after it arrives. Use live-clock below to measure cancellation. Timing fields
+# with no observations are null.
 #
 # Where available, each replay's `work` sums the same counters as transcribe across
 # completed jobs, including speculative ones. Interrupted jobs count toward jobs,
@@ -157,7 +160,8 @@ params.audio-cache = { choices = ["f32", "bf16"], default = "f32", help = "the s
 [bench.live]
 script_file = "live.lua"
 description = "Replay a recording through live text many times"
-version = 1
+version = 2
+changelog = [{ version = 2, note = "Shared screen observation and nullable timings" }]
 target = "rost-bench"
 profile = "release"
 params.model = { from = "data.models", default = "nb-whisper-small-q5_0", help = "the model" }
@@ -173,9 +177,10 @@ params.vad = { from = "data.vad", default_only = true, help = "the speech detect
 #   brokkr bench --rounds 1 --versus model live-clock --threads 6 --recording npsc-window \
 #     --model nb-whisper-small-q5_0,nb-whisper-medium-q5_0
 [bench.live-clock]
-script_file = "live.lua"
+script_file = "live-clock.lua"
 description = "Replay a recording through live text with a worker and a separate audio clock"
-version = 1
+version = 2
+changelog = [{ version = 2, note = "Shared screen observation and nullable timings" }]
 target = "rost-bench"
 profile = "release"
 params.model = { from = "data.models", default = "nb-whisper-small-q5_0", help = "the model" }
@@ -183,7 +188,6 @@ params.recording = { from = "data.recordings", default = "window", help = "the s
 params.threads = { integer = "u16", min = 1, default = "4", help = "threads to compute with" }
 params.slowdown = { number = true, min = 1, default = "1", help = "how many times longer each job takes on the clock" }
 params.vad = { from = "data.vad", default_only = true, help = "the speech detector" }
-params.clock = { choices = ["independent"], default = "independent" }
 
 # One of the engine's kernels, on made-up input: no model or recording needed. Before and after a
 # change:

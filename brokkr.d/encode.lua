@@ -1,6 +1,8 @@
 -- The script behind [bench.encode] (bench.toml says how to read its results). One iteration is one
 -- process of crates/rost-bench, with the model and the recording in the page cache when it starts.
 
+local fields = require("report")
+
 local FIELDS = { "build", "threads", "positions", "frames", "samples", "load_us", "best_pass_us",
     "pass_us", "mel_us" }
 
@@ -26,10 +28,7 @@ function bench(params)
         ["audio-cache"] = params["audio-cache"],
     }):ok()
     local report = json.decode(r.stdout)
-    for _, field in ipairs(FIELDS) do
-        if report[field] == nil then fail("the harness reported no " .. field) end
-        record[field] = report[field]
-    end
+    fields.copy_required(report, record, FIELDS)
     if #report.pass_us ~= passes then
         fail("the harness reported " .. #report.pass_us .. " passes, not " .. passes)
     end

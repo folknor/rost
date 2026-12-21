@@ -2,6 +2,8 @@
 -- one process of crates/rost-bench, with the model and the recording in the page cache when it
 -- starts. The process fails if its passes do not all give the same text.
 
+local fields = require("report")
+
 local FIELDS = { "engine", "build", "threads", "beam", "fallback", "audio_context", "samples",
     "load_us", "best_pass_us", "pass_us" }
 
@@ -37,25 +39,13 @@ function bench(params)
         margin = params.margin,
         ["encoder-weights"] = params["encoder-weights"],
     }
-    if params.prompt.text ~= "" then flags.prompt = params.prompt.text end
+    flags.prompt = params.prompt.text
     local r = binary_with({ warm = inputs, measured = true }, "transcribe", flags):ok()
     local report = json.decode(r.stdout)
     -- Only these, so that nothing the harness may print one day is stored by accident.
-    for _, field in ipairs(FIELDS) do
-        if report[field] == nil then fail("the harness reported no " .. field) end
-        record[field] = report[field]
-    end
+    fields.copy_required(report, record, FIELDS)
     -- Older builds and whisper.cpp have no work counts.
-    if type(report.work) == "table" then
-        local work = {}
-        for _, field in ipairs({ "windows", "overlap_frames", "fallbacks", "recovery_halves",
-            "computed_frames", "reused_frames" }) do
-            local count = report.work[field]
-            if type(count) ~= "number" then fail("missing count for " .. field) end
-            work[field] = count
-        end
-        record.work = work
-    end
+    record.work = fields.work(report.work)
     if #report.pass_us ~= passes then
         fail("the harness reported " .. #report.pass_us .. " passes, not " .. passes)
     end

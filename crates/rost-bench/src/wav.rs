@@ -9,7 +9,7 @@ pub fn read(path: &Path) -> Result<Vec<f32>> {
     parse(&bytes).with_context(|| format!("cannot use {}", path.display()))
 }
 
-fn parse(bytes: &[u8]) -> Result<Vec<f32>> {
+pub fn parse(bytes: &[u8]) -> Result<Vec<f32>> {
     ensure!(
         bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE",
         "not a WAV file"

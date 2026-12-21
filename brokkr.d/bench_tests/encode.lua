@@ -10,12 +10,6 @@ local function report(passes)
     }
 end
 
-local function value_of(argv, flag)
-    for i, word in ipairs(argv) do
-        if word == flag then return argv[i + 1] end
-    end
-end
-
 test("the defaults reach the harness on warm files, and there is no verdict", function()
     local r = run { bench = "encode", params = {}, calls = { { stdout = json.encode(report(130)) } } }
     assert(r.outcome == "completed", r.reason)
@@ -26,10 +20,12 @@ test("the defaults reach the harness on warm files, and there is no verdict", fu
         ["--passes"] = "130", ["--context"] = "fit", ["--margin"] = "100",
         ["--encoder-weights"] = "as-stored", ["--audio-cache"] = "f32",
     }
-    for flag, value in pairs(expected) do
-        assert(value_of(call.argv, flag) == value, flag)
+    for i = 2, #call.argv, 2 do
+        local flag = call.argv[i]
+        assert(expected[flag] ~= nil and call.argv[i + 1] == expected[flag], flag)
+        expected[flag] = nil
     end
-    assert(#call.argv == 19, "unexpected arguments")
+    for flag in pairs(expected) do error("missing " .. flag) end
     assert(call.warm[1] == model and call.warm[2] == recording, "the files are not warm")
     assert(r.verdict == nil, "a verdict")
     assert(r.record.positions == 1447 and r.record.pass_us[2] == 502, "wrong record")

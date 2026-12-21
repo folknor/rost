@@ -7,7 +7,7 @@ use std::hint::black_box;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 use rost_whisper::kernels::{
     Compute, Epilogue, Format, Isa, KeyValues, LayerNorm, Level, Linear, Matrix, Q5_0_BLOCK,
@@ -18,9 +18,27 @@ use serde_json::json;
 use crate::digest::digest;
 use crate::micros;
 
-const STATE: usize = 768;
+// The case names freeze these shapes for comparisons across commits, even
+// when the models used by other benchmarks change.
+struct Dims {
+    layers: u32,
+    heads: usize,
+    state: usize,
+}
+
+const SMALL: Dims = Dims {
+    layers: 12,
+    heads: 12,
+    state: 768,
+};
+const MEDIUM: Dims = Dims {
+    layers: 24,
+    heads: 16,
+    state: 1024,
+};
+const STATE: usize = SMALL.state;
 const HIDDEN: usize = 4 * STATE;
-const HEADS: usize = 12;
+const HEADS: usize = SMALL.heads;
 const VOCAB: usize = 51_865;
 /// Encoder positions of a full window.
 const AUDIO: usize = 1500;
@@ -102,6 +120,7 @@ impl Kernel {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+// Clap needs a local ValueEnum adapter because the engine has no CLI dependency.
 enum IsaLevel {
     Scalar,
     Avx,
@@ -147,9 +166,8 @@ pub fn run(args: &Args) -> Result<()> {
 
 fn measure(kernel: Kernel, count: u32, compute: &Compute) -> Result<Timed> {
     let isa = compute.isa();
-    let audio_layers = |layers, heads, state, beams, format| {
-        attention_audio_layers(compute, count, layers, heads, state, beams, format)
-    };
+    let audio_layers =
+        |dims, beams, format| attention_audio_layers(compute, count, dims, beams, format);
     Ok(match kernel {
         Kernel::ExpandQ5_0 => {
             let weight = q5_0(isa, HIDDEN, STATE)?;
@@ -200,14 +218,14 @@ fn measure(kernel: Kernel, count: u32, compute: &Compute) -> Result<Timed> {
             };
             attention(compute, count, &[run])
         }
-        Kernel::AttentionAudioSmallBeam1F32 => audio_layers(12, 12, 768, 1, Format::F32),
-        Kernel::AttentionAudioSmallBeam1Bf16 => audio_layers(12, 12, 768, 1, Format::Bf16),
-        Kernel::AttentionAudioSmallBeam5F32 => audio_layers(12, 12, 768, 5, Format::F32),
-        Kernel::AttentionAudioSmallBeam5Bf16 => audio_layers(12, 12, 768, 5, Format::Bf16),
-        Kernel::AttentionAudioMediumBeam1F32 => audio_layers(24, 16, 1024, 1, Format::F32),
-        Kernel::AttentionAudioMediumBeam1Bf16 => audio_layers(24, 16, 1024, 1, Format::Bf16),
-        Kernel::AttentionAudioMediumBeam5F32 => audio_layers(24, 16, 1024, 5, Format::F32),
-        Kernel::AttentionAudioMediumBeam5Bf16 => audio_layers(24, 16, 1024, 5, Format::Bf16),
+        Kernel::AttentionAudioSmallBeam1F32 => audio_layers(SMALL, 1, Format::F32),
+        Kernel::AttentionAudioSmallBeam1Bf16 => audio_layers(SMALL, 1, Format::Bf16),
+        Kernel::AttentionAudioSmallBeam5F32 => audio_layers(SMALL, 5, Format::F32),
+        Kernel::AttentionAudioSmallBeam5Bf16 => audio_layers(SMALL, 5, Format::Bf16),
+        Kernel::AttentionAudioMediumBeam1F32 => audio_layers(MEDIUM, 1, Format::F32),
+        Kernel::AttentionAudioMediumBeam1Bf16 => audio_layers(MEDIUM, 1, Format::Bf16),
+        Kernel::AttentionAudioMediumBeam5F32 => audio_layers(MEDIUM, 5, Format::F32),
+        Kernel::AttentionAudioMediumBeam5Bf16 => audio_layers(MEDIUM, 5, Format::Bf16),
         Kernel::LayerNorm => {
             let norm = LayerNorm {
                 gain: noise(STATE, 1),
@@ -295,9 +313,11 @@ fn attention_text(compute: &Compute, count: u32, text: usize) -> Timed {
 fn attention_audio_layers(
     compute: &Compute,
     count: u32,
-    layers: u32,
-    heads: usize,
-    state: usize,
+    Dims {
+        layers,
+        heads,
+        state,
+    }: Dims,
     beams: usize,
     format: Format,
 ) -> Timed {
@@ -341,7 +361,11 @@ fn scores() -> Vec<f32> {
 
 /// Random weights from -1 to 1.
 fn q5_0(isa: Isa, rows: usize, cols: usize) -> Result<Matrix> {
-    let size = rows * cols / Q5_0_BLOCK * Q5_0_BLOCK_BYTES;
+    ensure!(
+        cols.is_multiple_of(Q5_0_BLOCK),
+        "q5_0 columns must fill whole blocks"
+    );
+    let size = rows * (cols / Q5_0_BLOCK) * Q5_0_BLOCK_BYTES;
     let mut bytes: Vec<u8> = random(1).flat_map(u32::to_le_bytes).take(size).collect();
     for block in bytes.as_chunks_mut::<Q5_0_BLOCK_BYTES>().0 {
         // The scale, 1/16 in half precision.

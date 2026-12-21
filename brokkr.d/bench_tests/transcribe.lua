@@ -43,13 +43,14 @@ test("the defaults are what røst runs, on warm files, and the process is what c
     local expected = {
         ["--engine"] = "whisper.cpp", ["--model"] = model, ["--recording"] = recording,
         ["--beam"] = "5", ["--threads"] = "4", ["--fallback"] = "on", ["--passes"] = "50",
-        ["--context"] = "fit", ["--margin"] = "100", ["--encoder-weights"] = "as-stored",
+        ["--context"] = "fit", ["--margin"] = "100", ["--encoder-weights"] = "as-stored", ["--prompt"] = "",
     }
-    for flag, value in pairs(expected) do
-        assert(value_of(call.argv, flag) == value, flag)
+    for i = 2, #call.argv, 2 do
+        local flag = call.argv[i]
+        assert(expected[flag] ~= nil and call.argv[i + 1] == expected[flag], flag)
+        expected[flag] = nil
     end
-    assert(value_of(call.argv, "--prompt") == nil, "an empty prompt was passed")
-    assert(#call.argv == 21, "unexpected arguments")
+    for flag in pairs(expected) do error("missing " .. flag) end
     assert(call.measured, "the process is not measured")
     assert(call.warm[1] == model and call.warm[2] == recording, "the files are not warm")
 end)

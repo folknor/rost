@@ -3,24 +3,28 @@
   "clips": [
     {
       "file": "npsc-short.wav",
+      "digest": "998985cabb29a507",
       "text": "Norges posisjon har vært sterk og er sterk i det arktiske samarbeidet",
       "accept": [],
       "ignore": []
     },
     {
       "file": "npsc-short-south.wav",
+      "digest": "fe0899c465986cd6",
       "text": "pelsdyrnæringa har gjenom mange år vært omstridt i Norge",
       "accept": [{ "span": "gjenom", "forms": ["gjennom"] }],
       "ignore": []
     },
     {
       "file": "npsc-short-east.wav",
+      "digest": "f6b56faf6ffc452a",
       "text": "dette er bra dette er viktig men det er ikke nok",
       "accept": [],
       "ignore": []
     },
     {
       "file": "npsc-window.wav",
+      "digest": "719ffb3effa6a8ed",
       "text": "vi kaster altfor mykje mat først og fremst fordi vi kjøper mer enn vi trenger kjøper mer enn vi burde trygg mat og matsikkerhet må for all del ikke utfordres men holdbarhetsregimet og hvordan datomerking blir håndtert kan være en årsak til at vi kaster mer mat enn vi strengt tatt burde jeg sier det kan være en heil del å hente på dette området",
       "accept": [
         { "span": "mykje", "forms": ["mye"] },
@@ -30,6 +34,7 @@
     },
     {
       "file": "npsc-long.wav",
+      "digest": "abf33cdc8705dd29",
       "text": "ja takk president først så gratulerer til Frank Bakke-Jensen som ny samarbeidsminister som formann i utvalget for kunnskap og kultur i Norden så har jeg hatt gleden av å kunne delta i det nordiske samarbeidet nå i flere år utvalget som består av atten medlemmer fra alle de nordiske land og som har ulike partitilknytninger har igjen i åra som hvert fall jeg har vært leder hatt et meget godt samarbeid om ulike spørsmål i et tett samarbeid mellom de nordiske landene er viktig og må og skal ha høy prioritet fra de ulike regjeringene slik at det her samarbeidet kan utvikles enda bedre i åra som kjem framover Norden med sine cirka seksogtyve millioner innbyggere er et av verdens mest integrerte samfunn og økonomier",
       "accept": [
         { "span": "atten", "forms": ["18"] },

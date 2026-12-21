@@ -39,16 +39,16 @@ pub struct Args {
     #[arg(long)]
     passes: NonZeroU32,
     /// The audio context of every window
-    #[arg(long, default_value = "fit")]
+    #[arg(long)]
     context: Window,
     /// Positions of silence after the audio with `--context fit`. røst gives 100
-    #[arg(long, default_value_t = 100)]
+    #[arg(long)]
     margin: u16,
     /// Text the model reads before the speech. Only for this crate's engine
-    #[arg(long, default_value = "")]
+    #[arg(long)]
     prompt: String,
     /// The form of the encoder's weights. Only for this crate's engine
-    #[arg(long, default_value = "as-stored")]
+    #[arg(long)]
     encoder_weights: Weights,
     /// Print the text and nothing else, for comparing two engines by eye
     #[arg(long)]
@@ -110,7 +110,8 @@ struct Outcome {
     /// Each from a fresh state to the finished text.
     passes: Vec<Duration>,
     /// What each pass heard, before any of røst's filters.
-    texts: Vec<String>,
+    text: Option<String>,
+    threads: usize,
     work: Option<rost_whisper::transcript::Work>,
     audio_context: usize,
     /// Which build of the engine this is, and the instructions it uses.
@@ -134,12 +135,7 @@ pub fn run(args: &Args) -> Result<()> {
         Engine::Rost => rost(args, &samples, Format::F32)?,
         Engine::RostBf16 => rost(args, &samples, Format::Bf16)?,
     };
-    let text = outcome.texts.first().context("no passes")?;
-    // Every pass starts afresh with fixed seeds, so there is no reason for it to differ.
-    ensure!(
-        outcome.texts.iter().all(|t| t == text),
-        "the passes gave different texts"
-    );
+    let text = outcome.text.as_ref().context("no passes")?;
     if args.show_text {
         println!("{text}");
         return Ok(());
@@ -148,7 +144,7 @@ pub fn run(args: &Args) -> Result<()> {
     let report = json!({
         "engine": args.engine.to_possible_value().map(|v| v.get_name().to_owned()),
         "build": outcome.build,
-        "threads": args.threads,
+        "threads": outcome.threads,
         "beam": args.beam,
         "fallback": args.fallback == Switch::On,
         "audio_context": outcome.audio_context,
@@ -209,10 +205,11 @@ fn rost(args: &Args, samples: &[f32], audio_cache: Format) -> Result<Outcome> {
     let mut outcome = Outcome {
         load,
         passes: Vec::new(),
-        texts: Vec::new(),
+        text: None,
+        threads: engine.compute().threads(),
         work: None,
         audio_context,
-        build: format!("rost-whisper, {:?}", engine.compute().isa().level()),
+        build: crate::build(engine.compute().isa()),
     };
     for _ in 0..args.passes.get() {
         let start = Instant::now();
@@ -230,7 +227,10 @@ fn rost(args: &Args, samples: &[f32], audio_cache: Format) -> Result<Outcome> {
             *outcome.work.get_or_insert(work) == work,
             "work changed between passes"
         );
-        outcome.texts.push(text);
+        ensure!(
+            outcome.text.get_or_insert_with(|| text.clone()) == &text,
+            "the passes gave different texts"
+        );
     }
     Ok(outcome)
 }
@@ -251,7 +251,9 @@ fn whisper_cpp(args: &Args, samples: &[f32]) -> Result<Outcome> {
     let mut outcome = Outcome {
         load,
         passes: Vec::new(),
-        texts: Vec::new(),
+        text: None,
+        // whisper.cpp exposes the configured thread count through FullParams only.
+        threads: args.threads.get().into(),
         work: None,
         audio_context,
         build: format!(
@@ -260,36 +262,40 @@ fn whisper_cpp(args: &Args, samples: &[f32]) -> Result<Outcome> {
             whisper_rs::print_system_info().trim()
         ),
     };
+    let mut params = FullParams::new(match args.beam.get() {
+        1 => SamplingStrategy::Greedy { best_of: 1 },
+        beams => SamplingStrategy::BeamSearch {
+            beam_size: beams.into(),
+            patience: -1.0,
+        },
+    });
+    params.set_n_threads(args.threads.get().into());
+    params.set_language(Some(LANGUAGE));
+    params.set_audio_ctx(i32::try_from(audio_context)?);
+    params.set_no_context(true);
+    params.set_suppress_nst(true);
+    if args.fallback == Switch::Off {
+        params.set_temperature_inc(0.0);
+    }
+    params.set_print_special(false);
+    params.set_print_progress(false);
+    params.set_print_realtime(false);
+    params.set_print_timestamps(false);
     for _ in 0..args.passes.get() {
         let start = Instant::now();
         let mut state = context.create_state()?;
-        let mut params = FullParams::new(match args.beam.get() {
-            1 => SamplingStrategy::Greedy { best_of: 1 },
-            beams => SamplingStrategy::BeamSearch {
-                beam_size: beams.into(),
-                patience: -1.0,
-            },
-        });
-        params.set_n_threads(args.threads.get().into());
-        params.set_language(Some(LANGUAGE));
-        params.set_audio_ctx(i32::try_from(audio_context)?);
-        params.set_no_context(true);
-        params.set_suppress_nst(true);
-        if args.fallback == Switch::Off {
-            params.set_temperature_inc(0.0);
-        }
-        params.set_print_special(false);
-        params.set_print_progress(false);
-        params.set_print_realtime(false);
-        params.set_print_timestamps(false);
-        state.full(params, samples)?;
+        state.full(params.clone(), samples)?;
         let mut text = String::new();
         for i in 0..state.full_n_segments() {
             let segment = state.get_segment(i).context("a segment is missing")?;
             text.push_str(&segment.to_str_lossy()?);
         }
         outcome.passes.push(start.elapsed());
-        outcome.texts.push(text.trim().to_owned());
+        let text = text.trim();
+        ensure!(
+            outcome.text.get_or_insert_with(|| text.to_owned()) == text,
+            "the passes gave different texts"
+        );
     }
     Ok(outcome)
 }
