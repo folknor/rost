@@ -122,10 +122,25 @@ impl fmt::Debug for Stream {
 mod tests {
     use super::*;
 
-    const MODEL: &str = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../models/vad/silero_vad.onnx"
-    );
+    // This crate is also used without the app environment helper.
+    #[allow(clippy::disallowed_methods)]
+    fn model() -> Option<Vec<u8>> {
+        let dir = std::env::var_os("ROST_TEST_VAD_MODEL_DIR")
+            .filter(|value| !value.is_empty())
+            .map_or_else(
+                || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/vad"),
+                std::path::PathBuf::from,
+            );
+        let path = dir.join("silero_vad.onnx");
+        match std::fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipping: {path:?} is missing (set ROST_TEST_VAD_MODEL_DIR)");
+                None
+            }
+            Err(err) => panic!("{path:?}: {err}"),
+        }
+    }
 
     /// How far a probability may be from ONNX Runtime's. See `silero_gives_what_onnx_runtime_gave`.
     const TOLERANCE: f32 = 1e-4;
@@ -180,9 +195,14 @@ mod tests {
     /// That is far below what a probability can mean: rounding a recording to 16 bits already moves
     /// some by 0.01 and more. With version 6.3 and audio at -60 dB they were up to 0.0007 apart.
     #[test]
-    #[ignore = "needs models/vad/silero_vad.onnx, which is not in the repository"]
+    #[ignore = "requires an external Silero VAD ONNX file"]
     fn silero_gives_what_onnx_runtime_gave() {
-        let silero = Silero::load(Path::new(MODEL)).expect("the model");
+        let Some(bytes) = model() else { return };
+        let network = file::read(&bytes, &[(0xf1f5_d315_aa77_10fb, "6.2.1 (golden fixture)")])
+            .unwrap_or_else(|err| panic!("golden.txt requires the Silero VAD 6.2.1 export in ROST_TEST_VAD_MODEL_DIR: {err}"));
+        let silero = Silero {
+            network: Arc::new(network),
+        };
         let mut golden = include_str!("golden.txt").lines();
         let probabilities = numbers(golden.next().expect("a line"));
         let states: Vec<_> = golden
@@ -222,9 +242,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs models/vad/silero_vad.onnx, which is not in the repository"]
+    #[ignore = "requires an external Silero VAD ONNX file"]
     fn streams_do_not_affect_each_other_and_forget_bad_audio() {
-        let silero = Silero::load(Path::new(MODEL)).expect("the model");
+        let Some(bytes) = model() else { return };
+        let silero = Silero::from_bytes(&bytes).expect("the model");
         let signal = signal();
         let alone = silero.probabilities(&signal).expect("probabilities");
         let (mut one, mut two) = (silero.stream(), silero.stream());

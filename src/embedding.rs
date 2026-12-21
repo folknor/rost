@@ -113,8 +113,24 @@ mod tests {
 
     #[test]
     #[ignore = "requires the two openWakeWord base models"]
+    #[allow(clippy::disallowed_methods)] // Standalone fixture lookup mirrors the wake crate tests.
     fn chunking_and_reset_preserve_the_embedding_windows() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("models/wake_word");
+        let dir = std::env::var_os("ROST_TEST_WAKE_MODEL_DIR")
+            .filter(|value| !value.is_empty())
+            .map_or_else(
+                || Path::new(env!("CARGO_MANIFEST_DIR")).join("models/wake_word"),
+                std::path::PathBuf::from,
+            );
+        for name in ["melspectrogram.onnx", "embedding_model.onnx"] {
+            let path = dir.join(name);
+            if let Err(err) = std::fs::metadata(&path) {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    eprintln!("skipping: {path:?} is missing (set ROST_TEST_WAKE_MODEL_DIR)");
+                    return;
+                }
+                panic!("{path:?}: {err}");
+            }
+        }
         let mut extractor = EmbeddingExtractor::new(&dir).expect("base models");
         let audio: Vec<_> = (0..HISTORY + 14 * HOP)
             .map(|i| (i % 179) as f32 / 90.0 - 1.0)
