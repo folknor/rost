@@ -48,6 +48,13 @@ cwd-relative. Enforcement: config fields typed `PathBuf` and resolved in one
 against `"./` path literals. (app-host 1.9, 6.3, 11.1, 11.2; app-pipeline 1.5,
 6.2, 11.1; wake 1, 6, 11; vad-onnx 1.4, 11.1; live 11; bench-tooling 1.8, 11.2)
 
+The design hunt (cli-app 1.5; cli-io 1.7) adds that the paths are `String` in
+`WakeWordConfig::{model, models_dir}`, `VadConfig::model_path`,
+`SttConfig::model_path` and `AudioConfig::wake_sound`, that
+`config::DEFAULT_MODELS_DIR` is a `&str` that `wake_models_dir` turns into a
+`Path` with an `.as_ref()` dance, and that `wake_sound` goes through
+`SoundClip::load(&str)` to `Path::new`: `PathBuf` from config down.
+
 ## APP-007 - Sizes and formats inside the audio host layer have more than one spelling
 
 - Chunk sizes: `CHUNK_SAMPLES = 512` (32 ms) in `audio.rs`, `FRAGMENT_MS = 32`
@@ -67,6 +74,22 @@ derived from it and the rate; a `SampleFormat` with `bytes()`. Enforcement: a
 test that runs the listener at both chunk sizes and compares the events; beyond
 that, review. (app-host 1.4, 1.5, 10.2)
 
+The design hunt (cli-io 1.2, 2.3, 2.4; vad 2.7) found the same sizes and more
+spellings of the format: `playback::AudioPlayer::new` encodes `f32` to LE bytes
+itself (`to_le_bytes`), `wire::FLOAT32_LE`, `mono_float` and
+`expect_mono_float` decide it in the wire layer, `pulse::take_samples` is a
+byte-level helper exported for `read_audio`'s one use, and `Reader::format`
+returns a bare `(u8, u8, u32)`. `audio::CHANNEL_CHUNKS = 256` says "8s", true
+only with the 32 ms chunk, and `CHUNK_SAMPLES = 512` says "32ms", true only at
+16 kHz. Its proposal: a `SampleSpec { format, channels, rate }` in `wire`, a
+`pulse` API that takes and yields `&[f32]` / `Vec<f32>` with the byte buffer
+and partial-sample carry inside the recording handle rather than in
+`audio.rs`, and one `CaptureSpec { rate, chunk: Duration }` taken from the
+consumer's requirement (`roest::vad::SAMPLE_RATE`), with chunk samples, fragment
+bytes and channel depth derived from it. Whether `CHUNK_SAMPLES` equals
+`FRAME_SAMPLES` on purpose is not said in the code. The `bytes_in` defect is
+BUG-108 in `notes/bugs.md`.
+
 ## APP-015 - Typing failures and a dead worker are told only to the journal
 
 `worker_loop` logs `Failed to type the dictation` at error level and moves on.
@@ -82,6 +105,17 @@ somewhere the user owns (`$XDG_STATE_HOME/rost/lost.txt`) or play an error
 sound; keep the `JoinHandle`, check `is_finished()` when a send fails, and
 report or respawn. Enforcement: a test once the worker can be tested (APP-008).
 (app-pipeline 3.4, 4.1)
+
+The design hunt (cli-io 1.6) adds why the pipeline can only log: `type_text`
+returns `anyhow::Result<()>`, while its doc states the key fact ("the text must
+not be typed again after an error, since part of it may already have
+arrived") that nothing in the type carries. Three outcomes a caller could act
+on: `NotTyped` (ydotool missing, reaper busy, memfd failure: nothing reached the
+window, retrying or keeping the text is safe), `Partial { read, of }` /
+`TimedOut` / `Failed(status)` (some text may be in the window, never retry), and
+`Typed`. A `TypeError` enum lets `pipeline.rs` decide and the tests match
+variants instead of substrings. The object around it is STR-054, the permanent
+reaper failure BUG-107.
 
 ## APP-018 - Verify the ydotool CLI and typing budget
 
@@ -149,6 +183,29 @@ the dependency rule. See BUG-002 through BUG-006 and BUG-023 for the defects in
 this code. Enforcement: once it is wired in, a test that loads a config naming
 an enrollment and drives `Listener`. Until then, nothing. (wake "the big one",
 1, 4, 5, 6, 10; app-pipeline 8.3, 10.3)
+
+The design hunt (cli-app 3.1, 1.8, lateral; wake-listen 1.8, 1.9, 2.11) reached
+the same decision. If custom words are a product feature: move `dtw`, `Matcher`,
+calibration and `EnrollmentData` (the format, not the file location) into
+`roest::listen` or a `roest::custom` feature, make a DTW word a `Word` kind that
+`WakeWords` scores alongside classifiers (it already gets the same embeddings),
+and let config name `enrollment = "submit"`; `detect.rs`'s loop becomes
+`WakeWords` plus an observer, and `REFRACTORY_EMBEDDINGS` gives way to the
+classifiers' rise-across-threshold rule, since today detect has its own second
+definition of "a word was heard" (below threshold and cooldown zero). If not,
+drop the "wake/submit/cancel" wording; the CLI keeps only path resolution, the
+prompt loop and printing. On the format: `samples: Vec<Vec<Vec<f32>>>` "for serde
+compatibility" with widths re-checked at load and copied again in `to_arrays`
+would be a serde adapter for `[f32; 96]` on `Embedding`, in memory
+`Vec<Vec<Embedding>>`; `name` is a `String` where the caller holds a `WordName`;
+`roest_cli::enroll::ModelIdentity` is a field-for-field serde mirror of
+`roest::listen::ModelIdentity` joined by a `From` in `detect.rs`, which an
+optional `serde` feature on `roest` removes; and rather than a comment saying to
+bump `ENROLLMENT_FORMAT_VERSION`, a `wake::FRONT_END_VERSION` that `roest`
+bumps, saved with each enrollment, moves the duty to the crate that can know
+it. `from_arrays` clamps the threshold to `MAX_DISTANCE`, but a threshold at the
+cap accepts everything: refuse a calibration whose worst held-out distance is
+already near 2. The distance type is CON-013, the VAD divergence BUG-102.
 
 ## APP-051 - Decide whether finished dictations can be withdrawn
 

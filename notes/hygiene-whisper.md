@@ -52,6 +52,14 @@ on the avx monomorphisations of a Sandy Bridge build and grep for `vpbroadcast`,
 `cargo check --target aarch64-unknown-linux-gnu` step. (whisper-kernels 6.2,
 10.4, 11.1, 11.4, 11.5)
 
+The design hunt (whisper-kernels 4.1, 4.4) reached both halves from code: the
+crate cannot build off x86_64 because `vector.rs` imports `Avx`/`Avx2`
+unconditionally and `entry!` emits `#[target_feature(enable = "avx...")]`,
+which matters if the second program ever targets ARM; and `Avx::add_16`'s
+`adds` against `add` on `cfg!(target_feature = "avx2")` gives the same result
+only because no prefix overflows, an argument made in `quantize_body`, so if it
+broke, AVX results would differ between a native and a generic build.
+
 ## WSP-008 - The ISA cannot be chosen, has many owners per process, and is layered by coincidence
 
 - `Engine::load` always calls `Isa::detect()`. `EngineOptions` has threads and
@@ -94,6 +102,26 @@ named as its own concept; layout separated from instruction set. Enforcement:
 the types (the `expect` becomes unrepresentable, and constructors become
 `pub(crate)` on `Compute`), and a test that loads at `Level::Scalar` and
 transcribes. (whisper-engine 2.2, 11.3; whisper-kernels 1.7, 1.8, 2.3, other)
+
+The design hunt (whisper-kernels headline, 1.1, 2.1) adds that `Isa` carries
+three answers at once: which code runs, how a `Matrix` is laid out
+(`from_f32`/`from_q5_0` pick `Weights::F32`/`Q5_0` against
+`F32Panels`/`Q5_0Panels`), and how a `KeyValues` is laid out (1 lane or 16), plus
+whether `decoder.rs`'s `fused` path is allowed. Avx and Avx2 share every layout
+and differ only in instructions, so the real seam is scalar layout against
+vector layout, plus a separate vector instruction set. Its site list adds
+`Compute::attend`, `Isa::gelu/softmax/log_sum_exp`, `Gemm::audio` (also checking
+`width % STRIP`), `KeyValues::with_format`, and the variant-side `unreachable!`s
+in `scalar::linear`, `Gemm::strip`, `KeyValues::row` and `append_row`;
+`decoding/head.rs` calls `vector::relative`/`accumulate` with an `Isa` from
+outside the module, and `step_table`'s `Isa::new(Level::Scalar)` is asserted on
+by `Branches::check` to mean "this is a row table". Its proposal: `enum Backend
+{ Scalar, Vector(VectorIsa) }` chosen once in `Compute`, `VectorIsa` the only
+argument `entry!` functions take (so `Avx::new`'s `expect` goes), layout taken
+from `Backend`, `step_table` asking for `Layout::Rows`, and a `Kernels` trait
+with `ScalarKernels` and `VectorKernels<S: Simd>` replacing the `if Scalar {
+scalar::x } else { vector::x }` pattern. The level names are mirrored in the
+bench (CON-045 in `notes/consolidations.md`).
 
 ## WSP-009 - The pool counts cores from procfs and sysfs, falls back silently, and spins without bound across callers' callbacks
 
@@ -151,6 +179,19 @@ for the topology; a re-entrancy test (easy) and a worker-CPU test with a slow
 cancel closure (hard); `cargo miri test -p rost-whisper pool` or loom wired into
 brokkr. (whisper-engine 2.4, 6.1, 6.2, 7.1, 7.2, 7.3, 11.1, 11.2; bench-tooling 6)
 
+The design hunt (whisper-kernels 3.6) adds: the two schedulers (dynamic
+`Shared::work`, static `Region::range`) each keep their own copy of "first panic
+wins, forget the rest" and their own `IN_TASK` handling, which a shared
+`PanicSlot::record(payload)` would hold once; `region()` runs `body()` inline
+when `OWNER` is set for any pool, so a region nested in another pool's gets no
+team and `in_region()` returns false for the inner pool, making
+`products::linear` pick the `4 * threads` granularity there (harmless,
+surprising); `physical_cores`, `linux_cores` and `cpu_list` are not pool logic
+and belong with ISA detection in a small `cpu` module, so the engine asks "what
+does this machine have" in one place; and `buffer::reuse` loses the buffer if
+`task` panics (popped, not pushed back), benign but worth knowing since pool
+tasks catch panics and continue.
+
 ## WSP-010 - Engine state reuse, poisoned locks, and retained memory
 
 - `Engine::prepared` pops a workspace, runs, and pushes it back, after an error
@@ -186,6 +227,10 @@ mel cache cleared; a `debug_assert` or `checked_sub`. Enforcement: the test, and
 `disallowed_methods` for `Mutex::lock` outside the helper. (whisper-engine 5.1,
 5.3, 6.3, 8.2, 8.3, other)
 
+The design hunt (whisper-model 3.4, 4) reached the `computed_frames -= reused`
+subtraction too, as part of a report assembled over four functions
+(STR-022 in `notes/structural.md`).
+
 ## WSP-011 - Audio and spectrograms grow without bound, and caches trust that the audio is append-only
 
 - `Spectrogram` in `rost-whisper`: `samples`, `Prefix::data` (bins times frames)
@@ -219,6 +264,12 @@ ranges, and add an optional maximum duration to `LiveOptions`. Enforcement:
 tests with a cap, a test that truncates and requests the same start, a debug
 assertion on the cached prefix length, and a test that pushes N minutes and
 bounds `audio.capacity()`. (whisper-engine 7.4, 8.1; live 7.1, 8.1, 8.2)
+
+The design hunt (whisper-model 4, 2.12) adds that `Spectrogram::section`
+compares `MelFilters` by value (about 16k floats for 80 bins) and clones them
+into the cache on every call, where an identity would do because the engine's
+filters never change, and that the comparison exists only because the fields
+are `pub` (STR-023 in `notes/structural.md`).
 
 ## WSP-012 - Kernel tiles, blocks and depths are scattered, coupled to each other, and tuned to one host
 
@@ -304,6 +355,19 @@ with 24 one-row runs, and a bit-exactness sweep over piece counts once it is a
 parameter. (whisper-kernels 1.1 to 1.6, 1.10, 2.1, 2.2, 4.4, 10.3, 11.2, 11.3,
 other)
 
+The design hunt (whisper-kernels 2.3, 2.6, 4.2) adds to the `PIECES` coupling:
+`merge_body` also assumes all three pieces were written, while `Batch::part`
+`continue`s when `start >= seen`; with `seen > 256` and the step about `seen/3`
+rounded up to 16, piece 2 always starts below `seen` (for seen above 96), so it
+is safe only by that arithmetic, which the `WHOLE` threshold guarantees and
+nothing states. Its owner: one `Split` type in `attention.rs` computing the
+pieces' ranges, passed to the merge as a `const N` (or `merge_body` taking
+`pieces` and looping), asserting every piece is non-empty when split. On
+`FLOAT_DEPTH`, it notes the two values need not be equal for bitwise agreement,
+since `float_tile` accumulates in K order regardless of chunking, so the
+duplication reads as a coupling it is not; the driver equality itself is
+CON-043 in `notes/consolidations.md`.
+
 ## WSP-013 - Kernel work splitting, scratch memory and cache protocols are each written several ways
 
 - Rows are split over threads five ways: `Compute::for_blocks` (two blocks per
@@ -364,6 +428,16 @@ test that bounds the free-list capacity after a full-context window, and an
 allocation-counting test in the bench. The scheduling split is structural and
 cannot be linted. (whisper-kernels 1.9, 5.1, 5.2, 6.1, 7.1, 7.2, 7.3, 8.1, 8.2,
 other)
+
+The design hunt (whisper-kernels 2.7, 3.2) reached the same two mechanisms. On
+splitting: each kernel knows the pool's scheduling (static ranges in a region,
+dynamic otherwise) and picks its own task count, and the pool should expose
+`pool.split(len, quantum)` or `for_each_split`, knowing whether it is in a
+region, so kernels say only "this many units, multiples of N". On the
+`parts()`/`finish()` protocol: a `Write<'_>` guard returned by `begin(first,
+count)` with `.parts()` and `.commit(len)` makes "forgot to finish" and "finish
+without parts" unrepresentable, which today are the two `should_panic` tests.
+The split of `KeyValues` by role around it is STR-001 in `notes/structural.md`.
 
 ## WSP-130 - The spectrogram cache poisoning note has a stale cross-reference
 

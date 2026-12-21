@@ -63,3 +63,12 @@ so the feature split is the real answer; at the least, document the override in
 AGENTS.md next to "Its BLAS include path is set in `.cargo/config.toml`".
 Enforcement: the feature split is structural, and a brokkr check could verify
 the configured path exists before building. (bench-tooling 11.1)
+
+The design hunt (bench 4.2) adds a reason beyond portability: `score` is the
+only place that measures whether røst types the right text and the natural
+acceptance test for filter changes, yet it is reachable only through the crate
+that needs whisper.cpp, OpenBLAS, cmake and libclang. Its alignment and corpus
+code use nothing from whisper.cpp, so a small `roest-eval` crate (or a
+`roest::eval` module behind a feature) would let `brokkr check` run a fast scored
+regression on the committed npsc clips with roest-whisper alone, leaving the
+bench crate only the engine comparison.

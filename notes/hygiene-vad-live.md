@@ -42,6 +42,14 @@ to `Live::new`, and bench flags or a TOML for it. `PIECE_FRAMES` and
 `first.saturating_sub(LEAD_IN)`, or a const assert `LEAD_IN < ROLL / FRAME_SAMPLES`.
 Enforcement: the struct, the const assert. (live 1.4, 1.7, 2.1, 2.2, 2.3)
 
+The design hunt (live T4, D10; vad 2.1) found the same constants from the unit
+side: `preview.rs` writes durations in samples, then converts with `ROLL /
+FRAME_SAMPLES` and `LIMIT / FRAME_SAMPLES` (312.5 truncated to 312) beside bare
+`8 * FRAME_SAMPLES`, `4 * FRAME_SAMPLES`, `first - 10` and `through >= 3`, and
+`preview_options` forces `policy::fit(policy::CONTEXT_MARGIN)` whatever the
+final options are. The rounding is CON-002 and the margin's readers CON-008 in
+`notes/consolidations.md`.
+
 ## VL-009 - Verify whole-clip API usage
 
 Confirm whether the second program calls `speech_ranges`, uses `ClipOptions`
@@ -83,3 +91,22 @@ applied and abandoned; a test that a candidate-sourced final equals
 `transcribe`; a rate checked at `Live::new`, or a 16 kHz mono buffer type.
 Enforcement: the single entry point. (live 4.4, 5.1, 5.2, 7.2, 10.1 to 10.4, 11,
 lateral)
+
+The design hunt (live T2, D2, S4; bench 1.4) counts six ways to return a job:
+`apply`, `apply_preview`, `apply_final`, `fail_final`, `retry` and `abandon`,
+and `LiveListener` lacks `abandon`, so the two facades already differ. Each
+consumer picks its own policy and they disagree: `pipeline.rs` makes one
+attempt and any error is a gap; `TextState` allows `RETRIES = 2` interrupted
+retries and then a gap, and a speculative failure waits for the cut; live-test's
+`Text::collect` retries a failed preview and maps every final error, including
+`Cancelled`, to `fail_final`, never using the retry budget and never calling
+`abandon`; the bench's unclocked replay treats any error as fatal, and its
+clocked `Replay::complete` maps `Cancelled` on a cancelled job to `abandon`,
+which has no limit and never fails a piece, so its numbers can never show the
+retry limit being hit. Whether an error is transient or permanent is a domain
+question `Live` should own: one `complete(job, Completion)` with `Completion {
+Preview { transcript, shown: String }, Final(String), Interrupted, Failed }`, or
+taking `Result<_, roest_whisper::Error>` and mapping `Cancelled` itself; the
+`Outcome::{Preview(Transcript, String), Final(String)}` that would serve exists
+only privately in `live_test.rs`. The job kind behind it is STR-018, the shared
+loop CON-022, the flag that turns true on completion BUG-113.
