@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::audio::AudioStream;
 use crate::config::{AudioConfig, VadConfig};
 use crate::dtw;
-use crate::embedding::{EMBEDDING_DIM, Embedding, EmbeddingExtractor};
+use crate::embedding::{EMBEDDING_DIM, Embedding, EmbeddingExtractor, ModelIdentity};
 use crate::vad::SileroVad;
 
 /// The longest recording of one word, in seconds.
@@ -45,7 +45,8 @@ impl<'a> WordName<'a> {
 /// 2: 8 mel frames per 80ms, one embedding per 80ms.
 /// 3: the same frames, computed by rost-wake instead of ONNX Runtime, whose rounding differs.
 /// 4: adds a measured DTW distance threshold, with the same embeddings as version 3.
-const ENROLLMENT_FORMAT_VERSION: u32 = 4;
+/// 5: identifies the mel and embedding exports used to record the takes.
+const ENROLLMENT_FORMAT_VERSION: u32 = 5;
 
 fn default_format_version() -> u32 {
     1
@@ -63,6 +64,7 @@ struct Header {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct EnrollmentData {
     version: u32,
+    pub models: ModelIdentity,
     pub name: String,
     pub threshold: f32,
     pub samples: Vec<Vec<Vec<f32>>>,
@@ -70,7 +72,11 @@ pub struct EnrollmentData {
 
 impl EnrollmentData {
     /// Convert from the typed array format used at runtime.
-    fn from_arrays(name: String, samples: Vec<Vec<Embedding>>) -> Result<Self> {
+    fn from_arrays(
+        name: String,
+        samples: Vec<Vec<Embedding>>,
+        models: ModelIdentity,
+    ) -> Result<Self> {
         ensure!(
             samples.len() >= 2,
             "At least two recorded samples are needed to measure the threshold"
@@ -102,6 +108,7 @@ impl EnrollmentData {
             .collect();
         Ok(Self {
             version: ENROLLMENT_FORMAT_VERSION,
+            models,
             name,
             threshold,
             samples,
@@ -234,7 +241,7 @@ pub fn run(
         samples.push(embeddings);
     }
 
-    let enrollment = EnrollmentData::from_arrays(name.to_string(), samples)?;
+    let enrollment = EnrollmentData::from_arrays(name.to_string(), samples, extractor.identity())?;
 
     enrollment.save(&path)?;
 
@@ -282,9 +289,10 @@ fn record(
         embeddings.extend(embed(&chunk)?);
 
         partial.extend_from_slice(&chunk);
-        while let Some((&frame, rest)) = partial.split_first_chunk::<FRAME_SAMPLES>() {
-            partial = rest.to_vec();
-            match endpointer.push(Some(speech_probability(&frame)?)) {
+        let (frames, rest) = partial.as_chunks::<FRAME_SAMPLES>();
+        let consumed = partial.len() - rest.len();
+        for frame in frames {
+            match endpointer.push(Some(speech_probability(frame)?)) {
                 None => {}
                 Some(End::Silence | End::Limit) if endpointer.qualified() => {
                     return Ok(Some((embeddings, total_samples as f32 / 16000.0)));
@@ -300,6 +308,8 @@ fn record(
 mod tests {
     use super::*;
 
+    const MODELS: ModelIdentity = ModelIdentity { mel: 1, encoder: 2 };
+
     fn parse_error(json: &str) -> String {
         EnrollmentData::parse(json).map_or_else(|e| format!("{e:#}"), |_| "parsed".into())
     }
@@ -309,7 +319,7 @@ mod tests {
         let positive = [1.0; EMBEDDING_DIM];
         let negative = [-1.0; EMBEDDING_DIM];
         let samples = vec![vec![positive, negative], vec![negative, positive]];
-        let enrollment = EnrollmentData::from_arrays("word".into(), samples.clone())?;
+        let enrollment = EnrollmentData::from_arrays("word".into(), samples.clone(), MODELS)?;
         assert!((enrollment.threshold - 1.05).abs() < 1e-6);
 
         let matcher =
@@ -381,10 +391,16 @@ mod tests {
     fn concurrent_saves_leave_one_complete_enrollment() -> Result<()> {
         let dir = tempfile::tempdir_in(".")?;
         let path = dir.path().join("word.json");
-        let first =
-            EnrollmentData::from_arrays("word".into(), vec![vec![[0.5; EMBEDDING_DIM]; 3]; 2])?;
-        let second =
-            EnrollmentData::from_arrays("word".into(), vec![vec![[0.25; EMBEDDING_DIM]; 16]; 2])?;
+        let first = EnrollmentData::from_arrays(
+            "word".into(),
+            vec![vec![[0.5; EMBEDDING_DIM]; 3]; 2],
+            MODELS,
+        )?;
+        let second = EnrollmentData::from_arrays(
+            "word".into(),
+            vec![vec![[0.25; EMBEDDING_DIM]; 16]; 2],
+            MODELS,
+        )?;
         let start = std::sync::Barrier::new(2);
         std::thread::scope(|scope| -> Result<()> {
             let (start_ref, path_ref, first_ref) = (&start, &path, &first);
@@ -411,9 +427,10 @@ mod tests {
     #[test]
     fn current_version_round_trips() -> Result<()> {
         let samples = vec![vec![[0.5; EMBEDDING_DIM]; 3]; 2];
-        let data = EnrollmentData::from_arrays("submit".into(), samples.clone())?;
+        let data = EnrollmentData::from_arrays("submit".into(), samples.clone(), MODELS)?;
         let parsed = EnrollmentData::parse(&serde_json::to_string(&data)?)?;
         assert_eq!(parsed.name, "submit");
+        assert_eq!(parsed.models, MODELS);
         assert_eq!(parsed.threshold, data.threshold);
         assert!((parsed.threshold - 0.05).abs() < 1e-6);
         assert_eq!(parsed.to_arrays(), samples);
@@ -438,7 +455,7 @@ mod tests {
     fn malformed_samples_are_refused() {
         for samples in ["[]", "[[]]", "[[[1.0, 2.0]]]"] {
             let json = format!(
-                r#"{{"version": {ENROLLMENT_FORMAT_VERSION}, "name": "x", "threshold": 0.05, "samples": {samples}}}"#
+                r#"{{"version": {ENROLLMENT_FORMAT_VERSION}, "name": "x", "threshold": 0.05, "models": {{"mel": 1, "encoder": 2}}, "samples": {samples}}}"#
             );
             assert!(parse_error(&json).contains("it has"), "{samples}");
         }

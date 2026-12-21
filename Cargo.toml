@@ -57,6 +57,7 @@ symphonia = { version = "0.6", default-features = false, features = [
 
 # ML inference
 rost-live = { path = "crates/rost-live" }
+rost-onnx = { path = "crates/rost-onnx" }
 rost-vad = { path = "crates/rost-vad" }
 rost-wake = { path = "crates/rost-wake" }
 rost-whisper = { path = "crates/rost-whisper" }

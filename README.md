@@ -182,7 +182,9 @@ models_dir = "./models/wake_word"
 
 ### Custom word enrollment
 
-Enrollment files before format version 4 must be recorded again.
+Enrollment files before format version 5 must be recorded again. Detection
+requires the same mel and embedding ONNX files used for enrollment. Copies
+of the original files work from any directory.
 
 Instead of training an openWakeWord classifier (requires Python + PyTorch), you can enroll custom words by recording a few samples. This uses DTW on the same neural embeddings the wake word detector already extracts - no training needed.
 
@@ -195,7 +197,7 @@ brokkr run -- enroll --name submit --samples 5
 Press Enter, then say the word. VAD detects when you stop speaking. At least two
 usable takes are required. Røst measures each take's distance to its closest
 other take, adds 0.05 to the highest distance and caps the cutoff at 2. The
-embeddings and cutoff are saved to `enrollments/submit.json`.
+embeddings, cutoff and model fingerprints are saved to `enrollments/submit.json`.
 
 **Test detection** in real time:
 

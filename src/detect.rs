@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 
 use crate::audio::AudioStream;
 use crate::config::AudioConfig;
@@ -19,6 +19,13 @@ pub fn run(
 ) -> Result<()> {
     let path = WordName::parse(name)?.path();
     let enrollment = EnrollmentData::load(&path)?;
+    let mut extractor =
+        EmbeddingExtractor::new(models_dir).context("Failed to initialize embedding extractor")?;
+    ensure!(
+        enrollment.models == extractor.identity(),
+        "{} was recorded with different wake word models. Use the original models or record the word again with `rost enroll`",
+        path.display()
+    );
     let threshold = threshold.unwrap_or(enrollment.threshold);
     let templates = enrollment.to_arrays();
 
@@ -36,9 +43,6 @@ pub fn run(
     println!("Threshold: {threshold}");
     println!("Listening... (Ctrl+C to stop)\n");
 
-    let mut extractor =
-        EmbeddingExtractor::new(models_dir).context("Failed to initialize embedding extractor")?;
-
     let mut audio_stream =
         AudioStream::start(audio_config).context("Failed to start audio capture")?;
 
@@ -47,6 +51,8 @@ pub fn run(
     let mut window: Vec<[f32; EMBEDDING_DIM]> = Vec::with_capacity(window_capacity + 1);
 
     let mut last_detection: Option<Instant> = None;
+    // DTW scores a rolling window containing the same utterance for several
+    // embeddings. Clear it and wait before reporting another match.
     let refractory_period = std::time::Duration::from_millis(1500);
     let mut verbose_phase = 0;
 

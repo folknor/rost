@@ -2,6 +2,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use rost_wake::{Encoder, HOP, Mel, SAMPLES};
+use serde::{Deserialize, Serialize};
 use tracing::info;
 
 pub use rost_wake::{DIM as EMBEDDING_DIM, Embedding};
@@ -10,6 +11,13 @@ pub use rost_wake::{DIM as EMBEDDING_DIM, Embedding};
 /// window, a 160-sample stride and no padding, so a bare hop yields only 5 of
 /// its 8 frames. These 3 strides of history supply the rest.
 const HISTORY: usize = SAMPLES - HOP;
+
+/// Fingerprints of the complete ONNX files, including their weights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelIdentity {
+    pub mel: u64,
+    pub encoder: u64,
+}
 
 /// Reusable mel-spectrogram + embedding extractor (stages 1-2 of openWakeWord).
 ///
@@ -20,6 +28,7 @@ pub struct EmbeddingExtractor {
     mel: Mel,
     encoder: Encoder,
     audio: Vec<f32>,
+    identity: ModelIdentity,
 }
 
 impl EmbeddingExtractor {
@@ -29,11 +38,21 @@ impl EmbeddingExtractor {
             let path = models_dir.join(name);
             std::fs::read(&path).with_context(|| format!("Cannot read {}", path.display()))
         };
+        let mel = load("melspectrogram.onnx")?;
+        let encoder = load("embedding_model.onnx")?;
         Ok(Self {
-            mel: Mel::read(&load("melspectrogram.onnx")?)?,
-            encoder: Encoder::read(&load("embedding_model.onnx")?)?,
+            mel: Mel::read(&mel)?,
+            encoder: Encoder::read(&encoder)?,
+            identity: ModelIdentity {
+                mel: rost_onnx::fnv1a(mel),
+                encoder: rost_onnx::fnv1a(encoder),
+            },
             audio: Vec::with_capacity(SAMPLES),
         })
+    }
+
+    pub fn identity(&self) -> ModelIdentity {
+        self.identity
     }
 
     /// On error the extractor resets itself, so that no later embedding spans

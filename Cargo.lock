@@ -571,6 +571,7 @@ dependencies = [
  "ctrlc",
  "libc",
  "rost-live",
+ "rost-onnx",
  "rost-vad",
  "rost-wake",
  "rost-wav",

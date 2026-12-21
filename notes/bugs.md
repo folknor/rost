@@ -18,15 +18,6 @@ whisper-kernels, vad-onnx, live, bench-tooling). The hygiene findings are in
 `notes/hygiene-app.md`, `notes/hygiene-whisper.md`, `notes/hygiene-vad-live.md`
 and `notes/hygiene-bench.md`. Unverified: hunters read the code and did not run it.
 
-## BUG-002 - Enrollment files do not identify the models that produced them
-
-An enrollment can be recorded with one mel or embedding weight set and used
-with another. The format version tracks extractor code. The architecture
-checks in `rost-wake::file::fixed` deliberately blank the weights before
-hashing, so those checks cannot identify a particular weight set. Record
-identities that cover the weights and decide how to handle existing
-enrollments without those identities.
-
 ## BUG-022 - `score --live --margin` changes only the final decodes
 
 `score --live` builds `rost_live::transcribe` with `score::options`, whose margin
