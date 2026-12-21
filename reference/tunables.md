@@ -2,8 +2,8 @@
 
 | Area | Where to look |
 | --- | --- |
-| Dictation endpoint | The `[vad]` table in `config.toml` sets speech threshold, trailing silence, minimum speech and time to first speech. `src/dictation.rs` defines the 300-second default cap and takes the cap as a constructor argument. |
-| Piece cutting | `crates/roest/src/live/boundary.rs` defines `PIECE_FRAMES`, `MIN_PIECE_FRAMES`, `MIN_WORD_GAP` and `MAX_WORD_FRAMES`. The maximum piece size follows `roest::live::policy::LONGEST_CLIP`. |
+| Dictation endpoint | The `[vad]` table in `config.toml` sets speech threshold, trailing silence, minimum speech and time to first speech. `src/listener.rs` defines the 300-second cap and passes it to `roest::listen::Listener` in its endpoint options. |
+| Piece cutting | `crates/roest/src/segmentation.rs` defines `PIECE_FRAMES`, `MIN_PIECE_FRAMES`, `MIN_WORD_GAP` and `MAX_WORD_FRAMES`. The maximum piece size follows `roest::live::policy::LONGEST_CLIP`. |
 | Transcription | [Whisper tunables](whisper-tunables.md) covers the decoder and context policy. `src/stt.rs` owns the phrase list, bracketed segment byte limit, and n-gram size and repetition bounds. `roest_whisper::MAX_LETTERS_PER_SECOND` is shared with engine recovery. See [dictation filtering](dictation-filtering.md). |
 | Worker backlog and output | `src/pipeline.rs` sets the shared queue capacity and the gap marker for failed pieces. The queue capacity also accommodates fully queued pieces from more than one dictation. |
 | Typing timeouts | `src/ydotool.rs` sets `BASE_LIMIT`, `LIMIT_PER_BYTE` and `POLL_INTERVAL`. |

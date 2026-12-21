@@ -9,6 +9,9 @@ dependencies"). All three were absent from the registry index when checked.
 - The five helper crates are modules of `crates/roest` behind features `vad`, `wake`,
   `live`, `wav`. `onnx` is private. The library has its own small error type, no `anyhow`.
 - The engine is `crates/roest-whisper`.
+- The listener stack is `roest::listen` behind feature `listen`: `Listener`, `WakeWords`,
+  `EmbeddingExtractor`, models from bytes, observations instead of logs. The program keeps
+  the sidecar, the enrollment serde and the log lines in thin adapters.
 
 ## Next: the listen layer (design agreed after a spar)
 

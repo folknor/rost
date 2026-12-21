@@ -59,6 +59,7 @@ mic (PulseAudio protocol, 16kHz) → [crossbeam bounded(256)] → Wake Word (roe
   - `src/vad/` (`vad`) - Silero VAD in pure Rust, and what decides where speech starts and stops, for live audio and for whole clips. Also for the second program
   - `src/live/` (`live`) - Text while someone speaks, for the second program: audio as it arrives, through `vad` into pieces, each transcribed by `roest-whisper`, with the text that will not change told apart from the text that may. `brokkr bench live` replays recordings through it and times it
   - `src/wake/` (`wake`) - Mel, streaming embeddings and openWakeWord classifiers in Rust. Reads ONNX files at startup. `brokkr test -p roest word` checks the installed classifiers and compares with saved ONNX Runtime results
+  - `src/listen/` (`listen`) - The listener: wake word, recording and end of a dictation, from `vad` and `wake`. Logs nothing; an observer gets what is worth reporting, and the program's `src/listener.rs` and `src/wakeword.rs` turn that into log lines
   - `src/wav/` (`wav`) - PCM-16 WAV for recordings and benchmarks
 - **crates/rost-bench/** - What `brokkr bench` runs. The only crate that uses whisper.cpp, to compare with
 - **research/** - Analysis of 15 Rust voice/STT projects, `SUMMARY.md` has consolidated findings
@@ -76,7 +77,7 @@ When the wake word doesn't fire or STT looks off, work from the bottom of the pi
 
 `brokkr run -- probe-vad recordings/dump.wav` feeds the WAV through Silero VAD and prints per-frame speech probabilities for any frame >0.05. It also runs three synthetic frames (silence, sine, noise) first so you can sanity-check that the model is loaded correctly even without a recording. Clean speech should peak at 1.0; if all frames are near zero, the model invocation is wrong (input shape, context buffer, sr tensor type or shape).
 
-The main loop also logs a `Wake word diag` line per configured word roughly every 3 seconds of audio at debug level with `max_confidence`, `max_audio_peak`, and `classifications` for the window - quick way to see whether audio is reaching the detector and how close it's getting to threshold.
+The main loop also logs a `Wake word diag` line per configured word roughly every 3 seconds of audio at debug level (from the listener's observations, in `src/wakeword.rs`) with `max_confidence`, `max_audio_peak`, and `classifications` for the window - quick way to see whether audio is reaching the detector and how close it's getting to threshold.
 
 `brokkr run live` (the `live-test` subcommand) listens on the microphone like røst, but shows instead of types: a green light at the wake word, the live text from `roest::live` while you speak, a ring (terminal bell) when the listener decides you stopped and why, then the final text after an enter mark, and back to waiting. The live text redraws in place. `brokkr run live --quiet` hides the log below warnings. Nothing goes to `ydotool`.
 
@@ -94,8 +95,8 @@ Runtime requires a PulseAudio server or PipeWire with `pipewire-pulse` (`src/pul
 - **Models**: nb-whisper GGML on HuggingFace, openWakeWord ONNX, Silero VAD ONNX. `roest::vad` runs Silero itself and accepts only files whose network it knows (`KNOWN` in `crates/roest/src/vad/file.rs`)
 - **Submit/cancel words** (optional): openWakeWord detectors that end listening early or discard speech
 - **Custom word enrollment**: record samples → extract embeddings → DTW matching (no ML training)
-- **`EmbeddingExtractor`** in `embedding.rs`: reusable mel+embedding pipeline (stages 1-2 of openWakeWord), used by `WakeWords` and the enrollment/detection CLI. Each mel call gets 1760 samples, 480 of them history. If its output changes, bump `ENROLLMENT_FORMAT_VERSION` in `enroll.rs`
-- **`WakeWords`** in `wakeword.rs`: one extractor feeds the wake, submit and cancel classifiers. It gets all audio in every state and is never reset between states, so no word starts out deaf. A word is heard when its score rises across the threshold
+- **`EmbeddingExtractor`** in `crates/roest/src/listen/embedding.rs`: reusable mel+embedding pipeline (stages 1-2 of openWakeWord), used by `WakeWords` and the enrollment/detection CLI. Each mel call gets 1760 samples, 480 of them history. If its output changes, bump `ENROLLMENT_FORMAT_VERSION` in `enroll.rs`
+- **`WakeWords`** in `crates/roest/src/listen/words.rs`: one extractor feeds the wake, submit and cancel classifiers. It gets all audio in every state and is never reset between states, so no word starts out deaf. A word is heard when its score rises across the threshold
 - **Output**: transcribed text is typed into whatever window has focus via `ydotool type`
 
 ## Style

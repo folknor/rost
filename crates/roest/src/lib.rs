@@ -4,6 +4,7 @@
 //!
 //! - `vad`: finds speech in audio with Silero VAD.
 //! - `wake`: streaming openWakeWord inference.
+//! - `listen`: wake word, recording and end of a dictation, with `vad` and `wake`.
 //! - `live`: text while someone speaks, with `roest-whisper` and `vad`.
 //! - `wav`: PCM-16 WAV for recordings and benchmarks.
 //!
@@ -25,6 +26,8 @@ mod onnx;
 #[cfg(any(feature = "vad", feature = "wake"))]
 pub use onnx::fnv1a;
 
+#[cfg(feature = "listen")]
+pub mod listen;
 #[cfg(feature = "live")]
 pub mod live;
 // The live text reads more of a recording than the listener does.

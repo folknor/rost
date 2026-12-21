@@ -9,11 +9,49 @@ use crate::config::VadConfig;
 /// What the probabilities mean for a recording is up to `Endpointer`.
 pub struct SileroVad {
     stream: Stream,
-    /// Diagnostics: rolling stats since last info log.
-    diag_max_prob: f32,
-    diag_min_prob: f32,
-    diag_frames: u32,
-    diag_window: crate::DiagWindow,
+    diag: VadDiag,
+}
+
+/// The `VAD diag` line: statistics of the frames scored in each window.
+pub struct VadDiag {
+    max_prob: f32,
+    min_prob: f32,
+    frames: u32,
+    window: crate::DiagWindow,
+}
+
+impl Default for VadDiag {
+    fn default() -> Self {
+        Self {
+            max_prob: 0.0,
+            min_prob: 1.0,
+            frames: 0,
+            window: crate::DiagWindow::default(),
+        }
+    }
+}
+
+impl VadDiag {
+    /// Count one frame, with its probability if the VAD scored it.
+    pub fn frame(&mut self, probability: Option<f32>) {
+        if let Some(prob) = probability {
+            self.frames += 1;
+            self.max_prob = self.max_prob.max(prob);
+            self.min_prob = self.min_prob.min(prob);
+        }
+        if self.window.advance(FRAME_SAMPLES) && self.frames != 0 {
+            info!(
+                max_prob = self.max_prob,
+                min_prob = self.min_prob,
+                frames = self.frames,
+                window_samples = crate::DiagWindow::SAMPLES,
+                "VAD diag"
+            );
+            self.max_prob = 0.0;
+            self.min_prob = 1.0;
+            self.frames = 0;
+        }
+    }
 }
 
 /// Load the Silero VAD model file.
@@ -33,10 +71,7 @@ impl SileroVad {
     pub fn new(config: &VadConfig) -> Result<Self> {
         Ok(Self {
             stream: load(config)?.stream(),
-            diag_max_prob: 0.0,
-            diag_min_prob: 1.0,
-            diag_frames: 0,
-            diag_window: crate::DiagWindow::default(),
+            diag: VadDiag::default(),
         })
     }
 
@@ -45,33 +80,14 @@ impl SileroVad {
     /// Error recovery follows the contract of [`Stream::push`].
     pub fn process(&mut self, frame: &[f32; FRAME_SAMPLES]) -> roest::vad::Result<f32> {
         let result = self.stream.push(frame);
-        if let Ok(prob) = result {
-            self.diag_frames += 1;
-            self.diag_max_prob = self.diag_max_prob.max(prob);
-            self.diag_min_prob = self.diag_min_prob.min(prob);
-        }
-        if self.diag_window.advance(FRAME_SAMPLES) && self.diag_frames != 0 {
-            info!(
-                max_prob = self.diag_max_prob,
-                min_prob = self.diag_min_prob,
-                frames = self.diag_frames,
-                window_samples = crate::DiagWindow::SAMPLES,
-                "VAD diag"
-            );
-            self.diag_max_prob = 0.0;
-            self.diag_min_prob = 1.0;
-            self.diag_frames = 0;
-        }
+        self.diag.frame(result.as_ref().ok().copied());
         result
     }
 
     /// Forget all earlier audio.
     pub fn reset(&mut self) {
         self.stream.reset();
-        self.diag_window = crate::DiagWindow::default();
-        self.diag_frames = 0;
-        self.diag_min_prob = 1.0;
-        self.diag_max_prob = 0.0;
+        self.diag = VadDiag::default();
     }
 }
 

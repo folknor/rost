@@ -15,7 +15,7 @@ use crate::ydotool;
 const QUEUE_LEN: usize = 64;
 const _: () = assert!(
     QUEUE_LEN
-        > crate::dictation::MAX_SECONDS as usize * crate::SAMPLE_RATE
+        > crate::listener::MAX_SECONDS as usize * crate::SAMPLE_RATE
             / roest::vad::FRAME_SAMPLES
             / roest::live::MIN_PIECE_FRAMES
 );
@@ -270,7 +270,7 @@ fn join(texts: &[Option<String>]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dictation::Piece;
+    use roest::segmentation::AudioPiece as Piece;
 
     fn piece(samples: usize) -> Event {
         Event::Piece(Piece {

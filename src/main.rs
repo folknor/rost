@@ -13,7 +13,6 @@ use tracing::{debug, info, warn};
 mod audio;
 mod config;
 mod detect;
-mod dictation;
 mod dtw;
 mod embedding;
 mod enroll;
@@ -248,7 +247,7 @@ fn main() -> Result<()> {
     }
     info!("Audio capture started");
 
-    let mut listener = Listener::new(
+    let mut listener = listener::new(
         &config.vad,
         &config.wake_word,
         config.submit_word.as_ref(),
@@ -339,11 +338,12 @@ fn run_probe_wakeword(path: &std::path::Path, config: &config::WakeConfig) -> Re
         seconds = seconds(samples.len()),
         "Loaded WAV"
     );
-    let mut words = wakeword::WakeWords::new(
+    let mut words = wakeword::load(
         &config.wake_word,
         config.submit_word.as_ref(),
         config.cancel_word.as_ref(),
     )?;
+    let mut diag = wakeword::WakeDiag::new(&words);
     let mut stats = [
         ("wake", Some((0, 0, 0.0f32))),
         ("submit", config.submit_word.as_ref().map(|_| (0, 0, 0.0))),
@@ -354,22 +354,27 @@ fn run_probe_wakeword(path: &std::path::Path, config: &config::WakeConfig) -> Re
     let mut fed = 0usize;
     for chunk in samples.chunks(160) {
         fed += chunk.len();
-        words.observe_scores(chunk, |word, score| {
-            if let Some((_, Some((classifications, rises, max)))) =
-                stats.iter_mut().find(|(name, _)| *name == word)
-            {
-                *classifications += 1;
-                *rises += usize::from(score.rose);
-                *max = max.max(score.confidence);
+        words.process(chunk, |_, observation| {
+            if let roest::listen::Observation::Score { role, score } = observation {
+                let word = role.as_str();
+                if let Some((_, Some((classifications, rises, max)))) =
+                    stats.iter_mut().find(|(name, _)| *name == word)
+                {
+                    *classifications += 1;
+                    *rises += usize::from(score.rose);
+                    *max = max.max(score.confidence);
+                }
+                if score.rose || score.confidence > WAKE_PROBE_PRINT_THRESHOLD {
+                    let t = seconds(fed);
+                    let mark = if score.rose { "  <- rose" } else { "" };
+                    report::line(format_args!(
+                        "  t={t:6.2}s {word} confidence = {:.4}{mark}",
+                        score.confidence
+                    ));
+                }
             }
-            if score.rose || score.confidence > WAKE_PROBE_PRINT_THRESHOLD {
-                let t = seconds(fed);
-                let mark = if score.rose { "  <- rose" } else { "" };
-                report::line(format_args!(
-                    "  t={t:6.2}s {word} confidence = {:.4}{mark}",
-                    score.confidence
-                ));
-            }
+            // The probe never logged the failure totals of a window.
+            diag.observe(observation);
         });
     }
     for (word, stats) in stats {
@@ -398,7 +403,7 @@ fn run_transcribe(path: &std::path::Path, config: &config::SttConfig) -> Result<
 
 fn run_probe_dictation(path: &std::path::Path, config: &DictationProbeConfig) -> Result<()> {
     let samples = roest::wav::read(path)?;
-    let mut listener = Listener::new(
+    let mut listener = listener::new(
         &config.vad,
         &config.words.wake_word,
         config.words.submit_word.as_ref(),

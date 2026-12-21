@@ -9,9 +9,10 @@ description = "Speech detection, wake words and text while someone speaks, in pu
 workspace = true
 
 [features]
-default = ["vad", "wake", "live", "wav"]
+default = ["vad", "wake", "listen", "live", "wav"]
 vad = []
 wake = []
+listen = ["vad", "wake"]
 live = ["vad", "dep:roest-whisper"]
 wav = []
 

@@ -19,7 +19,7 @@ use roest::vad::{FRAME_SAMPLES, FrameBuffer};
 use roest_whisper::{Cancel, Engine, EngineOptions, PreparedOptions, PreparedPreview, Transcript};
 
 use crate::config::Config;
-use crate::listener::{Event, Listener};
+use crate::listener::Event;
 
 const GREEN: &str = "\x1b[1;32m";
 const DIM: &str = "\x1b[2m";
@@ -216,7 +216,7 @@ impl Dictation {
 pub fn run(config: &Config) -> Result<()> {
     let mut audio_stream =
         crate::audio::AudioStream::start(&config.audio).context("Failed to start audio capture")?;
-    let mut listener = Listener::new(
+    let mut listener = crate::listener::new(
         &config.vad,
         &config.wake_word,
         config.submit_word.as_ref(),

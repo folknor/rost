@@ -9,8 +9,25 @@ use serde::{Deserialize, Serialize};
 use crate::audio::AudioStream;
 use crate::config::{AudioConfig, VadConfig};
 use crate::dtw;
-use crate::embedding::{EMBEDDING_DIM, Embedding, EmbeddingExtractor, ModelIdentity};
+use crate::embedding::{EMBEDDING_DIM, Embedding};
 use crate::vad::SileroVad;
+
+/// Fingerprints of the complete mel and embedding ONNX files, as saved with
+/// an enrollment. See `roest::listen::ModelIdentity`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelIdentity {
+    pub mel: u64,
+    pub encoder: u64,
+}
+
+impl From<roest::listen::ModelIdentity> for ModelIdentity {
+    fn from(identity: roest::listen::ModelIdentity) -> Self {
+        Self {
+            mel: identity.mel,
+            encoder: identity.encoder,
+        }
+    }
+}
 
 /// The longest recording of one word, in seconds.
 const MAX_SAMPLE_SECONDS: u32 = 5;
@@ -223,7 +240,7 @@ pub fn run(
     let path = WordName::parse(name)?.path()?;
     ensure!(num_samples >= 2, "Enrollment requires at least two samples");
     let mut extractor =
-        EmbeddingExtractor::new(models_dir).context("Failed to initialize embedding extractor")?;
+        crate::embedding::load(models_dir).context("Failed to initialize embedding extractor")?;
 
     let vad_config = VadConfig::for_enrollment(vad_model_path);
     let mut vad = SileroVad::new(&vad_config).context("Failed to initialize VAD")?;
@@ -248,7 +265,7 @@ pub fn run(
             eprintln!("  Recording... speak now!");
             record(
                 || audio_stream.recv(),
-                |chunk| extractor.process(chunk),
+                |chunk| Ok(extractor.process(chunk)?),
                 |frame| Ok(vad.process(frame)?),
                 &vad_config,
             )
@@ -263,7 +280,8 @@ pub fn run(
         samples.push(embeddings);
     }
 
-    let enrollment = EnrollmentData::from_arrays(name.to_string(), samples, extractor.identity())?;
+    let enrollment =
+        EnrollmentData::from_arrays(name.to_string(), samples, extractor.identity().into())?;
 
     enrollment.save(&path)?;
 

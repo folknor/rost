@@ -1,184 +1,96 @@
+//! The listener of `roest::listen`, built from the config, with what it
+//! observes in the log.
+
 use anyhow::{Context, Result};
-use roest::vad::{End, FRAME_SAMPLES, FrameBuffer};
+use roest::listen::{Observation, WakeWords};
 use tracing::{info, warn};
 
+pub use roest::listen::{Event, Listener};
+
 use crate::config::{VadConfig, WakeWordConfig};
-use crate::dictation::{Dictation, Piece};
-use crate::vad::SileroVad;
-use crate::wakeword::WakeWords;
+use crate::vad::VadDiag;
+use crate::wakeword::WakeDiag;
 
-/// What happened in the audio.
-pub enum Event {
-    /// The wake word was heard and a dictation began.
-    Started { dictation_id: u64 },
-    /// Part of the dictation, which goes on.
-    Piece(Piece),
-    /// The dictation is over. `audio` is the rest of it, empty if quiet.
-    Finished {
-        reason: &'static str,
-        audio: Vec<f32>,
-    },
-    /// The dictation is over and nothing of it should be typed.
-    Abandoned { reason: &'static str },
+/// The longest dictation, in seconds. Without a limit, a noise that the VAD
+/// takes for speech would keep røst from ever hearing the wake word again.
+pub(crate) const MAX_SECONDS: u32 = 300;
+
+/// Load the words and the VAD. Whisper can lose sentences when it gets more
+/// than its window of 30s at once, so a long dictation is cut into pieces that
+/// fit, at pauses if there are any.
+pub fn new(
+    config: &VadConfig,
+    wake: &WakeWordConfig,
+    submit: Option<&WakeWordConfig>,
+    cancel: Option<&WakeWordConfig>,
+) -> Result<Listener> {
+    let words = crate::wakeword::load(wake, submit, cancel)
+        .context("Failed to initialize wake, submit and cancel word detection")?;
+    let vad = crate::vad::load(config)
+        .context("Failed to initialize Silero VAD")?
+        .stream();
+    let mut diag = ListenerDiag::new(&words);
+    Ok(Listener::new(words, vad, config.endpoint(MAX_SECONDS))
+        .with_observer(move |_, observation| diag.observe(observation)))
 }
 
-/// Turns microphone audio into dictations: wake word, recording, end.
-///
-/// Works in whole VAD frames, so that the result does not depend on how the
-/// audio was divided on arrival. A frame is too short to give a word two
-/// scores, so words are also heard in the order they were said. In a frame
-/// with several, cancel wins over submit.
-pub struct Listener<'a> {
-    config: &'a VadConfig,
-    wake_words: WakeWords,
-    vad: SileroVad,
-    vad_failures: usize,
+/// The log lines of a listener.
+struct ListenerDiag {
+    words: WakeDiag,
+    vad: VadDiag,
     dictation_id: u64,
-    /// Audio waiting to become a whole frame.
-    partial: FrameBuffer,
-    dictation: Option<Dictation>,
+    /// Frames of this dictation that the VAD failed on.
+    vad_failures: usize,
 }
 
-impl<'a> Listener<'a> {
-    pub fn new(
-        config: &'a VadConfig,
-        wake: &WakeWordConfig,
-        submit: Option<&WakeWordConfig>,
-        cancel: Option<&WakeWordConfig>,
-    ) -> Result<Self> {
-        Ok(Self {
-            config,
-            wake_words: WakeWords::new(wake, submit, cancel)
-                .context("Failed to initialize wake, submit and cancel word detection")?,
-            vad: SileroVad::new(config).context("Failed to initialize Silero VAD")?,
-            vad_failures: 0,
+impl ListenerDiag {
+    fn new(words: &WakeWords) -> Self {
+        Self {
+            words: WakeDiag::new(words),
+            vad: VadDiag::default(),
             dictation_id: 0,
-            partial: FrameBuffer::default(),
-            dictation: None,
-        })
-    }
-
-    /// Feed audio samples (16kHz mono f32).
-    ///
-    /// Events go to `handle` before any later audio is looked at. If it returns
-    /// `false`, the current dictation is dropped.
-    pub fn process(&mut self, mut audio: &[f32], mut handle: impl FnMut(Event) -> bool) {
-        let mut partial = std::mem::take(&mut self.partial);
-        while let Some(frame) = partial.next(&mut audio) {
-            if let Some(event) = self.frame(frame)
-                && !handle(event)
-            {
-                self.dictation = None;
-            }
+            vad_failures: 0,
         }
-        self.partial = partial;
     }
 
-    /// The audio stopped, and whatever comes next does not follow it. Ends the
-    /// dictation, keeping what was said.
-    pub fn audio_lost(&mut self, reason: &'static str) -> Option<Event> {
-        self.wake_words.reset();
-        let tail = std::mem::take(&mut self.partial);
-        let dictation = self.dictation.take()?;
-        Some(if dictation.has_speech() {
-            Event::Finished {
-                reason,
-                audio: dictation.finish(tail.tail()),
+    fn observe(&mut self, observation: Observation<'_>) {
+        match observation {
+            Observation::RecordingStarted { dictation_id } => {
+                self.vad = VadDiag::default();
+                self.vad_failures = 0;
+                self.dictation_id = dictation_id;
             }
-        } else {
-            Event::Abandoned { reason }
-        })
-    }
-
-    fn frame(&mut self, frame: &[f32; FRAME_SAMPLES]) -> Option<Event> {
-        // In every state, so that no word starts from an empty window.
-        let heard = self.wake_words.process(frame);
-        if let Some(faults) = heard.faults {
-            warn!(
-                front_end_failures = faults.front_end,
-                wake_failures = faults.wake,
-                submit_failures = faults.submit,
-                cancel_failures = faults.cancel,
-                window_samples = crate::DiagWindow::SAMPLES,
-                "Wake word inference failures in diagnostic window"
-            );
-        }
-
-        // The wake word itself does nothing during a dictation: one false
-        // alarm would otherwise cost everything said so far.
-        let Some(mut dictation) = self.dictation.take() else {
-            if !heard.wake {
-                return None;
-            }
-            self.vad.reset();
-            self.vad_failures = 0;
-            self.dictation = Some(crate::dictation::new(
-                self.config,
-                crate::dictation::MAX_SECONDS,
-            ));
-            self.dictation_id += 1;
-            return Some(Event::Started {
-                dictation_id: self.dictation_id,
-            });
-        };
-
-        let probability = match self.vad.process(frame) {
-            Ok(p) => Some(p),
-            Err(e) => {
+            Observation::Vad { probability } => self.vad.frame(Some(probability)),
+            Observation::VadFailed(e) => {
+                self.vad.frame(None);
                 self.vad_failures += 1;
                 if self.vad_failures == 1 {
                     warn!(dictation_id = self.dictation_id, failed_frames = self.vad_failures, error = %format_args!("{e:#}"), "VAD frame failed");
                 }
-                None
             }
-        };
-        let end = dictation.push(frame, probability);
-        if matches!(end, Some(End::Fault)) {
-            warn!(
+            Observation::VadFault => warn!(
                 dictation_id = self.dictation_id,
                 failed_frames = self.vad_failures,
                 "VAD fault ended recording"
-            );
-        }
-
-        if heard.cancel {
-            return Some(Event::Abandoned {
-                reason: "cancel word",
-            });
-        }
-        let reason = if heard.submit {
-            if !dictation.remove_last_word() {
+            ),
+            Observation::ForcedCut => {
+                warn!("No pause to cut the dictation in, so a word may be damaged");
+            }
+            Observation::SubmitWithoutPause => {
                 info!("No clear pause before the submit word, so it may be typed too");
             }
-            "submit word"
-        } else {
-            match end {
-                Some(End::Silence) => "silence",
-                Some(End::Limit) => "it reached the maximum length",
-                Some(End::Fault) if dictation.has_speech() => "the VAD keeps failing",
-                Some(End::Fault) => {
-                    return Some(Event::Abandoned {
-                        reason: "the VAD keeps failing",
-                    });
-                }
-                Some(End::NoSpeech) => {
-                    return Some(Event::Abandoned {
-                        reason: "no speech",
-                    });
-                }
-                None => {
-                    let piece = dictation.take_piece();
-                    if piece.as_ref().is_some_and(|piece| piece.forced) {
-                        warn!("No pause to cut the dictation in, so a word may be damaged");
-                    }
-                    self.dictation = Some(dictation);
-                    return piece.map(Event::Piece);
+            observation => {
+                if let Some(faults) = self.words.observe(observation) {
+                    warn!(
+                        front_end_failures = faults.front_end,
+                        wake_failures = faults.wake,
+                        submit_failures = faults.submit,
+                        cancel_failures = faults.cancel,
+                        window_samples = crate::DiagWindow::SAMPLES,
+                        "Wake word inference failures in diagnostic window"
+                    );
                 }
             }
-        };
-        Some(Event::Finished {
-            reason,
-            audio: dictation.finish(&[]),
-        })
+        }
     }
 }

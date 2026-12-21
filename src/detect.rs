@@ -5,8 +5,8 @@ use anyhow::{Context, Result, ensure};
 use crate::audio::AudioStream;
 use crate::config::AudioConfig;
 use crate::dtw;
-use crate::embedding::{EMBEDDING_DIM, EmbeddingExtractor};
-use crate::enroll::WordName;
+use crate::embedding::EMBEDDING_DIM;
+use crate::enroll::{ModelIdentity, WordName};
 
 const VERBOSE_EVERY_EMBEDDINGS: usize = 6;
 
@@ -29,9 +29,9 @@ pub fn run(
 ) -> Result<()> {
     let (path, enrollment) = WordName::parse(name)?.load()?;
     let mut extractor =
-        EmbeddingExtractor::new(models_dir).context("Failed to initialize embedding extractor")?;
+        crate::embedding::load(models_dir).context("Failed to initialize embedding extractor")?;
     ensure!(
-        enrollment.models == extractor.identity(),
+        enrollment.models == ModelIdentity::from(extractor.identity()),
         "{} was recorded with different wake word models. Use the original models or record the word again with `rost enroll`",
         path.display()
     );
