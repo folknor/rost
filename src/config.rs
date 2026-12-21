@@ -50,7 +50,7 @@ pub struct AudioConfig {
     pub input_device: DeviceChoice,
     #[serde(default, deserialize_with = "device_choice")]
     pub output_device: DeviceChoice,
-    /// Path to WAV file played on wake word detection
+    /// Path to a WAV, MP3, Ogg, FLAC, MP4 or AAC sound played on wake word detection.
     pub wake_sound: Option<String>,
     /// Volume for sound effects (wake) (0.0-1.0)
     #[serde(default = "default_volume", deserialize_with = "volume")]

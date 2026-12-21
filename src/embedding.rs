@@ -79,6 +79,9 @@ impl EmbeddingExtractor {
             audio.iter().all(|s| s.is_finite()),
             "non-finite wake word audio"
         );
+        // openWakeWord expects rounded PCM-16 amplitudes. The sound server
+        // supplies normalized floats, including when its source uses s16,
+        // so all input goes through the same scaling and rounding here.
         self.audio.extend(audio.iter().map(|s| {
             (s * f32::from(i16::MAX))
                 .clamp(f32::from(i16::MIN), f32::from(i16::MAX))

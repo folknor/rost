@@ -150,13 +150,6 @@ this code. Enforcement: once it is wired in, a test that loads a config naming
 an enrollment and drives `Listener`. Until then, nothing. (wake "the big one",
 1, 4, 5, 6, 10; app-pipeline 8.3, 10.3)
 
-## APP-025 - Wake sound and embedding conversion comments need updating
-
-The Rust doc comment on `AudioConfig::wake_sound` still describes only a WAV
-path. At `EmbeddingExtractor::extract`, explain the conversion of normalized
-float audio to openWakeWord PCM-16 units and why earlier server conversion
-from s16 needs no special handling.
-
 ## APP-051 - Decide whether finished dictations can be withdrawn
 
 Finished dictations are queued in FIFO order and the app logs when one is
