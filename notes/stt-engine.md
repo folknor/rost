@@ -40,10 +40,11 @@ and a phone ringing, each from three starting points. What is left:
 
 - Measure what speech it loses: transcribe sentences, sentences with silence before or after, quiet and
   noisy speech and short phrases whole and through `Silero::speech`, and count lost and added words. The
-  probe that does it is `gate` in `research/swarm/p1-probe`. It was stopped before it ran, since it held
-  the build lock too long. Run it outside the busy hours, or make it cheaper first.
-- Run `brokkr test -p rost-vad silero` on kdbrain. It compares with ONNX Runtime's numbers, and has only
-  run on bygg.
+  NPSC clips in `brokkr.d/speech` with `fasit.json`, and `rost-bench score`, now give a scored input. A
+  probe for it, `gate`, exists in the ignored `research/swarm/p1-probe` on bygg; it was stopped before it ran
+  because it held the build lock for too long, so make it cheap and parallel before running it again.
+
+`brokkr test -p rost-vad silero` passes on kdbrain since 21 December.
 
 ### P6. Words shown while the person speaks
 

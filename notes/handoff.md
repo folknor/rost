@@ -1,87 +1,75 @@
-# Handoff, 2026-12-20
+# Handoff, 2026-12-21
 
-Only what is not written down elsewhere. The rest is in these files. Everything under `research/` and
-`recordings/` is ignored by git and exists only on bygg.
+What is not written down elsewhere. Open work is in `notes/findings.md`, the remaining work items in
+`notes/stt-engine.md`. Nothing open lives only in ignored files any more.
 
 | File | What it has |
 |---|---|
-| `research/swarm/ledger.md` | **Start here.** The user's rulings, the roster, what landed, and every ruling |
-| `notes/findings.md` | Open problems |
-| `notes/stt-engine.md` | The goal and the requirements of the engine |
-| `notes/pure-rust-deps.md` | The first research report. Section 5 describes the speech detector and wake word networks, section 8 audio without libasound |
-| `notes/stt-alternatives.md` | Other engines and models, from another session |
-| `reference/whisper-omissions.md` | Why Whisper loses speech, and what was tried |
-| `brokkr.d/bench.toml` | How to run and read the benchmarks, in its comments |
-| `crates/rost-whisper/THIRD-PARTY-NOTICES.md` | What was adapted from whom. Must go along with the customer's program |
-| `research/nordlyd.md` | The Nordlyd model: license, published accuracy, cost, how to run it |
-| `research/rust-primitives.md` | New Rust features, and the two compiler bugs |
-| `research/rost-portability.md` | The small networks in full detail, and the audio options |
-| `research/*.md` | One report per cloned project |
-| `research/swarm/parallel-rules.md` | Goes in every brief when several agents share the tree |
-| `research/swarm/account-1.md`, `account-2.md` | Side findings already dealt with |
-| `recordings/manus.md`, `fasit.json` | The recording script and its answer key |
+| `notes/findings.md` | Every open problem and decision, one entry each |
+| `notes/stt-engine.md` | The goal and requirements of the engine, and what is left of the speech detector and live text |
+| `notes/pure-rust-deps.md` | The first research report: the networks, audio, TLS, licenses |
+| `notes/stt-alternatives.md` | Other engines and models |
+| `reference/whisper-omissions.md` | Why Whisper loses speech, what was tried, the margin and recovery evidence |
+| `brokkr.d/bench.toml` | How to run and read every benchmark, in its comments |
+| `brokkr.d/speech/` | The committed benchmark speech: flite English and five NPSC clips with human keys |
+| `THIRD-PARTY-NOTICES.md`, and one per crate | What was adapted from whom |
+| `research/` (ignored, bygg only) | Clones and reports per project, the swarm's ledger and probes, Nordlyd notes and weights |
+| `recordings/` (ignored, bygg only) | The user's own recordings and their answer keys |
 
-`research/BRIEF.md` is the brief for the first research round. It is outdated; do not use it.
+## Where things stand
 
-## Why, and by when
+røst and the customer's program build no native code. What runs is our own Rust: the Whisper engine
+(`crates/rost-whisper`), Silero speech detection (`crates/rost-vad`, reading ONNX files with
+`crates/rost-onnx`), the openWakeWord networks (`crates/rost-wake`), live text (`crates/rost-live`) and a
+PulseAudio protocol client (`src/pulse.rs`). whisper.cpp is left only in `crates/rost-bench`, to compare with.
 
-The user wants to show a customer something before Christmas, on the 24th. The idea: speak dialect, get
-proper Bokmål, on the customer's old machine (kdbrain), with nothing sent to the cloud. røst itself is
-the user's own tool, on plantasjen. An agent guessed that natle is the customer's program; the user has
-not said so.
+Accuracy, from the user's recordings scored against their keys: on standard Bokmål medium gets about 4 words in
+100 wrong and small about 8; on the user's Jæren dialect every model gets about 3 in 10 wrong, mostly place
+names and dialect words. The user's answer is live text, so the speaker sees mistakes and corrects them; no
+fine-tuning. A word list given to the model barely helps.
 
-## How the user wants to be talked to
+Speed on kdbrain, 6 threads, a 27 s clip at beam 5: small 3.2 s, medium 9.6 s a pass. Our engine is about five
+times as fast as whisper.cpp with small. Medium against whisper.cpp and medium live text are not measured there
+yet (F510).
 
-- Plain words. No item codes (E3, F190) and no swarm jargon in messages. This caused real anger.
-- Do not repeat what they know: caveats about a command they ordered, or the state of kdbrain.
-- Check an agent's claims yourself before passing them on. Two false ones about brokkr went through.
-- If an agent says brokkr lacks something, bring it to the user. Do not act on it.
-- A question is a question. Answer it, start nothing.
-- They are fixing the TLS problem on kdbrain themselves and want no help with it.
+## Machines
 
-## Waiting for the user
+- **bygg**: development. Ryzen 9950X3D2, 16 cores, 192 MB L3. Benchmarks run here.
+- **plantasjen**: where røst runs, the user's own working machine. Ryzen 5900X. Never benchmark or build
+  there; the user runs things there themselves. The natle servers on it are not to be touched.
+- **kdbrain**: the customer's machine. Xeon E5-1650, Sandy Bridge: AVX, no AVX2, FMA or F16C, 6 cores, 12 MB L3.
+  brokkr and bz work there. A non-interactive ssh shell needs `PATH=$HOME/.cargo/bin:$PATH`. The user shut it
+  down on 21 December; nothing runs there until the user says it is back.
 
-1. **Recordings** from `recordings/manus.md`, into `recordings/` on bygg, or wherever they say. They do it
-   when they have time; just wait. If they used other words than the script, correct `fasit.json`.
-2. **kdbrain**: they say when brokkr works there. Then run `cowbell --apply -p røst` (already authorized, it
-   pushes; run it without discussion), then `brokkr bench transcribe` with both engines at 4 and 6 threads.
-   All kdbrain numbers so far are unstored. whisper.cpp was never timed there at 6 threads.
-   - An agent left copied, uncommitted engine sources in kdbrain's røst folder, so cowbell may call that
-     checkout dirty.
-   - kdbrain's cargo config lacks `target-cpu=native`. I asked whether to add it, with no answer.
-3. **plantasjen**: none of today's røst fixes are there yet; the same cowbell run brings them. Untested with
-   a real microphone: wake word, 30 s pieces, lost microphone, submit and cancel words.
-4. **Norwegian letters**: plantasjen has ydotool 1.0.4, which by its source cannot type æ, ø and å. I asked
-   them to run `sleep 5; ydotool type 'blåbær og rømme, er det greit?'` there and say what appears. No
-   answer yet. If the letters are lost, røst needs another way to type.
+Code reaches other machines only through `cowbell --apply -p røst`, never by copying files. The user allows that
+command at any time, always scoped with `-p røst`. Models are not in git and are copied by hand, with the user's
+yes, until the download tool (F331) exists.
 
-`LLM.md` is the user's own statement. An agent changed it in 5a2418c; the user had it reverted. Do not edit it.
+## How the user wants things done
 
-## When the recordings arrive
-
-Nothing scores them yet: a program has to read `fasit.json` and count wrong, missing and invented words
-separately. Run the same clips through nb-whisper small and medium, their verbatim versions, and Nordlyd.
-The verbatim models are already in `research/nordlyd/weights` and our engine reads them. They write lower
-case without punctuation. The result also decides whether the recovery of skipped speech can be less
-strict. No agent may see the clips before that test.
-
-## Offered, not approved
-
-1. A speech detector of our own, shared by røst and the customer's program. The engine writes words for
-   silence, so that program needs one. I recommended this first.
-2. The wake word on our own code, which with 1 removes ONNX Runtime and OpenSSL from røst.
-3. transcribe.cpp and faster-whisper in the benchmark. Do this before telling the customer how fast we are.
-4. Live text while speaking.
+- Plain words. No item codes or swarm jargon in what the user reads.
+- A question is a question: answer it, start nothing.
+- Check an agent's claims before passing them on.
+- If an agent says brokkr lacks something, bring it to the user; never work around brokkr. One such remark
+  is open: comparing runs pairs them across bench versions, so compare walls within one version.
+- `brokkr.toml` sets `[bin] debug = true` on purpose. Never pass `--release` to `brokkr run`; the dev profile
+  builds the engine crates at full optimisation.
+- The brokkr lock serializes demanding work across all the user's projects. Before any benchmark, work out
+  rounds x arms x the time of one run, and keep it to what the spread needs, usually one to three rounds. On
+  kdbrain a run takes 3 to 4 times as long as on bygg, and whisper.cpp far longer. A six-hour series there
+  was stopped by the user.
+- Every benchmark measures at least 30 s of work per run on bygg, and reads only committed input files.
+- The user's recordings never go into git: no audio, no texts. Paths in notes are fine.
+- `LLM.md` is the user's own document. Agents do not edit, compare or file about it.
+- Do not read the notes the user's own hunts file; they are not the swarm's concern.
+- Implementers run on codex through hrafnar, no spar partner, `write-l4` for engine work and `write-l2` for
+  small items, with disjoint file ownership when several run at once. The rule file for parallel agents is
+  `research/swarm/parallel-rules.md`, and the procedure text is in `research/swarm/spar-loop.md`.
 
 ## Loose ends
 
-- 19 commits on master are not pushed. Uncommitted: the copyright line in `README.md`, the removal of F210
-  from `notes/findings.md`, the revert of `LLM.md`, and this file. They go with the next code commit.
-- An accountant is due. Not accounted: F121+F150, F180+F91, F130+F1, F190 and F92. Their scout reports, where
-  there were any, are scout-F130.md and scout-F92.md.
-- The orchestrator watch has to be armed again in a new session. The procedures are printed by
-  `orchestrate resolve swarm` and `orchestrate resolve spar`.
+- The orchestrator watch must be armed again in a new session.
 - codex through hrafnar: the brief goes in single quotes, so it may not contain an apostrophe. Every launch
-  needs a fresh `--launch-id`, but `hrafnar interrupt` takes none.
-- Two open compiler bugs, rust-lang/rust 165204 and 164295, reproduce on bygg's rustc and can hit the user's
-  other projects. They have been told.
+  needs a fresh `--launch-id`.
+- Two compiler bugs, rust-lang/rust 165204 and 164295, reproduce on bygg's rustc and can hit the user's other
+  projects. The user has been told.

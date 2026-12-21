@@ -107,3 +107,48 @@ from, since the xxhashes say which bytes and not where from, so on a host withou
 refuses with a digest rather than a source. Put the download source (HuggingFace repo and revision) next
 to each `[data.models.*]` entry in the meantime. A fetch tool should write into `models/` (ignored, owned
 by the project), not into a HuggingFace cache.
+
+## F510. Medium on the Xeon is unmeasured against whisper.cpp and for live text
+
+kdbrain is the customer's machine. Measured there on 21 December, one round, 6 threads, beam 5, recording
+`window`: small 3.78 s a pass at c03b8ce, before the performance work, and 3.17 s at 07d88d9; medium 11.6 s and
+9.6 s. Earlier, at 3ab9691, small on `npsc-window` took about 145 s for 50 passes with our engine and about
+700 s with whisper.cpp. Not measured, because the series was stopped: medium against whisper.cpp, and medium
+live text after the live work of 44c5074, db989ae and 57eda34. Before it, medium did not keep up with live
+text on the Xeon. Commands, one round each, worked out to about 30 to 50 minutes on kdbrain:
+
+```sh
+brokkr bench --rounds 1 --versus engine transcribe --engine whisper.cpp,rost \
+    --model nb-whisper-medium-q5_0 --recording npsc-window --threads 6
+brokkr bench --rounds 1 live-clock --model nb-whisper-medium-q5_0 --recording npsc-window --threads 6
+```
+
+whisper.cpp with medium takes about 30 s a pass there, so its 80 passes alone run 40 minutes or more; lower
+`passes.transcribe` for that arm, or accept it. Also unexplained: small's text on the English `window` clip
+changed between c03b8ce and 07d88d9 (verdict 32bdf17ab7665790 to 67d89585c26554bb), while every scored NPSC
+transcript stayed the same through the day. Compare the two texts with `brokkr run rost-bench -- transcribe`
+at both commits before calling it harmless.
+
+## F511. Decide whether a second performance hunt is worth it
+
+The first performance hunt, filed and worked on 20 and 21 December, predicted 1.5 to 2.5 times faster on the
+Xeon. Measured there: 16 % faster for small and 18 % for medium. On bygg most changes gave 2 to 9 %; bygg's
+192 MB L3 hides most of the weight traffic the Xeon pays for. The user's plan was a second hunt on codex,
+profile `write-l4`, if the first did not speed things up enough, which could only be known afterwards. The
+user decides.
+
+## F512. Nordlyd has not been tested on the user's speech
+
+Nordlyd (NbAiLab `nordlyd-asr-qwen0.6b-dec26preview` and `-qwen1.7b-dec26preview`, Apache-2.0) is the
+National Library's newer Norwegian speech model, built on Qwen3-ASR. Published results put it well ahead of
+nb-whisper on spontaneous speech and dialects, above all in missing words, and it wrote nothing on silence,
+noise or music where nb-whisper large did on 31 %; but the dialect test set may have been in its training
+data, and none of it is on the user's speech. The Library itself advises against production use of this
+preview. Estimated, not timed: the 0.6B would cost about 1.4 times nb-whisper small on the Xeon, the 1.7B
+about 3.4 times, near medium. A pure-Rust port is a new decoder (RMS norm, rotary positions, grouped heads,
+no cross-attention), a new encoder front and a new loader, perhaps 1,500 to 2,500 lines; wavo's `src/qwen3/`
+(MIT) is a compact reference, but neither wavo nor kjarni runs Norwegian as it stands. The user said no to
+running it on the recordings on 20 December, in favour of coding work. To test it, run both sizes in reading
+and verbatim style on `recordings/second` and `recordings/dialect` against their keys, beside nb-whisper
+small, medium and the verbatim models. The full notes, the weights and a Python runner are in
+`research/nordlyd.md` and `research/nordlyd/`, on bygg only.
