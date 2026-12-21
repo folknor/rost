@@ -34,7 +34,7 @@ mod report {
     }
 }
 
-use config::Config;
+use config::{Config, EnrollmentConfig};
 use listener::{Event, Listener};
 
 /// How long to wait between attempts to open a lost microphone.
@@ -81,7 +81,7 @@ enum Command {
         #[arg(short, long)]
         name: String,
         /// Override the saved DTW distance cutoff (higher accepts more matches)
-        #[arg(short, long)]
+        #[arg(short, long, value_parser = detect::parse_threshold)]
         threshold: Option<f32>,
         /// Override wake_word.models_dir for the mel and embedding ONNX files
         #[arg(long)]
@@ -113,6 +113,31 @@ fn init_tracing() {
         .init();
 }
 
+#[derive(serde::Deserialize)]
+struct EnrollConfig {
+    #[serde(flatten)]
+    enrollment: EnrollmentConfig,
+    vad: Option<config::EnrollmentVadConfig>,
+}
+
+#[derive(serde::Deserialize)]
+struct TranscribeConfig {
+    stt: config::SttConfig,
+}
+
+#[derive(serde::Deserialize)]
+struct VadProbeConfig {
+    vad: config::VadConfig,
+}
+
+#[derive(serde::Deserialize)]
+struct DictationProbeConfig {
+    #[serde(flatten)]
+    words: config::WakeConfig,
+    vad: config::VadConfig,
+    stt: config::SttConfig,
+}
+
 fn main() -> Result<()> {
     init_tracing();
     let cli = Cli::parse();
@@ -120,7 +145,7 @@ fn main() -> Result<()> {
     if matches!(cli.command, Some(Command::Devices)) {
         return audio::list_devices();
     }
-    let config = load_config()?;
+    let contents = read_config()?;
 
     match cli.command {
         Some(Command::Enroll {
@@ -128,25 +153,29 @@ fn main() -> Result<()> {
             samples,
             models_dir,
         }) => {
+            let config: EnrollConfig = parse_config(&contents)?;
+            let model_path = config
+                .vad
+                .map_or_else(config::default_vad_model, |vad| vad.model_path);
             return enroll::run(
                 &name,
                 samples,
-                wake_models_dir(models_dir.as_deref(), &config),
-                &config.vad.model_path,
-                &config.audio,
+                wake_models_dir(models_dir.as_deref(), &config.enrollment),
+                &model_path,
+                &config.enrollment.audio,
             );
         }
         Some(Command::Transcribe { path }) => {
-            return run_transcribe(&path, &config);
+            return run_transcribe(&path, &parse_config::<TranscribeConfig>(&contents)?.stt);
         }
         Some(Command::ProbeWakeword { path }) => {
-            return run_probe_wakeword(&path, &config);
+            return run_probe_wakeword(&path, &parse_config(&contents)?);
         }
         Some(Command::ProbeVad { path }) => {
-            return run_probe_vad(&path, &config);
+            return run_probe_vad(&path, &parse_config::<VadProbeConfig>(&contents)?.vad);
         }
         Some(Command::ProbeDictation { path }) => {
-            return run_probe_dictation(&path, &config);
+            return run_probe_dictation(&path, &parse_config(&contents)?);
         }
         Some(Command::Detect {
             name,
@@ -154,6 +183,7 @@ fn main() -> Result<()> {
             models_dir,
             verbose,
         }) => {
+            let config: EnrollmentConfig = parse_config(&contents)?;
             return detect::run(
                 &name,
                 threshold,
@@ -165,6 +195,7 @@ fn main() -> Result<()> {
         Some(Command::Devices) | None => {}
     }
 
+    let config: Config = parse_config(&contents)?;
     info!("Røst v2 starting...");
 
     let mut audio_stream =
@@ -174,7 +205,12 @@ fn main() -> Result<()> {
     }
     info!("Audio capture started");
 
-    let mut listener = Listener::new(&config)?;
+    let mut listener = Listener::new(
+        &config.vad,
+        &config.wake_word,
+        config.submit_word.as_ref(),
+        config.cancel_word.as_ref(),
+    )?;
 
     let wake_sound = config
         .audio
@@ -212,8 +248,8 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn run_probe_vad(path: &std::path::Path, config: &Config) -> Result<()> {
-    let silero = vad::load(&config.vad)?;
+fn run_probe_vad(path: &std::path::Path, config: &config::VadConfig) -> Result<()> {
+    let silero = vad::load(config)?;
     vad::synthetic_probe(&silero)?;
     let samples = rost_wav::read(path)?;
     let global_peak = samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
@@ -253,7 +289,7 @@ fn run_probe_vad(path: &std::path::Path, config: &Config) -> Result<()> {
     Ok(())
 }
 
-fn run_probe_wakeword(path: &std::path::Path, config: &Config) -> Result<()> {
+fn run_probe_wakeword(path: &std::path::Path, config: &config::WakeConfig) -> Result<()> {
     let samples = rost_wav::read(path)?;
     info!(
         path = ?path,
@@ -261,7 +297,11 @@ fn run_probe_wakeword(path: &std::path::Path, config: &Config) -> Result<()> {
         seconds = samples.len() as f32 / 16_000.0,
         "Loaded WAV"
     );
-    let mut words = wakeword::WakeWords::new(config)?;
+    let mut words = wakeword::WakeWords::new(
+        &config.wake_word,
+        config.submit_word.as_ref(),
+        config.cancel_word.as_ref(),
+    )?;
     let mut stats = [
         ("wake", Some((0, 0, 0.0f32))),
         ("submit", config.submit_word.as_ref().map(|_| (0, 0, 0.0))),
@@ -300,7 +340,7 @@ fn run_probe_wakeword(path: &std::path::Path, config: &Config) -> Result<()> {
     Ok(())
 }
 
-fn run_transcribe(path: &std::path::Path, config: &Config) -> Result<()> {
+fn run_transcribe(path: &std::path::Path, config: &config::SttConfig) -> Result<()> {
     let samples = rost_wav::read(path)?;
     info!(
         path = ?path,
@@ -308,15 +348,20 @@ fn run_transcribe(path: &std::path::Path, config: &Config) -> Result<()> {
         seconds = samples.len() as f32 / 16_000.0,
         "Loaded WAV"
     );
-    let transcriber = stt::Transcriber::new(&config.stt)?;
+    let transcriber = stt::Transcriber::new(config)?;
     let text = transcriber.transcribe(&samples, Cancel::never())?;
     report::line(format_args!("{text}"));
     Ok(())
 }
 
-fn run_probe_dictation(path: &std::path::Path, config: &Config) -> Result<()> {
+fn run_probe_dictation(path: &std::path::Path, config: &DictationProbeConfig) -> Result<()> {
     let samples = rost_wav::read(path)?;
-    let mut listener = Listener::new(config)?;
+    let mut listener = Listener::new(
+        &config.vad,
+        &config.words.wake_word,
+        config.words.submit_word.as_ref(),
+        config.words.cancel_word.as_ref(),
+    )?;
     let transcriber = stt::Transcriber::new(&config.stt)?;
 
     let mut probe = pipeline::probe(&transcriber);
@@ -352,22 +397,29 @@ fn run_probe_dictation(path: &std::path::Path, config: &Config) -> Result<()> {
     Ok(())
 }
 
-/// Read a 16kHz mono PCM-16 WAV file into f32 samples in [-1.0, 1.0].
-fn wake_models_dir<'a>(override_dir: Option<&'a Path>, config: &'a Config) -> &'a Path {
-    override_dir.unwrap_or_else(|| config.wake_word.models_dir.as_ref())
+fn wake_models_dir<'a>(override_dir: Option<&'a Path>, config: &'a EnrollmentConfig) -> &'a Path {
+    override_dir.unwrap_or_else(|| {
+        config
+            .wake_word
+            .as_ref()
+            .map_or(config::DEFAULT_MODELS_DIR, |word| word.models_dir.as_str())
+            .as_ref()
+    })
 }
 
-fn load_config() -> Result<Config> {
+fn read_config() -> Result<String> {
     let config_path = PathBuf::from("config.toml");
     if !config_path.exists() {
         anyhow::bail!(
             "config.toml not found in the current directory.\n\
-             Create one (see README) and rerun. Required sections: \
-             [audio], [wake_word], [vad], [stt]."
+             Create one (see README) and rerun."
         );
     }
-    let contents = std::fs::read_to_string(&config_path).context("Failed to read config.toml")?;
-    toml::from_str::<Config>(&contents).context("Failed to parse config.toml")
+    std::fs::read_to_string(&config_path).context("Failed to read config.toml")
+}
+
+fn parse_config<T: serde::de::DeserializeOwned>(contents: &str) -> Result<T> {
+    toml::from_str(contents).context("Failed to parse config.toml")
 }
 
 /// The first Ctrl+C asks the main loop to stop, waking it if it is parked. The
@@ -495,6 +547,21 @@ mod cli_tests {
     use super::*;
 
     #[test]
+    fn failed_reopen_waits_once_and_can_be_interrupted() {
+        let shutdown = AtomicBool::new(false);
+        let mut attempts = 0;
+        reopen_until_shutdown(
+            &shutdown,
+            || {
+                attempts += 1;
+                anyhow::bail!("microphone unavailable");
+            },
+            || shutdown.store(true, Ordering::SeqCst),
+        );
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
     fn shutdown_during_successful_reopen_skips_next_receive() {
         let shutdown = AtomicBool::new(false);
         let mut reopened = false;
@@ -515,8 +582,23 @@ mod cli_tests {
     }
 
     #[test]
+    fn subcommands_accept_only_their_config_sections() -> Result<()> {
+        parse_config::<TranscribeConfig>("[stt]\nmodel_path = 'model'")?;
+        let enrollment = parse_config::<EnrollConfig>("[audio]")?;
+        assert!(enrollment.vad.is_none());
+        assert_eq!(
+            wake_models_dir(None, &enrollment.enrollment),
+            Path::new(config::DEFAULT_MODELS_DIR),
+        );
+        parse_config::<DictationProbeConfig>(
+            "[stt]\nmodel_path = 'model'\n[vad]\n[wake_word]\nmodel = 'wake'",
+        )?;
+        Ok(())
+    }
+
+    #[test]
     fn enrollment_commands_default_to_configured_models() -> Result<()> {
-        let config: Config = toml::from_str(include_str!("../config.toml"))?;
+        let config: EnrollmentConfig = toml::from_str(include_str!("../config.toml"))?;
         for command in ["enroll", "detect"] {
             let cli = Cli::try_parse_from(["rost", command, "--name", "wake"])?;
             let models_dir = match cli.command {
@@ -527,7 +609,7 @@ mod cli_tests {
             };
             assert_eq!(
                 wake_models_dir(models_dir.as_deref(), &config),
-                Path::new(&config.wake_word.models_dir)
+                Path::new(&config.wake_word.as_ref().expect("wake config").models_dir)
             );
             let override_dir = Path::new("alternate-models");
             assert_eq!(wake_models_dir(Some(override_dir), &config), override_dir);
@@ -535,18 +617,3 @@ mod cli_tests {
         Ok(())
     }
 }
-    #[test]
-    fn failed_reopen_waits_once_and_can_be_interrupted() {
-        let shutdown = AtomicBool::new(false);
-        let mut attempts = 0;
-        reopen_until_shutdown(
-            &shutdown,
-            || {
-                attempts += 1;
-                anyhow::bail!("microphone unavailable");
-            },
-            || shutdown.store(true, Ordering::SeqCst),
-        );
-        assert_eq!(attempts, 1);
-    }
-

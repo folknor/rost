@@ -7,7 +7,7 @@ use rost_wake::Classifier;
 use serde::Deserialize;
 use tracing::{info, warn};
 
-use crate::config::{Config, Probability, WakeWordConfig};
+use crate::config::{Probability, WakeWordConfig};
 use crate::embedding::{EMBEDDING_DIM, Embedding, EmbeddingExtractor};
 
 /// Which words were newly heard in a chunk of audio.
@@ -38,14 +38,17 @@ pub struct WakeWords {
 }
 
 impl WakeWords {
-    pub fn new(config: &Config) -> Result<Self> {
-        let load =
-            |word: &Option<WakeWordConfig>| word.as_ref().map(WakeWordDetector::new).transpose();
+    pub fn new(
+        wake: &WakeWordConfig,
+        submit: Option<&WakeWordConfig>,
+        cancel: Option<&WakeWordConfig>,
+    ) -> Result<Self> {
+        let load = |word: Option<&WakeWordConfig>| word.map(WakeWordDetector::new).transpose();
         Ok(Self {
-            extractor: EmbeddingExtractor::new(Path::new(&config.wake_word.models_dir))?,
-            wake: WakeWordDetector::new(&config.wake_word)?,
-            submit: load(&config.submit_word)?,
-            cancel: load(&config.cancel_word)?,
+            extractor: EmbeddingExtractor::new(Path::new(&wake.models_dir))?,
+            wake: WakeWordDetector::new(wake)?,
+            submit: load(submit)?,
+            cancel: load(cancel)?,
         })
     }
 

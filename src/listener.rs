@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use rost_vad::{End, FRAME_SAMPLES};
 use tracing::{info, warn};
 
-use crate::config::Config;
+use crate::config::{VadConfig, WakeWordConfig};
 use crate::dictation::{Dictation, Piece};
 use crate::vad::SileroVad;
 use crate::wakeword::WakeWords;
@@ -29,7 +29,7 @@ pub enum Event {
 /// scores, so words are also heard in the order they were said. In a frame
 /// with several, cancel wins over submit.
 pub struct Listener<'a> {
-    config: &'a Config,
+    config: &'a VadConfig,
     wake_words: WakeWords,
     vad: SileroVad,
     /// Audio waiting to become a whole frame.
@@ -38,12 +38,17 @@ pub struct Listener<'a> {
 }
 
 impl<'a> Listener<'a> {
-    pub fn new(config: &'a Config) -> Result<Self> {
+    pub fn new(
+        config: &'a VadConfig,
+        wake: &WakeWordConfig,
+        submit: Option<&WakeWordConfig>,
+        cancel: Option<&WakeWordConfig>,
+    ) -> Result<Self> {
         Ok(Self {
             config,
-            wake_words: WakeWords::new(config)
+            wake_words: WakeWords::new(wake, submit, cancel)
                 .context("Failed to initialize wake, submit and cancel word detection")?,
-            vad: SileroVad::new(&config.vad).context("Failed to initialize Silero VAD")?,
+            vad: SileroVad::new(config).context("Failed to initialize Silero VAD")?,
             partial: Vec::new(),
             dictation: None,
         })
@@ -96,7 +101,7 @@ impl<'a> Listener<'a> {
                 return None;
             }
             self.vad.reset();
-            self.dictation = Some(Dictation::new(&self.config.vad));
+            self.dictation = Some(Dictation::new(self.config));
             return Some(Event::Started);
         };
 

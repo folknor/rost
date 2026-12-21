@@ -4,6 +4,31 @@ use rost_vad::{EndpointOptions, Threshold};
 use serde::de::Error;
 use serde::{Deserialize, Deserializer};
 
+#[derive(Deserialize)]
+pub(crate) struct WakeConfig {
+    pub wake_word: WakeWordConfig,
+    pub submit_word: Option<WakeWordConfig>,
+    pub cancel_word: Option<WakeWordConfig>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct EnrollmentConfig {
+    pub audio: AudioConfig,
+    pub wake_word: Option<EmbeddingConfig>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct EmbeddingConfig {
+    #[serde(default = "default_models_dir")]
+    pub models_dir: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct EnrollmentVadConfig {
+    #[serde(default = "default_vad_model")]
+    pub model_path: String,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -67,7 +92,7 @@ pub struct VadConfig {
 
 impl VadConfig {
     /// VAD config tuned for enrollment: shorter silence window since we're
-    /// recording isolated words, not continuous speech.
+    /// recording isolated words. Dictation endpoint settings do not carry over.
     pub fn for_enrollment(model_path: &str) -> Self {
         Self {
             model_path: model_path.into(),
@@ -133,10 +158,12 @@ impl From<String> for DeviceChoice {
 fn device_choice<'de, D: Deserializer<'de>>(deserializer: D) -> Result<DeviceChoice, D::Error> {
     String::deserialize(deserializer).map(DeviceChoice::from)
 }
+pub(crate) const DEFAULT_MODELS_DIR: &str = "./models/wake_word";
+
 fn default_models_dir() -> String {
-    "./models/wake_word".into()
+    DEFAULT_MODELS_DIR.into()
 }
-fn default_vad_model() -> String {
+pub(crate) fn default_vad_model() -> String {
     "./models/vad/silero_vad.onnx".into()
 }
 fn default_silence_ms() -> u32 {

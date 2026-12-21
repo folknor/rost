@@ -96,6 +96,7 @@ struct Header {
 /// Persisted enrollment data: a set of embedding sequences for a named word.
 /// Uses `Vec<Vec<Vec<f32>>>` for serde compatibility (arrays > 32 aren't auto-supported).
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EnrollmentData {
     version: u32,
     pub models: ModelIdentity,
@@ -135,7 +136,7 @@ impl EnrollmentData {
             );
             worst = worst.max(nearest);
         }
-        let threshold = (worst + 0.05).min(2.0);
+        let threshold = (worst + 0.05).min(dtw::MAX_DISTANCE);
         let samples = samples
             .into_iter()
             .map(|seq| seq.into_iter().map(|emb| emb.to_vec()).collect())
@@ -181,7 +182,7 @@ impl EnrollmentData {
         );
         let data: Self = serde_json::from_str(contents)?;
         ensure!(
-            (0.0..=2.0).contains(&data.threshold),
+            dtw::valid_threshold(data.threshold),
             "DTW threshold must be between 0 and 2"
         );
         ensure!(

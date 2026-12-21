@@ -2,6 +2,12 @@
 
 use crate::embedding::{EMBEDDING_DIM, Embedding};
 
+pub(crate) const MAX_DISTANCE: f32 = 2.0;
+
+pub(crate) fn valid_threshold(value: f32) -> bool {
+    (0.0..=MAX_DISTANCE).contains(&value)
+}
+
 /// Cosine distance between two embedding vectors: 1.0 - cosine_similarity.
 /// Returns a value in [0.0, 2.0].
 fn cosine_distance(a: &[f32; EMBEDDING_DIM], b: &[f32; EMBEDDING_DIM]) -> f32 {

@@ -9,6 +9,13 @@ use crate::dtw;
 use crate::embedding::{EMBEDDING_DIM, EmbeddingExtractor};
 use crate::enroll::WordName;
 
+pub(crate) fn parse_threshold(text: &str) -> Result<f32, String> {
+    text.parse::<f32>()
+        .ok()
+        .filter(|value| dtw::valid_threshold(*value))
+        .ok_or_else(|| format!("DTW threshold must be between 0 and {}", dtw::MAX_DISTANCE))
+}
+
 /// Run live detection against enrolled templates.
 pub fn run(
     name: &str,

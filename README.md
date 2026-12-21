@@ -94,6 +94,9 @@ and the extra verifier in Hey Jarvis. Check each model's license separately.
 ## Configuration
 
 All configuration is in `config.toml`. Run with `cargo run` from the project directory.
+Subcommands read the sections they use. For example, `transcribe` only needs
+`[stt]`, and `enroll` needs `[audio]` and uses model path defaults when
+`[wake_word]` or `[vad]` is absent. Enrollment uses its own fixed VAD timings.
 
 ### Audio devices
 
@@ -212,7 +215,8 @@ brokkr run -- detect --name submit --verbose
 
 Detection uses the saved cutoff. Use `--verbose` to compare DTW distances for
 fresh takes and unrelated speech on stderr. Detections go to stdout. Use
-`--threshold` to override the cutoff for that run. Higher DTW cutoffs accept more matches. Enrolled templates are used
+`--threshold` to override the cutoff for that run with a finite value from 0
+to 2. Higher DTW cutoffs accept more matches. Enrolled templates are used
 by `detect`. Live dictation uses ONNX classifiers.
 
 **Tips:**
