@@ -101,21 +101,3 @@ The whisper models (190 MB to 1 GB) and the Silero detector are pinned by digest
 and must be at the same path on every machine, but they are not in git, and nothing fetches them. The
 user's decision: write a download tool that fetches each model and checks its digest. Not now, there is
 more important work first.
-
-## F332. What the benches cannot see: windows, retries and recovery
-
-The engine reports no count of windows, fallback temperatures tried or recovery halves decoded, so the
-benches cannot say how much of that work a pass did. `repeat` takes the fallback path (on against off at
-beam 5 on small: 1.40 against 0.60 s a pass, different text), but how many temperatures it reaches is
-not known. Whether `long` makes the second window encode audio the first had seen, and whether any
-recording makes the engine split a window and decode both halves, is not shown. A change that batches
-the temperatures or the halves, or stops re-encoding, needs that known on the input first.
-
-## F390. Faster live previews shorten the text on screen more often
-
-On bygg at four threads, `live-clock` on npsc-window, the median number of changes that shortened
-the text went from 12.5 to 81 for small and 2 to 15 for medium over two replays. Invocations
-3de219b7656248f586e527f235a3d711 and 5c0ab2fa8bda4abc92e2d499a5637ecd. More changes also mean
-fresher text. The counter compares byte lengths, so it cannot say how many words disappeared or
-how distracting a correction was. Check what a reader sees at the target speed before pacing
-updates or changing the preview window. Keep all previews tentative and the final text raw.

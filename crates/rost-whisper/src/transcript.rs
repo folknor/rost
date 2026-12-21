@@ -1,9 +1,38 @@
 use std::time::Duration;
 
+/// Work in a completed transcription, including attempts whose text was discarded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Work {
+    /// Ordinary windows, excluding recovery.
+    pub windows: usize,
+    /// Real 10 ms frames encoded again by a later ordinary window.
+    pub overlap_frames: usize,
+    /// Additional searches at fallback temperatures, including those in recovery.
+    pub fallbacks: usize,
+    /// Independent halves decoded, even if only the first was tried.
+    pub recovery_halves: usize,
+    /// Log-mel frames taken from an earlier job, before scaling.
+    pub reused_frames: usize,
+    /// Log-mel frames transformed for this job, including the right edge.
+    pub computed_frames: usize,
+}
+
+impl std::ops::AddAssign for Work {
+    fn add_assign(&mut self, other: Self) {
+        self.windows += other.windows;
+        self.overlap_frames += other.overlap_frames;
+        self.fallbacks += other.fallbacks;
+        self.recovery_halves += other.recovery_halves;
+        self.reused_frames += other.reused_frames;
+        self.computed_frames += other.computed_frames;
+    }
+}
+
 /// What was said in a clip.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Transcript {
     pub segments: Vec<Segment>,
+    pub work: Work,
 }
 
 impl Transcript {
@@ -44,6 +73,7 @@ mod tests {
         };
         let transcript = Transcript {
             segments: vec![segment(" Hei."), segment(" Ha det.")],
+            ..Transcript::default()
         };
         assert_eq!(transcript.text(), "Hei. Ha det.");
         assert_eq!(Transcript::default().text(), "");

@@ -51,3 +51,14 @@ fn main() -> Result<()> {
 fn micros(time: Duration) -> u64 {
     u64::try_from(time.as_micros()).unwrap_or(u64::MAX)
 }
+
+fn work(counts: rost_whisper::transcript::Work) -> serde_json::Value {
+    serde_json::json!({
+        "windows": counts.windows,
+        "overlap_frames": counts.overlap_frames,
+        "fallbacks": counts.fallbacks,
+        "recovery_halves": counts.recovery_halves,
+        "reused_frames": counts.reused_frames,
+        "computed_frames": counts.computed_frames,
+    })
+}

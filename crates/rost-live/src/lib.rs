@@ -20,7 +20,8 @@
 //!
 //! - Committed: the texts of the pieces already cut off and transcribed. They never change.
 //! - Tentative: previews of the growing piece. The display keeps earlier preview text while
-//!   updating a short tail. All of it can change when the piece is transcribed in full.
+//!   updating a short tail. Fast guesses may wait for a second reading, up to the
+//!   first result covering another 256 ms. All of it can change at the final decode.
 //!   When a cut falls inside that text, the display holds it until the cut and the
 //!   remaining speech have replacement text or the recording ends.
 //! - Nothing is shown before the detector has heard speech. That does not decide the final text.
@@ -53,6 +54,7 @@ pub struct Live {
     detector: Option<Stream>,
     boundary: Boundary,
     audio: Vec<f32>,
+    inputs: job::Inputs,
     /// Start of the growing piece in samples.
     open: usize,
     pieces: Vec<Piece>,
@@ -108,6 +110,7 @@ impl Live {
             detector,
             boundary: Boundary::new(threshold),
             audio: Vec::new(),
+            inputs: job::Inputs::default(),
             open: 0,
             pieces: Vec::new(),
             preview: Preview::default(),
@@ -256,6 +259,7 @@ impl Live {
             if piece.text.is_none() && piece.pending.is_none() {
                 return Some(Job::request(
                     &mut piece.pending,
+                    &mut self.inputs.piece,
                     &self.audio,
                     piece.range.clone(),
                     false,
@@ -265,7 +269,8 @@ impl Live {
         if self.ended {
             return None;
         }
-        self.preview.job(self.open, &self.audio, &self.boundary)
+        self.preview
+            .job(self.open, &self.audio, &mut self.inputs, &self.boundary)
     }
 
     /// Accept only a result for the request still outstanding. A worker may

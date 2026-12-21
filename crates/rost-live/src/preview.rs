@@ -3,7 +3,7 @@ use std::ops::Range;
 use rost_vad::{FRAME_SAMPLES, SAMPLE_RATE, cut_point};
 
 use crate::boundary::Boundary;
-use crate::job::{Job, Pending};
+use crate::job::{Inputs, Job, Pending};
 use crate::join;
 
 // Refresh the tail, usually rolling over at a pause between 6 and 8 s.
@@ -14,12 +14,14 @@ const ROLL: usize = 8 * SAMPLE_RATE;
 const LIMIT: usize = 10 * SAMPLE_RATE;
 
 /// Consecutive, disjoint previews of a single growing piece. Keep the text
-/// before the window for display only. No agreement test, token alignment
-/// or word timing is needed, and a bad guess cannot affect a final.
+/// before the window for display only. Scheduling follows the latest
+/// decode, even while the reader still sees an earlier version.
 #[derive(Default)]
 pub(super) struct Preview {
     prefix: String,
     tail: String,
+    visible: String,
+    visible_end: usize,
     range: Range<usize>,
     pub pending: Option<Pending>,
 }
@@ -28,7 +30,7 @@ impl Preview {
     /// A cut can leave more than one preview window after it. Keep the
     /// earlier display until all the speech it covered has a replacement.
     pub fn missing(&self, open: usize, through: usize, boundary: &Boundary) -> bool {
-        let start = self.range.end.max(open);
+        let start = self.visible_end.max(open);
         start < through
             && boundary.probabilities
                 [(start - open) / FRAME_SAMPLES..(through - open) / FRAME_SAMPLES]
@@ -41,22 +43,45 @@ impl Preview {
             return None;
         }
         let mut text = self.prefix.clone();
-        join(&mut text, &self.tail);
-        Some((open..self.range.end, text))
+        join(&mut text, &self.visible);
+        Some((open..self.visible_end, text))
     }
 
     pub fn apply(&mut self, job: &Job, text: String) {
         if self.pending.as_ref().is_some_and(|p| p.matches(job)) {
             self.pending = None;
-            if job.range.start >= self.range.end {
+            let roll = job.range.start >= self.range.end;
+            if roll {
                 join(&mut self.prefix, &self.tail);
+            }
+            // Fast jobs can replace a sentence every 32 ms. Prefer a
+            // complete guess that survived one more decode. Never hold a
+            // correction beyond the first result 256 ms of audio later,
+            // or wait for agreement on a slow worker or across a roll.
+            if roll || job.range.end - self.visible_end >= 8 * FRAME_SAMPLES || text == self.visible
+            {
+                self.visible.clone_from(&text);
+                self.visible_end = job.range.end;
+            } else if !self.tail.is_empty()
+                && text
+                    .strip_prefix(&self.tail)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+            {
+                self.visible.clone_from(&self.tail);
+                self.visible_end = self.range.end;
             }
             self.tail = text;
             self.range = job.range.clone();
         }
     }
 
-    pub fn job(&mut self, open: usize, audio: &[f32], boundary: &Boundary) -> Option<Job> {
+    pub fn job(
+        &mut self,
+        open: usize,
+        audio: &[f32],
+        inputs: &mut Inputs,
+        boundary: &Boundary,
+    ) -> Option<Job> {
         let frames = &boundary.probabilities;
         let arrived = open + frames.len() * FRAME_SAMPLES;
         if self.pending.is_some() || self.range.end == arrived {
@@ -91,6 +116,17 @@ impl Preview {
         if end <= self.range.end || end - start < 4 * FRAME_SAMPLES {
             return None;
         }
-        Some(Job::request(&mut self.pending, audio, start..end, true))
+        let input = if start == open {
+            &mut inputs.piece
+        } else {
+            &mut inputs.tail
+        };
+        Some(Job::request(
+            &mut self.pending,
+            input,
+            audio,
+            start..end,
+            true,
+        ))
     }
 }

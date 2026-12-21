@@ -25,6 +25,7 @@ fn live() -> Live {
 /// What a scripted model writes: where the job starts and ends, in frames.
 fn said(range: &Range<usize>) -> Transcript {
     Transcript {
+        work: Default::default(),
         segments: vec![Segment {
             start: Duration::ZERO,
             end: Duration::ZERO,
@@ -211,6 +212,7 @@ fn previews_cover_speech_in_order_with_bounded_work() {
     live.apply(&job, &said(&job.range));
     assert_eq!(live.snapshot().tentative, snapshot.tentative);
     live.apply(&retry, &said(&retry.range));
+    assert_eq!(retry.range.start, 780 * FRAME_SAMPLES);
     assert_ne!(live.snapshot().tentative, snapshot.tentative);
     live.end();
     let whole = 0..785 * FRAME_SAMPLES;
@@ -362,4 +364,34 @@ fn a_preview_from_another_recording_cannot_supply_even_an_identical_range() {
     assert!(!other.cancelled());
     drop(first);
     assert!(job.cancelled());
+}
+
+#[test]
+fn a_fast_revision_waits_for_a_whole_word_and_never_becomes_final() {
+    let mut live = live();
+    let update = |live: &mut Live, count, text: &str| {
+        live.push_frames(&vec![SPEECH; count]);
+        let job = live.job().expect("preview");
+        let mut result = said(&job.range);
+        result.segments[0].text = text.to_owned();
+        live.apply(&job, &result);
+        let snapshot = live.snapshot();
+        assert!(snapshot.committed.is_empty());
+        (
+            snapshot.tentative,
+            frames(&snapshot.tentative_range.expect("visible")).1,
+        )
+    };
+    assert_eq!(update(&mut live, 10, "vi"), ("vi".into(), 10));
+    assert_eq!(update(&mut live, 1, "vi så"), ("vi".into(), 10));
+    assert_eq!(update(&mut live, 1, "vi såg"), ("vi".into(), 10));
+    assert_eq!(update(&mut live, 1, "vi såg to"), ("vi såg".into(), 12));
+    assert_eq!(update(&mut live, 1, "vi såg to"), ("vi såg to".into(), 13));
+    assert_eq!(update(&mut live, 8, "ny ny"), ("ny ny".into(), 22));
+    assert_eq!(update(&mut live, 1, "x"), ("ny ny".into(), 22));
+    live.end();
+    assert_eq!(live.snapshot().tentative, "ny ny");
+    assert!(live.text().is_none());
+    run_all(&mut live);
+    assert_eq!(live.text().as_deref(), Some("0-23"));
 }

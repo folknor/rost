@@ -164,21 +164,6 @@ must be measured for accuracy. In the same spirit, the impossibly-long re-transc
 at P 1500, about 5 times a Fit encode plus a quarter of attention on top; it is rare. Recovery's two pieces
 could share the encoder GEMMs (rows of both, attention block-diagonal) to reuse weights across pieces.
 
-## PERF-014 - The spectrogram is recomputed from scratch on every job
-
-Reported by the encoder and the whole-pass hunters, both as low value on its own.
-
-The spectrogram is under 1 to 2 % of a short dictation: scalar f64, a Stockham FFT on `Complex` f64 arrays and
-`f64::log10` per bin, about 3 to 5 microseconds per frame. f32 vectors could make it 3 to 5 times faster for
-about 1 %, spending accuracy margin. Exactly reusable for live text: each frame's unscaled log energy depends
-only on its 400 samples, and only the clamp and scale (`max - RANGE`, `(x + 4) / 4`) depend on the clip. Keep
-unscaled frames across jobs, append new ones (recompute the last two that straddled the old end), track the
-running max and scale in `copy_window`. Needs state held across calls, so do it only as part of PERF-007's new
-boundary, where `transcribe_mel` would also let `src/stt.rs`'s full-context retry reuse the mel and remove
-`Live::job_for`'s copy of the piece (up to 1.8 MB per job). With an unchanged spectrogram prefix, conv outputs
-for all but the last two positions are bit-identical between live jobs, but that is 3 % of the work and the
-first attention layer mixes every position.
-
 ## PERF-015 - Small per-call costs in the decoder and the kernels
 
 Collected from the decoder and kernels hunters, each local and small.

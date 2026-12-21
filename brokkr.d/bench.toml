@@ -41,6 +41,14 @@ capture_env = ["OPENBLAS*", "GGML*", "WHISPER*"]
 # each pass, and `load_us` that of the load. The first pass also pays for what the engine sets up
 # once and keeps.
 #
+# For rost builds reporting work, `work` counts one pass (both calls for fit-then-full).
+# The harness verifies the counts repeat. `windows` excludes recovery, `overlap_frames`
+# counts real 10 ms frames encoded again in later windows, and `recovery_halves`
+# counts halves actually tried, even if discarded. `fallbacks` counts additional
+# searches at fallback temperatures across all of those decodes. `computed_frames`
+# and `reused_frames` count mel transforms and unscaled frames reused respectively.
+# These fields are absent on older builds and whisper.cpp.
+#
 # What each recording is for: `short` is a dictation, where the costs of each call show. `window` is
 # all one window can hold, with a long text. `long` takes two windows. `repeat` looks like a loop to the
 # engine, so it is decoded again at higher temperatures: it shows what a bad window costs, and
@@ -134,6 +142,14 @@ params.audio-cache = { choices = ["f32", "bf16"], default = "f32", help = "the s
 # take four times as long on the clock, to guess at a slower machine; on kdbrain use 1. The verdict
 # is a digest of the final text, which does not depend on timing. One job runs to its end before
 # the audio after it arrives. Use live-clock below to measure cancellation.
+#
+# Where available, each replay's `work` sums the same counters as transcribe across
+# completed jobs, including speculative ones. Interrupted jobs count toward jobs,
+# busy_us and cancelled. `withdrawals` counts decreases in bytes, even at the
+# final. During speech, `words_erased` sums old words lost or replaced in each change
+# (whitespace-delimited, exact, preserving order), `max_erased` is the worst single
+# change and `revisions` counts changes that erased at least one word. Read them
+# alongside ages and gaps. The displayed text and the counts never guide decoding.
 [bench.live]
 script_file = "live.lua"
 description = "Replay a recording through live text many times"

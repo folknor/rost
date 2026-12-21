@@ -41,6 +41,20 @@ function bench(params)
             if replay[field] == nil then fail("the harness reported no " .. field) end
             kept[field] = replay[field]
         end
+        -- Older commits lack the extra counters. Keep their records comparable.
+        for _, field in ipairs({ "words_erased", "max_erased", "revisions" }) do
+            if replay[field] ~= nil then kept[field] = replay[field] end
+        end
+        if type(replay.work) == "table" then
+            local work = {}
+            for _, field in ipairs({ "windows", "overlap_frames", "fallbacks", "recovery_halves",
+                "computed_frames", "reused_frames" }) do
+                local count = replay.work[field]
+                if type(count) ~= "number" then fail("missing count for " .. field) end
+                work[field] = count
+            end
+            kept.work = work
+        end
         if params.clock then
             if replay.cancelled == nil then fail("the harness reported no cancelled") end
             kept.cancelled = replay.cancelled

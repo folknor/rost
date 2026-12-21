@@ -111,6 +111,7 @@ struct Outcome {
     passes: Vec<Duration>,
     /// What each pass heard, before any of røst's filters.
     texts: Vec<String>,
+    work: Option<rost_whisper::transcript::Work>,
     audio_context: usize,
     /// Which build of the engine this is, and the instructions it uses.
     build: String,
@@ -155,6 +156,7 @@ pub fn run(args: &Args) -> Result<()> {
         "load_us": micros(outcome.load),
         "best_pass_us": passes.iter().min(),
         "pass_us": passes,
+        "work": outcome.work.map(crate::work),
         "text": if text.is_empty() { "no text".to_owned() } else { digest(text.bytes()) },
     });
     println!("{report}");
@@ -208,19 +210,26 @@ fn rost(args: &Args, samples: &[f32], audio_cache: Format) -> Result<Outcome> {
         load,
         passes: Vec::new(),
         texts: Vec::new(),
+        work: None,
         audio_context,
         build: format!("rost-whisper, {:?}", engine.compute().isa().level()),
     };
     for _ in 0..args.passes.get() {
         let start = Instant::now();
-        let mut text = engine
-            .transcribe(samples, &options, Cancel::never())?
-            .text();
+        let first = engine.transcribe(samples, &options, Cancel::never())?;
+        let mut text = first.text();
+        let mut work = first.work;
         if args.context == Window::FitThenFull {
+            let second = engine.transcribe(samples, &retry, Cancel::never())?;
             text.push('\n');
-            text.push_str(&engine.transcribe(samples, &retry, Cancel::never())?.text());
+            text.push_str(&second.text());
+            work += second.work;
         }
         outcome.passes.push(start.elapsed());
+        ensure!(
+            *outcome.work.get_or_insert(work) == work,
+            "work changed between passes"
+        );
         outcome.texts.push(text);
     }
     Ok(outcome)
@@ -238,6 +247,7 @@ fn whisper_cpp(args: &Args, samples: &[f32]) -> Result<Outcome> {
         load,
         passes: Vec::new(),
         texts: Vec::new(),
+        work: None,
         audio_context,
         build: format!(
             "whisper.cpp {}, {}",

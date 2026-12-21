@@ -2,6 +2,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use rost_whisper::mel::Spectrogram;
 use rost_whisper::{AudioContext, Cancel, Engine, Result, Search, TranscribeOptions, Transcript};
 
 /// One request still wanted by Live. Its identity distinguishes even a
@@ -20,12 +21,49 @@ impl Drop for Pending {
     }
 }
 
+// Keep the first preview for a later final and the current rolling tail.
+// Each start has its own reflected edge and possibly a different frame grid.
+#[derive(Default)]
+pub(super) struct Inputs {
+    pub piece: Input,
+    pub tail: Input,
+}
+
+#[derive(Default)]
+pub(super) struct Input {
+    start: usize,
+    clip: Arc<Spectrogram>,
+}
+
+impl Input {
+    fn through(&mut self, audio: &[f32], range: &Range<usize>) -> Arc<Spectrogram> {
+        let samples = &audio[range.clone()];
+        if self.start != range.start {
+            self.start = range.start;
+            self.clip = Arc::default();
+        }
+        if samples.len() > self.clip.samples().len() {
+            // Usually the previous job is back and gone. Never wait on
+            // a worker still using its snapshot or change its samples.
+            if let Some(clip) = Arc::get_mut(&mut self.clip) {
+                clip.append(&samples[clip.samples().len()..]);
+            } else {
+                let mut clip = Spectrogram::default();
+                clip.append(samples);
+                self.clip = Arc::new(clip);
+            }
+        }
+        Arc::clone(&self.clip)
+    }
+}
+
 /// A transcription the caller should run. Return the job itself with the
 /// result so a late answer cannot satisfy another request for the same audio.
 pub struct Job {
     /// Samples from the start of the recording.
     pub range: Range<usize>,
-    samples: Vec<f32>,
+    clip: Arc<Spectrogram>,
+    len: usize,
     preview: bool,
     cancelled: Arc<AtomicBool>,
 }
@@ -33,6 +71,7 @@ pub struct Job {
 impl Job {
     pub(super) fn request(
         pending: &mut Option<Pending>,
+        input: &mut Input,
         audio: &[f32],
         range: Range<usize>,
         preview: bool,
@@ -40,7 +79,8 @@ impl Job {
         let cancelled = Arc::new(AtomicBool::new(false));
         *pending = Some(Pending(Arc::clone(&cancelled)));
         Self {
-            samples: audio[range.clone()].to_vec(),
+            clip: input.through(audio, &range),
+            len: range.len(),
             range,
             preview,
             cancelled,
@@ -49,7 +89,7 @@ impl Job {
 
     /// The samples to transcribe.
     pub fn samples(&self) -> &[f32] {
-        &self.samples
+        &self.clip.samples()[..self.len]
     }
 
     /// Only a preview may run on a different, smaller model.
@@ -80,7 +120,7 @@ impl Job {
         } else {
             options
         };
-        engine.transcribe(&self.samples, options, cancel)
+        engine.transcribe_mel(&self.clip, 0..self.len, options, cancel)
     }
 }
 
@@ -103,6 +143,23 @@ fn preview_options(options: &TranscribeOptions) -> TranscribeOptions {
 mod tests {
     use super::*;
     use rost_whisper::Language;
+
+    #[test]
+    fn requests_share_a_growing_clip_without_changing_an_outstanding_job() {
+        let audio: Vec<f32> = (0..80u8).map(f32::from).collect();
+        let mut input = Input::default();
+        let first = input.through(&audio, &(5..30));
+        let ptr = Arc::as_ptr(&first);
+        drop(first);
+        let next = input.through(&audio, &(5..60));
+        assert_eq!(Arc::as_ptr(&next), ptr);
+        let cut = input.through(&audio, &(5..40));
+        assert!(Arc::ptr_eq(&next, &cut));
+        let longer = input.through(&audio, &(5..80));
+        assert_eq!(next.samples(), &audio[5..60]);
+        assert_eq!(longer.samples(), &audio[5..]);
+        assert_eq!(input.through(&audio, &(20..30)).samples(), &audio[20..30]);
+    }
 
     #[test]
     fn only_previews_change_the_search() {

@@ -45,6 +45,17 @@ function bench(params)
         if report[field] == nil then fail("the harness reported no " .. field) end
         record[field] = report[field]
     end
+    -- Older builds and whisper.cpp have no work counts.
+    if type(report.work) == "table" then
+        local work = {}
+        for _, field in ipairs({ "windows", "overlap_frames", "fallbacks", "recovery_halves",
+            "computed_frames", "reused_frames" }) do
+            local count = report.work[field]
+            if type(count) ~= "number" then fail("missing count for " .. field) end
+            work[field] = count
+        end
+        record.work = work
+    end
     if #report.pass_us ~= passes then
         fail("the harness reported " .. #report.pass_us .. " passes, not " .. passes)
     end

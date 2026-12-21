@@ -37,7 +37,7 @@ const TASK_FRAMES: usize = 16;
 const BATCH_FRAMES: usize = 3000;
 
 /// The filter bank that comes with a model.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MelFilters {
     pub bins: usize,
     /// Frequencies per bin: `FFT_SIZE / 2 + 1`.
@@ -138,6 +138,102 @@ impl Mel {
     }
 }
 
+/// An append-only recording with reusable, unscaled log-mel frames.
+/// Keep the samples for the boundary frames and the engine's recovery test.
+/// A section is a new clip, with its own reflection, silence and scale.
+#[derive(Default)]
+pub struct Spectrogram {
+    samples: Vec<f32>,
+    // Only the worker preparing a section needs the cache. Appending audio
+    // never takes the lock. Changing the start changes the frame grid.
+    cache: std::sync::Mutex<Option<Prefix>>,
+}
+
+struct Prefix {
+    start: usize,
+    filters: MelFilters,
+    data: Vec<f32>,
+    /// Peak through each complete transform. A proposed cut or submit
+    /// may need a shorter prefix than the preceding preview.
+    peaks: Vec<f32>,
+}
+
+impl Spectrogram {
+    pub fn append(&mut self, samples: &[f32]) {
+        self.samples.extend_from_slice(samples);
+    }
+
+    pub fn samples(&self) -> &[f32] {
+        &self.samples
+    }
+
+    pub(crate) fn section(
+        &self,
+        range: std::ops::Range<usize>,
+        filters: &MelFilters,
+        compute: &Compute,
+        cancel: Cancel<'_>,
+    ) -> Result<(Mel, usize)> {
+        cancel.check()?;
+        let samples = &self.samples[range.clone()];
+        // Concurrent readers, even a caller re-entering from its cancellation
+        // check, can always compute independently.
+        let Ok(mut cache) = self.cache.try_lock() else {
+            return Ok((log_mel(filters, compute, samples, cancel)?, 0));
+        };
+        if !cache
+            .as_ref()
+            .is_some_and(|p| p.start == range.start && &p.filters == filters)
+        {
+            filters.validate()?;
+            *cache = Some(Prefix {
+                start: range.start,
+                filters: filters.clone(),
+                data: Vec::new(),
+                peaks: Vec::new(),
+            });
+        }
+        let prefix = cache.as_mut().expect("installed above");
+        // Frame i reads through i * 160 + 199, except that frame
+        // zero also reflects sample 200. All later frames need fresh
+        // right padding. Depending on the end this can be three frames.
+        let stable = if samples.len() > LEAD {
+            (samples.len() - LEAD) / SAMPLES_PER_FRAME + 1
+        } else {
+            0
+        };
+        let bins = filters.bins;
+        let reused = prefix.peaks.len().min(stable);
+        let len = stored_frames(samples.len()) * bins;
+        let mut data = Vec::with_capacity(len);
+        data.extend_from_slice(&prefix.data[..reused * bins]);
+        data.resize(len, 0.0);
+        let fresh = &mut data[reused * bins..];
+        transform(filters, compute, samples, reused, fresh, cancel)?;
+        let mut max = reused
+            .checked_sub(1)
+            .map_or_else(|| log_energy(0.0), |i| prefix.peaks[i]);
+        let (fixed, edge) = fresh.split_at((stable - reused) * bins);
+        for row in fixed.chunks_exact(bins) {
+            max = row.iter().copied().fold(max, f32::max);
+            prefix.peaks.push(max);
+        }
+        prefix.data.extend_from_slice(fixed);
+        max = edge.iter().copied().fold(max, f32::max);
+        drop(cache);
+        let mel = scaled(data, samples.len(), bins, max, cancel)?;
+        Ok((mel, reused))
+    }
+}
+
+fn stored_frames(samples: usize) -> usize {
+    if samples == 0 {
+        0
+    } else {
+        (samples + LEAD).div_ceil(SAMPLES_PER_FRAME)
+    }
+}
+
 /// The spectrogram of a clip of 16 kHz samples, which may be empty or shorter than one window, or
 /// longer than 30 s.
 ///
@@ -153,25 +249,29 @@ pub fn log_mel(
     cancel.check()?;
     filters.validate()?;
     let bins = filters.bins;
+    let mut data = vec![0.0; stored_frames(samples.len()) * bins];
+    transform(filters, compute, samples, 0, &mut data, cancel)?;
+    let max = data.iter().copied().fold(log_energy(0.0), f32::max);
+    scaled(data, samples.len(), bins, max, cancel)
+}
+
+fn transform(
+    filters: &MelFilters,
+    compute: &Compute,
+    samples: &[f32],
+    offset: usize,
+    data: &mut [f32],
+    cancel: Cancel<'_>,
+) -> Result<()> {
+    let bins = filters.bins;
     let filters = sparse(filters);
     let spectrum = Spectrum::new();
-
-    // Frame `i` sees the samples from `i * SAMPLES_PER_FRAME - LEAD` on.
-    let frames = if samples.is_empty() {
-        0
-    } else {
-        (samples.len() + LEAD).div_ceil(SAMPLES_PER_FRAME)
-    };
-    let mut data = vec![0.0; frames * bins];
-    let floor = log_energy(0.0);
-    // The silence after the clip is part of what Whisper scales, so nothing starts lower.
-    let mut max = floor;
     for (batch, rows) in data.chunks_mut(BATCH_FRAMES * bins).enumerate() {
         cancel.check()?;
         compute
             .pool()
             .for_each_chunk(rows, TASK_FRAMES * bins, &|task, rows| {
-                let first = batch * BATCH_FRAMES + task * TASK_FRAMES;
+                let first = offset + batch * BATCH_FRAMES + task * TASK_FRAMES;
                 for (i, row) in rows.chunks_exact_mut(bins).enumerate() {
                     let power = spectrum.power(&window_of(samples, first + i));
                     for (out, filter) in row.iter_mut().zip(&filters) {
@@ -179,9 +279,18 @@ pub fn log_mel(
                     }
                 }
             });
-        max = rows.iter().copied().fold(max, f32::max);
     }
+    Ok(())
+}
 
+fn scaled(
+    mut data: Vec<f32>,
+    samples: usize,
+    bins: usize,
+    max: f32,
+    cancel: Cancel<'_>,
+) -> Result<Mel> {
+    let floor = log_energy(0.0);
     let scale = |x: f32| (x.max(max - RANGE) + 4.0) / 4.0;
     for rows in data.chunks_mut(BATCH_FRAMES * bins) {
         cancel.check()?;
@@ -189,7 +298,7 @@ pub fn log_mel(
             *x = scale(*x);
         }
     }
-    let audio_frames = samples.len() / SAMPLES_PER_FRAME;
+    let audio_frames = samples / SAMPLES_PER_FRAME;
     Ok(Mel::new(bins, audio_frames, scale(floor), data))
 }
 
@@ -610,6 +719,84 @@ mod tests {
         };
         assert!(loudest(1) > loudest(0) && loudest(2) > mel.silence);
         assert!((loudest(3) - mel.silence).abs() <= 0.0);
+    }
+
+    #[test]
+    fn every_section_has_its_own_edges_and_peak() {
+        let compute = compute(3);
+        let mut filters = filters();
+        let mut audio = noise(12137);
+        for x in &mut audio[..8000] {
+            *x *= 1e-6;
+        }
+        audio[4000] = f32::NAN;
+        audio[8031] = 999.0;
+        let mut stream = Spectrogram::default();
+        let cancel = Cancel::never();
+        let check = |stream: &Spectrogram, range: std::ops::Range<usize>, filters: &MelFilters| {
+            let (got, reused) = stream
+                .section(range.clone(), filters, &compute, cancel)
+                .expect("section");
+            let fresh = log_mel(filters, &compute, &audio[range], cancel).expect("fresh");
+            assert_eq!(got.audio_frames, fresh.audio_frames);
+            assert_eq!(got.silence.to_bits(), fresh.silence.to_bits());
+            assert!(
+                got.data
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .eq(fresh.data.iter().map(|x| x.to_bits()))
+            );
+            reused
+        };
+        for end in [
+            0,
+            1,
+            199,
+            200,
+            201,
+            359,
+            360,
+            361,
+            1000,
+            7879,
+            8031,
+            8032,
+            8210,
+            audio.len(),
+        ] {
+            stream.append(&audio[stream.samples().len()..end]);
+            check(&stream, 0..end, &filters);
+        }
+        // A late peak must not raise the floor of an earlier candidate.
+        assert_eq!(check(&stream, 0..8000, &filters), 49);
+        for end in 8000..8160 {
+            check(&stream, 0..end, &filters);
+        }
+        // A detector frame is 512 samples, off the 160-sample mel grid.
+        assert_eq!(check(&stream, 512..5000, &filters), 0);
+        assert!(check(&stream, 512..10000, &filters) > 0);
+        filters.weights.fill(0.0);
+        assert_eq!(check(&stream, 512..10000, &filters), 0);
+    }
+
+    #[test]
+    fn cancelled_growth_does_not_publish_unfinished_frames() {
+        let compute = compute(2);
+        let filters = filters();
+        let samples = noise(WINDOW + 1234);
+        for limit in 1..=4 {
+            let mut stream = Spectrogram::default();
+            stream.append(&samples);
+            let asked = Cell::new(0);
+            let stop = || asked.replace(asked.get() + 1) == limit;
+            let section = |cancel| stream.section(0..samples.len(), &filters, &compute, cancel);
+            assert!(matches!(
+                section(Cancel::when(&stop)),
+                Err(Error::Cancelled)
+            ));
+            let (got, _) = section(Cancel::never()).expect("resumed");
+            assert_eq!(got, mel_of(&samples));
+        }
     }
 
     #[test]

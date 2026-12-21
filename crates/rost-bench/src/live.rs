@@ -61,8 +61,10 @@ struct Update {
     at: f64,
     /// The end of the audio its text is from, in seconds.
     shown_to: f64,
-    /// Words that were on screen before and are gone now, with none for them yet.
+    /// Byte count decreased, including punctuation.
     withdrawn: bool,
+    /// Old whitespace-delimited words absent from the new text in order.
+    erased: usize,
     /// Whether the text on screen changed.
     changed: bool,
 }
@@ -76,6 +78,7 @@ struct Replay {
     /// Seconds spent in jobs, on this machine.
     busy: f64,
     slowdown: f64,
+    work: rost_whisper::transcript::Work,
     jobs: usize,
     cancelled: usize,
     pieces: usize,
@@ -176,6 +179,7 @@ fn json_report(
         let (mut gaps, mut ages) = (replay.gaps(), replay.ages());
         passes.push(json!({
             "jobs": replay.jobs,
+            "work": crate::work(replay.work),
             "cancelled": replay.cancelled,
             "busy_us": micros(replay.busy),
             "updates": replay.live().len(),
@@ -187,6 +191,9 @@ fn json_report(
             "final_after_end_us": micros(replay.done - replay.length),
             "pieces": replay.pieces,
             "withdrawals": replay.withdrawals(),
+            "words_erased": replay.live().iter().map(|u| u.erased).sum::<usize>(),
+            "max_erased": replay.live().iter().map(|u| u.erased).max().unwrap_or(0),
+            "revisions": replay.live().iter().filter(|u| u.erased > 0).count(),
         }));
         text.get_or_insert(replay.text);
     }
@@ -221,6 +228,7 @@ fn replay(
     let mut shown = 0.0f64;
     let mut busy = 0.0f64;
     let mut jobs = 0;
+    let mut work = rost_whisper::transcript::Work::default();
     loop {
         #[expect(
             clippy::cast_possible_truncation,
@@ -244,6 +252,7 @@ fn replay(
         let started = Instant::now();
         let transcript = job.run(engine, options, Cancel::never())?;
         let took = started.elapsed().as_secs_f64();
+        work += transcript.work;
         busy += took;
         jobs += 1;
         clock += took * args.slowdown;
@@ -260,6 +269,7 @@ fn replay(
         updates.push(Update {
             at: clock,
             shown_to: shown,
+            erased: erased(&before, &after),
             withdrawn: has < had,
             changed: after.committed != before.committed || after.tentative != before.tentative,
         });
@@ -277,6 +287,7 @@ fn replay(
         busy,
         slowdown: args.slowdown,
         jobs,
+        work,
         cancelled: 0,
         pieces: live.pieces().count(),
         text: live.text().unwrap_or_default(),
@@ -306,6 +317,7 @@ fn clocked(
         busy: 0.0,
         slowdown: args.slowdown,
         jobs: 0,
+        work: Default::default(),
         cancelled: 0,
         pieces: 0,
         text: String::new(),
@@ -393,7 +405,10 @@ impl Replay {
         let Completion { job, result, took } = completion;
         self.busy += took.as_secs_f64();
         match result {
-            Ok(text) => live.apply(&job, &text),
+            Ok(text) => {
+                self.work += text.work;
+                live.apply(&job, &text);
+            }
             Err(rost_whisper::Error::Cancelled) if job.cancelled() => {
                 self.cancelled += 1;
                 live.abandon(&job);
@@ -419,6 +434,7 @@ impl Replay {
         self.updates.push(Update {
             at,
             shown_to,
+            erased: erased(before, after),
             withdrawn: after.committed.len() + after.tentative.len()
                 < before.committed.len() + before.tentative.len(),
             changed: true,
@@ -430,6 +446,51 @@ impl Replay {
             );
         }
     }
+}
+
+// Count deletions and substitutions even when the text grew. Match the
+// longest common subsequence so that an edit near the start need not cost
+// the entire suffix. Include punctuation and case as the reader sees them.
+fn erased(before: &Snapshot, after: &Snapshot) -> usize {
+    fn words(snapshot: &Snapshot) -> impl Iterator<Item = &str> {
+        snapshot
+            .committed
+            .split_whitespace()
+            .chain(snapshot.tentative.split_whitespace())
+    }
+    let skip = words(before)
+        .zip(words(after))
+        .take_while(|(a, b)| a == b)
+        .count();
+    let new: Vec<_> = words(after).skip(skip).collect();
+    let mut matched = vec![0; new.len() + 1];
+    let mut old = 0;
+    for word in words(before).skip(skip) {
+        old += 1;
+        let mut previous = 0;
+        for (i, &other) in new.iter().enumerate() {
+            let len = if word == other {
+                previous + 1
+            } else {
+                matched[i].max(matched[i + 1])
+            };
+            previous = std::mem::replace(&mut matched[i + 1], len);
+        }
+    }
+    old - matched[new.len()]
+}
+
+#[test]
+fn revisions_count_words_even_when_text_grows_or_changes_status() {
+    let screen = |committed: &str, tentative: &str| Snapshot {
+        committed: committed.into(),
+        tentative: tentative.into(),
+        ..Snapshot::default()
+    };
+    let first = screen("", "Så går jeg jeg hjem");
+    assert_eq!(erased(&first, &screen("Så går", "jeg jeg hjem")), 0);
+    assert_eq!(erased(&first, &screen("Så", "gikk jeg hjem igjen nå")), 2);
+    assert_eq!(erased(&first, &screen("", "")), 5);
 }
 
 fn report(path: &Path, replay: &Replay, same: bool, whole: f64) {
