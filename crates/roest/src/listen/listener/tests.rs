@@ -1,5 +1,7 @@
+use std::time::Duration;
+
 use super::*;
-use crate::vad::FRAME_MS;
+use crate::vad::Frames;
 
 const WAKE: Heard = Heard {
     wake: true,
@@ -56,10 +58,10 @@ impl RecordingHook for Log {
 fn endpoint() -> EndpointOptions {
     EndpointOptions {
         threshold: Threshold::default(),
-        silence_ms: FRAME_MS,
-        min_speech_ms: FRAME_MS,
-        no_speech_timeout_ms: 5000,
-        max_ms: 10_000,
+        silence: Frames::ONE.duration(),
+        min_speech: Frames::ONE.duration(),
+        no_speech_timeout: Duration::from_secs(5),
+        max: Duration::from_secs(10),
     }
 }
 

@@ -15,7 +15,7 @@ use anyhow::{Context, Result, ensure};
 use roest_whisper::decoder::{Decoder, Storage};
 use roest_whisper::encoder::{EncoderState, encode};
 use roest_whisper::mel::log_mel;
-use roest_whisper::{BeamWidth, Cancel, EngineOptions, FRAMES_PER_POSITION};
+use roest_whisper::{BeamWidth, Cancel, EngineOptions, Frames, Positions};
 
 use crate::cli::{Cache, Weights, Window};
 use crate::report::micros;
@@ -40,7 +40,7 @@ pub struct Args {
     context: Window,
     /// Positions of silence after the audio with `--context fit`
     #[arg(long)]
-    margin: u16,
+    margin: Positions,
     #[arg(long)]
     encoder_weights: Weights,
     /// The storage of the audio's keys and values
@@ -59,7 +59,7 @@ pub fn run(args: &Args) -> Result<()> {
     let engine = roest_whisper::Engine::load(&args.model, &options)?;
     let load = start.elapsed();
     let (model, compute) = (engine.model(), engine.compute());
-    let positions = args.context.fixed(args.margin, samples.len()).get();
+    let length = args.context.fixed(args.margin, samples.len());
     let format = args.audio_cache.into();
     let cancel = Cancel::never();
     let mut mel_times: Vec<Duration> = Vec::new();
@@ -72,13 +72,12 @@ pub fn run(args: &Args) -> Result<()> {
         encode(
             &model.encoder,
             compute,
-            &mel,
-            0,
-            positions,
+            mel.after(Frames::ZERO),
+            length,
             &mut audio,
             cancel,
         )?;
-        ensure!(audio.positions == positions, "the window was not encoded");
+        ensure!(audio.length() == Some(length), "the window was not encoded");
         let decoder = Decoder::new(
             &model.decoder,
             compute,
@@ -100,8 +99,8 @@ pub fn run(args: &Args) -> Result<()> {
         build: crate::report::build(compute.isa()),
         threads_requested: usize::from(args.threads.get()),
         threads_used: compute.threads(),
-        positions,
-        frames: positions * FRAMES_PER_POSITION,
+        positions: length.positions().get(),
+        frames: length.frames().get(),
         samples: samples.len(),
         load_us: micros(load),
         best_pass_us: pass_us.iter().copied().min().context("no passes")?,

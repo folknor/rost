@@ -7,6 +7,7 @@ mod segments;
 #[cfg(test)]
 mod tests;
 
+use crate::Frames;
 use crate::cancel::Cancel;
 use crate::error::Result;
 use crate::kernels::Isa;
@@ -14,7 +15,7 @@ pub(crate) use crate::token_model::TOO_SHORT;
 use crate::token_model::TokenModel;
 pub use crate::token_model::Window;
 use crate::token_model::scoring::{InvalidScores, Rules, index};
-use crate::transcript::Segment;
+use crate::transcript::WindowSegment;
 use crate::vocab::Vocab;
 #[cfg(test)]
 use crate::{Error, TranscribeOptions};
@@ -29,22 +30,21 @@ const DRAFT_TOKENS: usize = 32;
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecodedWindow {
     pub(crate) report: crate::WindowReport,
-    /// Empty if the window was judged to be silence. Times here are from the start of the window,
-    /// not of the clip: the caller adds where the window starts.
-    pub segments: Vec<Segment>,
+    /// Empty if the window was judged to be silence.
+    pub segments: Vec<WindowSegment>,
     /// Every token of the chosen text, also if it was judged to be silence: text, timestamps and
     /// the end token if it came. Different tokens can give the same text, so a comparison with
     /// another engine needs these.
     pub tokens: Vec<u32>,
-    /// Frames to move on before the next window starts.
+    /// How far to move on before the next window starts.
     ///
-    /// Always from 1 to [`Window::longest_advance`], so that a clip ends and no audio is skipped.
+    /// Always from one frame to [`Window::longest_advance`], so that a clip ends and no audio is skipped.
     /// If the model started a segment after a finished one, but did not finish it, this is where
     /// the finished one ends. The unfinished one is then not in `segments`, as the next window
     /// decodes it again. Otherwise this is the longest advance, even when the model chose
     /// the end token long before the audio ended. The engine checks for missed speech before
     /// moving on.
-    pub advance: usize,
+    pub advance: Frames,
 }
 
 /// Finds the text of a window, including the retries of
@@ -53,7 +53,7 @@ pub struct DecodedWindow {
 /// As whisper.cpp does by default, a text cannot begin with a blank or end at once, and a timestamp
 /// it begins with is at most one second. Unlike there, a timestamp that ends a segment is always
 /// later than its start, and no timestamp can be later than the audio the encoder saw
-/// ([`Window::encoded`]). One that falls in the silence after the clip is allowed, and counts as the
+/// ([`Window::length`]). One that falls in the silence after the clip is allowed, and counts as the
 /// end of the clip for segment times and for [`DecodedWindow::advance`].
 ///
 /// A timestamp in the last 100 ms of the clip or after it ends the text, unless it is the first

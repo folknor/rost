@@ -1,12 +1,11 @@
 //! Which tokens may follow a text.
 
-use crate::Error;
-use crate::FRAMES_PER_POSITION;
 use crate::token_model::Window;
 use crate::vocab::{SpecialTokens, Token, Vocab};
+use crate::{Error, Frames, Positions};
 
 /// The latest timestamp a text can begin with: one second.
-const LATEST_FIRST_STEP: usize = 50;
+const LATEST_FIRST: Positions = Positions::covering(Frames::from_secs(1));
 
 /// What the last token of a text is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -25,11 +24,10 @@ pub(crate) enum Last {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Progress {
     pub last: Last,
-    /// The last timestamp, in frames. Zero if there is none: words without one in front start with
-    /// the window.
-    pub time: usize,
-    /// The end of the last finished segment, in frames.
-    pub finished: Option<usize>,
+    /// The last timestamp. Zero if there is none: words without one in front start with the window.
+    pub time: Positions,
+    /// The end of the last finished segment.
+    pub finished: Option<Positions>,
 }
 
 impl Progress {
@@ -37,8 +35,8 @@ impl Progress {
     pub(crate) fn push(&mut self, token: Token) {
         match token {
             Token::Text => self.last = Last::Words,
-            Token::Timestamp(step) => {
-                self.time = step * FRAMES_PER_POSITION;
+            Token::Timestamp(time) => {
+                self.time = time;
                 self.last = if self.last == Last::Words {
                     self.finished = Some(self.time);
                     Last::Closing
@@ -62,8 +60,8 @@ pub(crate) struct Rules<'a> {
     suppressed: &'a [u32],
     /// The token that is a lone space.
     blank: Option<u32>,
-    /// The latest timestamp in steps of 20 ms, or `None` to do without timestamps.
-    latest_step: Option<usize>,
+    /// The latest timestamp, or `None` to do without timestamps.
+    latest: Option<Positions>,
     pub(crate) window: Window,
 }
 
@@ -78,7 +76,7 @@ impl<'a> Rules<'a> {
             special: *vocab.special(),
             suppressed: vocab.suppressed(suppress_non_speech),
             blank: vocab.blank(),
-            latest_step: timestamps.then_some(window.positions()),
+            latest: timestamps.then_some(window.length.positions()),
             window,
         }
     }
@@ -116,10 +114,10 @@ impl<'a> Rules<'a> {
     pub(super) fn limit(&self, progress: &Progress) -> usize {
         let latest = match progress.last {
             Last::Opening => None,
-            Last::Nothing => self.latest_step.map(|n| n.min(LATEST_FIRST_STEP)),
-            _ => self.latest_step,
+            Last::Nothing => self.latest.map(|time| time.min(LATEST_FIRST)),
+            _ => self.latest,
         };
-        self.timestamps(0) + latest.map_or(0, |step| step + 1)
+        self.timestamps(0) + latest.map_or(0, |time| time.get() + 1)
     }
 
     /// Last product tile, or the whole raw row for sampling and prefill.
@@ -136,8 +134,7 @@ impl<'a> Rules<'a> {
         if progress.last == Last::Nothing {
             words[end] = f32::NEG_INFINITY;
         }
-        let earliest =
-            progress.time / FRAMES_PER_POSITION + usize::from(progress.last == Last::Words);
+        let earliest = progress.time.get() + usize::from(progress.last == Last::Words);
         let after = (self.limit(progress) - self.timestamps(0)).min(times.len());
         times[after..].fill(f32::NEG_INFINITY);
         times[..earliest.min(after)].fill(f32::NEG_INFINITY);
@@ -147,7 +144,7 @@ impl<'a> Rules<'a> {
     /// Of the tokens that would end the text with the same words and the same advance, leaves only
     /// the likeliest. Otherwise they fill a beam with copies of one text, and end its search.
     pub fn merge_endings(&self, offset: usize, scores: &mut [f32], progress: &Progress) {
-        let clip_end = self.window.first_clip_end_step();
+        let clip_end = self.window.first_clip_end().get();
         let first = (self.timestamps(offset) + clip_end).min(scores.len());
         let end = self.end_token(offset);
         let end = match progress.last {
@@ -174,7 +171,7 @@ impl<'a> Rules<'a> {
 pub struct InvalidScores;
 
 impl InvalidScores {
-    pub fn at(self, window_start: usize, step: usize, row: usize) -> Error {
+    pub fn at(self, window_start: Frames, step: usize, row: usize) -> Error {
         Error::Scores {
             window_start,
             step,

@@ -11,11 +11,14 @@ const WINDOW: usize = 480_000;
 
 #[test]
 fn windows_end_in_silence() {
-    let mel = Mel::new(2, 2, -1.5, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
-    assert_eq!((mel.audio_frames(), mel.stored_frames()), (2, 3));
+    let mel = Mel::new(2, Frames::new(2), -1.5, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    assert_eq!(
+        (mel.audio_frames(), mel.stored_frames()),
+        (Frames::new(2), Frames::new(3))
+    );
     let window = |first: usize, frames: usize| {
         let mut out = vec![0.0; frames * mel.bins()];
-        mel.copy_window(first, &mut out);
+        mel.after(Frames::new(first)).copy_to(&mut out);
         out
     };
     assert_eq!(window(0, 2), [1.0, 2.0, 3.0, 4.0]);
@@ -112,10 +115,10 @@ fn any_length_matches_the_definition() {
             .map(|(i, x)| if i < 1000 { *x } else { x * 1e-4 })
             .collect();
         let mel = mel_of(&samples);
-        assert_eq!(mel.audio_frames(), length / SAMPLES_PER_FRAME);
+        assert_eq!(mel.audio_frames(), Frames::whole_in(length));
         let expected = by_definition(&filters(), &samples);
         let mut got = vec![0.0; expected.len()];
-        mel.copy_window(0, &mut got);
+        mel.after(Frames::ZERO).copy_to(&mut got);
         for (i, (&got, expected)) in got.iter().zip(expected).enumerate() {
             assert!(
                 (f64::from(got) - expected).abs() < 1e-5,
@@ -127,14 +130,12 @@ fn any_length_matches_the_definition() {
 
 #[test]
 fn a_section_keeps_the_scale_but_excludes_neighbouring_frames() {
-    let mel = Mel::new(1, 5, -1.0, vec![1., 2., 3., 4., 5., 6.]);
+    let mel = Mel::new(1, Frames::new(5), -1.0, vec![1., 2., 3., 4., 5., 6.]);
     let mut values = [0.; 4];
-    let middle = mel.section(1, 2);
-    middle.copy_window(0, &mut values);
+    let section = |start, end| mel.section(Frames::new(start)..Frames::new(end));
+    section(1, 3).copy_to(&mut values);
     assert_eq!(values, [2., 3., -1., -1.]);
-    let last = mel.section(3, 2);
-    assert_eq!(last.audio_frames(), 2);
-    last.copy_window(0, &mut values);
+    section(3, 5).copy_to(&mut values);
     assert_eq!(values, [4., 5., 6., -1.]);
 }
 
@@ -149,7 +150,7 @@ fn the_loudest_point_of_the_whole_clip_counts() {
     let loud = mel_of(&samples);
     let first = |mel: &Mel| {
         let mut out = vec![0.0; mel.bins()];
-        mel.copy_window(0, &mut out);
+        mel.after(Frames::ZERO).copy_to(&mut out);
         out[0]
     };
     assert!(first(&loud) > first(&quiet) + 0.1);
@@ -162,7 +163,7 @@ fn sound_at_the_end_of_30_s_reaches_the_frames_after() {
     let mel = mel_of(&samples);
     let expected = by_definition(&filters(), &samples);
     let mut got = vec![0.0; 4 * mel.bins()];
-    mel.copy_window(2999, &mut got);
+    mel.after(Frames::new(2999)).copy_to(&mut got);
     for (&got, expected) in got.iter().zip(&expected[2999 * mel.bins()..]) {
         assert!((f64::from(got) - expected).abs() < 1e-5);
     }

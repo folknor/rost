@@ -2,6 +2,7 @@ use super::*;
 use crate::kernels::{Compute, Epilogue, Linear, Rows};
 use crate::token_model::Window;
 use crate::vocab::{SpecialTokens, Vocab};
+use crate::{ContextLength, Frames, Positions};
 use std::num::NonZeroUsize;
 
 #[test]
@@ -24,9 +25,9 @@ fn compare(c: &Compute, size: usize) {
     pieces[1024] = b" ".to_vec();
     let vocab = Vocab::new(pieces, special);
     let window = Window {
-        start: 0,
-        encoded: 3000,
-        remaining: 2181,
+        start: Frames::ZERO,
+        length: ContextLength::FULL,
+        remaining: Frames::new(2181),
     };
     let mut bias: Vec<_> = (0..size)
         .map(|i| f32::from(u8::try_from(i % 193).expect("byte")) / 31.)
@@ -47,23 +48,23 @@ fn compare(c: &Compute, size: usize) {
     let mut tiles = Tiles::default();
     for suppress in [false, true] {
         let rules = Rules::new(&vocab, window, true, suppress);
-        let rank = |last, width, finished| {
+        let rank = |last, width, finished: Option<usize>| {
             Selection::Rank(RankRequest {
                 rules: &rules,
                 progress: Progress {
                     last,
-                    time: 10,
-                    finished,
+                    time: Positions::new(5),
+                    finished: finished.map(Positions::new),
                 },
                 beam: BeamWidth::new(width).expect("width"),
             })
         };
-        let closing = rank(Last::Closing, 5, Some(10));
+        let closing = rank(Last::Closing, 5, Some(5));
         for requests in [
             vec![
                 Selection::Raw,
                 rank(Last::Words, 8, None),
-                rank(Last::Words, 8, Some(8)),
+                rank(Last::Words, 8, Some(4)),
                 rank(Last::Opening, 1, None),
                 rank(Last::Nothing, 5, None),
                 closing,

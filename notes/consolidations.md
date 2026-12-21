@@ -25,59 +25,6 @@ APP-015 and APP-020 in `notes/hygiene-app.md`, BEN-006 in
 `notes/hygiene-bench.md`. Each entry names the scope reports it came from, in
 parentheses. Unverified: hunters read the code and did not run it.
 
-## CON-001 - The sample rate is four constants held together by pairwise asserts
-
-`roest_whisper::SAMPLE_RATE: usize`, `roest::vad::SAMPLE_RATE: usize`,
-`roest::wake::SAMPLE_RATE: usize` and `roest::wav::SAMPLE_RATE: u32` all say
-16 000. They are cross-asserted pairwise in `roest-cli/src/lib.rs` (vad = whisper,
-vad = wav, with an `as usize`), `live/mod.rs` (vad = whisper) and
-`rost-bench/src/live.rs` (vad = whisper). Nothing asserts `wake` against the
-rest, yet `listen::Listener` feeds the same frames to `WakeWords` and the VAD
-`Stream`. The protocol tests use 16_000 as a fixture rate.
-
-Owner: one constant at the bottom of the graph (`roest_whisper::SAMPLE_RATE`,
-since `roest` already depends on it for `live`) or a single `roest::SAMPLE_RATE`
-that `vad`, `wake` and `wav` re-export, checked once against `roest_whisper`. The
-WAV header's `u32` converts at the header. At minimum, `listen` asserts
-`wake::SAMPLE_RATE == vad::SAMPLE_RATE` where they meet. One hunter suggests a
-`Mono16k(Vec<f32>)` audio type instead. (all eight scopes: whisper-model 2.10;
-vad 2.7; wake-listen 2.1; live T11; cli-io 2.4; cli-app 2.12; bench 2.3)
-
-## CON-002 - How a duration becomes frames, and with what rounding
-
-- `vad::frames(ms)`: floor, at least 1 (endpoint and clip options);
-  `vad::whole_frames(ms)`: floor, 0 allowed (clip padding)
-- `segmentation.rs`: `LONGEST_CLIP / FRAME_SAMPLES`, `10 * SAMPLE_RATE / FRAME_SAMPLES`, `2 * ...`
-  and the preview windows. The 6 s minimum rounds up to 188 frames while the
-  10 s maximum rounds down to 312. `live/preview.rs` uses `8 * FRAME_SAMPLES`.
-- integer frame counts with the duration only in a comment: `attempt::MAX_GAP =
-  10`, `MIN_WORD_GAP = 10`, `cut::MIN_PAUSE = 3`. `attempt.rs` says "use the same
-  gap for clip grouping and live speech qualification", which covers two of the
-  three 10s; `MIN_WORD_GAP` is independent.
-- whisper: `recovery::GAP = 300` is "three seconds in mel frames" as a literal,
-  while its neighbours derive from `FRAMES_PER_SECOND`.
-
-They agree today because 512 divides 16 000 times 1000 cleanly in milliseconds;
-durations in seconds are not whole frames (2 s is 62.5), so each site's floor is
-its own decision. Owner: one `Duration -> Frames` conversion in `vad` (a
-`Frames::from_secs` const fn or a duration type that converts once), every
-constant written as a duration, `EndpointOptions` taking a `Duration` or
-`Millis(NonZeroU32)` deserialized straight from config, and one
-`embeddings_in(Duration)` next to `wake::HOP` (or a `wake::EMBEDDINGS_PER_SECOND`).
-See STR-011 for the types. (vad 2.1; live T4; cli-app 1.4, lateral; wake-listen
-other; whisper-model 4)
-
-## CON-003 - How many mel frames a clip has
-
-`samples / SAMPLES_PER_FRAME` is written out in `roest_whisper::mel`
-(`audio_frames`), `engine/recovery.rs` (`samples.len() / SAMPLES_PER_FRAME`),
-the `policy.rs` test and `rost-bench` `cli::Window::fixed`.
-`recovery::retry` builds a sample range from frames by hand. Because
-`AudioContext::positions` takes frames, every caller repeats the conversion.
-Owner: `AudioContext::positions_for_samples(samples)`, or the typed
-`Samples`/`Frames` pair of STR-011, so the bench cannot count frames differently
-from the engine. (bench 2.2; whisper-model 1.1)
-
 ## CON-008 - Decide who owns the listener's recording limit
 
 `crates/roest-cli/src/listener.rs` supplies a 300 second limit to
@@ -113,17 +60,6 @@ rechunking test does not cover that classifier output.
 classifier from its own `models_dir`, so a submit or cancel word with a
 different `models_dir` silently gets the wake word's front end. Owner: a
 config field of its own for the front end. (wake-listen 2.7)
-
-## CON-028 - Moving segments from a window's clock to the clip's
-
-`transcribe_windows` (`segment.start += frame_time(first)`), `recovery::retry`
-(`segment.start += frame_time(cut)` for the right half), `transcribe_in`
-(`decoded.report.start = frame_time(first)`), and `segments::cut` clamping
-window-relative times to `longest_advance`. Both offset sites mutate the same
-`Segment` type, window-relative in `DecodedWindow` and clip-relative in
-`Transcript`. Owner: a `WindowSegments` with one `fn at(self, offset: Frames) ->
-Vec<Segment>`, or segments kept in frames until `Transcript` is built.
-(whisper-model 2.4)
 
 ## CON-030 - Use the window's clip boundary when starting the next window
 

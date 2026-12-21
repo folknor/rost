@@ -282,7 +282,7 @@ mod tests {
         let silero = Silero::from_bytes(&bytes).expect("the model");
         let signal = signal();
         let alone = silero.probabilities(&signal).expect("probabilities");
-        let options = ClipOptions::new(1000);
+        let options = ClipOptions::new(std::time::Duration::from_secs(1));
         assert_eq!(
             silero.speech(&signal, &options).expect("speech"),
             crate::vad::speech_ranges(&alone, signal.len(), &options).expect("ranges")

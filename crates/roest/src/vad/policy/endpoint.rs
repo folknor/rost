@@ -1,8 +1,11 @@
-use super::attempt::Attempt;
-use crate::vad::{Score, Threshold, Verdict, frames};
+use std::time::Duration;
 
-/// The recording ends after this many failed frames without intervening speech.
-const FAULT_LIMIT: usize = frames(2000);
+use super::at_least_one;
+use super::attempt::Attempt;
+use crate::vad::{Frames, Score, Threshold, Verdict};
+
+/// The recording ends after failed frames this long without intervening speech.
+const FAULT_LIMIT: Frames = Frames::floor(Duration::from_secs(2));
 
 /// Why a recording ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,20 +22,20 @@ pub enum End {
 
 /// When a recording is over.
 ///
-/// Times are counted in whole frames, rounded down, but at least one.
+/// Times are counted in whole [`Frames`], rounded down, but at least one.
 /// Each duration is converted independently so a short recording cap remains valid.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EndpointOptions {
     pub threshold: Threshold,
     /// A recording with speech in it ends after this long without any.
-    pub silence_ms: u32,
+    pub silence: Duration,
     /// Less speech than this in one attempt does not count as speech.
-    pub min_speech_ms: u32,
+    pub min_speech: Duration,
     /// The recording ends when no speech has begun after this long.
-    pub no_speech_timeout_ms: u32,
+    pub no_speech_timeout: Duration,
     /// The recording ends here whatever is in it.
     /// This cap can end a recording before the no-speech timeout.
-    pub max_ms: u32,
+    pub max: Duration,
 }
 
 /// Decides from speech probabilities when a recording is over, while it is being made.
@@ -45,15 +48,15 @@ pub struct EndpointOptions {
 #[derive(Debug, Clone)]
 pub struct Endpointer {
     threshold: Threshold,
-    silence_limit: usize,
-    onset_limit: usize,
-    max_frames: usize,
-    frames: usize,
+    silence_limit: Frames,
+    onset_limit: Frames,
+    max: Frames,
+    frames: Frames,
     /// Only matters until the speech in it qualifies.
     attempt: Attempt,
-    /// Frames since the last speech frame, by what is known about them.
-    silence: usize,
-    unknown: usize,
+    /// Since the last speech frame, by what is known about them.
+    silence: Frames,
+    unknown: Frames,
     qualified: bool,
     end: Option<End>,
 }
@@ -62,13 +65,13 @@ impl Endpointer {
     pub fn new(options: &EndpointOptions) -> Self {
         Self {
             threshold: options.threshold,
-            silence_limit: frames(options.silence_ms),
-            onset_limit: frames(options.no_speech_timeout_ms),
-            max_frames: frames(options.max_ms),
-            frames: 0,
-            attempt: Attempt::new(frames(options.min_speech_ms)),
-            silence: 0,
-            unknown: 0,
+            silence_limit: at_least_one(options.silence),
+            onset_limit: at_least_one(options.no_speech_timeout),
+            max: at_least_one(options.max),
+            frames: Frames::ZERO,
+            attempt: Attempt::new(at_least_one(options.min_speech)),
+            silence: Frames::ZERO,
+            unknown: Frames::ZERO,
             qualified: false,
             end: None,
         }
@@ -94,28 +97,31 @@ impl Endpointer {
     fn advance(&mut self, score: Score) -> Option<End> {
         // Before the frame is counted, so that an attempt already under way at
         // the timeout may finish, but no new one can start.
-        if !self.qualified && self.attempt.speech() == 0 && self.frames >= self.onset_limit {
+        if !self.qualified
+            && self.attempt.speech() == Frames::ZERO
+            && self.frames >= self.onset_limit
+        {
             return Some(End::NoSpeech);
         }
-        self.frames += 1;
+        self.frames += Frames::ONE;
 
         let verdict = self.threshold.verdict(score);
         self.attempt.push(verdict == Verdict::Speech);
         match verdict {
             Verdict::Speech => {
-                self.silence = 0;
-                self.unknown = 0;
+                self.silence = Frames::ZERO;
+                self.unknown = Frames::ZERO;
                 self.qualified |= self.attempt.qualifies();
             }
-            Verdict::Unsure | Verdict::Quiet => self.silence += 1,
-            Verdict::Unknown => self.unknown += 1,
+            Verdict::Unsure | Verdict::Quiet => self.silence += Frames::ONE,
+            Verdict::Unknown => self.unknown += Frames::ONE,
         }
 
         if self.unknown >= FAULT_LIMIT {
             Some(End::Fault)
         } else if self.qualified && self.silence >= self.silence_limit {
             Some(End::Silence)
-        } else if self.frames >= self.max_frames {
+        } else if self.frames >= self.max {
             Some(End::Limit)
         } else {
             None
@@ -135,10 +141,10 @@ mod tests {
     fn endpointer() -> Endpointer {
         Endpointer::new(&EndpointOptions {
             threshold: Threshold::default(),
-            silence_ms: 2000,
-            min_speech_ms: 250,
-            no_speech_timeout_ms: 5000,
-            max_ms: 300_000,
+            silence: Duration::from_secs(2),
+            min_speech: Duration::from_millis(250),
+            no_speech_timeout: Duration::from_secs(5),
+            max: Duration::from_secs(300),
         })
     }
 
@@ -198,12 +204,12 @@ mod tests {
         assert_eq!(run(one), Some((End::Silence, 7 + 61 + 1 + 1)));
         let all = frames(&[(SPEECH, 7), (FAILED, 99)]);
         let mut long_silence = endpointer();
-        long_silence.silence_limit = crate::vad::frames(10_000);
+        long_silence.silence_limit = Frames::floor(Duration::from_secs(10));
         assert_eq!(
             all.into_iter().find_map(|p| long_silence.push(p)),
             Some(End::Fault)
         );
-        assert_eq!(long_silence.frames, 7 + 62);
+        assert_eq!(long_silence.frames, Frames::new(7 + 62));
         assert_eq!(run(frames(&[(FAILED, 99)])), Some((End::Fault, 62)));
         let every_other = frames(&[(SPEECH, 7)])
             .into_iter()
@@ -220,7 +226,7 @@ mod tests {
     #[test]
     fn the_first_end_freezes_evidence_and_reason() {
         let mut detector = endpointer();
-        for _ in 0..FAULT_LIMIT {
+        for _ in 0..FAULT_LIMIT.get() {
             detector.push(FAILED);
         }
         for _ in 0..10 {

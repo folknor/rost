@@ -6,7 +6,7 @@ use tracing::debug;
 use super::wire::{self, Channel, Command, Message, Reader, SampleSpec};
 use super::{Connection, DeviceName, SERVER_LIMIT, Target, refusal};
 
-const PREBUFFER_MS: u32 = 50;
+const PREBUFFER: Duration = Duration::from_millis(50);
 
 impl Connection {
     /// Keep the actual route for diagnostics even when draining fails.
@@ -29,7 +29,7 @@ impl Connection {
                 .unset() // longest queue in the server
                 .bool(false) // corked
                 .unset() // how much to keep in it
-                .u32(spec.bytes_in(PREBUFFER_MS)?.min(length))
+                .u32(spec.bytes_in(PREBUFFER)?.min(length))
                 .unset() // smallest request
                 .u32(0) // not synchronized with another stream
                 .full_volume()

@@ -4,31 +4,33 @@
 //! jobs, so all ranges given to the text count samples from the very start.
 
 use std::ops::Range;
+use std::time::Duration;
 
 use crate::transcribe::policy::LONGEST_CLIP;
-use crate::vad::{Cut, FRAME_SAMPLES, SAMPLE_RATE, Score, Threshold, Verdict, cut_point};
+use crate::vad::{Cut, FRAME_SAMPLES, Frames, Score, Threshold, Verdict, cut_point};
 
-/// Whole detector frames that leave the default margin of silence in
+/// The whole detector frames that leave the default margin of silence in
 /// Whisper's window. A final partial frame can use a little of the margin.
-pub(crate) const PIECE_FRAMES: usize = LONGEST_CLIP / FRAME_SAMPLES;
+pub(crate) const PIECE_FRAMES: Frames = Frames::whole_in(LONGEST_CLIP);
 
-const _: () = assert!(MIN_PIECE_FRAMES <= PIECE_FRAMES);
+const _: () = assert!(MIN_PIECE_FRAMES.get() <= PIECE_FRAMES.get());
 
-/// No cut comes earlier than this in a piece (10s), since whisper does better
+/// No cut comes earlier than this in a piece, since whisper does better
 /// with more to go on.
-const MIN_PIECE_FRAMES: usize = 10 * SAMPLE_RATE / FRAME_SAMPLES;
+const MIN_PIECE_FRAMES: Frames = Frames::floor(Duration::from_secs(10));
 
-/// The fewest quiet frames that set the submit word apart from what was
+/// The shortest quiet that sets the submit word apart from what was
 /// said before it. A phrase like "Hey Jarvis" can have a pause of 260ms inside.
-const MIN_WORD_GAP: usize = 10;
+const MIN_WORD_GAP: Frames = Frames::floor(Duration::from_millis(320));
 
 /// Maximum post-pause audio we are willing to discard as a submit word.
 /// Classifier windows depend on the model, and a score rise does not locate
 /// the start of the word. This two-second limit protects dictated speech.
-const MAX_WORD_FRAMES: usize = 2 * SAMPLE_RATE / FRAME_SAMPLES;
+const MAX_WORD_FRAMES: Frames = Frames::floor(Duration::from_secs(2));
 
 /// A piece cut off a recording, or its last piece.
 pub(crate) struct Sealed {
+    /// In samples, from the start of the recording.
     pub range: Range<usize>,
     pub kind: Seal,
 }
@@ -54,17 +56,21 @@ impl Sealed {
     }
 }
 
+/// Frames count from the start of the open piece, samples from the start of
+/// the recording. Only this type knows where the piece starts, so only it
+/// converts between the two.
+///
 /// The listener feeds and seals pieces. The live text reads only the audio
 /// and the sample ranges eligible for a preview or a speculative final.
 pub(crate) struct Boundary {
     threshold: Threshold,
     scores: Vec<Score>,
     audio: Vec<f32>,
-    // Start of the scored frames in audio. Live keeps the prefix for pending jobs.
+    // Start of the scored frames in audio, in samples. Live keeps the prefix for pending jobs.
     open: usize,
     ended: bool,
-    // Quiet frames immediately before this piece. The recording starts after a long pause.
-    quiet_before: usize,
+    // Quiet immediately before this piece. The recording starts after a long pause.
+    quiet_before: Frames,
 }
 
 impl Boundary {
@@ -89,12 +95,16 @@ impl Boundary {
     }
 
     /// Whole frames in the growing piece.
-    fn frames(&self) -> usize {
-        self.scores.len()
+    fn frames(&self) -> Frames {
+        Frames::new(self.scores.len())
+    }
+
+    fn scores(&self, frames: Range<Frames>) -> &[Score] {
+        &self.scores[frames.start.get()..frames.end.get()]
     }
 
     fn check_alignment(&self) {
-        debug_assert_eq!(self.audio.len() - self.open, self.frames() * FRAME_SAMPLES);
+        debug_assert_eq!(self.audio.len() - self.open, self.frames().samples());
     }
 
     pub(crate) fn audio(&self) -> &[f32] {
@@ -109,29 +119,29 @@ impl Boundary {
         self.ended
     }
 
-    fn frame_of(&self, sample: usize) -> usize {
-        (sample - self.open) / FRAME_SAMPLES
+    fn frame_of(&self, sample: usize) -> Frames {
+        Frames::whole_in(sample - self.open)
     }
 
-    fn sample_of(&self, frame: usize) -> usize {
-        self.open + frame * FRAME_SAMPLES
+    fn sample_of(&self, frame: Frames) -> usize {
+        self.open + frame.samples()
     }
 
     /// A final keeps even uncertain speech and detector failures. Only
     /// known quiet frames can be skipped or counted toward a pause.
-    fn audible(&self, frames: Range<usize>) -> bool {
-        self.scores[frames]
+    fn audible(&self, frames: Range<Frames>) -> bool {
+        self.scores(frames)
             .iter()
             .any(|&p| self.threshold.verdict(p) != Verdict::Quiet)
     }
 
     /// A preview needs positive evidence of speech. So does a submit word.
-    fn first_speech(&self, frames: Range<usize>) -> Option<usize> {
+    fn first_speech(&self, frames: Range<Frames>) -> Option<Frames> {
         let start = frames.start;
-        self.scores[frames]
+        self.scores(frames)
             .iter()
             .position(|&p| self.threshold.verdict(p) == Verdict::Speech)
-            .map(|at| start + at)
+            .map(|at| start + Frames::new(at))
     }
 
     /// Speech in the open piece still missing from the replacement display.
@@ -150,7 +160,7 @@ impl Boundary {
     /// Only speculate on an end already in the audio. Ordinary trailing
     /// silence is part of the final, so predicting its length is unsafe.
     pub(crate) fn candidate(&self, submit: bool) -> Option<Range<usize>> {
-        const CUT_HEAD_START: usize = 2 * SAMPLE_RATE / FRAME_SAMPLES;
+        const CUT_HEAD_START: Frames = Frames::floor(Duration::from_secs(2));
         let word = if submit { self.last_word_start() } else { None };
         let at = word.or_else(|| {
             if self.frames() < PIECE_FRAMES - CUT_HEAD_START {
@@ -161,7 +171,8 @@ impl Boundary {
             // A full piece has already been cut before we get here.
             self.audible(at..self.frames()).then_some(at)
         })?;
-        self.audible(0..at).then(|| self.open..self.sample_of(at))
+        self.audible(Frames::ZERO..at)
+            .then(|| self.open..self.sample_of(at))
     }
 
     /// Refresh the last preview window, rolling over at a pause after
@@ -169,12 +180,12 @@ impl Boundary {
     /// when the worker is catching up. Convert the previous sample range
     /// to whole frames in the open piece and return an absolute sample range.
     pub(crate) fn preview(&self, previous: &Range<usize>) -> Option<Range<usize>> {
-        const PREFER: usize = (6 * SAMPLE_RATE).div_ceil(FRAME_SAMPLES);
-        const ROLL: usize = 8 * SAMPLE_RATE / FRAME_SAMPLES;
-        const LIMIT: usize = 10 * SAMPLE_RATE / FRAME_SAMPLES;
-        const PAUSE: usize = 3;
-        const LEAD_IN: usize = 10;
-        const MINIMUM: usize = 4;
+        const PREFER: Frames = Frames::ceil(Duration::from_secs(6));
+        const ROLL: Frames = Frames::floor(Duration::from_secs(8));
+        const LIMIT: Frames = Frames::floor(Duration::from_secs(10));
+        const PAUSE: Frames = Frames::new(3);
+        const LEAD_IN: Frames = Frames::floor(Duration::from_millis(320));
+        const MINIMUM: Frames = Frames::new(4);
 
         let through = self.frame_of(previous.end.max(self.open));
         if through == self.frames() {
@@ -186,12 +197,13 @@ impl Boundary {
         let mut start = if roll { through } else { from };
         // Skip long silence but leave a little lead-in for soft beginnings.
         let first = self.first_speech(start..self.frames())?;
+        const { assert!(LEAD_IN.get() <= ROLL.get()) };
         if first - start >= ROLL {
-            start = first.saturating_sub(LEAD_IN).max(start);
+            start = first - LEAD_IN;
         }
         let mut end = self.frames();
         if end - start > LIMIT {
-            let window = &self.scores[start..start + LIMIT];
+            let window = self.scores(start..start + LIMIT);
             end = start + cut_point(window, self.threshold, ROLL).at;
         }
         // Below the minimum the engine has too little audio to give text.
@@ -206,13 +218,15 @@ impl Boundary {
             return None;
         }
         let cut = self.proposed_cut();
-        let quiet = !self.audible(0..cut.at);
-        self.quiet_before = self.scores[..cut.at]
+        let quiet = !self.audible(Frames::ZERO..cut.at);
+        let quiet_before = self
+            .scores(Frames::ZERO..cut.at)
             .iter()
             .rev()
             .take_while(|&&p| self.threshold.verdict(p) == Verdict::Quiet)
             .count();
-        self.scores.drain(..cut.at);
+        self.quiet_before = Frames::new(quiet_before);
+        self.scores.drain(..cut.at.get());
         let start = self.open;
         self.open = self.sample_of(cut.at);
         self.check_alignment();
@@ -234,7 +248,7 @@ impl Boundary {
         assert!(!self.ended, "already finished");
         assert!(tail.len() < FRAME_SAMPLES, "tail contains a whole frame");
         // A tail alone is too short to transcribe. It only extends an audible piece.
-        let quiet = !self.audible(0..self.frames());
+        let quiet = !self.audible(Frames::ZERO..self.frames());
         self.audio.extend_from_slice(tail);
         let range = self.open..self.audio.len();
         self.open = range.end;
@@ -253,7 +267,7 @@ impl Boundary {
         let Some(start) = self.last_word_start() else {
             return false;
         };
-        self.scores.truncate(start);
+        self.scores.truncate(start.get());
         self.audio.truncate(self.sample_of(start));
         self.check_alignment();
         true
@@ -261,15 +275,15 @@ impl Boundary {
 
     /// `None` also if there is no speech after the last clear pause. A softly
     /// spoken word may look like that, and what comes before was dictated.
-    fn last_word_start(&self) -> Option<usize> {
+    fn last_word_start(&self) -> Option<Frames> {
         let mut start = self.frames();
-        let mut gap = 0;
+        let mut gap = Frames::ZERO;
         for (i, &p) in self.scores.iter().enumerate().rev() {
             if self.threshold.verdict(p) == Verdict::Quiet {
-                gap += 1;
+                gap += Frames::ONE;
             } else {
-                gap = 0;
-                start = i;
+                gap = Frames::ZERO;
+                start = Frames::new(i);
             }
             if gap == MIN_WORD_GAP {
                 break;

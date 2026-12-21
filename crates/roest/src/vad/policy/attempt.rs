@@ -1,22 +1,26 @@
-/// Frames without speech that are still part of one attempt to speak. After a longer gap the
+use std::time::Duration;
+
+use crate::vad::Frames;
+
+/// Time without speech that is still part of one attempt to speak. After a longer gap the
 /// evidence starts over, so that separate clicks do not add up to speech.
 /// Use the same gap for clip grouping and live speech qualification.
-const MAX_GAP: usize = 10;
+const MAX_GAP: Frames = Frames::floor(Duration::from_millis(320));
 
 /// Counts the speech in one attempt to speak.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Attempt {
-    minimum: usize,
-    speech: usize,
-    gap: usize,
+    minimum: Frames,
+    speech: Frames,
+    gap: Frames,
 }
 
 impl Attempt {
-    pub fn new(minimum: usize) -> Self {
+    pub fn new(minimum: Frames) -> Self {
         Self {
             minimum,
-            speech: 0,
-            gap: 0,
+            speech: Frames::ZERO,
+            gap: Frames::ZERO,
         }
     }
 
@@ -27,18 +31,18 @@ impl Attempt {
     /// Adds the next frame.
     pub fn push(&mut self, is_speech: bool) {
         if is_speech {
-            self.speech += 1;
-            self.gap = 0;
+            self.speech += Frames::ONE;
+            self.gap = Frames::ZERO;
         } else {
-            self.gap += 1;
+            self.gap += Frames::ONE;
             if self.gap > MAX_GAP {
-                self.speech = 0;
+                self.speech = Frames::ZERO;
             }
         }
     }
 
-    /// The frames of speech in the attempt under way. 0 if there is none.
-    pub fn speech(self) -> usize {
+    /// The speech in the attempt under way. Zero if there is none.
+    pub fn speech(self) -> Frames {
         self.speech
     }
 }

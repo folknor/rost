@@ -1,6 +1,7 @@
 use super::ModelError;
 use std::fmt;
 use std::path::PathBuf;
+use std::time::Duration;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -101,7 +102,7 @@ pub enum OptionError {
         samples: usize,
     },
     RangeTooShort {
-        max_ms: u32,
+        max: Duration,
     },
 }
 
@@ -125,9 +126,9 @@ impl fmt::Display for OptionError {
                 f,
                 "{samples} samples need {expected} frame probabilities, got {actual}"
             ),
-            Self::RangeTooShort { max_ms } => write!(
+            Self::RangeTooShort { max } => write!(
                 f,
-                "ranges of at most {max_ms} ms are too short to divide speech into"
+                "ranges of at most {max:?} are too short to divide speech into"
             ),
         }
     }

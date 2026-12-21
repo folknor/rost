@@ -6,7 +6,8 @@ use super::search::{Attempt, Choice, Random, Search, Text};
 use super::{DecodedWindow, Plan, Rules, Window, probability, segments};
 use crate::decoder::Decoder;
 use crate::token_model::{Scored, Selection, Step, TokenModel};
-use crate::{Cancel, Result, Segment, vocab::Vocab};
+use crate::transcript::WindowSegment;
+use crate::{Cancel, Frames, Result, vocab::Vocab};
 
 /// Independent audio with a common model and options. A short search
 /// can start sampling while another is still doing beam search.
@@ -63,7 +64,7 @@ impl<'a> Session<'a> {
         plan: &'a Plan,
         window: Window,
     ) -> Result<Self> {
-        assert!(window.longest_advance() > 0);
+        assert!(window.longest_advance() > Frames::ZERO);
         debug_assert!(model.max_beams() >= plan.capacity);
         let first = if plan.fallback.as_slice().is_empty() {
             Vec::new()
@@ -212,17 +213,20 @@ impl<'a> Session<'a> {
         } else {
             #[allow(clippy::cast_possible_truncation)]
             let avg_logprob = text.avg_logprob() as f32;
-            segments::cut(text.counted(), vocab, window, |start, end, text| Segment {
-                start,
-                end,
-                text,
-                no_speech_prob: self.no_speech_prob,
-                avg_logprob,
+            segments::cut(text.counted(), vocab, window, |start, end, text| {
+                WindowSegment {
+                    start,
+                    end,
+                    text,
+                    no_speech_prob: self.no_speech_prob,
+                    avg_logprob,
+                }
             })
         };
         Ok((
             DecodedWindow {
                 report: crate::WindowReport {
+                    start: window.start.duration(),
                     dropped_as_silence,
                     stop: text.stop,
                     winning_temperature: text.temperature,

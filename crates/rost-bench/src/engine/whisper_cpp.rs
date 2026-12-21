@@ -17,7 +17,7 @@ pub fn transcribe(args: &Run<'_>, samples: &[f32], options: &TranscribeOptions) 
     let load = start.elapsed();
 
     ensure!(
-        usize::try_from(context.n_audio_ctx())? == WINDOW_POSITIONS,
+        usize::try_from(context.n_audio_ctx())? == WINDOW_POSITIONS.get(),
         "whisper.cpp comparison requires a standard 30 s audio window"
     );
     let mut outcome = Outcome {
@@ -111,10 +111,10 @@ fn parameters(options: &TranscribeOptions, threads: i32) -> Result<FullParams<'s
             patience: -1.0,
         }
     });
-    let AudioContext::Positions(positions) = audio_context else {
+    let AudioContext::Fixed(length) = audio_context else {
         anyhow::bail!("whisper.cpp comparison needs one fixed window size");
     };
-    params.set_audio_ctx(i32::try_from(positions.get())?);
+    params.set_audio_ctx(i32::try_from(length.positions().get())?);
     params.set_n_threads(threads);
     params.set_language(Some(language.code()));
     params.set_no_context(true);
@@ -141,7 +141,9 @@ mod tests {
     #[test]
     fn comparison_accepts_the_current_policy_with_or_without_fallback() {
         let mut options = policy::Policy {
-            audio_context: AudioContext::Positions(crate::cli::Window::Fit.fixed(100, 16000)),
+            audio_context: AudioContext::Fixed(
+                crate::cli::Window::Fit.fixed(policy::CONTEXT_MARGIN, 16000),
+            ),
             ..Default::default()
         }
         .options();

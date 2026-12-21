@@ -1,11 +1,12 @@
 use super::{DictationId, Dropped, Error, Kept, Role, Score};
 use crate::Probability;
+use crate::audio::StreamPosition;
 use crate::vad::FrameError;
 
 /// One classifier's result and the exclusive end sample of its embedding.
 #[derive(Debug)]
 pub struct Classification {
-    pub at: u64,
+    pub at: StreamPosition,
     pub role: Role,
     pub result: Result<Score, Error>,
 }
@@ -27,7 +28,7 @@ pub enum WordObservation<'a> {
 
 impl WordObservation<'_> {
     /// Each successful classification in time order.
-    pub fn scores(self) -> impl Iterator<Item = (u64, Role, Score)> {
+    pub fn scores(self) -> impl Iterator<Item = (StreamPosition, Role, Score)> {
         let results = match self {
             Self::Chunk {
                 classifications: Ok(results),

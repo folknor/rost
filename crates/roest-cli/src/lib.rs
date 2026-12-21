@@ -38,15 +38,9 @@ mod report {
 // Deliver one detector frame per chunk so the listener can borrow it directly.
 // The server fragment and capture queue use the same frame duration.
 const CHUNK_SAMPLES: usize = roest::vad::FRAME_SAMPLES;
-const SAMPLE_RATE: usize = roest::vad::SAMPLE_RATE;
-const _: () = assert!(SAMPLE_RATE == roest_whisper::SAMPLE_RATE);
-const _: () = assert!(SAMPLE_RATE == roest::wav::SAMPLE_RATE as usize);
-
-fn seconds(samples: usize) -> f32 {
-    samples as f32 / SAMPLE_RATE as f32
-}
 
 use config::Config;
+use roest::audio::SAMPLE_RATE;
 
 /// Diagnostic cadence in 16 kHz audio, carrying fractional frames forward.
 #[derive(Default)]

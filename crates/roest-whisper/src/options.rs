@@ -6,7 +6,7 @@ use std::num::NonZeroUsize;
 use std::{fmt, str::FromStr};
 
 use crate::error::{Error, OptionError, Result};
-use crate::{FRAMES_PER_POSITION, Language, WINDOW_POSITIONS};
+use crate::{ContextLength, Frames, Language, Positions};
 
 mod thresholds;
 pub use thresholds::{AverageLogProb, Entropy, NoSpeechProb, Thresholds};
@@ -208,54 +208,30 @@ impl Default for TemperatureLadder {
     }
 }
 
-/// A nonempty part of the encoder window, in positions of 20 ms.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Positions(usize);
-
-impl Positions {
-    pub fn get(self) -> usize {
-        self.0
-    }
-}
-
-impl TryFrom<usize> for Positions {
-    type Error = Error;
-
-    fn try_from(positions: usize) -> Result<Self> {
-        if (1..=WINDOW_POSITIONS).contains(&positions) {
-            Ok(Self(positions))
-        } else {
-            Err(Error::Options(OptionError::AudioContext { positions }))
-        }
-    }
-}
-
 /// How much of the encoder's 30 s window to compute. Short clips gain
 /// from a short context, but too little silence after the audio hurts accuracy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AudioContext {
     Full,
-    /// Audio left plus a margin in positions, bounded by the full window.
+    /// Audio left plus a margin, bounded by the full window.
     Fit {
-        margin: usize,
-        minimum: Option<Positions>,
+        margin: Positions,
+        minimum: Option<ContextLength>,
     },
-    /// Fixed size even if the audio takes several windows.
-    Positions(Positions),
+    /// The same even if the audio takes several windows.
+    Fixed(ContextLength),
 }
 
 impl AudioContext {
-    /// Encoder positions for the remaining mel frames.
-    pub fn positions(self, frames: usize) -> Positions {
+    /// What to encode with this much of the clip left.
+    pub fn length(self, remaining: Frames) -> ContextLength {
         match self {
-            Self::Full => Positions(WINDOW_POSITIONS),
-            Self::Fit { margin, minimum } => Positions(
-                frames
-                    .div_ceil(FRAMES_PER_POSITION)
-                    .saturating_add(margin)
-                    .clamp(minimum.map_or(1, Positions::get), WINDOW_POSITIONS),
+            Self::Full => ContextLength::FULL,
+            Self::Fit { margin, minimum } => ContextLength::fitting(
+                Positions::covering(remaining).saturating_add(margin),
+                minimum,
             ),
-            Self::Positions(n) => n,
+            Self::Fixed(length) => length,
         }
     }
 }

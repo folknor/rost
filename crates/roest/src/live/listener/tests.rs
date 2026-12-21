@@ -1,18 +1,21 @@
+use std::time::Duration;
+
 use super::*;
 use crate::listen::Heard;
-use crate::segmentation::PIECE_FRAMES;
 use crate::vad::{EndpointOptions, FRAME_SAMPLES, Score, Threshold};
 
+/// Frames in a full piece, to index scripted scores with.
+const PIECE_FRAMES: usize = crate::segmentation::PIECE_FRAMES.get();
 const SPEECH: Score = Score::heard(0.9);
 const QUIET: Score = Score::heard(0.1);
 
 fn endpoint() -> EndpointOptions {
     EndpointOptions {
         threshold: Threshold::default(),
-        silence_ms: 2000,
-        min_speech_ms: 250,
-        no_speech_timeout_ms: 90_000,
-        max_ms: 300_000,
+        silence: Duration::from_secs(2),
+        min_speech: Duration::from_millis(250),
+        no_speech_timeout: Duration::from_secs(90),
+        max: Duration::from_secs(300),
     }
 }
 

@@ -4,7 +4,7 @@ use super::inputs::Inputs;
 use super::job::{Guess, Job, Pending, Request};
 use crate::segmentation::Boundary;
 use crate::transcribe::join;
-use crate::vad::FRAME_SAMPLES;
+use crate::vad::Frames;
 
 /// What is on screen, and the piece that will replace it at a cut.
 #[derive(Clone)]
@@ -29,6 +29,9 @@ pub(super) struct Preview {
     range: Range<usize>,
     pending: Option<Pending>,
 }
+
+/// Fast guesses wait for a second reading until this much more was heard.
+const LONGEST_WAIT: Frames = Frames::new(8);
 
 impl Preview {
     /// A cut can leave more than one preview window after it. Keep the
@@ -87,7 +90,7 @@ impl Preview {
         // complete guess that survived one more decode. Never hold a
         // correction beyond the first result eight frames later,
         // or wait for agreement on a slow worker or across a roll.
-        if roll || range.end - self.visible_end >= 8 * FRAME_SAMPLES || text == self.visible {
+        if roll || range.end - self.visible_end >= LONGEST_WAIT.samples() || text == self.visible {
             self.visible.clone_from(&text);
             self.visible_end = range.end;
         } else if !self.tail.is_empty()

@@ -1,46 +1,47 @@
 use std::ops::Range;
+use std::time::Duration;
 
 use super::attempt::Attempt;
-use super::{Threshold, Verdict, cut_point};
+use super::{Threshold, Verdict, at_least_one, cut_point};
 use crate::Probability;
-use crate::vad::{Error, FRAME_SAMPLES, OptionError, Score, frames, whole_frames};
+use crate::vad::{Error, FRAME_SAMPLES, Frames, OptionError, Score};
 
 /// What counts as speech in a clip, and how to divide it.
 ///
-/// Times are counted in whole frames, rounded down, with a minimum of one except for padding.
+/// Times are counted in whole [`Frames`], rounded down, with a minimum of one except for padding.
 /// The cutting algorithm requires a maximum of at least three frames.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClipOptions {
     pub threshold: Threshold,
     /// Less speech than this in one attempt to speak does not count, unless it
     /// is near some that does.
-    pub min_speech_ms: u32,
+    pub min_speech: Duration,
     /// Speech on either side of a silence shorter than this stays together. Below
     /// 350 ms it makes no difference: such gaps also occur inside words.
-    pub min_silence_ms: u32,
+    pub min_silence: Duration,
     /// Audio to keep before and after speech. Soft beginnings and ends of words
     /// are often below the threshold.
-    pub padding_ms: u32,
+    pub padding: Duration,
     /// The longest range, padding included. One that would be longer is divided,
     /// at a pause if there is one, into parts of at least a third of this.
-    pub max_ms: u32,
+    pub max: Duration,
 }
 
 impl ClipOptions {
     /// Use the usual speech, silence and padding thresholds. The caller
-    /// supplies the longest clip its recognizer should receive, in milliseconds.
-    pub fn new(max_ms: u32) -> Self {
+    /// supplies the longest clip its recognizer should receive.
+    pub fn new(max: Duration) -> Self {
         Self {
             threshold: Threshold::default(),
-            min_speech_ms: 100,
-            min_silence_ms: 1000,
-            padding_ms: 300,
-            max_ms,
+            min_speech: Duration::from_millis(100),
+            min_silence: Duration::from_secs(1),
+            padding: Duration::from_millis(300),
+            max,
         }
     }
 }
 
-/// Speech with only short gaps in it, as frames.
+/// Speech with only short gaps in it, as the indices of its scores.
 struct Spoken {
     frames: Range<usize>,
     qualified: bool,
@@ -89,16 +90,15 @@ pub(in crate::vad) fn scored_ranges(
     options: &ClipOptions,
 ) -> Result<Vec<Range<usize>>, OptionError> {
     debug_assert_eq!(scores.len(), samples.div_ceil(FRAME_SAMPLES));
-    let longest = frames(options.max_ms);
+    // From here on frames are indices of `scores`.
+    let longest = at_least_one(options.max).get();
     let shortest = longest / 3;
     if shortest == 0 {
-        return Err(OptionError::RangeTooShort {
-            max_ms: options.max_ms,
-        });
+        return Err(OptionError::RangeTooShort { max: options.max });
     }
 
     let stretches = stretches(scores, options);
-    let padding = whole_frames(options.padding_ms);
+    let padding = Frames::floor(options.padding).get();
     // Stretches are built from ordered, disjoint attempts and only merged
     // with their immediate predecessor, so adjacent gaps cannot underflow.
     let mut ranges = Vec::new();
@@ -117,7 +117,13 @@ pub(in crate::vad) fn scored_ranges(
         while end - start > longest {
             // Leaves enough for another part.
             let latest = start + longest.min(end - start - shortest);
-            let cut = cut_point(&scores[start..latest], options.threshold, shortest).at;
+            let cut = cut_point(
+                &scores[start..latest],
+                options.threshold,
+                Frames::new(shortest),
+            )
+            .at
+            .get();
             ranges.push(start..start + cut);
             start += cut;
         }
@@ -130,7 +136,7 @@ pub(in crate::vad) fn scored_ranges(
 
 /// The stretches of frames that belong together, from speech to speech.
 fn stretches(scores: &[Score], options: &ClipOptions) -> Vec<Range<usize>> {
-    let min_silence = frames(options.min_silence_ms);
+    let min_silence = at_least_one(options.min_silence).get();
     let attempts = attempts(scores, options);
     // Only the closest qualifying attempt on each side can be needed.
     // Advance the iterator once per qualifying attempt, so short bursts
@@ -167,7 +173,7 @@ fn stretches(scores: &[Score], options: &ClipOptions) -> Vec<Range<usize>> {
 
 fn attempts(scores: &[Score], options: &ClipOptions) -> Vec<Spoken> {
     let mut attempts: Vec<Spoken> = Vec::new();
-    let mut attempt = Attempt::new(frames(options.min_speech_ms));
+    let mut attempt = Attempt::new(at_least_one(options.min_speech));
     for (i, &score) in scores.iter().enumerate() {
         let is_speech = options.threshold.verdict(score) == Verdict::Speech;
         attempt.push(is_speech);
@@ -175,7 +181,7 @@ fn attempts(scores: &[Score], options: &ClipOptions) -> Vec<Spoken> {
             continue;
         }
         match attempts.last_mut() {
-            Some(last) if attempt.speech() > 1 => {
+            Some(last) if attempt.speech() > Frames::ONE => {
                 last.frames.end = i + 1;
                 last.qualified = attempt.qualifies();
             }
@@ -199,7 +205,7 @@ mod tests {
     /// Three frames of speech are enough, 31 without divide it, 9 are kept on
     /// each side, and 99 are the most in a range.
     fn options() -> ClipOptions {
-        ClipOptions::new(99 * 32)
+        ClipOptions::new(Frames::new(99).duration())
     }
 
     /// The ranges in frames, for a clip that is a whole number of them.
@@ -264,14 +270,14 @@ mod tests {
         assert_eq!(with_gap(30), [(0, 40)]);
         assert_eq!(with_gap(31), [(0, 14), (27, 41)]);
         let mut short = options();
-        short.min_silence_ms = 160;
+        short.min_silence = Duration::from_millis(160);
         // Too short a gap for the padding of both: one frame is nobody's.
         let mut probabilities = [SPEECH; 15];
         probabilities[5..10].fill(QUIET);
         // Within one attempt a gap is never long enough to divide it.
         let found = speech_ranges(&probabilities, 15 * FRAME_SAMPLES, &short).expect("ranges");
         assert_eq!(found.len(), 1);
-        short.min_silence_ms = 352;
+        short.min_silence = Duration::from_millis(352);
         let mut probabilities = [SPEECH; 21];
         probabilities[5..16].fill(QUIET);
         let found = speech_ranges(&probabilities, 21 * FRAME_SAMPLES, &short).expect("ranges");
@@ -323,7 +329,7 @@ mod tests {
     #[test]
     fn ranges_must_have_room_to_divide() {
         let options = ClipOptions {
-            max_ms: 64,
+            max: Frames::new(2).duration(),
             ..options()
         };
         assert!(speech_ranges(&[], 0, &options).is_err());

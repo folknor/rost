@@ -400,7 +400,7 @@ mod tests {
     /// An encoded window that is nothing but noise.
     fn audio(positions: usize, seed: u32) -> EncoderState {
         let mut state = EncoderState::default();
-        state.positions = positions;
+        state.length = Some(positions.try_into().expect("a context length"));
         state.rows = reference::noise(positions * STATE, seed);
         state
     }
@@ -531,6 +531,7 @@ mod tests {
 
     #[test]
     fn a_single_stream_can_request_both_ranked_and_raw_rows() {
+        use crate::Frames;
         use crate::token_model::Window;
         use crate::token_model::scoring::{Progress, RankRequest, Rules};
         use crate::vocab::{SpecialTokens, Vocab};
@@ -554,9 +555,9 @@ mod tests {
         let rules = Rules::new(
             &vocab,
             Window {
-                start: 0,
-                encoded: 8,
-                remaining: 8,
+                start: Frames::ZERO,
+                length: 4.try_into().expect("length"),
+                remaining: Frames::new(8),
             },
             true,
             false,

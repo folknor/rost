@@ -3,6 +3,7 @@
 
 use std::num::NonZeroUsize;
 
+use crate::Frames;
 use crate::kernels::{Compute, Isa, LayerNorm, Linear, Q5_0_BLOCK, Q5_0_BLOCK_BYTES, dequantize};
 use crate::mel::Mel;
 use crate::model::{
@@ -332,7 +333,7 @@ impl Tiny {
         let frames: Table = (first..first + 2 * positions)
             .map(|frame| {
                 let mut row = vec![0.0; BINS];
-                mel.copy_window(frame, &mut row);
+                mel.after(Frames::new(frame)).copy_to(&mut row);
                 row.into_iter().map(f64::from).collect()
             })
             .collect();

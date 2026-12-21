@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 use roest::transcribe::policy;
-use roest_whisper::{AudioContext, BeamWidth};
+use roest_whisper::{AudioContext, BeamWidth, Positions};
 
 use crate::cli::{Cache, Switch, Weights, Window};
 use crate::engine::{self, Run};
@@ -36,7 +36,7 @@ pub struct Args {
     context: ContextMode,
     /// Positions of silence after the audio with `--context fit`
     #[arg(long)]
-    margin: u16,
+    margin: Positions,
     /// Text the model reads before the speech. Only for this crate's engine
     #[arg(long, required_if_eq("engine", "rost"))]
     prompt: Option<String>,
@@ -110,13 +110,13 @@ pub fn run(args: &Args) -> Result<()> {
         passes: args.passes,
     };
     let samples = wav::read(&args.recording)?;
-    let positions = args.context.window().fixed(args.margin, samples.len());
+    let length = args.context.window().fixed(args.margin, samples.len());
     let options = policy::Policy {
         language: policy::LANGUAGE,
         beam: args.beam,
         prompt,
         fallback: args.fallback.into(),
-        audio_context: AudioContext::Positions(positions),
+        audio_context: AudioContext::Fixed(length),
     }
     .options();
     let outcome = match config {
@@ -145,7 +145,7 @@ pub fn run(args: &Args) -> Result<()> {
         threads_used: outcome.threads_used,
         beam: args.beam.get(),
         fallback: args.fallback == Switch::On,
-        audio_context: positions.get(),
+        audio_context: length.positions().get(),
         samples: samples.len(),
         load_us: micros(outcome.load),
         best_pass_us: passes.iter().copied().min().context("no passes")?,

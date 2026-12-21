@@ -1,27 +1,26 @@
 use super::*;
 
 #[test]
-fn audio_context_counts_positions_not_frames() {
+fn audio_context_fits_whole_positions_plus_the_margin() {
+    let length = |context: AudioContext, frames| context.length(Frames::new(frames));
+    let positions = |context, frames| length(context, frames).positions().get();
     let fit = AudioContext::Fit {
-        margin: 0,
+        margin: Positions::default(),
         minimum: None,
     };
-    assert_eq!(fit.positions(500).get(), 250);
-    assert_eq!(fit.positions(501).get(), 251);
-    assert_eq!(fit.positions(9000).get(), WINDOW_POSITIONS);
-    assert_eq!(fit.positions(0).get(), 1);
+    assert_eq!(positions(fit, 500), 250);
+    assert_eq!(positions(fit, 501), 251);
+    assert_eq!(length(fit, 9000), ContextLength::FULL);
+    assert_eq!(positions(fit, 0), 1);
     let wide = AudioContext::Fit {
-        margin: 64,
+        margin: Positions::new(64),
         minimum: Some(300.try_into().expect("minimum")),
     };
-    assert_eq!(wide.positions(500).get(), 314);
-    assert_eq!(wide.positions(100).get(), 300);
-    assert_eq!(AudioContext::Full.positions(1).get(), WINDOW_POSITIONS);
-    let fixed = AudioContext::Positions(7.try_into().expect("fixed"));
-    assert_eq!(fixed.positions(1).get(), 7);
-    assert!(Positions::try_from(WINDOW_POSITIONS).is_ok());
-    assert!(Positions::try_from(WINDOW_POSITIONS + 1).is_err());
-    assert!(Positions::try_from(0).is_err());
+    assert_eq!(positions(wide, 500), 314);
+    assert_eq!(positions(wide, 100), 300);
+    assert_eq!(length(AudioContext::Full, 1), ContextLength::FULL);
+    let fixed = AudioContext::Fixed(7.try_into().expect("fixed"));
+    assert_eq!(positions(fixed, 1), 7);
 }
 
 #[test]

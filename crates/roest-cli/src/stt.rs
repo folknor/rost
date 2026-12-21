@@ -3,7 +3,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use roest::live::{Decoders, Dictation, Settings, Source, Update};
 use roest::transcribe::{Note, policy};
-use roest_whisper::{Cancel, Engine, EngineOptions, SAMPLE_RATE, TranscribeOptions};
+use roest_whisper::{Cancel, Engine, EngineOptions, TranscribeOptions};
 use tracing::{debug, info, warn};
 
 use crate::config::SttConfig;
@@ -33,7 +33,7 @@ pub fn decoders(config: &SttConfig, previews: bool) -> Result<Arc<Decoders>> {
     let report = decoders
         .engine()
         .transcribe(
-            &[0.0; SAMPLE_RATE],
+            &[0.0; crate::SAMPLE_RATE],
             decoders.final_options(),
             Cancel::never(),
         )

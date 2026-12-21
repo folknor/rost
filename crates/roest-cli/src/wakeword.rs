@@ -248,7 +248,7 @@ mod tests {
                 peak: 0.5,
                 classifications: Ok(&[Classification {
                     role: Role::Cancel,
-                    at: 1280,
+                    at: roest::audio::StreamPosition::new(1280),
                     result: Err(error()),
                 }]),
             })

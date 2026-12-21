@@ -4,6 +4,8 @@
 //! The tags, the command numbers and the order of the fields are adapted from
 //! the crate `pulseaudio`, see `THIRD-PARTY-NOTICES.md`.
 
+use std::time::Duration;
+
 use anyhow::{Context, Result, bail, ensure};
 
 /// The protocol version røst speaks. Servers answer in the layouts of the
@@ -97,10 +99,10 @@ impl SampleSpec {
     }
 
     /// Round down to whole sample frames, even at rates like 22050 Hz.
-    pub fn bytes_in(self, milliseconds: u32) -> Result<u32> {
-        let frames = u64::from(self.rate) * u64::from(milliseconds) / 1000;
+    pub fn bytes_in(self, time: Duration) -> Result<u32> {
+        let frames = u128::from(self.rate) * time.as_nanos() / 1_000_000_000;
         Ok(u32::try_from(
-            frames * u64::from(self.channels) * SAMPLE_BYTES as u64,
+            frames * u128::from(self.channels) * SAMPLE_BYTES as u128,
         )?)
     }
 }
@@ -442,9 +444,18 @@ mod tests {
 
     #[test]
     fn durations_count_complete_samples_at_the_requested_rate() -> Result<()> {
-        assert_eq!(SampleSpec::mono_float(22_050).bytes_in(50)?, 1102 * 4);
-        assert_eq!(SampleSpec::mono_float(800).bytes_in(50)?, 40 * 4);
-        assert_eq!(SampleSpec::mono_float(16_000).bytes_in(32)?, 2048);
+        assert_eq!(
+            SampleSpec::mono_float(22_050).bytes_in(Duration::from_millis(50))?,
+            1102 * 4
+        );
+        assert_eq!(
+            SampleSpec::mono_float(800).bytes_in(Duration::from_millis(50))?,
+            40 * 4
+        );
+        assert_eq!(
+            SampleSpec::mono_float(16_000).bytes_in(Duration::from_millis(32))?,
+            2048
+        );
         Ok(())
     }
 

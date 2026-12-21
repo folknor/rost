@@ -3,10 +3,12 @@ use std::time::Duration;
 use roest_whisper::{Segment, Transcript};
 
 use super::*;
+use crate::audio::SAMPLE_RATE;
 use crate::listen::{Heard, Kept, Progress, Recording};
-use crate::segmentation::PIECE_FRAMES;
-use crate::vad::{FRAME_SAMPLES, FrameBuffer, SAMPLE_RATE, Score, Threshold};
+use crate::vad::{FRAME_SAMPLES, FrameBuffer, Score, Threshold};
 
+/// Frames in a full piece, to index scripted scores with.
+const PIECE_FRAMES: usize = crate::segmentation::PIECE_FRAMES.get();
 const SPEECH: Score = Score::heard(0.9);
 const QUIET: Score = Score::heard(0.1);
 

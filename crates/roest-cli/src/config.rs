@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
 use std::num::NonZeroU8;
+use std::time::Duration;
 
 use roest::transcribe::policy;
 use roest::vad::{EndpointOptions, Threshold};
@@ -166,19 +167,25 @@ pub struct VadConfig {
     pub model_path: PathBuf,
     #[serde(default, deserialize_with = "threshold")]
     pub speech_threshold: Threshold,
-    #[serde(default = "default_silence_ms", deserialize_with = "positive_duration")]
-    pub silence_duration_ms: u32,
     #[serde(
-        default = "default_min_speech_ms",
-        deserialize_with = "positive_duration"
+        rename = "silence_duration_ms",
+        default = "default_silence",
+        deserialize_with = "positive_ms"
     )]
-    pub min_speech_duration_ms: u32,
+    pub silence: Duration,
+    #[serde(
+        rename = "min_speech_duration_ms",
+        default = "default_min_speech",
+        deserialize_with = "positive_ms"
+    )]
+    pub min_speech: Duration,
     /// Stop listening when no speech has begun this long after the wake word.
     #[serde(
-        default = "default_no_speech_timeout_ms",
-        deserialize_with = "positive_duration"
+        rename = "no_speech_timeout_ms",
+        default = "default_no_speech_timeout",
+        deserialize_with = "positive_ms"
     )]
-    pub no_speech_timeout_ms: u32,
+    pub no_speech_timeout: Duration,
 }
 
 impl Default for VadConfig {
@@ -186,9 +193,9 @@ impl Default for VadConfig {
         Self {
             model_path: default_vad_model(),
             speech_threshold: Threshold::default(),
-            silence_duration_ms: default_silence_ms(),
-            min_speech_duration_ms: default_min_speech_ms(),
-            no_speech_timeout_ms: default_no_speech_timeout_ms(),
+            silence: default_silence(),
+            min_speech: default_min_speech(),
+            no_speech_timeout: default_no_speech_timeout(),
         }
     }
 }
@@ -198,14 +205,14 @@ impl VadConfig {
         self.model_path = base.join(&self.model_path);
     }
 
-    /// When a recording of at most `max_seconds` is over.
-    pub fn endpoint(&self, max_seconds: u32) -> EndpointOptions {
+    /// When a recording of at most `max` is over.
+    pub fn endpoint(&self, max: Duration) -> EndpointOptions {
         EndpointOptions {
             threshold: self.speech_threshold,
-            silence_ms: self.silence_duration_ms,
-            min_speech_ms: self.min_speech_duration_ms,
-            no_speech_timeout_ms: self.no_speech_timeout_ms,
-            max_ms: max_seconds.saturating_mul(1000),
+            silence: self.silence,
+            min_speech: self.min_speech,
+            no_speech_timeout: self.no_speech_timeout,
+            max,
         }
     }
 }
@@ -271,14 +278,14 @@ fn default_models_dir() -> PathBuf {
 fn default_vad_model() -> PathBuf {
     "models/vad/silero_vad.onnx".into()
 }
-fn default_silence_ms() -> u32 {
-    2000
+fn default_silence() -> Duration {
+    Duration::from_secs(2)
 }
-fn default_min_speech_ms() -> u32 {
-    250
+fn default_min_speech() -> Duration {
+    Duration::from_millis(250)
 }
-fn default_no_speech_timeout_ms() -> u32 {
-    5000
+fn default_no_speech_timeout() -> Duration {
+    Duration::from_secs(5)
 }
 fn default_language() -> String {
     policy::LANGUAGE.code().into()
@@ -311,8 +318,8 @@ fn volume<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {
     Probability::deserialize(deserializer).map(Probability::get)
 }
 
-fn positive_duration<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
-    std::num::NonZeroU32::deserialize(deserializer).map(std::num::NonZeroU32::get)
+fn positive_ms<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
+    std::num::NonZeroU32::deserialize(deserializer).map(|ms| Duration::from_millis(ms.get().into()))
 }
 
 fn vocabulary<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {

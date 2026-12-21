@@ -1,4 +1,5 @@
 use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -8,13 +9,13 @@ use crate::decoder::{self, Decoder};
 use crate::decoding::{self, DecodedWindow, Plan, TOO_SHORT, Window};
 use crate::encoder::{EncoderState, encode};
 use crate::error::{OptionError, Result};
-use crate::frame_time;
 use crate::kernels::{CacheFormat, Compute};
 use crate::loader::{self, WeightFormat};
-use crate::mel::{Mel, Spectrogram, log_mel};
+use crate::mel::{Mel, MelSection, Spectrogram, log_mel};
 use crate::model::Model;
 use crate::options::{AudioContext, PreviewOptions, TranscribeOptions};
 use crate::transcript::Transcript;
+use crate::{ContextLength, Frames};
 
 mod recovery;
 
@@ -91,8 +92,8 @@ impl Engine {
     ///
     /// The clip is worked through in windows. Each starts where the one before says, and encodes the
     /// audio context that [`TranscribeOptions::audio_context`] gives for what is left of the clip.
-    /// What is left counts in complete frames of 10 ms, and the minimum window length is set by `TOO_SHORT`:
-    /// they give no text, whether they are a whole clip or its end.
+    /// What is left counts in complete frames of 10 ms. `TOO_SHORT` or less of them gives no text,
+    /// whether that is a whole clip or its end.
     ///
     /// With [`crate::Timing::Recover`], a timed text that ends early with substantial
     /// sound left may be tried once more in two independent parts. Each uses the configured
@@ -116,7 +117,7 @@ impl Engine {
     pub fn transcribe_mel(
         &self,
         spectrogram: &Spectrogram,
-        range: std::ops::Range<usize>,
+        range: Range<usize>,
         options: &PreparedOptions,
         cancel: Cancel<'_>,
     ) -> Result<crate::TranscriptionReport> {
@@ -141,7 +142,7 @@ impl Engine {
     pub fn preview_mel(
         &self,
         spectrogram: &Spectrogram,
-        range: std::ops::Range<usize>,
+        range: Range<usize>,
         options: &PreparedPreview,
         draft: &[u32],
         cancel: Cancel<'_>,
@@ -190,7 +191,7 @@ impl Engine {
     fn section(
         &self,
         spectrogram: &Spectrogram,
-        range: std::ops::Range<usize>,
+        range: Range<usize>,
         prepared: &Plan,
         draft: Option<&[u32]>,
         cancel: Cancel<'_>,
@@ -219,7 +220,7 @@ impl Engine {
         let result = self.transcribe_in(&mut workspace, mel, samples, prepared, draft, cancel);
         spare().push(workspace);
         let mut transcript = result?;
-        transcript.transcript.work.computed_frames = mel.stored_frames();
+        transcript.transcript.work.computed_frames = mel.stored_frames().get();
         Ok(transcript)
     }
 
@@ -248,9 +249,10 @@ impl Engine {
         let mut transcript = transcribe_windows(
             mel.audio_frames(),
             prepared.audio_context,
-            |first, window, work| {
-                let mut stream = pass.stream(decoder, audio, mel, first, window)?;
-                let hints = draft.filter(|_| first == 0);
+            |window, work| {
+                let mut stream =
+                    pass.stream(decoder, audio, mel.after(window.start), window.length)?;
+                let hints = draft.filter(|_| window.start == Frames::ZERO);
                 let (mut decoded, retries) = decoding::decode_one(
                     &mut stream,
                     &model.vocab,
@@ -265,21 +267,13 @@ impl Engine {
                 }
                 if prepared.recover {
                     decoded.report.recovery =
-                        recovery::retry(&mut decoded, window, samples, work, |cut, remaining| {
-                            let parts =
-                                [mel.section(first, cut), mel.section(first + cut, remaining)];
-                            let pair = pass.pair(
-                                [decoder, right],
-                                audio,
-                                &parts,
-                                [first, first + cut],
-                                [cut, remaining],
-                            )?;
-                            let [(left, a), (right, b)] = pair;
+                        recovery::retry(&mut decoded, window, samples, work, |cut| {
+                            let parts = window.split_at(cut);
+                            let [(left, a), (right, b)] =
+                                pass.pair([decoder, right], audio, mel, parts)?;
                             Ok((left, right, a + b))
                         })?;
                 }
-                decoded.report.start = frame_time(first);
                 windows.push(decoded.report);
                 Ok(decoded)
             },
@@ -306,17 +300,15 @@ impl Pass<'_> {
         &'a self,
         storage: &'a mut decoder::Storage,
         audio: &mut EncoderState,
-        mel: &Mel,
-        first: usize,
-        window: Window,
+        mel: MelSection<'_>,
+        length: ContextLength,
     ) -> Result<Decoder<'a>> {
         let engine = self.engine;
         encode(
             &engine.model.encoder,
             &engine.compute,
             mel,
-            first,
-            window.positions(),
+            length,
             audio,
             self.cancel,
         )?;
@@ -331,21 +323,22 @@ impl Pass<'_> {
         )
     }
 
+    /// Decodes two parts of a clip side by side, each on its own.
     fn pair(
         &self,
         storage: [&mut decoder::Storage; 2],
         audio: &mut EncoderState,
-        parts: &[Mel; 2],
-        starts: [usize; 2],
-        lengths: [usize; 2],
+        mel: &Mel,
+        parts: [Range<Frames>; 2],
     ) -> Result<[(DecodedWindow, usize); 2]> {
-        let window =
-            |start, remaining| Window::for_remaining(start, self.prepared.audio_context, remaining);
-        let windows = [window(starts[0], lengths[0]), window(starts[1], lengths[1])];
+        let windows = parts
+            .each_ref()
+            .map(|p| Window::new(p.start, self.prepared.audio_context, p.end - p.start));
+        let [first, second] = parts.map(|part| mel.section(part));
         let [left, right] = storage;
         let mut streams = [
-            self.stream(left, audio, &parts[0], 0, windows[0])?,
-            self.stream(right, audio, &parts[1], 0, windows[1])?,
+            self.stream(left, audio, first, windows[0].length)?,
+            self.stream(right, audio, second, windows[1].length)?,
         ];
         let results = decoding::decode_batch(
             &mut streams,
@@ -361,38 +354,30 @@ impl Pass<'_> {
     }
 }
 
-/// Goes through a clip of `frames` mel frames, and puts the segments of its windows on one clock.
-///
-/// `transcribe` gets the frame a window starts at and what the window covers.
+/// Goes through a clip of `frames`, and puts the segments of its windows on one clock.
 fn transcribe_windows(
-    frames: usize,
+    frames: Frames,
     context: AudioContext,
-    mut transcribe: impl FnMut(usize, Window, &mut crate::transcript::Work) -> Result<DecodedWindow>,
+    mut transcribe: impl FnMut(Window, &mut crate::transcript::Work) -> Result<DecodedWindow>,
 ) -> Result<Transcript> {
     let mut transcript = Transcript::default();
-    let mut first = 0;
-    let mut seen = 0usize;
+    let mut first = Frames::ZERO;
+    let mut seen = Frames::ZERO;
     while frames - first > TOO_SHORT {
-        let remaining = frames - first;
-        let window = Window::for_remaining(first, context, remaining);
+        let window = Window::new(first, context, frames - first);
         let end = first + window.longest_advance();
         transcript.work.windows += 1;
         // An unfinished segment can move the next start back into audio already encoded.
         // With small and medium q5_0, the transcribe bench's long and npsc-long clips
         // each took two windows with zero overlap. Advancing farther could drop speech.
-        transcript.work.overlap_frames += seen.min(end).saturating_sub(first);
+        transcript.work.overlap_frames += seen.min(end).saturating_sub(first).get();
         seen = seen.max(end);
-        let decoded = transcribe(first, window, &mut transcript.work)?;
+        let decoded = transcribe(window, &mut transcript.work)?;
         // Anything else would repeat audio for ever, skip some, or run past the end.
-        assert!((1..=window.longest_advance()).contains(&decoded.advance));
-        let start = frame_time(first);
+        assert!(decoded.advance > Frames::ZERO && decoded.advance <= window.longest_advance());
         transcript
             .segments
-            .extend(decoded.segments.into_iter().map(|mut segment| {
-                segment.start += start;
-                segment.end += start;
-                segment
-            }));
+            .extend(decoded.segments.into_iter().map(|s| s.on_clip(first)));
         first += decoded.advance;
     }
     Ok(transcript)
@@ -403,19 +388,19 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
-    use crate::SAMPLES_PER_FRAME;
+    use crate::Positions;
     use crate::error::Error;
     use crate::language::Language;
     use crate::loader::tests::sample_model;
     use crate::options::{AverageLogProb, BeamWidth, NoSpeechProb, TemperatureLadder, Timing};
-    use crate::transcript::Segment;
+    use crate::transcript::WindowSegment;
 
     fn fixed() -> AudioContext {
-        AudioContext::Positions(50.try_into().expect("positions"))
+        AudioContext::Fixed(50.try_into().expect("positions"))
     }
 
     const FIT: AudioContext = AudioContext::Fit {
-        margin: 5,
+        margin: Positions::new(5),
         minimum: None,
     };
 
@@ -428,12 +413,16 @@ mod tests {
 
     fn scripted(frames: usize, context: AudioContext, script: &[Scripted<'_>]) -> Windows {
         let mut asked = Vec::new();
-        let transcript = transcribe_windows(frames, context, |first, window, _| {
+        let transcript = transcribe_windows(Frames::new(frames), context, |window, _| {
             let (segments, advance) = script[asked.len()];
-            asked.push((first, window.encoded, window.remaining));
-            let segments = segments.iter().map(|&(start, end, text)| Segment {
-                start: frame_time(start),
-                end: frame_time(end),
+            asked.push((
+                window.start.get(),
+                window.length.frames().get(),
+                window.remaining.get(),
+            ));
+            let segments = segments.iter().map(|&(start, end, text)| WindowSegment {
+                start: Frames::new(start),
+                end: Frames::new(end),
                 text: text.to_owned(),
                 no_speech_prob: 0.0,
                 avg_logprob: 0.0,
@@ -442,12 +431,12 @@ mod tests {
                 report: Default::default(),
                 segments: segments.collect(),
                 tokens: Vec::new(),
-                advance,
+                advance: Frames::new(advance),
             })
         })
         .expect("it decodes");
         assert_eq!(asked.len(), script.len(), "windows");
-        let frames = |time| crate::time_frame(time).expect("test frame") as u128;
+        let frames = |time: std::time::Duration| time.as_millis() / 10;
         let segments = transcript.segments.into_iter();
         let segments = segments.map(|s| (frames(s.start), frames(s.end), s.text));
         (asked, segments.collect())
@@ -497,7 +486,7 @@ mod tests {
     #[test]
     fn a_window_that_fails_ends_the_transcription() {
         let mut windows = 0;
-        let result = transcribe_windows(300, fixed(), |_, window, _| {
+        let result = transcribe_windows(Frames::new(300), fixed(), |window, _| {
             windows += 1;
             if windows == 2 {
                 return Err(Error::Cancelled);
@@ -579,7 +568,7 @@ mod tests {
 
     /// A tone that changes all the time.
     fn sound(frames: usize) -> Vec<f32> {
-        (0..u16::try_from(frames * SAMPLES_PER_FRAME / 16).expect("short"))
+        (0..u16::try_from(Frames::new(frames).samples() / 16).expect("short"))
             .flat_map(|i| {
                 let pitch = 0.05 + f32::from(i % 997) / 500.0;
                 let loudness = f32::from(i % 613) / 700.0;
@@ -611,15 +600,13 @@ mod tests {
         let cancel = Cancel::never();
         let mel = log_mel(&model.mel_filters, compute, samples, cancel).expect("a spectrogram");
         let context = options.audio_context;
-        transcribe_windows(mel.audio_frames(), context, |first, window, _| {
+        transcribe_windows(mel.audio_frames(), context, |window, _| {
             let mut audio = EncoderState::default();
-            let positions = window.positions();
             encode(
                 &model.encoder,
                 compute,
-                &mel,
-                first,
-                positions,
+                mel.after(window.start),
+                window.length,
                 &mut audio,
                 cancel,
             )?;
@@ -685,7 +672,7 @@ mod tests {
                 heard.dedup();
                 assert_eq!(heard.len(), windows);
                 let end = found.segments.last().expect("not empty").end;
-                assert!(end <= frame_time(frames));
+                assert!(end <= Frames::new(frames).duration());
             }
         }
     }
@@ -743,16 +730,15 @@ mod tests {
         for isa in Isa::all() {
             let engine = load(3, Some(isa.level()));
             let cancel = Cancel::never();
-            let lengths = [37, 68];
-            let parts = lengths.map(|len| {
-                log_mel(
-                    &engine.model.mel_filters,
-                    &engine.compute,
-                    &sound(len),
-                    cancel,
-                )
-                .expect("mel")
-            });
+            let mel = log_mel(
+                &engine.model.mel_filters,
+                &engine.compute,
+                &sound(105),
+                cancel,
+            )
+            .expect("mel");
+            let cut = Frames::new(37);
+            let parts = [Frames::ZERO..cut, cut..mel.audio_frames()];
             let mut workspace = Workspace::default();
             for width in [1, 3] {
                 for fallback in [false, true] {
@@ -780,17 +766,12 @@ mod tests {
                         audio,
                     } = &mut workspace;
                     let pair = pass
-                        .pair([decoder, right], audio, &parts, [0, lengths[0]], lengths)
+                        .pair([decoder, right], audio, &mel, parts.clone())
                         .expect("batch");
                     for ((text, count), part) in pair.into_iter().zip(&parts) {
-                        let remaining = part.audio_frames();
-                        let window = Window {
-                            start: 0,
-                            remaining,
-                            encoded: 2 * FIT.positions(remaining).get(),
-                        };
+                        let window = Window::new(part.start, FIT, part.end - part.start);
                         let mut stream = pass
-                            .stream(decoder, audio, part, 0, window)
+                            .stream(decoder, audio, mel.section(part.clone()), window.length)
                             .expect("stream");
                         let single = decoding::decode_one(
                             &mut stream,
@@ -847,13 +828,13 @@ mod tests {
 
     #[test]
     fn overlap_counts_real_frames_seen_again_but_never_silence() {
-        let transcript = transcribe_windows(205, fixed(), |first, window, _| {
+        let transcript = transcribe_windows(Frames::new(205), fixed(), |window, _| {
             Ok(DecodedWindow {
                 report: Default::default(),
                 segments: Vec::new(),
                 tokens: Vec::new(),
-                advance: if first == 0 {
-                    60
+                advance: if window.start == Frames::ZERO {
+                    Frames::new(60)
                 } else {
                     window.longest_advance()
                 },

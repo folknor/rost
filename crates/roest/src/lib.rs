@@ -9,6 +9,8 @@
 //! - `live`: dictation while someone speaks, with `listen` and `transcribe`.
 //! - `wav`: PCM-16 WAV for recordings and benchmarks.
 //!
+//! [`audio`] says what audio they all take, and is there with any of them.
+//!
 //! Some parts are adapted from other projects. `THIRD-PARTY-NOTICES.md` in this crate lists them with
 //! their copyright notices, and has to go along with every copy.
 
@@ -33,6 +35,7 @@ mod probability;
 #[cfg(any(feature = "vad", feature = "wake"))]
 pub use probability::Probability;
 
+pub mod audio;
 mod digest;
 pub use digest::fnv1a;
 

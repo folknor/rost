@@ -1,4 +1,80 @@
+use std::ops::{Add, AddAssign, Sub};
+use std::time::Duration;
+
 use crate::vad::FRAME_SAMPLES;
+
+const FRAME: Duration = crate::audio::duration(FRAME_SAMPLES);
+
+/// Whole frames of the detector, 32 ms each: a length, or a distance from where some audio starts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Frames(usize);
+
+impl Frames {
+    pub const ZERO: Self = Self(0);
+    pub const ONE: Self = Self(1);
+
+    pub const fn new(frames: usize) -> Self {
+        Self(frames)
+    }
+
+    /// The most frames that take no longer than this.
+    pub const fn floor(time: Duration) -> Self {
+        Self::count(time.as_nanos() / FRAME.as_nanos())
+    }
+
+    /// The fewest frames that take at least this long.
+    pub const fn ceil(time: Duration) -> Self {
+        Self::count(time.as_nanos().div_ceil(FRAME.as_nanos()))
+    }
+
+    const fn count(frames: u128) -> Self {
+        // Only for times beyond any recording, which mean without end.
+        if frames > usize::MAX as u128 {
+            return Self(usize::MAX);
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        Self(frames as usize)
+    }
+
+    /// The complete frames in this many samples.
+    pub const fn whole_in(samples: usize) -> Self {
+        Self(samples / FRAME_SAMPLES)
+    }
+
+    pub const fn get(self) -> usize {
+        self.0
+    }
+
+    pub const fn samples(self) -> usize {
+        self.0 * FRAME_SAMPLES
+    }
+
+    pub const fn duration(self) -> Duration {
+        crate::audio::duration(self.samples())
+    }
+}
+
+impl Add for Frames {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self(self.0 + other.0)
+    }
+}
+
+impl AddAssign for Frames {
+    fn add_assign(&mut self, other: Self) {
+        *self = *self + other;
+    }
+}
+
+impl Sub for Frames {
+    type Output = Self;
+
+    fn sub(self, other: Self) -> Self {
+        Self(self.0 - other.0)
+    }
+}
 
 /// Assembles whole VAD frames from successive chunks of mono audio.
 pub struct FrameBuffer {
@@ -55,6 +131,26 @@ impl FrameBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn durations_become_frames_with_the_rounding_asked_for() {
+        let ms = Duration::from_millis;
+        for (time, floor, ceil) in [
+            (Duration::ZERO, 0, 0),
+            (ms(1), 0, 1),
+            (ms(32), 1, 1),
+            (ms(2000), 62, 63),
+            (ms(6000), 187, 188),
+            (ms(8000), 250, 250),
+            (ms(10_000), 312, 313),
+            (ms(32) + Duration::from_nanos(1), 1, 2),
+        ] {
+            assert_eq!(Frames::floor(time), Frames(floor), "{time:?}");
+            assert_eq!(Frames::ceil(time), Frames(ceil), "{time:?}");
+        }
+        assert_eq!(Frames(3).duration(), ms(96));
+        assert_eq!(Frames::whole_in(1023), Frames::ONE);
+    }
 
     #[test]
     fn assembles_in_order_and_clears_a_discontinuous_tail() {

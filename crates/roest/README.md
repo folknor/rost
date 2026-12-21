@@ -51,6 +51,7 @@ starts the VAD afresh on the next wake.
 
 ```rust,no_run
 use std::sync::Arc;
+use std::time::Duration;
 
 use roest::listen::{Listener, WakeWords, Word, Words};
 use roest::live::{Decoders, Dictation, Settings, Source, Update};
@@ -73,10 +74,10 @@ fn listener() -> Result<Listener> {
     let vad = Silero::from_bytes(&read("models/vad/silero_vad.onnx")?)?.stream();
     let endpoint = EndpointOptions {
         threshold: Threshold::default(),
-        silence_ms: 2000,
-        min_speech_ms: 250,
-        no_speech_timeout_ms: 5000,
-        max_ms: 300_000,
+        silence: Duration::from_secs(2),
+        min_speech: Duration::from_millis(250),
+        no_speech_timeout: Duration::from_secs(5),
+        max: Duration::from_secs(300),
     };
     Ok(Listener::new(words, vad, endpoint))
 }

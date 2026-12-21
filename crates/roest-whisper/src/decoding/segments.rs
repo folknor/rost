@@ -1,10 +1,9 @@
 //! From the tokens of a window to its segments.
 
-use std::time::Duration;
-
 use super::Window;
+use crate::Frames;
 use crate::token_model::scoring::{Last, Progress};
-use crate::transcript::Segment;
+use crate::transcript::WindowSegment;
 use crate::vocab::Vocab;
 
 /// The segments in `tokens`, which must not include the end token, and how far the window moves the
@@ -18,37 +17,38 @@ pub(super) fn cut(
     tokens: &[u32],
     vocab: &Vocab,
     window: Window,
-    describe: impl Fn(Duration, Duration, String) -> Segment,
-) -> (Vec<Segment>, usize) {
+    describe: impl Fn(Frames, Frames, String) -> WindowSegment,
+) -> (Vec<WindowSegment>, Frames) {
     let whole = window.longest_advance();
     let mut segments = Vec::new();
-    let mut add = |start: usize, end: usize, text: String| {
+    let mut add = |start: Frames, end: Frames, text: String| {
         if !text.trim().is_empty() {
-            let time = |frames: usize| crate::frame_time(frames.min(whole));
-            segments.push(describe(time(start), time(end), text));
+            segments.push(describe(start.min(whole), end.min(whole), text));
         }
     };
 
     let mut progress = Progress::default();
     let mut words = Vec::new();
     for &token in tokens {
-        let start = progress.time;
+        let start = progress.time.frames();
         progress.push(vocab.special().classify(token));
         if progress.last == Last::Words {
             words.push(token);
         }
         if progress.last == Last::Closing {
-            add(start, progress.time, vocab.text(&words));
+            add(start, progress.time.frames(), vocab.text(&words));
             words.clear();
         }
     }
     let advance = match progress.finished {
-        Some(end) if progress.last != Last::Closing && !window.is_clip_end(progress.time) => end,
+        Some(end) if progress.last != Last::Closing && !window.is_clip_end(progress.time) => {
+            end.frames()
+        }
         _ => {
             // A limit can stop the text in the middle of a character.
             let text = vocab.text(&words);
             let text = text.trim_end_matches(char::REPLACEMENT_CHARACTER);
-            add(progress.time, whole, text.to_owned());
+            add(progress.time.frames(), whole, text.to_owned());
             whole
         }
     };

@@ -1,8 +1,10 @@
 use anyhow::Result;
+use roest::audio::duration;
 use roest::live::{Source, Update};
+use roest::vad::Frames;
 use tracing::info;
 
-use crate::{CHUNK_SAMPLES, config, listener, report, seconds, stt, vad, wakeword};
+use crate::{CHUNK_SAMPLES, config, listener, report, stt, vad, wakeword};
 
 const WAKE_PROBE_PRINT_THRESHOLD: f32 = 0.01;
 
@@ -33,14 +35,14 @@ pub(crate) fn run_probe_vad(path: &std::path::Path, config: &config::VadConfig) 
         .enumerate()
         .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
         .map_or(0, |(i, _)| i);
-    let max_t = seconds(max_idx * roest::vad::FRAME_SAMPLES);
+    let max_t = Frames::new(max_idx).duration().as_secs_f32();
     report::line(format_args!(
         "VAD frames={n} max={max:.4}@t={max_t:.2}s min={min:.4} avg={avg:.4}"
     ));
     // Show ALL high-ish frames
     for (i, &p) in probs.iter().enumerate() {
         if p > 0.05 {
-            let t = seconds(i * roest::vad::FRAME_SAMPLES);
+            let t = Frames::new(i).duration().as_secs_f32();
             report::line(format_args!("  [{i:4}] t={t:.2}s prob={p:.4}"));
         }
     }
@@ -55,7 +57,7 @@ pub(crate) fn run_probe_wakeword(
     info!(
         path = ?path,
         samples = samples.len(),
-        seconds = seconds(samples.len()),
+        seconds = duration(samples.len()).as_secs_f32(),
         "Loaded WAV"
     );
     let mut words = wakeword::load(config)?;
@@ -71,7 +73,7 @@ pub(crate) fn run_probe_wakeword(
                     stats.add(score);
                 }
                 if score.rose || score.confidence.get() > WAKE_PROBE_PRINT_THRESHOLD {
-                    let t = at as f32 / crate::SAMPLE_RATE as f32;
+                    let t = at.time().as_secs_f32();
                     let mark = if score.rose { "  <- rose" } else { "" };
                     report::line(format_args!(
                         "  t={t:6.2}s {word} confidence = {:.4}{mark}",
@@ -118,7 +120,7 @@ pub(crate) fn run_probe_dictation(path: &std::path::Path, config: &config::Confi
                 };
                 report::line(format_args!(
                     "dictation {id}: cut {how} at {:.2}s",
-                    seconds(range.end)
+                    duration(range.end).as_secs_f32()
                 ));
             }
             Update::Text { .. } => {}

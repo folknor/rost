@@ -46,8 +46,6 @@ mod text;
 use crate::segmentation::Boundary;
 use crate::transcribe::join;
 
-const _: () = assert!(crate::vad::SAMPLE_RATE == roest_whisper::SAMPLE_RATE);
-
 pub use crate::listen::{DictationId, Dropped, Kept, Lost};
 pub use dictation::{
     Decoders, Diagnostic, Dictation, JobOutcome, Overflow, Settings, Source, Update, Updates,

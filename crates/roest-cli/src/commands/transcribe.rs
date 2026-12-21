@@ -2,7 +2,8 @@ use anyhow::Result;
 use roest::live::{Source, Update};
 use tracing::info;
 
-use crate::{config, report, seconds, stt, vad};
+use crate::{config, report, stt, vad};
+use roest::audio::duration;
 
 /// The whole file as one dictation, cut into pieces and cleaned as røst
 /// types a dictation.
@@ -11,7 +12,7 @@ pub(crate) fn run_transcribe(path: &std::path::Path, config: &config::Config) ->
     info!(
         path = ?path,
         samples = samples.len(),
-        seconds = seconds(samples.len()),
+        seconds = duration(samples.len()).as_secs_f32(),
         "Loaded WAV"
     );
     let vad_config = config.transcribe_vad();

@@ -61,7 +61,7 @@ pub fn load(config: &VadConfig) -> Result<Silero> {
 pub fn synthetic_probe(silero: &Silero) -> Result<()> {
     let silence = [0.0f32; FRAME_SAMPLES];
     let sine = std::array::from_fn(|i| {
-        (2.0 * std::f32::consts::PI * 440.0 * crate::seconds(i)).sin() * 0.5
+        (2.0 * std::f32::consts::PI * 440.0 * (i as f32 / crate::SAMPLE_RATE as f32)).sin() * 0.5
     });
     let noise = std::array::from_fn(|i| {
         let x = (i as f32 * 12.9898).sin() * 43758.547;

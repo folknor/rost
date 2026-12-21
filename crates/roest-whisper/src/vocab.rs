@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use crate::Positions;
 use crate::error::{Error, OptionError, Result};
 use crate::language::Language;
 
@@ -22,12 +23,12 @@ pub struct SpecialTokens {
     pub timestamp_begin: u32,
 }
 
-/// Classification of an id in this vocabulary. Timestamp offsets are in encoder positions.
+/// Classification of an id in this vocabulary. A timestamp counts from the start of its window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Token {
     Text,
     EndOfText,
-    Timestamp(usize),
+    Timestamp(Positions),
     Other,
 }
 
@@ -46,7 +47,7 @@ impl SpecialTokens {
         } else if id == self.end_of_text {
             Token::EndOfText
         } else if let Some(step) = id.checked_sub(self.timestamp_begin) {
-            Token::Timestamp(step as usize)
+            Token::Timestamp(Positions::new(step as usize))
         } else {
             Token::Other
         }
@@ -470,11 +471,11 @@ mod tests {
             assert_eq!(special.classify(special.no_timestamps), Token::Other);
             assert_eq!(
                 special.classify(special.timestamp_begin),
-                Token::Timestamp(0)
+                Token::Timestamp(Positions::new(0))
             );
             assert_eq!(
                 special.classify(special.timestamp_begin + 1500),
-                Token::Timestamp(1500)
+                Token::Timestamp(Positions::new(1500))
             );
             // Timestamps from 0 to 30 s in steps of 20 ms fill the rest.
             assert_eq!(special.timestamp_begin as usize + 1501, vocab);

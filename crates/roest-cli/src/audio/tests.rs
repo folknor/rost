@@ -205,7 +205,7 @@ fn a_real_server_is_heard() -> Result<()> {
     }
     println!(
         "heard {:.2}s in {:?}, peak {peak:.3}",
-        heard as f32 / crate::SAMPLE_RATE as f32,
+        roest::audio::duration(heard).as_secs_f32(),
         started.elapsed()
     );
     assert!(heard > 0);

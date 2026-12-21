@@ -1,12 +1,12 @@
 use roest::live::Snapshot;
 
-use super::RATE;
+use super::clock::ClockTime;
 
 /// What one change left on screen, at a time on the clock.
 pub(super) struct Change {
-    pub(super) at: f64,
-    /// The end of the audio its text is from, in seconds.
-    pub(super) shown_to: Option<f64>,
+    pub(super) at: ClockTime,
+    /// The end of the audio its text is from.
+    pub(super) shown_to: Option<ClockTime>,
     /// Byte count decreased, including punctuation.
     pub(super) withdrawn: bool,
     /// Old whitespace-delimited words absent from the new text in order.
@@ -17,7 +17,7 @@ pub(super) fn observe(
     changes: &mut Vec<Change>,
     before: &Snapshot,
     after: &Snapshot,
-    at: f64,
+    at: ClockTime,
     show: bool,
 ) {
     if after.committed == before.committed && after.tentative == before.tentative {
@@ -31,7 +31,7 @@ pub(super) fn observe(
         .filter(|_| !after.tentative.is_empty())
         .map(|range| range.end)
         .or(after.committed_range.as_ref().map(|range| range.end))
-        .map(|end| end as f64 / RATE);
+        .map(ClockTime::of_audio);
     changes.push(Change {
         at,
         shown_to,
@@ -41,8 +41,9 @@ pub(super) fn observe(
     });
     if show {
         println!(
-            "  {at:6.2} s, audio to {:6.2} s: [{}] {}",
-            shown_to.unwrap_or(f64::NAN),
+            "  {:6.2} s, audio to {:6.2} s: [{}] {}",
+            at.seconds(),
+            shown_to.map_or(f64::NAN, ClockTime::seconds),
             after.committed,
             after.tentative
         );
@@ -103,29 +104,36 @@ mod tests {
         let blank = Snapshot::default();
         let preview = Snapshot {
             tentative: "hei".into(),
-            tentative_range: Some(0..roest::vad::SAMPLE_RATE),
+            tentative_range: Some(0..roest::audio::SAMPLE_RATE),
             ..Snapshot::default()
         };
         let mut changes = Vec::new();
-        observe(&mut changes, &blank, &preview, 1.25, false);
-        observe(&mut changes, &preview, &preview, 1.5, false);
-        observe(&mut changes, &preview, &blank, 1.75, false);
+        let at = |second| ClockTime::of_audio(second * roest::audio::SAMPLE_RATE);
+        observe(&mut changes, &blank, &preview, at(2), false);
+        observe(&mut changes, &preview, &preview, at(3), false);
+        observe(&mut changes, &preview, &blank, at(4), false);
         assert_eq!(changes.len(), 2);
-        assert_eq!(changes[0].shown_to, Some(1.0));
+        assert_eq!(changes[0].shown_to, Some(at(1)));
         assert_eq!(changes[1].shown_to, None);
         assert!(changes[1].withdrawn);
     }
 
     #[test]
     fn ages_committed_words_from_their_piece() {
-        let piece = 0..30 * roest::vad::SAMPLE_RATE;
+        let piece = 0..30 * roest::audio::SAMPLE_RATE;
         let screen = Snapshot {
             committed: "hei".into(),
             committed_range: Some(piece.clone()),
             ..Snapshot::default()
         };
         let mut changes = Vec::new();
-        observe(&mut changes, &Snapshot::default(), &screen, 30.0, false);
-        assert_eq!(changes[0].shown_to, Some(piece.end as f64 / RATE));
+        observe(
+            &mut changes,
+            &Snapshot::default(),
+            &screen,
+            ClockTime::of_audio(piece.end),
+            false,
+        );
+        assert_eq!(changes[0].shown_to, Some(ClockTime::of_audio(piece.end)));
     }
 }

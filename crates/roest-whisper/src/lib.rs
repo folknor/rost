@@ -46,6 +46,7 @@ pub mod options;
 pub mod pool;
 pub mod token_model;
 pub mod transcript;
+pub mod units;
 pub mod vocab;
 
 pub use cancel::Cancel;
@@ -54,42 +55,27 @@ pub use error::{Error, ModelError, OptionError, Result};
 pub use language::Language;
 pub use loader::WeightFormat;
 pub use options::{
-    AudioContext, BeamWidth, Positions, PreviewOptions, TemperatureLadder, Thresholds, Timing,
+    AudioContext, BeamWidth, PreviewOptions, TemperatureLadder, Thresholds, Timing,
     TranscribeOptions,
 };
 pub use transcript::{
     Recovery, Segment, StopReason, Transcript, TranscriptionReport, WindowReport,
 };
+pub use units::{ContextLength, Frames, Positions};
 
 /// Samples per second of the input audio.
 pub const SAMPLE_RATE: usize = 16_000;
 
 /// Samples between two mel frames: 10 ms.
-pub const SAMPLES_PER_FRAME: usize = 160;
+const SAMPLES_PER_FRAME: usize = 160;
 
-/// Mel frames per encoder position, so a position covers 20 ms. The unit of a model's audio
-/// context is positions, not frames.
-pub const FRAMES_PER_POSITION: usize = 2;
+/// Mel frames per encoder position, which is the stride of the encoder's second convolution.
+const FRAMES_PER_POSITION: usize = 2;
 
-/// Samples covered by one encoder position.
-pub const SAMPLES_PER_POSITION: usize = SAMPLES_PER_FRAME * FRAMES_PER_POSITION;
-
-const WINDOW_SECONDS: usize = 30;
-
-/// Encoder positions in the full audio window of every supported model.
-pub const WINDOW_POSITIONS: usize = WINDOW_SECONDS * SAMPLE_RATE / SAMPLES_PER_POSITION;
+/// The full audio window of every supported model: 30 s.
+pub const WINDOW_POSITIONS: Positions = Positions::covering(Frames::from_secs(30));
 
 /// Plausibility ceiling for alphanumeric characters per second of speech.
 pub const MAX_LETTERS_PER_SECOND: usize = 20;
 
 const FRAMES_PER_SECOND: usize = SAMPLE_RATE / SAMPLES_PER_FRAME;
-const FRAME_MILLIS: u64 = 1_000 / FRAMES_PER_SECOND as u64;
-
-fn frame_time(frames: usize) -> std::time::Duration {
-    std::time::Duration::from_millis(frames as u64 * FRAME_MILLIS)
-}
-
-/// Round down when mapping a timestamp to its containing frame.
-fn time_frame(time: std::time::Duration) -> Option<usize> {
-    usize::try_from(time.as_millis() / u128::from(FRAME_MILLIS)).ok()
-}

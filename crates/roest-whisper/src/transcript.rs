@@ -1,6 +1,9 @@
 use std::time::Duration;
 
-/// Work in a completed transcription, including attempts whose text was discarded.
+use crate::Frames;
+
+/// Work in a completed transcription, including attempts whose text was discarded. Frames are
+/// plain counts here: totals over windows and jobs, which stand for no place or length in a clip.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Work {
     /// Ordinary windows, excluding recovery.
@@ -68,6 +71,7 @@ pub enum Recovery {
 /// Diagnostics for the ordinary window before any replacement by recovery.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct WindowReport {
+    /// From the start of the clip.
     pub start: Duration,
     pub dropped_as_silence: bool,
     pub stop: StopReason,
@@ -107,6 +111,41 @@ pub struct Segment {
     pub no_speech_prob: f32,
     /// The average log-probability per token of the segment's window.
     pub avg_logprob: f32,
+}
+
+/// A stretch of text on the clock of its window, in the frames the model's timestamps and the cuts
+/// of recovery give. [`Self::on_clip`] makes the [`Segment`] of it that callers see.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowSegment {
+    /// From the start of the window.
+    pub start: Frames,
+    pub end: Frames,
+    pub text: String,
+    pub no_speech_prob: f32,
+    pub avg_logprob: f32,
+}
+
+impl WindowSegment {
+    /// The segment as heard in a longer window, of which its own began at `offset`.
+    #[must_use]
+    pub(crate) fn delayed(self, offset: Frames) -> Self {
+        Self {
+            start: self.start + offset,
+            end: self.end + offset,
+            ..self
+        }
+    }
+
+    /// The segment on the clock of the clip, for a window that starts at `window`.
+    pub(crate) fn on_clip(self, window: Frames) -> Segment {
+        Segment {
+            start: (window + self.start).duration(),
+            end: (window + self.end).duration(),
+            text: self.text,
+            no_speech_prob: self.no_speech_prob,
+            avg_logprob: self.avg_logprob,
+        }
+    }
 }
 
 #[cfg(test)]

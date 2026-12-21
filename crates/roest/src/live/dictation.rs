@@ -29,10 +29,11 @@ use roest_whisper::{
 };
 
 use super::job::{Guess, Reply};
+use crate::audio::SAMPLE_RATE;
 use crate::listen::{DictationId, Dropped, Kept, Listener, Lost};
 use crate::live::{Job, ListenerEvent, LiveListener, Snapshot};
 use crate::transcribe::{Cleaner, FinalText, Note, policy, preview_text};
-use crate::vad::{SAMPLE_RATE, Stream, Threshold};
+use crate::vad::{Stream, Threshold};
 
 /// Audio waiting in the mailbox before [`Dictation::push`] refuses more: 30 s.
 const AUDIO_BUDGET: usize = 30 * SAMPLE_RATE;

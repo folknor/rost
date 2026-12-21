@@ -27,7 +27,7 @@ mod silero;
 
 pub use crate::onnx::recognize::{Fingerprint, KnownNetwork, ModelError};
 pub use error::{Error, FrameError, OptionError, Result};
-pub use frame::FrameBuffer;
+pub use frame::{FrameBuffer, Frames};
 pub use policy::{
     ClipOptions, Cut, End, EndpointOptions, Endpointer, Threshold, Verdict, cut_point,
     speech_ranges,
@@ -48,25 +48,5 @@ impl Score {
     }
 }
 
-/// Samples per second of the audio.
-pub const SAMPLE_RATE: usize = 16_000;
-
-/// Samples in a frame, the unit that speech is judged in.
+/// Samples in a frame, the unit that speech is judged in: 32 ms.
 pub const FRAME_SAMPLES: usize = 512;
-
-const _: () = assert!((FRAME_SAMPLES * 1000).is_multiple_of(SAMPLE_RATE));
-
-/// Milliseconds of audio in a frame.
-#[allow(clippy::cast_possible_truncation)]
-pub const FRAME_MS: u32 = (FRAME_SAMPLES * 1000 / SAMPLE_RATE) as u32;
-
-/// The whole frames in a time, but at least one.
-const fn frames(ms: u32) -> usize {
-    let whole = whole_frames(ms);
-    if whole == 0 { 1 } else { whole }
-}
-
-/// The whole frames in a time, including zero for sub-frame durations.
-const fn whole_frames(ms: u32) -> usize {
-    (ms / FRAME_MS) as usize
-}

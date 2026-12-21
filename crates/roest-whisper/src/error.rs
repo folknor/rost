@@ -1,6 +1,8 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use crate::{Frames, Positions};
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// What can go wrong for a caller. Broken contracts between the crate's own modules, such as a
@@ -29,7 +31,7 @@ pub enum Error {
     },
     /// A score row could not yield a token or probability.
     Scores {
-        window_start: usize,
+        window_start: Frames,
         step: usize,
         row: usize,
     },
@@ -95,7 +97,7 @@ pub enum OptionError {
         capacity: usize,
     },
     AudioContext {
-        positions: usize,
+        positions: Positions,
     },
     FallbackTemperature(f32),
     AverageLogProb(f32),

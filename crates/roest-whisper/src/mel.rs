@@ -12,6 +12,8 @@ mod fft;
 mod filters;
 mod spectrogram;
 
+use std::ops::Range;
+
 pub use filters::MelFilters;
 pub use spectrogram::Spectrogram;
 
@@ -21,7 +23,7 @@ use filters::sparse;
 use crate::cancel::Cancel;
 use crate::error::Result;
 use crate::kernels::Compute;
-use crate::{FRAMES_PER_POSITION, SAMPLES_PER_FRAME, WINDOW_POSITIONS};
+use crate::{Frames, SAMPLES_PER_FRAME, WINDOW_POSITIONS};
 
 /// Samples in the window of one mel frame.
 pub const FFT_SIZE: usize = 400;
@@ -42,7 +44,7 @@ const RANGE: f32 = 8.0;
 const TASK_FRAMES: usize = 16;
 
 /// Frames between two questions to the caller whether to stop, one audio window.
-const BATCH_FRAMES: usize = WINDOW_POSITIONS * FRAMES_PER_POSITION;
+const BATCH_FRAMES: usize = WINDOW_POSITIONS.frames().get();
 
 /// The spectrogram of a clip, stored without the silence that fills a window up to 30 s.
 ///
@@ -50,21 +52,30 @@ const BATCH_FRAMES: usize = WINDOW_POSITIONS * FRAMES_PER_POSITION;
 /// the scaling looks at the whole clip. So one number stands for all of it. That number and the
 /// scaling belong to this one finished clip: more audio could change every value.
 ///
-/// Three lengths are easily confused. `audio_frames` is how many complete frames of 10 ms the
+/// Three lengths are easily confused. `audio_frames` is how many complete frames the
 /// clip has, and decides when a transcription is done. [`Self::stored_frames`] can be a little
-/// more, since a frame's window reaches past its own 10 ms. The encoder asks for as many frames as its context needs, through
-/// [`Self::copy_window`], and that can be more than both.
+/// more, since a frame's window reaches past its own 10 ms. The encoder reads as many frames as
+/// its context needs from a [`MelSection`], and that can be more than both.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mel {
     bins: usize,
-    audio_frames: usize,
+    audio_frames: Frames,
     silence: f32,
     data: Vec<f32>,
 }
 
+/// A part of a clip's spectrogram, at the scale of the whole clip, followed by silence.
+#[derive(Clone, Copy, Debug)]
+pub struct MelSection<'a> {
+    bins: usize,
+    silence: f32,
+    /// `[frames][bins]`
+    rows: &'a [f32],
+}
+
 impl Mel {
     /// `data` is `[stored_frames][bins]`. Every frame after those must be `silence` in all bins.
-    pub(crate) fn new(bins: usize, audio_frames: usize, silence: f32, data: Vec<f32>) -> Self {
+    pub(crate) fn new(bins: usize, audio_frames: Frames, silence: f32, data: Vec<f32>) -> Self {
         assert!(bins > 0 && data.len().is_multiple_of(bins));
         Self {
             bins,
@@ -78,38 +89,52 @@ impl Mel {
         self.bins
     }
 
-    pub fn audio_frames(&self) -> usize {
+    pub fn audio_frames(&self) -> Frames {
         self.audio_frames
     }
 
-    pub fn stored_frames(&self) -> usize {
-        self.data.len() / self.bins
+    pub fn stored_frames(&self) -> Frames {
+        Frames::new(self.data.len() / self.bins)
     }
 
-    /// Isolate part of a window for a retry, keeping the scale of the whole clip. Only the
-    /// part that reaches the real end gets the extra frames that straddle that end.
-    pub(crate) fn section(&self, first: usize, frames: usize) -> Self {
-        let end = first + frames;
-        let stored = if end == self.audio_frames {
-            self.stored_frames().saturating_sub(first)
+    /// Everything from `start` on. Only silence if that is past the end.
+    pub fn after(&self, start: Frames) -> MelSection<'_> {
+        self.rows(start..self.stored_frames())
+    }
+
+    /// These frames alone, with silence in place of what comes after them. Only a section that
+    /// reaches the real end of the clip has the extra frames that straddle that end.
+    pub fn section(&self, frames: Range<Frames>) -> MelSection<'_> {
+        if frames.end == self.audio_frames {
+            self.after(frames.start)
         } else {
-            frames
-        };
-        let mut data = vec![0.0; stored * self.bins];
-        self.copy_window(first, &mut data);
-        Self::new(self.bins, frames, self.silence, data)
+            self.rows(frames)
+        }
     }
 
-    /// Fills `out`, `[frames][bins]`, with the frames from `first` on, and silence after them.
+    fn rows(&self, frames: Range<Frames>) -> MelSection<'_> {
+        let row = |frame: Frames| frame.min(self.stored_frames()).get() * self.bins;
+        MelSection {
+            bins: self.bins,
+            silence: self.silence,
+            rows: &self.data[row(frames.start)..row(frames.end)],
+        }
+    }
+}
+
+impl MelSection<'_> {
+    pub fn bins(&self) -> usize {
+        self.bins
+    }
+
+    /// Fills `out`, `[frames][bins]`, with the section from its start, and silence after it.
     ///
     /// The zeros that the convolutions want before and after their input are not part of this:
     /// those are true zeros, not silence, and the encoder adds them.
-    pub fn copy_window(&self, first: usize, out: &mut [f32]) {
+    pub fn copy_to(&self, out: &mut [f32]) {
         assert!(out.len().is_multiple_of(self.bins));
-        let start = first.min(self.stored_frames()) * self.bins;
-        let rest = &self.data[start..];
-        let (spoken, after) = out.split_at_mut(rest.len().min(out.len()));
-        spoken.copy_from_slice(&rest[..spoken.len()]);
+        let (spoken, after) = out.split_at_mut(self.rows.len().min(out.len()));
+        spoken.copy_from_slice(&self.rows[..spoken.len()]);
         after.fill(self.silence);
     }
 }
@@ -125,7 +150,7 @@ fn stored_frames(samples: usize) -> usize {
 /// The spectrogram of a clip of 16 kHz samples, which may be empty or shorter than one window, or
 /// longer than 30 s.
 ///
-/// `audio_frames` of the result counts complete frames: `samples.len() / SAMPLES_PER_FRAME`.
+/// `audio_frames` of the result counts complete frames.
 ///
 /// Samples that are not finite count as zero. The result is finite, whatever the samples.
 pub fn log_mel(
@@ -185,8 +210,12 @@ fn scaled(
             *x = scale(*x);
         }
     }
-    let audio_frames = samples / SAMPLES_PER_FRAME;
-    Ok(Mel::new(bins, audio_frames, scale(floor), data))
+    Ok(Mel::new(
+        bins,
+        Frames::whole_in(samples),
+        scale(floor),
+        data,
+    ))
 }
 
 /// The samples frame `frame` sees. Before the clip they are its mirror image, without repeating the

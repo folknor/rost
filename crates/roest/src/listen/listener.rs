@@ -1,3 +1,5 @@
+use crate::audio::StreamPosition;
+
 use super::recording::{Progress, Recording};
 use super::words::Detectors;
 use super::{
@@ -32,14 +34,14 @@ pub(crate) trait RecordingHook {
     fn abandoned(&mut self, id: DictationId, reason: Dropped);
 }
 
-type Observer = dyn FnMut(u64, Observation<'_>) + Send;
+type Observer = dyn FnMut(StreamPosition, Observation<'_>) + Send;
 type Frame = [f32; FRAME_SAMPLES];
 
 trait FrameSource: Send {
     fn frame(
         &mut self,
         frame: &Frame,
-        at: u64,
+        at: StreamPosition,
         recording: Option<DictationId>,
         observe: &mut Observer,
     ) -> (Heard, Score);
@@ -55,7 +57,7 @@ impl FrameSource for Models {
     fn frame(
         &mut self,
         frame: &Frame,
-        at: u64,
+        at: StreamPosition,
         recording: Option<DictationId>,
         observe: &mut Observer,
     ) -> (Heard, Score) {
@@ -129,7 +131,7 @@ impl Listener {
     #[must_use]
     pub fn with_observer(
         mut self,
-        observer: impl FnMut(u64, Observation<'_>) + Send + 'static,
+        observer: impl FnMut(StreamPosition, Observation<'_>) + Send + 'static,
     ) -> Self {
         self.observer = Box::new(observer);
         self
@@ -149,7 +151,7 @@ impl<F: FnMut() -> (Heard, Score) + Send> FrameSource for F {
     fn frame(
         &mut self,
         _: &Frame,
-        _: u64,
+        _: StreamPosition,
         _: Option<DictationId>,
         _: &mut Observer,
     ) -> (Heard, Score) {
@@ -167,7 +169,7 @@ struct Active<T> {
 pub(crate) struct Listening<T> {
     listener: Listener,
     partial: FrameBuffer,
-    position: u64,
+    position: StreamPosition,
     last_id: Option<DictationId>,
     active: Option<Active<T>>,
 }
@@ -177,7 +179,7 @@ impl<T> Listening<T> {
         Self {
             listener,
             partial: FrameBuffer::default(),
-            position: 0,
+            position: StreamPosition::START,
             last_id: None,
             active: None,
         }
@@ -201,7 +203,12 @@ impl<T> Listening<T> {
         Some((&mut a.state, a.recording.boundary()))
     }
 
-    fn start(&mut self, recording: Recording, at: u64, hook: &mut impl RecordingHook<State = T>) {
+    fn start(
+        &mut self,
+        recording: Recording,
+        at: StreamPosition,
+        hook: &mut impl RecordingHook<State = T>,
+    ) {
         let id = DictationId::next(self.last_id);
         self.last_id = Some(id);
         (self.listener.observer)(at, Observation::RecordingStarted { id });
@@ -214,15 +221,19 @@ impl<T> Listening<T> {
 
     pub fn process(&mut self, mut audio: &[f32], hook: &mut impl RecordingHook<State = T>) {
         if let Mode::Whole(threshold) = self.listener.mode
-            && self.position == 0
+            && self.position == StreamPosition::START
             && !audio.is_empty()
         {
-            self.start(Recording::open_ended(threshold), 0, hook);
+            self.start(
+                Recording::open_ended(threshold),
+                StreamPosition::START,
+                hook,
+            );
         }
-        self.position += audio.len() as u64;
+        self.position += audio.len();
         let mut partial = std::mem::take(&mut self.partial);
         while let Some(frame) = partial.next(&mut audio) {
-            let at = self.position - audio.len() as u64;
+            let at = self.position.before(audio.len());
             let (heard, score) =
                 self.listener
                     .source
@@ -235,7 +246,7 @@ impl<T> Listening<T> {
     fn step(
         &mut self,
         frame: &Frame,
-        at: u64,
+        at: StreamPosition,
         heard: Heard,
         score: Score,
         hook: &mut impl RecordingHook<State = T>,
@@ -290,7 +301,7 @@ impl<T> Listening<T> {
     fn end(
         &mut self,
         active: Active<T>,
-        at: u64,
+        at: StreamPosition,
         tail: &[f32],
         outcome: Result<Kept, Dropped>,
         hook: &mut impl RecordingHook<State = T>,

@@ -6,8 +6,9 @@ use std::path::Path;
 use crate::error::{Context, bail, ensure};
 pub use crate::error::{Error, Result};
 
-/// Sample rate of mono PCM-16 recordings.
-pub const SAMPLE_RATE: u32 = 16_000;
+/// The rate as a header has it.
+#[allow(clippy::cast_possible_truncation)]
+const HEADER_RATE: u32 = crate::audio::SAMPLE_RATE as u32;
 
 pub const MAX_MONO_SAMPLES: u32 = (u32::MAX - 36) / 2;
 
@@ -42,7 +43,7 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<f32>> {
         };
         match &[a, b, c, d] {
             b"fmt " => {
-                let rate = SAMPLE_RATE.to_le_bytes();
+                let rate = HEADER_RATE.to_le_bytes();
                 format_is_right = Some(
                     chunk.len() >= 16
                         && chunk[..4] == [1, 0, 1, 0]
@@ -71,7 +72,7 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<f32>> {
 
 /// Builds the header for a recording in the format accepted by the reader.
 pub fn wav_header(num_samples: u32) -> [u8; 44] {
-    pcm16_header(num_samples, SAMPLE_RATE, 1)
+    pcm16_header(num_samples, HEADER_RATE, 1)
 }
 
 /// Builds a PCM-16 header. The sample count includes all channels.

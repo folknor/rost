@@ -1,14 +1,14 @@
-use crate::vad::{Score, Threshold, Verdict};
+use crate::vad::{Frames, Score, Threshold, Verdict};
 
 /// The fewest quiet frames that count as a pause. Shorter ones also
 /// occur inside words, so keep this floor fixed when choosing cut points.
-const MIN_PAUSE: usize = 3;
+const MIN_PAUSE: Frames = Frames::new(3);
 
 /// Where to divide a recording that is too long.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cut {
-    /// Frames before the cut.
-    pub at: usize,
+    /// Where to cut, from the start.
+    pub at: Frames,
     /// Without a pause, the cut may go through a word.
     pub in_pause: bool,
 }
@@ -18,11 +18,16 @@ pub struct Cut {
 /// That is the middle of its longest pause, or else just after the frame that is
 /// least like speech. No cut comes before `earliest` unless it is past the end.
 /// If no frames remain at or after `earliest`, returns the end without a pause.
-pub fn cut_point(scores: &[Score], threshold: Threshold, earliest: usize) -> Cut {
+pub fn cut_point(scores: &[Score], threshold: Threshold, earliest: Frames) -> Cut {
+    // Below, frames are indices of `scores`.
+    let earliest = earliest.get();
     match longest_pause(scores, threshold, earliest) {
-        Some(at) => Cut { at, in_pause: true },
+        Some(at) => Cut {
+            at: Frames::new(at),
+            in_pause: true,
+        },
         None => Cut {
-            at: least_speechlike(scores, earliest),
+            at: Frames::new(least_speechlike(scores, earliest)),
             in_pause: false,
         },
     }
@@ -37,7 +42,7 @@ fn longest_pause(scores: &[Score], threshold: Threshold, earliest: usize) -> Opt
         let len = run.len();
         let middle = start + len / 2;
         if is_quiet(run[0])
-            && len >= MIN_PAUSE
+            && len >= MIN_PAUSE.get()
             && middle >= earliest
             && best.is_none_or(|(longest, _)| len >= longest)
         {
@@ -71,8 +76,8 @@ mod tests {
     const QUIET: Score = Score::heard(0.1);
 
     fn cut(scores: &[Score], earliest: usize) -> (usize, bool) {
-        let cut = cut_point(scores, Threshold::default(), earliest);
-        (cut.at, cut.in_pause)
+        let cut = cut_point(scores, Threshold::default(), Frames::new(earliest));
+        (cut.at.get(), cut.in_pause)
     }
 
     #[test]

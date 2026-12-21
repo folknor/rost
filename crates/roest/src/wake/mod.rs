@@ -21,12 +21,10 @@ pub use detector::{Detector, Score, Word};
 pub use front_end::{ENCODER_FILE, FrontEnd, MEL_FILE};
 pub use threshold::ThresholdSource;
 
-/// Sample rate in Hz required by the openWakeWord mel model.
-pub const SAMPLE_RATE: usize = 16_000;
-
 /// Audio per call, including the 480 samples retained from the previous hop.
 const SAMPLES: usize = 1760;
-/// Samples between consecutive embeddings.
+/// Samples between consecutive embeddings. The first takes longer, see
+/// [`FrontEnd::FIRST_EMBEDDING_SAMPLES`], so dividing a duration by this does not count them.
 pub const HOP: usize = 1280;
 const BINS: usize = 32;
 const FRAMES: usize = 8;

@@ -265,9 +265,9 @@ fn check_contexts(dims: &Dims, special: &SpecialTokens) -> std::result::Result<(
     // both zero and the timestamp at the end of a full window.
     assert_eq!(
         dims.vocab - special.timestamp_begin as usize,
-        WINDOW_POSITIONS + 1
+        WINDOW_POSITIONS.get() + 1
     );
-    let full = WINDOW_POSITIONS;
+    let full = WINDOW_POSITIONS.get();
     if dims.audio_context != full {
         return Err(ModelError::AudioContext {
             found: dims.audio_context,

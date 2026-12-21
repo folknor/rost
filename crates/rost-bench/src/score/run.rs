@@ -5,7 +5,9 @@ use anyhow::{Context, Result};
 use clap::ValueEnum;
 use roest::live::{Decoders, Dictation, Settings, Source, Update};
 use roest::transcribe::{Cleaner, policy};
-use roest_whisper::{BeamWidth, Cancel, Engine, EngineOptions, Language, TranscribeOptions};
+use roest_whisper::{
+    BeamWidth, Cancel, Engine, EngineOptions, Language, Positions, TranscribeOptions,
+};
 
 use super::align::{Counts, compare, reference};
 use crate::cli::{Cache, Switch};
@@ -37,7 +39,7 @@ pub struct Args {
     beam: BeamWidth,
     /// Extra 20 ms positions after the remaining audio, capped by the 30 s window
     #[arg(long, default_value_t = policy::CONTEXT_MARGIN)]
-    margin: u16,
+    margin: Positions,
     /// Whether to decode a bad window again at higher temperatures, as røst does
     #[arg(long, default_value = "on")]
     fallback: Switch,
@@ -225,6 +227,6 @@ mod tests {
         let shorter = parse(&["--margin", "50", "--beam", "1", "--fallback", "off"]);
         assert!(shorter.fallback.as_slice().is_empty());
         assert_eq!(shorter.beam, BeamWidth::GREEDY);
-        assert_eq!(shorter.audio_context, policy::fit(50));
+        assert_eq!(shorter.audio_context, policy::fit(Positions::new(50)));
     }
 }

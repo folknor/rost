@@ -111,7 +111,7 @@ impl Job {
 
     pub fn failed(&self) -> Reply {
         let error = roest_whisper::Error::Scores {
-            window_start: 0,
+            window_start: roest_whisper::Frames::ZERO,
             step: 0,
             row: 0,
         };

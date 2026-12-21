@@ -1,3 +1,4 @@
+use crate::audio::StreamPosition;
 use crate::listen::{Classification, Role, Roles, WordObservation, Words};
 use crate::wake::{Detector, FrontEnd, Score, Word};
 
@@ -20,7 +21,7 @@ pub struct WakeWords {
     pub(super) detectors: Detectors,
     /// The standalone stream's clock. A listener takes just the detectors
     /// since its input also includes partial frames discarded at gaps.
-    fed: u64,
+    fed: StreamPosition,
 }
 
 impl WakeWords {
@@ -32,7 +33,7 @@ impl WakeWords {
                 classifications: Vec::new(),
                 pending_reset: false,
             },
-            fed: 0,
+            fed: StreamPosition::START,
         }
     }
 
@@ -65,9 +66,9 @@ impl WakeWords {
     pub fn process(
         &mut self,
         audio: &[f32],
-        observe: impl FnMut(u64, WordObservation<'_>),
+        observe: impl FnMut(StreamPosition, WordObservation<'_>),
     ) -> Heard {
-        self.fed += audio.len() as u64;
+        self.fed += audio.len();
         self.detectors.hear(audio, self.fed, observe)
     }
 
@@ -108,10 +109,10 @@ impl Detectors {
     pub(super) fn hear(
         &mut self,
         audio: &[f32],
-        at: u64,
-        mut observe: impl FnMut(u64, WordObservation<'_>),
+        at: StreamPosition,
+        mut observe: impl FnMut(StreamPosition, WordObservation<'_>),
     ) -> Heard {
-        let start = at - audio.len() as u64;
+        let start = at.before(audio.len());
         if std::mem::take(&mut self.pending_reset) {
             observe(start, WordObservation::Reset);
         }
@@ -132,7 +133,7 @@ impl Detectors {
                             Err(error) => Err(error),
                         };
                         self.classifications.push(Classification {
-                            at: start + *end as u64,
+                            at: start + *end,
                             role,
                             result,
                         });
@@ -197,13 +198,14 @@ mod tests {
             }
         });
         assert!(heard.wake);
+        let at = |samples| StreamPosition::START + samples;
         assert_eq!(
             events,
             [
-                (7, "reset"),
-                ((7 + first) as u64, "rise"),
-                ((7 + first + HOP) as u64, "held"),
-                ((7 + audio.len()) as u64, "fed"),
+                (at(7), "reset"),
+                (at(7 + first), "rise"),
+                (at(7 + first + HOP), "held"),
+                (at(7 + audio.len()), "fed"),
             ]
         );
 
@@ -211,15 +213,18 @@ mod tests {
         // any partial frame discarded at the gap.
         let mut detectors = words.detectors;
         detectors.reset();
-        let mut at = 123;
+        let mut at = StreamPosition::new(123);
         let mut scores = Vec::new();
         for chunk in audio.chunks(crate::vad::FRAME_SAMPLES) {
-            at += chunk.len() as u64;
+            at += chunk.len();
             detectors.hear(chunk, at, |position, event| {
                 assert_eq!(position, at);
                 scores.extend(event.scores().map(|(pos, _, _)| pos));
             });
         }
-        assert_eq!(scores, [123 + first as u64, 123 + (first + HOP) as u64]);
+        assert_eq!(
+            scores,
+            [123 + first, 123 + first + HOP].map(|n| StreamPosition::START + n)
+        );
     }
 }

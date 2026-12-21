@@ -13,6 +13,7 @@
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use roest::live::Decoders;
@@ -22,7 +23,10 @@ use roest_whisper::{Engine, EngineOptions};
 mod clock;
 mod screen;
 
-use self::{clock::replay, screen::Change};
+use self::{
+    clock::{ClockTime, replay},
+    screen::Change,
+};
 use crate::cli;
 use crate::report as reports;
 use crate::wav;
@@ -54,18 +58,16 @@ pub struct Args {
     passes: NonZeroU32,
 }
 
-const RATE: f64 = roest::vad::SAMPLE_RATE as f64;
-const _: () = assert!(roest::vad::SAMPLE_RATE == roest_whisper::SAMPLE_RATE);
-
 /// One replay of a recording.
 struct Replay {
-    length: f64,
+    length: ClockTime,
     changes: Vec<Change>,
-    /// When the final text was there, on the clock.
-    done: f64,
-    /// Seconds spent in jobs, on this machine.
-    busy: f64,
-    slowdown: f64,
+    /// When the final text was there.
+    done: ClockTime,
+    /// Time spent in jobs, on this machine.
+    busy: Duration,
+    /// The same on the clock, where jobs take longer by the slowdown.
+    busy_on_clock: ClockTime,
     work: roest_whisper::transcript::Work,
     jobs: usize,
     cancelled: usize,
@@ -82,11 +84,11 @@ impl Replay {
             .collect()
     }
 
-    fn gaps(&self) -> Vec<f64> {
+    fn gaps(&self) -> Vec<ClockTime> {
         self.live().windows(2).map(|w| w[1].at - w[0].at).collect()
     }
 
-    fn ages(&self) -> Vec<f64> {
+    fn ages(&self) -> Vec<ClockTime> {
         self.live()
             .iter()
             .filter_map(|u| u.shown_to.map(|shown| u.at - shown))
@@ -155,6 +157,7 @@ fn json_report(
     // The clock can land between microseconds. Round these observations,
     // while crate::report::micros counts whole ticks of a Duration.
     let micros = |seconds: f64| (seconds * 1e6).round();
+    let on_clock = |time: ClockTime| micros(time.seconds());
     let mut passes = Vec::new();
     let mut text: Option<String> = None;
     for _ in 0..args.passes.get() {
@@ -171,14 +174,14 @@ fn json_report(
             jobs: replay.jobs,
             work: replay.work.into(),
             cancelled: replay.cancelled,
-            busy_us: micros(replay.busy),
+            busy_us: micros(replay.busy.as_secs_f64()),
             updates: replay.live().len(),
-            first_update_us: replay.live().first().map(|u| micros(u.at)),
-            gap_median_us: median(&mut gaps).map(micros),
-            gap_max_us: max(&gaps).map(micros),
-            age_median_us: median(&mut ages).map(micros),
-            age_max_us: max(&ages).map(micros),
-            final_after_end_us: micros(replay.done - replay.length),
+            first_update_us: replay.live().first().map(|u| on_clock(u.at)),
+            gap_median_us: median(&mut gaps).map(on_clock),
+            gap_max_us: max(&gaps).map(on_clock),
+            age_median_us: median(&mut ages).map(on_clock),
+            age_max_us: max(&ages).map(on_clock),
+            final_after_end_us: on_clock(replay.done - replay.length),
             pieces: replay.pieces,
             withdrawals: replay.withdrawals(),
             words_erased: replay.live().iter().map(|u| u.erased).sum::<usize>(),
@@ -204,32 +207,33 @@ fn json_report(
 fn report(path: &Path, replay: &Replay) {
     let (mut gaps, mut ages) = (replay.gaps(), replay.ages());
     let live = replay.live();
-    let first = live.first().map_or(f64::NAN, |u| u.at);
+    let seconds = |time: Option<ClockTime>| time.map_or(f64::NAN, ClockTime::seconds);
+    let first = seconds(live.first().map(|u| u.at));
     println!(
         "{}: {:.1} s, {} jobs ({} cancelled), {} updates while speaking, first at {first:.2} s\n\
          gap median {:.2} max {:.2} s, age of newest shown audio median {:.2} max {:.2} s\n\
          final {:.2} s after the end, busy {:.0}%, {} pieces, {} withdrawals",
         path.display(),
-        replay.length,
+        replay.length.seconds(),
         replay.jobs,
         replay.cancelled,
         live.len(),
-        median(&mut gaps).unwrap_or(f64::NAN),
-        max(&gaps).unwrap_or(f64::NAN),
-        median(&mut ages).unwrap_or(f64::NAN),
-        max(&ages).unwrap_or(f64::NAN),
-        replay.done - replay.length,
-        100.0 * replay.busy * replay.slowdown / replay.done.max(replay.length),
+        seconds(median(&mut gaps)),
+        seconds(max(&gaps)),
+        seconds(median(&mut ages)),
+        seconds(max(&ages)),
+        (replay.done - replay.length).seconds(),
+        100.0 * replay.busy_on_clock.seconds() / replay.done.max(replay.length).seconds(),
         replay.pieces,
         replay.withdrawals(),
     );
 }
 
-fn median(values: &mut [f64]) -> Option<f64> {
-    values.sort_by(f64::total_cmp);
-    values.get(values.len() / 2).copied()
+fn median(times: &mut [ClockTime]) -> Option<ClockTime> {
+    times.sort_by(|a, b| a.seconds().total_cmp(&b.seconds()));
+    times.get(times.len() / 2).copied()
 }
 
-fn max(values: &[f64]) -> Option<f64> {
-    values.iter().copied().reduce(f64::max)
+fn max(times: &[ClockTime]) -> Option<ClockTime> {
+    times.iter().copied().reduce(ClockTime::max)
 }

@@ -39,7 +39,7 @@ in `Settings` and adding bench flags or a TOML for it. `PIECE_FRAMES` and
 
 The design hunt (live T4, D10; vad 2.1) also found that
 `preview_options` forces `policy::fit(policy::CONTEXT_MARGIN)` whatever the
-final options are. The rounding is CON-002 in `notes/consolidations.md`.
+final options are.
 
 ## VL-009 - Verify whole-clip API usage
 

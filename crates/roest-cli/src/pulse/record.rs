@@ -22,7 +22,7 @@ impl Connection {
         let spec = SampleSpec::mono_float(
             u32::try_from(crate::SAMPLE_RATE).context("Invalid capture rate")?,
         );
-        let fragment = spec.bytes_in(roest::vad::FRAME_MS)?;
+        let fragment = spec.bytes_in(roest::vad::Frames::ONE.duration())?;
         // Corked at first, so that nothing is heard from the wrong device.
         let reply = self.request(deadline, Command::CreateRecordStream, |w| {
             w.format(spec)

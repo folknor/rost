@@ -1,23 +1,26 @@
-use super::*;
-use crate::segmentation::{PIECE_FRAMES, Seal};
-use crate::vad::{FRAME_MS, SAMPLE_RATE};
+use std::time::Duration;
 
+use super::*;
+use crate::segmentation::Seal;
+use crate::vad::Frames;
+
+/// Frames in a full piece, to index scripted scores with.
+const PIECE_FRAMES: usize = crate::segmentation::PIECE_FRAMES.get();
 const SPEECH: Score = Score::heard(0.9);
 const QUIET: Score = Score::heard(0.1);
-const MAX_SECONDS: u32 = 300;
 
-fn options(no_speech_timeout_ms: u32) -> EndpointOptions {
+fn options(no_speech_timeout: Duration) -> EndpointOptions {
     EndpointOptions {
         threshold: Threshold::default(),
-        silence_ms: 2000,
-        min_speech_ms: 250,
-        no_speech_timeout_ms,
-        max_ms: MAX_SECONDS * 1000,
+        silence: Duration::from_secs(2),
+        min_speech: Duration::from_millis(250),
+        no_speech_timeout,
+        max: Duration::from_secs(300),
     }
 }
 
 fn recording() -> Recording {
-    Recording::endpointed(&options(5000))
+    Recording::endpointed(&options(Duration::from_secs(5)))
 }
 
 /// Feed one probability per frame, cutting as the listener does. Every
@@ -156,7 +159,7 @@ fn a_pause_that_was_cut_in_two_still_counts() {
 
 #[test]
 fn quiet_cuts_are_discarded_while_waiting_for_speech() {
-    let mut recording = Recording::endpointed(&options(90_000));
+    let mut recording = Recording::endpointed(&options(Duration::from_secs(90)));
     assert!(feed(&mut recording, &[QUIET; PIECE_FRAMES * 2]).is_empty());
     assert!(recording.boundary.open() > 0);
     assert!(!recording.qualified());
@@ -167,9 +170,9 @@ fn quiet_cuts_are_discarded_while_waiting_for_speech() {
 
 #[test]
 fn continuous_speech_ends_at_the_injected_limit() {
-    for limit in [SAMPLE_RATE / FRAME_SAMPLES, PIECE_FRAMES] {
-        let mut options = options(5000);
-        options.max_ms = u32::try_from(limit).expect("frame count") * FRAME_MS;
+    for limit in [31, PIECE_FRAMES] {
+        let mut options = options(Duration::from_secs(5));
+        options.max = Frames::new(limit).duration();
         let mut recording = Recording::endpointed(&options);
         assert!(feed(&mut recording, &vec![SPEECH; limit - 1]).is_empty());
         assert!(matches!(
@@ -200,7 +203,7 @@ fn without_endpoint_options_only_the_caller_ends_it() {
 
 #[test]
 fn one_threshold_decides_speech_and_quiet_for_the_whole_recording() {
-    let mut options = options(5000);
+    let mut options = options(Duration::from_secs(5));
     options.threshold = Threshold::new(0.8).expect("threshold");
     let mut recording = Recording::endpointed(&options);
     feed(&mut recording, &[Score::heard(0.6); 20]);

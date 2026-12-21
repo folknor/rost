@@ -3,21 +3,22 @@
 #[cfg(test)]
 pub(crate) mod reference;
 
-use crate::FRAMES_PER_POSITION;
 use crate::cancel::Cancel;
 use crate::error::Result;
 use crate::kernels::{
     AudioCache, CacheFormat, CacheShape, Compute, Inputs, RowLayout, Rows, WindowCache,
 };
 use crate::layers::{self, EncoderScratch};
-use crate::mel::Mel;
+use crate::mel::MelSection;
 use crate::model::{CONV_KERNEL, DecoderWeights, EncoderWeights};
+use crate::{ContextLength, FRAMES_PER_POSITION};
 
 /// The encoded window, and buffers to reuse for the next one.
 #[derive(Debug, Default)]
 pub struct EncoderState {
-    /// Positions that were encoded, which can be fewer than the model's full audio context.
-    pub positions: usize,
+    /// What was encoded, which can be less than the model's full audio context. `None` if there is
+    /// no window, also after an error.
+    pub(crate) length: Option<ContextLength>,
     /// The mel frames, with a row of zeros at both ends.
     frames: Vec<f32>,
     /// What the first convolution makes of them, also between rows of zeros.
@@ -53,8 +54,8 @@ impl EncoderState {
         let (heads, layers) = (weights.heads, weights.layers.len());
         let state = weights.norm.gain.len();
         let context = self.context();
-        assert!(self.positions > 0, "no encoded window");
-        assert_eq!(self.rows.len(), self.positions * state);
+        let length = self.length.expect("no encoded window");
+        assert_eq!(self.rows.len(), length.positions().get() * state);
         assert_eq!(weights.audio.norm.gain.len(), state);
         let shape = CacheShape {
             heads,
@@ -81,43 +82,49 @@ impl EncoderState {
     /// The most positions a window of this model can have, as far as this state knows: at least
     /// those of its window.
     pub fn context(&self) -> usize {
-        self.context.max(self.positions)
+        let encoded = self.length.map_or(0, |length| length.positions().get());
+        self.context.max(encoded)
+    }
+
+    /// How much was encoded, or `None` if this holds no window.
+    pub fn length(&self) -> Option<ContextLength> {
+        self.length
     }
 }
 
-/// Runs the encoder layers for `positions` positions of `mel`, starting at mel frame `first_frame`, into `state`.
+/// Runs the encoder layers over the first `length` of `mel`, into `state`.
 /// The final norm and stacked projection run when the decoder takes this window.
 ///
 /// Each of the two convolutions sees one row of zeros before and after its input. For the first
-/// that input is the `2 * positions` frames of [`Mel::copy_window`], for the second the first's
-/// output after its GELU. The second moves two rows at a time, which leaves exactly `positions`.
+/// that input is the frames of `length` from [`MelSection::copy_to`], for the second the first's
+/// output after its GELU. The second moves two rows at a time, which leaves one per position.
 ///
-/// On an error `state` holds no window: `positions` is 0.
+/// On an error `state` holds no window.
 ///
-/// Panics if `positions` is 0 or more than the model's audio context, or if the model wants another
+/// Panics if `length` is more than the model's audio context, or if the model wants another
 /// number of mel bins.
 pub fn encode(
     weights: &EncoderWeights,
     compute: &Compute,
-    mel: &Mel,
-    first_frame: usize,
-    positions: usize,
+    mel: MelSection<'_>,
+    length: ContextLength,
     state: &mut EncoderState,
     cancel: Cancel<'_>,
 ) -> Result<()> {
-    state.positions = 0;
+    state.length = None;
+    let positions = length.positions().get();
     let width = weights.conv2.weight.rows();
     let bins = mel.bins();
     let most = weights.positions.len() / width;
     assert!(
-        (1..=most).contains(&positions),
-        "{positions} positions, where the model takes 1 to {most}"
+        positions <= most,
+        "{positions} positions, where the model takes at most {most}"
     );
     assert_eq!(weights.conv1.weight.cols(), CONV_KERNEL * bins, "mel bins");
     cancel.check()?;
 
-    let frames = FRAMES_PER_POSITION * positions;
-    mel.copy_window(first_frame, between_zeros(&mut state.frames, frames, bins));
+    let frames = length.frames().get();
+    mel.copy_to(between_zeros(&mut state.frames, frames, bins));
     layers::convolve(
         compute,
         &weights.conv1,
@@ -177,7 +184,7 @@ pub fn encode(
             .feed_forward(compute, &layer.feed_forward_norm, &layer.feed_forward, rows);
     }
 
-    state.positions = positions;
+    state.length = Some(length);
     Ok(())
 }
 
@@ -199,10 +206,20 @@ mod tests {
     use super::reference::{self, AUDIO_CONTEXT, BINS, STATE, TestWeights, Tiny, compute};
     use super::*;
     use crate::error::Error;
+    use crate::{Frames, mel::Mel};
+
+    fn length(positions: usize) -> ContextLength {
+        positions.try_into().expect("a context length")
+    }
 
     /// 15 frames of sound, then silence.
     fn mel() -> Mel {
-        Mel::new(BINS, 14, -1.25, reference::noise(15 * BINS, 77))
+        Mel::new(
+            BINS,
+            Frames::new(14),
+            -1.25,
+            reference::noise(15 * BINS, 77),
+        )
     }
 
     fn encoded(
@@ -216,14 +233,13 @@ mod tests {
         encode(
             &tiny.encoder,
             compute,
-            &mel(),
-            first,
-            positions,
+            mel().after(Frames::new(first)),
+            length(positions),
             state,
             cancel,
         )
         .expect("not cancelled");
-        assert_eq!(state.positions, positions);
+        assert_eq!(state.length(), Some(length(positions)));
         assert_eq!(state.rows.len(), positions * STATE);
     }
 
@@ -268,12 +284,19 @@ mod tests {
             let asked = Cell::new(0);
             let stop = || asked.replace(asked.get() + 1) == stops;
             let cancel = Cancel::when(&stop);
-            let result = encode(&tiny.encoder, &compute, &mel(), 3, 4, &mut state, cancel);
+            let result = encode(
+                &tiny.encoder,
+                &compute,
+                mel().after(Frames::new(3)),
+                length(4),
+                &mut state,
+                cancel,
+            );
             if result.is_ok() {
                 break;
             }
             assert!(matches!(result, Err(Error::Cancelled)));
-            assert_eq!(state.positions, 0);
+            assert_eq!(state.length(), None);
             encoded(&tiny, &compute, 0, 6, &mut state);
             assert_eq!(reference::bits(&state.rows), expected);
             stops += 1;

@@ -5,7 +5,8 @@ use clap::ValueEnum;
 use roest::transcribe::policy;
 use roest_whisper::kernels::CacheFormat;
 use roest_whisper::{
-    AudioContext, Positions, SAMPLES_PER_FRAME, TemperatureLadder, TranscribeOptions, WeightFormat,
+    AudioContext, ContextLength, Frames, Positions, TemperatureLadder, TranscribeOptions,
+    WeightFormat,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -62,12 +63,12 @@ pub enum Window {
 impl Window {
     /// whisper.cpp takes one size for all windows. Use that same size in
     /// transcribe and encode, counting only complete mel frames in the clip.
-    pub fn fixed(self, margin: u16, samples: usize) -> Positions {
+    pub fn fixed(self, margin: Positions, samples: usize) -> ContextLength {
         let context = match self {
             Self::Fit => policy::fit(margin),
             Self::Full => AudioContext::Full,
         };
-        context.positions(samples / SAMPLES_PER_FRAME)
+        context.length(Frames::whole_in(samples))
     }
 }
 
@@ -78,16 +79,18 @@ pub fn live_options() -> TranscribeOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use roest_whisper::{SAMPLE_RATE, WINDOW_POSITIONS};
+    use roest_whisper::SAMPLE_RATE;
 
     #[test]
     fn fixed_context_counts_only_complete_frames() {
-        let samples = 308 * SAMPLES_PER_FRAME;
-        let fitted = |samples| Window::Fit.fixed(50, samples).get();
-        assert_eq!(fitted(samples + 112), 204);
-        assert_eq!(fitted(samples + SAMPLES_PER_FRAME), 205);
-        assert_eq!(fitted(60 * SAMPLE_RATE), WINDOW_POSITIONS);
-        assert_eq!(Window::Full.fixed(0, samples).get(), WINDOW_POSITIONS);
+        let samples = Frames::new(308).samples();
+        let fitted = |samples| Window::Fit.fixed(Positions::new(50), samples);
+        assert_eq!(fitted(samples + 112).positions(), Positions::new(204));
+        let next = samples + Frames::new(1).samples();
+        assert_eq!(fitted(next).positions(), Positions::new(205));
+        assert_eq!(fitted(60 * SAMPLE_RATE), ContextLength::FULL);
+        let full = Window::Full.fixed(Positions::default(), samples);
+        assert_eq!(full, ContextLength::FULL);
     }
 
     #[test]

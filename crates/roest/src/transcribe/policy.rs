@@ -4,7 +4,7 @@
 use std::num::NonZeroU8;
 
 use roest_whisper::{
-    AudioContext, BeamWidth, Language, PreviewOptions, SAMPLES_PER_POSITION, TemperatureLadder,
+    AudioContext, BeamWidth, Language, Positions, PreviewOptions, TemperatureLadder,
     TranscribeOptions, WINDOW_POSITIONS,
 };
 
@@ -13,7 +13,7 @@ pub const DEFAULT_BEAM: BeamWidth = BeamWidth::new(5).expect("supported default 
 /// Default for the configuration's numeric beam field.
 pub const BEAM: NonZeroU8 = NonZeroU8::new(DEFAULT_BEAM.get()).expect("positive beam width");
 
-/// Encoder positions of silence (up to 2 s) given to whisper after the audio.
+/// Silence (up to 2 s) given to whisper after the audio.
 ///
 /// With none, nb-whisper-small q5_0 at beam 5 often typed a phrase twice or
 /// looped. This was chosen by comparing margins on one speaker's recording and
@@ -27,17 +27,17 @@ pub const BEAM: NonZeroU8 = NonZeroU8::new(DEFAULT_BEAM.get()).expect("positive 
 /// clip. At 75 the totals improved, but medium missed more words on both
 /// short and long NPSC cuts. Even restricting the saving to clips up to
 /// 6 s would include the short losses. See reference/whisper-omissions.md.
-pub const CONTEXT_MARGIN: u16 = 100;
+pub const CONTEXT_MARGIN: Positions = Positions::new(100);
 
 /// Samples in the audio positions left after reserving the margin.
 /// Longer clips can lose some silence or require multiple windows, where
 /// Whisper sometimes misses speech it gets right in an independent clip.
-pub const LONGEST_CLIP: usize = (WINDOW_POSITIONS - CONTEXT_MARGIN as usize) * SAMPLES_PER_POSITION;
+pub const LONGEST_CLIP: usize = WINDOW_POSITIONS.saturating_sub(CONTEXT_MARGIN).samples();
 
-/// Fit the remaining audio and leave up to `margin` encoder positions of silence.
-pub fn fit(margin: u16) -> AudioContext {
+/// Fit the remaining audio and leave up to `margin` of silence.
+pub fn fit(margin: Positions) -> AudioContext {
     AudioContext::Fit {
-        margin: margin.into(),
+        margin,
         minimum: None,
     }
 }
@@ -100,24 +100,20 @@ pub fn full_context_retry(first: &TranscribeOptions) -> TranscribeOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use roest_whisper::{SAMPLE_RATE, SAMPLES_PER_FRAME};
+    use roest_whisper::{ContextLength, Frames, SAMPLE_RATE};
 
     #[test]
     fn the_longest_clip_keeps_its_margin() {
         let context = Policy::default().audio_context;
-        let positions = |samples: usize| {
-            let frames = samples / SAMPLES_PER_FRAME;
-            context.positions(frames).get()
-        };
-        let margin = usize::from(CONTEXT_MARGIN);
-        assert_eq!(
-            LONGEST_CLIP / SAMPLES_PER_POSITION + margin,
-            WINDOW_POSITIONS
-        );
-        assert_eq!(positions(LONGEST_CLIP), WINDOW_POSITIONS);
-        assert_eq!(positions(5 * SAMPLE_RATE), 250 + margin);
-        assert_eq!(positions(5 * SAMPLE_RATE + 1), 250 + margin);
-        assert_eq!(positions(5 * SAMPLE_RATE + SAMPLES_PER_FRAME), 251 + margin);
+        let length = |samples| context.length(Frames::whole_in(samples));
+        let with_margin = |positions| Positions::new(positions) + CONTEXT_MARGIN;
+        assert_eq!(LONGEST_CLIP, 28 * SAMPLE_RATE);
+        assert_eq!(length(LONGEST_CLIP), ContextLength::FULL);
+        let five = 5 * SAMPLE_RATE;
+        assert_eq!(length(five).positions(), with_margin(250));
+        assert_eq!(length(five + 1).positions(), with_margin(250));
+        let next = five + Frames::new(1).samples();
+        assert_eq!(length(next).positions(), with_margin(251));
     }
 
     #[test]
