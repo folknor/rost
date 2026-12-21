@@ -3,17 +3,19 @@
 //! Each job is timed for real on this machine and takes `--slowdown` times as long on the clock,
 //! so that a faster machine can estimate a slower one. One job runs at a time, and before each all
 //! audio that has arrived by then is pushed, as a caller with one worker thread would. The clock
-//! does not wait: a replay takes as long as its jobs.
+//! does not wait by default. With `--clocked`, a separate thread delivers frames on time,
+//! even during a job, so Live can interrupt work made stale by a cut or the end.
 //!
 //! With `--json` it replays one recording `--passes` times and prints one JSON object of
 //! measurements, with a digest of the final text in place of the text, for `brokkr bench live`.
 
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use rost_live::Live;
+use rost_live::{Job, Live, Snapshot};
 use rost_vad::{Silero, Threshold};
 use rost_whisper::{Cancel, Engine, EngineOptions, TranscribeOptions};
 use serde_json::json;
@@ -38,6 +40,9 @@ pub struct Args {
     /// How many times longer each job takes on the clock than here
     #[arg(long, default_value_t = 1.0)]
     slowdown: f64,
+    /// Deliver audio on its own clock while a worker transcribes
+    #[arg(long)]
+    clocked: bool,
     /// Print each update's text
     #[arg(long)]
     show_text: bool,
@@ -72,6 +77,7 @@ struct Replay {
     busy: f64,
     slowdown: f64,
     jobs: usize,
+    cancelled: usize,
     pieces: usize,
     text: String,
 }
@@ -90,7 +96,11 @@ impl Replay {
     }
 
     fn ages(&self) -> Vec<f64> {
-        self.live().iter().map(|u| u.at - u.shown_to).collect()
+        self.live()
+            .iter()
+            .filter(|u| u.shown_to.is_finite())
+            .map(|u| u.at - u.shown_to)
+            .collect()
     }
 
     fn withdrawals(&self) -> usize {
@@ -99,6 +109,10 @@ impl Replay {
 }
 
 pub fn run(args: &Args) -> Result<()> {
+    ensure!(
+        args.slowdown.is_finite() && args.slowdown >= 1.0,
+        "invalid slowdown"
+    );
     let engine = Engine::load(
         &args.model,
         &EngineOptions {
@@ -162,6 +176,7 @@ fn json_report(
         let (mut gaps, mut ages) = (replay.gaps(), replay.ages());
         passes.push(json!({
             "jobs": replay.jobs,
+            "cancelled": replay.cancelled,
             "busy_us": micros(replay.busy),
             "updates": replay.live().len(),
             "first_update_us": micros(replay.live().first().map_or(f64::NAN, |u| u.at)),
@@ -195,6 +210,9 @@ fn replay(
     options: &TranscribeOptions,
     samples: &[f32],
 ) -> Result<Replay> {
+    if args.clocked {
+        return clocked(args, engine, silero, options, samples);
+    }
     let length = samples.len() as f64 / RATE;
     let mut live = Live::new(Some(silero.stream()), Threshold::default());
     let mut clock = 0.0f64;
@@ -230,7 +248,7 @@ fn replay(
         jobs += 1;
         clock += took * args.slowdown;
         let before = live.snapshot();
-        live.apply(&job.range, &transcript);
+        live.apply(&job, &transcript);
         let after = live.snapshot();
         let had = before.committed.len() + before.tentative.len();
         let has = after.committed.len() + after.tentative.len();
@@ -259,9 +277,159 @@ fn replay(
         busy,
         slowdown: args.slowdown,
         jobs,
+        cancelled: 0,
         pieces: live.pieces().count(),
         text: live.text().unwrap_or_default(),
     })
+}
+
+struct Completion {
+    job: Job,
+    result: rost_whisper::Result<rost_whisper::Transcript>,
+    took: Duration,
+}
+
+// The audio thread owns Live. Deadlines are absolute, so late wakeups do not
+// stretch the recording. At most one job is in flight, even across a cut.
+fn clocked(
+    args: &Args,
+    engine: &Engine,
+    silero: &Silero,
+    options: &TranscribeOptions,
+    samples: &[f32],
+) -> Result<Replay> {
+    let mut live = Live::new(Some(silero.stream()), Threshold::default());
+    let mut replay = Replay {
+        length: samples.len() as f64 / RATE,
+        updates: Vec::new(),
+        done: 0.0,
+        busy: 0.0,
+        slowdown: args.slowdown,
+        jobs: 0,
+        cancelled: 0,
+        pieces: 0,
+        text: String::new(),
+    };
+    std::thread::scope(|scope| -> Result<()> {
+        let (send, work) = mpsc::channel::<Job>();
+        let (reply, receive) = mpsc::channel();
+        scope.spawn(move || {
+            for job in work {
+                let start = Instant::now();
+                let result = job.run(engine, options, Cancel::never());
+                if reply
+                    .send(Completion {
+                        job,
+                        result,
+                        took: start.elapsed(),
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let start = Instant::now();
+        let clock = || start.elapsed().as_secs_f64() * args.slowdown;
+        let mut pushed = 0;
+        let mut running = false;
+        let mut before = live.snapshot();
+        let mut completed: Option<Completion> = None;
+        loop {
+            while pushed < samples.len() {
+                let next = (pushed + rost_vad::FRAME_SAMPLES).min(samples.len());
+                if next as f64 / RATE > clock() {
+                    break;
+                }
+                live.push(&samples[pushed..next]);
+                pushed = next;
+            }
+            if pushed == samples.len() {
+                live.end();
+            }
+            if let Some(reply) = completed.take() {
+                replay.complete(&mut live, reply)?;
+                running = false;
+            }
+            let after = live.snapshot();
+            replay.observe(&before, &after, &live, clock(), args.show_text);
+            before = after;
+            if before.done {
+                replay.done = clock();
+                // A candidate may already have supplied the final while
+                // a preview is stopping. Count its work, not its latency.
+                if running {
+                    replay.complete(&mut live, receive.recv()?)?;
+                }
+                break;
+            }
+            if !running && let Some(job) = live.job() {
+                send.send(job)?;
+                replay.jobs += 1;
+                running = true;
+            }
+            if pushed == samples.len() {
+                ensure!(running, "missing final job");
+                completed = Some(receive.recv()?);
+            } else {
+                let next = (pushed + rost_vad::FRAME_SAMPLES).min(samples.len());
+                let wait = (next as f64 / RATE - clock()).max(0.0) / args.slowdown;
+                match receive.recv_timeout(Duration::from_secs_f64(wait)) {
+                    Ok(reply) => completed = Some(reply),
+                    Err(mpsc::RecvTimeoutError::Timeout) => (),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        Ok(())
+    })?;
+    replay.pieces = live.pieces().count();
+    replay.text = live.text().context("unfinished replay")?;
+    Ok(replay)
+}
+
+impl Replay {
+    fn complete(&mut self, live: &mut Live, completion: Completion) -> Result<()> {
+        let Completion { job, result, took } = completion;
+        self.busy += took.as_secs_f64();
+        match result {
+            Ok(text) => live.apply(&job, &text),
+            Err(rost_whisper::Error::Cancelled) if job.cancelled() => {
+                self.cancelled += 1;
+                live.abandon(&job);
+            }
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+
+    fn observe(&mut self, before: &Snapshot, after: &Snapshot, live: &Live, at: f64, show: bool) {
+        if after.committed == before.committed && after.tentative == before.tentative {
+            return;
+        }
+        // A withdrawal to a blank screen still counts as a change, but
+        // no audio is visible then. A cut alone has published no words.
+        let shown_to = if let Some(range) = &after.tentative_range {
+            range.end as f64 / RATE
+        } else if after.committed.is_empty() {
+            f64::NAN
+        } else {
+            live.pieces().last().map_or(0, |p| p.end) as f64 / RATE
+        };
+        self.updates.push(Update {
+            at,
+            shown_to,
+            withdrawn: after.committed.len() + after.tentative.len()
+                < before.committed.len() + before.tentative.len(),
+            changed: true,
+        });
+        if show {
+            println!(
+                "  {at:6.2} s, audio to {shown_to:6.2} s: [{}] {}",
+                after.committed, after.tentative
+            );
+        }
+    }
 }
 
 fn report(path: &Path, replay: &Replay, same: bool, whole: f64) {
@@ -269,13 +437,14 @@ fn report(path: &Path, replay: &Replay, same: bool, whole: f64) {
     let live = replay.live();
     let first = live.first().map_or(f64::NAN, |u| u.at);
     println!(
-        "{}: {:.1} s, {} jobs, {} updates while speaking, first at {first:.2} s, \
+        "{}: {:.1} s, {} jobs ({} cancelled), {} updates while speaking, first at {first:.2} s, \
          gap median {:.2} max {:.2} s, age of newest shown audio median {:.2} max {:.2} s, \
          final {:.2} s after the end, busy {:.0}%, {} pieces, {} withdrawals, \
          final {} the whole transcription ({whole:.2} s)",
         path.display(),
         replay.length,
         replay.jobs,
+        replay.cancelled,
         live.len(),
         median(&mut gaps),
         max(&gaps),

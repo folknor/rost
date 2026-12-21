@@ -1,4 +1,4 @@
--- The script behind [bench.live] (bench.toml says how to read its results). One iteration is one
+-- The script behind [bench.live] and [bench.live-clock] (bench.toml says how to read its results). One iteration is one
 -- process of crates/rost-bench, with the models and the recording in the page cache when it starts.
 -- The process fails if its replays do not all end with the same text.
 
@@ -18,6 +18,7 @@ function bench(params)
     local passes = params.recording.passes.live
     local r = binary_with({ warm = inputs, measured = true }, "live", {
         json = true,
+        clocked = params.clock and true or nil,
         model = params.model.file,
         silero = params.vad.file,
         recording = params.recording.file,
@@ -39,6 +40,10 @@ function bench(params)
         for _, field in ipairs(PASS_FIELDS) do
             if replay[field] == nil then fail("the harness reported no " .. field) end
             kept[field] = replay[field]
+        end
+        if params.clock then
+            if replay.cancelled == nil then fail("the harness reported no cancelled") end
+            kept.cancelled = replay.cancelled
         end
         replays[i] = kept
     end

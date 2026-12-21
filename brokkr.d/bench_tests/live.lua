@@ -48,3 +48,20 @@ test("too few replays or a missing field fail the run", function()
     r = live({ stdout = json.encode(cut) })
     assert(r.outcome == "failed" and string.find(r.reason, "no jobs", 1, true), r.reason)
 end)
+
+test("the independent clock measures cancellation", function()
+    local all = report(2)
+    all.passes[1].cancelled = 0
+    all.passes[2].cancelled = 1
+    local function clocked()
+        return run { bench = "live-clock", params = {}, calls = { { stdout = json.encode(all) } } }
+    end
+    local r = clocked()
+    assert(r.outcome == "completed", r.reason)
+    local argv = " " .. table.concat(r.calls[1].argv, " ") .. " "
+    assert(string.find(argv, " %-%-clocked "), argv)
+    assert(r.record.passes[2].cancelled == 1, "cancellation was lost")
+    all.passes[2].cancelled = nil
+    r = clocked()
+    assert(r.outcome == "failed" and string.find(r.reason, "no cancelled", 1, true), r.reason)
+end)

@@ -99,7 +99,8 @@ impl Engine {
     ///
     /// If a timed text ends early with substantial sound left, the engine may try the window
     /// once more in two independent parts. Each uses the configured audio context. This does
-    /// not change where the next window starts. An explicit token limit disables this retry.
+    /// not change where the next window starts. Disabling timestamps or setting an
+    /// explicit token limit disables this retry.
     ///
     /// Options that the model cannot follow are refused whatever the length of the clip.
     pub fn transcribe(

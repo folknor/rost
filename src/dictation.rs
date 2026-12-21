@@ -1,27 +1,19 @@
-use rost_vad::{End, Endpointer, FRAME_SAMPLES, Threshold, cut_point};
+use rost_vad::{End, Endpointer, FRAME_SAMPLES};
 
 use crate::config::VadConfig;
 use crate::stt::LONGEST_CLIP;
 
+// The listener already owns the detector and gets its probabilities with
+// each frame. Share just the piece rules, without a second detector.
+#[path = "../crates/rost-live/src/boundary.rs"]
+mod boundary;
+use boundary::{Boundary, PIECE_FRAMES};
+
+const _: () = assert!(PIECE_FRAMES * FRAME_SAMPLES == LONGEST_CLIP);
+
 /// The longest dictation, in seconds. Without a limit, a noise that the VAD
 /// takes for speech would keep røst from ever hearing the wake word again.
 const MAX_SECONDS: u32 = 300;
-
-/// A piece is cut when it reaches this many frames, the most whisper takes
-/// without losing the silence that `stt` gives it after the audio.
-const PIECE_FRAMES: usize = LONGEST_CLIP / FRAME_SAMPLES;
-
-/// No cut comes earlier than this in a piece (10s), since whisper does better
-/// with more to go on.
-const MIN_PIECE_FRAMES: usize = 10 * 16_000 / FRAME_SAMPLES;
-
-/// The fewest quiet frames (320ms) that set the submit word apart from what was
-/// said before it. A phrase like "Hey Jarvis" can have a pause of 260ms inside.
-const MIN_WORD_GAP: usize = 10;
-
-/// The submit word begins at most this long (2s) before it is heard, since that
-/// is how much audio an openWakeWord classifier looks at.
-const MAX_WORD_FRAMES: usize = 2 * 16_000 / FRAME_SAMPLES;
 
 /// A piece of a dictation that is still going on.
 pub struct Piece {
@@ -36,24 +28,16 @@ pub struct Piece {
 /// so a long dictation is cut into pieces that fit, at pauses if there are any.
 pub struct Dictation {
     endpointer: Endpointer,
-    threshold: Threshold,
-    /// What has not been cut off yet, and the probability of each of its
-    /// frames. `None` where the VAD failed.
+    boundary: Boundary,
     audio: Vec<f32>,
-    probabilities: Vec<Option<f32>>,
-    /// Quiet frames just before those. The start of the dictation counts as a
-    /// long pause.
-    quiet_before: usize,
 }
 
 impl Dictation {
     pub fn new(config: &VadConfig) -> Self {
         Self {
             endpointer: Endpointer::new(&config.endpoint(MAX_SECONDS)),
-            threshold: config.speech_threshold,
+            boundary: Boundary::new(config.speech_threshold),
             audio: Vec::new(),
-            probabilities: Vec::new(),
-            quiet_before: MIN_WORD_GAP,
         }
     }
 
@@ -61,7 +45,7 @@ impl Dictation {
     pub fn push(&mut self, frame: &[f32], probability: Option<f32>) -> Option<End> {
         debug_assert_eq!(frame.len(), FRAME_SAMPLES);
         self.audio.extend_from_slice(frame);
-        self.probabilities.push(probability);
+        self.boundary.probabilities.push(probability);
         self.endpointer.push(probability)
     }
 
@@ -73,19 +57,12 @@ impl Dictation {
     /// Cut off a piece if there is enough audio for one. Discard wholly
     /// quiet pieces just as in `finish`, while keeping the recording open.
     pub fn cut(&mut self) -> Option<Piece> {
-        if self.probabilities.len() < PIECE_FRAMES {
+        if self.boundary.probabilities.len() < PIECE_FRAMES {
             return None;
         }
-        let cut = cut_point(&self.probabilities, self.threshold, MIN_PIECE_FRAMES);
-        let quiet = self.probabilities[..cut.at]
-            .iter()
-            .rev()
-            .take_while(|&&p| self.is_quiet(p))
-            .count();
-        self.quiet_before = quiet;
-        self.probabilities.drain(..cut.at);
+        let (cut, quiet) = self.boundary.cut();
         let audio = self.audio.drain(..cut.at * FRAME_SAMPLES);
-        if quiet == cut.at {
+        if quiet {
             return None;
         }
         Some(Piece {
@@ -102,38 +79,12 @@ impl Dictation {
     /// typing the word is better than losing what was dictated. The same goes
     /// for the rare word that `cut` has already divided.
     pub fn remove_last_word(&mut self) -> bool {
-        let Some(start) = self.last_word_start() else {
+        let Some(start) = self.boundary.last_word_start() else {
             return false;
         };
-        self.probabilities.truncate(start);
+        self.boundary.probabilities.truncate(start);
         self.audio.truncate(start * FRAME_SAMPLES);
         true
-    }
-
-    /// `None` also if there is no speech after the last clear pause. A softly
-    /// spoken word may look like that, and what comes before was dictated.
-    fn last_word_start(&self) -> Option<usize> {
-        let mut start = self.probabilities.len();
-        let mut gap = 0;
-        let mut has_speech = false;
-        for (i, &p) in self.probabilities.iter().enumerate().rev() {
-            if self.is_quiet(p) {
-                gap += 1;
-            } else {
-                gap = 0;
-                start = i;
-                has_speech |= p.is_some_and(|p| self.threshold.is_speech(p));
-            }
-            if gap == MIN_WORD_GAP {
-                break;
-            }
-        }
-        if gap == start {
-            // Quiet all the way back to the last cut.
-            gap += self.quiet_before;
-        }
-        let short_enough = self.probabilities.len() - start <= MAX_WORD_FRAMES;
-        (has_speech && gap >= MIN_WORD_GAP && short_enough).then_some(start)
     }
 
     /// End the dictation. Returns the audio not yet cut off, with `tail` (less
@@ -141,21 +92,18 @@ impl Dictation {
     /// whisper tends to make up text for silence. The tail does not count: it
     /// is too short for whisper to find words in.
     pub fn finish(mut self, tail: &[f32]) -> Vec<f32> {
-        if self.probabilities.iter().all(|&p| self.is_quiet(p)) {
+        if self.boundary.quiet() {
             return Vec::new();
         }
         self.audio.extend_from_slice(tail);
         self.audio
-    }
-
-    fn is_quiet(&self, probability: Option<f32>) -> bool {
-        probability.is_some_and(|p| self.threshold.is_quiet(p))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rost_vad::Threshold;
 
     const SPEECH: Option<f32> = Some(0.9);
     const QUIET: Option<f32> = Some(0.1);

@@ -19,84 +19,69 @@
 //! What is shown while someone speaks:
 //!
 //! - Committed: the texts of the pieces already cut off and transcribed. They never change.
-//! - Tentative: the last transcription of the piece still growing. It may change with every job, and
-//!   it disappears when its piece is cut, until the rest after the cut is transcribed again.
-//! - Nothing is shown for a growing piece before the detector has heard speech in it, since the
-//!   model writes words for silence. That does not decide what the final text is.
+//! - Tentative: previews of the growing piece. The display keeps earlier preview text while
+//!   updating a short tail. All of it can change when the piece is transcribed in full.
+//!   When a cut falls inside that text, the display holds it until the cut and the
+//!   remaining speech have replacement text or the recording ends.
+//! - Nothing is shown before the detector has heard speech. That does not decide the final text.
 //!
-//! Jobs come in order of need: a piece cut off and not transcribed yet first, then the growing
-//! piece if it has more audio than when it was last transcribed. A caller that runs one job after
-//! the other, and pushes all audio that arrived before asking for the next, shows text that is
-//! about one transcription old. The last transcription of the growing piece is reused for the final
-//! text if it covered exactly the audio of the last piece.
+//! Use the same engine and options for all final jobs. Only [`Job::is_preview`] jobs may use a
+//! smaller model. Pushing audio or ending can cancel a job. Pass interrupted jobs back with
+//! [`Live::abandon`]. A completed preview never counts as final.
 //!
 //! Text is passed on as the model wrote it, repetitions and all.
 
 use std::ops::Range;
 
-use rost_vad::{FRAME_SAMPLES, Stream, Threshold, cut_point};
+use rost_vad::{FRAME_SAMPLES, SAMPLE_RATE, Stream, Threshold};
 use rost_whisper::{Cancel, Engine, Result, TranscribeOptions, Transcript};
 
+mod boundary;
+mod job;
+mod preview;
 #[cfg(test)]
 mod tests;
 
-/// Frames in the longest piece: 28 s, which whisper takes without losing the silence it is given
-/// after the audio.
-pub const PIECE_FRAMES: usize = 28 * 16_000 / FRAME_SAMPLES;
-
-/// No cut comes earlier than this in a piece (10 s), since whisper does better with more to go on.
-pub const MIN_PIECE_FRAMES: usize = 10 * 16_000 / FRAME_SAMPLES;
+use boundary::Boundary;
+pub use boundary::{MIN_PIECE_FRAMES, PIECE_FRAMES};
+pub use job::Job;
+use job::Pending;
+use preview::Preview;
 
 /// Audio that is arriving, divided into pieces, and the text of each.
 pub struct Live {
     detector: Option<Stream>,
-    threshold: Threshold,
-    /// All audio received, from the start of the recording.
+    boundary: Boundary,
     audio: Vec<f32>,
-    /// One per whole frame of `audio` from `open`, `None` where the detector failed.
-    probabilities: Vec<Option<f32>>,
-    /// Where the growing piece starts, in samples.
+    /// Start of the growing piece in samples.
     open: usize,
-    /// Whether the growing piece has a frame of speech in it.
-    heard: bool,
     pieces: Vec<Piece>,
-    /// The last transcription of the growing piece, and the samples it covered.
-    tentative: Option<(Range<usize>, String)>,
-    /// The longest range of the growing piece a job was handed out for.
-    asked: usize,
+    preview: Preview,
+    /// Leave the last visible text on screen while replacing it at a cut.
+    held: Option<(Range<usize>, String)>,
+    /// A possible upcoming cut or submit boundary, never published on a guess.
+    candidate: Option<Piece>,
+    submit: bool,
     ended: bool,
 }
 
-/// A piece that has been cut off.
 struct Piece {
     range: Range<usize>,
     text: Option<String>,
-    /// Handed out as a job and not applied yet.
-    asked: bool,
+    pending: Option<Pending>,
 }
 
-/// A transcription the caller should run.
-pub struct Job {
-    /// Samples from the start of the recording.
-    pub range: Range<usize>,
-    samples: Vec<f32>,
-}
-
-impl Job {
-    /// The samples to transcribe.
-    pub fn samples(&self) -> &[f32] {
-        &self.samples
+impl Piece {
+    fn new(range: Range<usize>) -> Self {
+        Self {
+            range,
+            text: None,
+            pending: None,
+        }
     }
 
-    /// Transcribes them. Use the same options for every job of a recording: a result is reused for
-    /// the final text when it covers the same samples.
-    pub fn run(
-        &self,
-        engine: &Engine,
-        options: &TranscribeOptions,
-        cancel: Cancel<'_>,
-    ) -> Result<Transcript> {
-        engine.transcribe(&self.samples, options, cancel)
+    fn matches(&self, job: &Job) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.matches(job))
     }
 }
 
@@ -121,16 +106,24 @@ impl Live {
     pub fn new(detector: Option<Stream>, threshold: Threshold) -> Self {
         Self {
             detector,
-            threshold,
+            boundary: Boundary::new(threshold),
             audio: Vec::new(),
-            probabilities: Vec::new(),
             open: 0,
-            heard: false,
             pieces: Vec::new(),
-            tentative: None,
-            asked: 0,
+            preview: Preview::default(),
+            held: None,
+            candidate: None,
+            submit: false,
             ended: false,
         }
+    }
+
+    /// Prepare for a possible [`Self::end_before_submit`] after a clear pause.
+    /// Leave this off if the caller has no submit word.
+    #[must_use]
+    pub fn with_submit_word(mut self) -> Self {
+        self.submit = true;
+        self
     }
 
     /// Adds audio. Cuts off a piece when the growing one is full and more audio comes, so that a
@@ -139,7 +132,9 @@ impl Live {
         assert!(samples.is_empty() || !self.ended, "audio after the end");
         for &sample in samples {
             self.audio.push(sample);
-            if self.audio.len() - self.open == (self.probabilities.len() + 1) * FRAME_SAMPLES {
+            if self.audio.len() - self.open
+                == (self.boundary.probabilities.len() + 1) * FRAME_SAMPLES
+            {
                 self.frame_done();
             }
         }
@@ -155,162 +150,195 @@ impl Live {
         self.judged(probability);
     }
 
-    /// The frame that just arrived has this probability of speech.
     fn judged(&mut self, probability: Option<f32>) {
-        if self.probabilities.len() == PIECE_FRAMES {
+        if self.boundary.probabilities.len() == PIECE_FRAMES {
             self.cut();
         }
-        self.heard |= probability.is_some_and(|p| self.threshold.is_speech(p));
-        self.probabilities.push(probability);
+        self.boundary.probabilities.push(probability);
+        self.prepare();
     }
 
-    fn is_quiet(&self, probability: Option<f32>) -> bool {
-        probability.is_some_and(|p| self.threshold.is_quiet(p))
-    }
-
-    /// Cuts the full growing piece, before the frame that just arrived.
-    fn cut(&mut self) {
-        let cut = cut_point(&self.probabilities, self.threshold, MIN_PIECE_FRAMES);
-        let quiet = self.probabilities[..cut.at]
-            .iter()
-            .all(|&p| self.is_quiet(p));
-        let end = self.open + cut.at * FRAME_SAMPLES;
-        if !quiet {
-            self.pieces.push(Piece {
-                range: self.open..end,
-                text: None,
-                asked: false,
-            });
+    /// Only an already known sample can be a candidate end. Ordinary silence
+    /// adds real samples right up to end(), so trimming or predicting a silent
+    /// tail would change the transcription. Near 28 s, get a head start on the
+    /// likely cut. A longer pause can still move it.
+    fn prepare(&mut self) {
+        let frames = &self.boundary.probabilities;
+        let submit = if self.submit {
+            self.boundary.last_word_start()
+        } else {
+            None
+        };
+        let at = submit.or_else(|| {
+            if frames.len() < PIECE_FRAMES - 2 * SAMPLE_RATE / FRAME_SAMPLES {
+                return None;
+            }
+            let cut = self.boundary.proposed_cut();
+            // The midpoint of a pause still growing would change every
+            // other frame. Wait until it has ended or the piece is full.
+            (frames.len() == PIECE_FRAMES
+                || frames[cut.at..].iter().any(|&p| !self.boundary.is_quiet(p)))
+            .then_some(cut.at)
+        });
+        let range = at
+            .filter(|&at| frames[..at].iter().any(|&p| !self.boundary.is_quiet(p)))
+            .map(|at| self.open..self.open + at * FRAME_SAMPLES);
+        if self.candidate.as_ref().map(|p| &p.range) != range.as_ref() {
+            self.candidate = range.map(Piece::new);
+            if self.candidate.is_some() {
+                self.preview.pending = None;
+            }
         }
-        self.probabilities.drain(..cut.at);
-        self.open = end;
-        let threshold = self.threshold;
-        self.heard = self
-            .probabilities
-            .iter()
-            .any(|p| p.is_some_and(|p| threshold.is_speech(p)));
-        self.tentative = None;
-        self.asked = 0;
     }
 
-    /// The recording is over. What has not been cut off becomes the last piece, unless every whole
-    /// frame of it is quiet. The last transcription of the growing piece is its text if it covered
-    /// exactly that.
+    fn seal(&mut self, end: usize, quiet: bool) {
+        let range = self.open..end;
+        let candidate = self.candidate.take();
+        if !quiet {
+            // Transfer an in-flight request too. Dropping a different
+            // candidate cancels it, even if its answer is on the way.
+            let piece = candidate
+                .filter(|p| p.range == range)
+                .unwrap_or_else(|| Piece::new(range));
+            self.pieces.push(piece);
+        }
+        self.open = end;
+    }
+
+    fn cut(&mut self) {
+        // A forced boundary can split a word. The final contract calls for
+        // independent non-overlapping pieces even when a whole long decode
+        // would choose other words. On npsc-long at beam 5, small had 16
+        // word errors either way and medium had 15 whole, 17 in pieces.
+        // One clip cannot justify changing the cut or stitching the texts.
+        let (cut, quiet) = self.boundary.cut();
+        let end = self.open + cut.at * FRAME_SAMPLES;
+        self.held = self.preview.shown(self.open).filter(|(r, _)| r.end > end);
+        self.preview = Preview::default();
+        self.seal(end, quiet);
+    }
+
+    /// Finish with all the samples received, including trailing silence.
     pub fn end(&mut self) {
         if self.ended {
             return;
         }
         self.ended = true;
-        let range = self.open..self.audio.len();
-        if self.probabilities.iter().all(|&p| self.is_quiet(p)) {
-            self.tentative = None;
-            return;
+        let quiet = self.boundary.quiet();
+        if !quiet && let Some(shown) = self.preview.shown(self.open) {
+            self.held = Some(shown);
         }
-        let text = match &self.tentative {
-            Some((covered, text)) if *covered == range => Some(text.clone()),
-            _ => None,
-        };
-        if text.is_some() {
-            self.tentative = None;
-        }
-        // A job for exactly this audio may still be running. Its result will do.
-        let asked = text.is_none() && self.asked == range.len();
-        self.pieces.push(Piece { range, text, asked });
-        self.open = self.audio.len();
-        self.probabilities.clear();
+        self.preview = Preview::default();
+        self.seal(self.audio.len(), quiet);
     }
 
-    /// The most urgent transcription, or `None` if there is nothing new to do.
-    pub fn job(&mut self) -> Option<Job> {
-        if let Some(piece) = self
-            .pieces
-            .iter_mut()
-            .find(|p| p.text.is_none() && !p.asked)
-        {
-            piece.asked = true;
-            let range = piece.range.clone();
-            return Some(self.job_for(range));
+    /// End after a submit detection. Remove only a short last word clearly
+    /// separated from the dictation, and report whether it was removed.
+    /// As in the listener, never undo a piece cut to remove a split word.
+    pub fn end_before_submit(&mut self) -> bool {
+        if self.ended {
+            return false;
         }
-        let end = self.audio.len();
-        if self.ended || !self.heard || end <= self.open + self.asked {
+        let start = self.boundary.last_word_start();
+        if let Some(at) = start {
+            self.boundary.probabilities.truncate(at);
+            self.audio.truncate(self.open + at * FRAME_SAMPLES);
+            self.preview = Preview::default();
+            self.held = None;
+        }
+        self.end();
+        start.is_some()
+    }
+
+    /// Cut pieces and possible finals take priority over a fresh preview.
+    pub fn job(&mut self) -> Option<Job> {
+        for piece in self.pieces.iter_mut().chain(&mut self.candidate) {
+            if piece.text.is_none() && piece.pending.is_none() {
+                return Some(Job::request(
+                    &mut piece.pending,
+                    &self.audio,
+                    piece.range.clone(),
+                    false,
+                ));
+            }
+        }
+        if self.ended {
             return None;
         }
-        self.asked = end - self.open;
-        Some(self.job_for(self.open..end))
+        self.preview.job(self.open, &self.audio, &self.boundary)
     }
 
-    fn job_for(&self, range: Range<usize>) -> Job {
-        Job {
-            samples: self.audio[range.clone()].to_vec(),
-            range,
+    /// Accept only a result for the request still outstanding. A worker may
+    /// finish just before a cancellation and deliver its answer afterwards.
+    pub fn apply(&mut self, job: &Job, transcript: &Transcript) {
+        if job.is_preview() {
+            self.preview.apply(job, transcript.text());
+        } else if let Some(piece) = self
+            .pieces
+            .iter_mut()
+            .chain(&mut self.candidate)
+            .find(|piece| piece.matches(job))
+        {
+            piece.text = Some(transcript.text());
+            piece.pending = None;
         }
     }
 
-    /// Hands back the result of a job. One for audio that has been cut off since is used only if a
-    /// piece covers exactly that audio.
-    pub fn apply(&mut self, range: &Range<usize>, transcript: &Transcript) {
-        let text = transcript.text();
-        if let Some(piece) = self.pieces.iter_mut().find(|p| p.range == *range) {
-            if piece.text.is_none() {
-                piece.text = Some(text);
-                piece.asked = false;
-            }
-            if self.ended {
-                // It was the growing piece, and now has its final text.
-                self.tentative = None;
-            }
-            return;
-        }
-        let newer = self
-            .tentative
+    /// Give up a failed or interrupted job. Retry it only if still needed.
+    pub fn abandon(&mut self, job: &Job) {
+        if self
+            .preview
+            .pending
             .as_ref()
-            .is_none_or(|(covered, _)| covered.end < range.end);
-        if !self.ended && range.start == self.open && newer {
-            self.tentative = Some((range.clone(), text));
-        }
-    }
-
-    /// A job that failed or was given up. Its piece is handed out again.
-    pub fn abandon(&mut self, range: &Range<usize>) {
-        if let Some(piece) = self.pieces.iter_mut().find(|p| p.range == *range) {
-            piece.asked = false;
-        } else if range.start == self.open {
-            self.asked = self.tentative.as_ref().map_or(0, |(r, _)| r.end - r.start);
+            .is_some_and(|p| p.matches(job))
+        {
+            self.preview.pending = None;
+        } else if let Some(piece) = self
+            .pieces
+            .iter_mut()
+            .chain(&mut self.candidate)
+            .find(|piece| piece.matches(job))
+        {
+            piece.pending = None;
         }
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        let done_until = self
-            .pieces
-            .iter()
-            .position(|p| p.text.is_none())
-            .unwrap_or(self.pieces.len());
         let mut committed = String::new();
-        for text in self.pieces[..done_until]
-            .iter()
-            .filter_map(|p| p.text.as_deref())
-        {
+        let mut pending = None;
+        for piece in &self.pieces {
+            // Publish a cut that would take words off the screen together
+            // with its replacement preview. Keep what was already visible
+            // meanwhile, never accepting another result across the cut.
+            if !self.ended
+                && self.held.as_ref().is_some_and(|(r, _)| {
+                    r.start == piece.range.start
+                        && self.preview.missing(self.open, r.end, &self.boundary)
+                })
+            {
+                pending = Some(piece.range.start);
+                break;
+            }
+            let Some(text) = &piece.text else {
+                pending = Some(piece.range.start);
+                break;
+            };
             join(&mut committed, text);
         }
-        // Text after a piece without its text yet would be out of order. The growing piece keeps
-        // its last text after the end, until its final one comes.
-        let all_done = done_until == self.pieces.len();
-        let (tentative, tentative_range) = match &self.tentative {
-            Some((range, text))
-                if self.pieces[done_until..]
-                    .iter()
-                    .all(|p| p.range.start >= range.start) =>
-            {
-                (text.clone(), Some(range.clone()))
-            }
-            _ => (String::new(), None),
+        let shown = match pending {
+            Some(start) => self.held.clone().filter(|(range, _)| range.start == start),
+            None => self.preview.shown(self.open),
+        };
+        let (tentative_range, tentative) = match shown {
+            Some((range, text)) => (Some(range), text),
+            None => (None, String::new()),
         };
         Snapshot {
             committed,
             tentative,
             tentative_range,
             received: self.audio.len(),
-            done: self.ended && all_done,
+            done: self.ended && pending.is_none(),
         }
     }
 
@@ -351,7 +379,7 @@ pub fn transcribe(
     live.end();
     while let Some(job) = live.job() {
         let transcript = job.run(engine, options, cancel)?;
-        live.apply(&job.range, &transcript);
+        live.apply(&job, &transcript);
     }
     Ok(live.text().unwrap_or_default())
 }

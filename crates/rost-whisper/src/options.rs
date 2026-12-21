@@ -20,7 +20,8 @@ pub struct TranscribeOptions {
     pub prompt: String,
     pub search: Search,
     pub audio_context: AudioContext,
-    /// Let the model time its text. Without it a window gives one segment.
+    /// Let the model time its text. Without it a window gives one segment
+    /// and the engine does not retry a window for missed speech.
     pub timestamps: bool,
     /// Never produce tokens that only describe sounds, such as brackets and music notes.
     pub suppress_non_speech: bool,
@@ -31,8 +32,9 @@ pub struct TranscribeOptions {
     pub stop_on_repetition: bool,
     /// When a window decodes badly by [`Thresholds`], decode it again by sampling one sequence at
     /// each of these temperatures in turn, and keep the first that is good enough, or the last.
-    /// Empty disables temperature fallback. It does not disable the engine's check for missed
-    /// speech. Sampling is seeded, so the same clip gives the same text.
+    /// Empty disables temperature fallback. By itself it leaves the engine's check for
+    /// missed speech enabled on timed text with no token limit. Sampling is seeded, so the same
+    /// clip gives the same text.
     pub fallback_temperatures: Vec<f32>,
     pub thresholds: Thresholds,
 }

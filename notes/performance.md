@@ -114,60 +114,17 @@ invasive change: `TokenModel`, `Search::run` and `decode_window` change shape; m
 stream, cheap now that a cache initializes only the chunks it is written to. Speculatively starting draws beside every beam search was judged
 wasteful by the whole-pass hunter.
 
-## PERF-007 - Live text transcribes the whole growing piece at full fidelity on every update
+## PERF-007 - Verify draft tokens for greedy live previews
 
-Reported by the whole-pass hunter as the single biggest win in its scope, one coherent rewrite of
-`rost-live`'s scheduling and its engine boundary. The decoder hunter adds speculative decoding.
+Within the same tentative audio window, measure scoring a few tokens from the previous preview
+together. Return the chosen token IDs to the caller. Accept only the longest prefix that matches
+greedy decoding on the new audio, then resume at the first mismatch with the right cache length
+and search rules. Discard the draft when the preview start changes. Check cancellation during
+verification. This needs batched decoder support and a way to return tokens from the engine.
 
-**Bottleneck.** Every `Live::job` for the growing piece is a full `Engine::transcribe` of `open..now`: mel from
-scratch, encoder over `L/20ms + 100` positions, cross K/V for every layer, beam 5 from the first token,
-fallbacks and recovery on. Job cost grows with the piece (encoder linear in p, attention in p squared, search
-in tokens), so updates slow as the piece grows and the sum is roughly quadratic: the estimated update every
-2 s, up to 7 s behind, for medium on the Xeon. Exact reuse across updates is impossible: the encoder attends
-bidirectionally and `log_mel` scales by the clip's loudest point. Only the final text is bound by the contract;
-tentative text has no exactness requirement. The final is reused only if the last tentative covered exactly the
-final range, which almost never happens: røst ends after 2000 ms of quiet, so the recording carries about 2 s
-of silence that arrived after any tentative started, and with a submit word `Dictation::remove_last_word`
-truncates the audio to the start of speech after the last clear pause. `Live` has no truncate at all. So the
-final waits for a stale job and then a full job: the estimated "up to 15 s after the end".
-
-**Redesign.**
-- *The final, decided early.* Make the recording's end "last speech frame plus a fixed tail", or for a submit
-  word the start of the word as `last_word_start` computes it; the 2 s wait only decides the dictation is over.
-  Schedule a final-candidate job with the exact final options the moment a pause qualifies as a possible end;
-  discard it if speech resumes, reuse it under the existing exact-range rule if not. Every qualifying pause
-  (`MIN_WORD_GAP` quiet frames) is a candidate boundary for the submit word. Whether the trailing silence
-  belongs in the clip is a product decision; the margin of 100 positions already gives the model 2 s of
-  silence.
-- *Cancellation.* `Job::run` takes a `Cancel`, but `Live` never tells a worker a job is dead. A generation
-  counter per job, exposed as a cheap `Cancel` that `cut`, `end` and new candidates bump, removes up to one full
-  job from the final latency. Local and small: do it regardless.
-- *Cheap tentatives.* In order of payoff: encode only the last 8 to 10 s of the growing piece (500 to 600
-  positions, constant), with the text before it from the previous tentative's stable part passed as the
-  `previous_text` prompt; greedy, no fallbacks, no recovery, no timestamps; tokens two successive tentatives
-  agree on fed as one batched `prefill` with only the tail searched, which needs a `decode_window` entry that
-  starts the search after a forced prefix with the timestamp rules primed; optionally small for tentatives and
-  medium for finals and cut pieces.
-- *Speculative decoding* (decoder hunter, needs PERF-006). The last transcript is a near-perfect draft for the
-  next; verify k draft tokens in one pass, as `prefill` already scores several positions (`want`), accept while
-  the choice matches. Exact for greedy (argmax equals draft) and for sampling (`draw` takes one random number
-  per step either way). Not exact for beam search: the 5 survivors are rarely on one draft path, and no exact
-  tree scheme with a small verification set was found. So greedy with a draft for tentatives, beam 5 for finals.
-- *New engine boundary.* `transcribe_mel(&Mel, first, frames, options)` or the like, so `Live` keeps one growing
-  spectrogram; a tentative entry point that encodes a section and decodes with a forced token prefix and a
-  prompt, greedy, returning tokens; `Cancel` honoured between layers, as it is.
-
-**Payoff.** The whole-pass hunter: the final starts up to 2 s earlier, or at the start of the submit word, and
-never queues behind a stale job, so about 15 s becomes something like 5 to 8 s for a 28 s piece with medium on
-the Xeon, and a short dictation's final could be ready at its end. Tentatives become roughly constant per update,
-a few hundred milliseconds for medium with a short window and greedy, so updates come about once a second
-whatever the piece length.
-
-**Risks.** What audio is typed (trailing silence, the submit word boundary) moves into `Live` and must match
-`Dictation` exactly or the reuse never fires. Final candidates delay tentatives, which is the right priority.
-Tentative quality and flicker change; a trailing window can misread words straddling its start; tentatives get
-their own stable and unstable split, which the UI may want. None of it touches the final text. A greedy
-tentative no longer matches the final options, so the last-tentative reuse only fires for final candidates.
+A forced prefix would feed earlier guesses back into the model. That needs a change to the live
+text policy first. Do not promote agreement to a commitment or apply speculative greedy results
+to beam finals. Measure on kdbrain with `brokkr bench live-clock` and compare final digests.
 
 ## PERF-008 - Cross-attention and the decoder's attention are split by head only
 

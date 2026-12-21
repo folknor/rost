@@ -133,7 +133,7 @@ params.audio-cache = { choices = ["f32", "bf16"], default = "f32", help = "the s
 # `busy_us` (time in jobs on this machine), `jobs` and `withdrawals`. `--slowdown 4` makes every job
 # take four times as long on the clock, to guess at a slower machine; on kdbrain use 1. The verdict
 # is a digest of the final text, which does not depend on timing. One job runs to its end before
-# the audio after it arrives, so the replay cannot show a job stopped halfway.
+# the audio after it arrives. Use live-clock below to measure cancellation.
 [bench.live]
 script_file = "live.lua"
 description = "Replay a recording through live text many times"
@@ -145,6 +145,25 @@ params.recording = { from = "data.recordings", default = "window", help = "the s
 params.threads = { integer = "u16", min = 1, default = "4", help = "threads to compute with" }
 params.slowdown = { number = true, min = 1, default = "1", help = "how many times longer each job takes on the clock" }
 params.vad = { from = "data.vad", default_only = true, help = "the speech detector" }
+
+# The same inputs and metrics as live, with a separate audio clock. Frames and the end
+# reach Live while a job runs. Read cancelled alongside jobs and final_after_end_us.
+# The replay waits for the next frame when idle. Slowdown scales audio time against
+# wall time. Keep 1 on the target host. The other live metrics above still apply.
+#   brokkr bench --rounds 1 --versus model live-clock --threads 6 --recording npsc-window \
+#     --model nb-whisper-small-q5_0,nb-whisper-medium-q5_0
+[bench.live-clock]
+script_file = "live.lua"
+description = "Replay a recording through live text with a worker and a separate audio clock"
+version = 1
+target = "rost-bench"
+profile = "release"
+params.model = { from = "data.models", default = "nb-whisper-small-q5_0", help = "the model" }
+params.recording = { from = "data.recordings", default = "window", help = "the speech to replay" }
+params.threads = { integer = "u16", min = 1, default = "4", help = "threads to compute with" }
+params.slowdown = { number = true, min = 1, default = "1", help = "how many times longer each job takes on the clock" }
+params.vad = { from = "data.vad", default_only = true, help = "the speech detector" }
+params.clock = { choices = ["independent"], default = "independent" }
 
 # One of the engine's kernels, on made-up input: no model or recording needed. Before and after a
 # change:

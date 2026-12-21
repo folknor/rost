@@ -104,31 +104,6 @@ Handy filters a transcript that is mostly the list in its order; such a guard wo
 were really said, so add one only if paired runs on non-speech audio show list words that come from the
 prompt.
 
-## F320. A cut in live text hides what was shown after it for seconds
-
-When `rost-live` cuts a piece at 28 s, the tentative text of the old growing piece goes, the cut piece is
-transcribed, and only then the rest after the cut, which can be up to 18 s of audio. On
-`recordings/dialect/24.wav` (37 s), small at the estimated kdbrain speed showed nothing new for 4 to 7 s and the
-newest shown audio was 12 to 16 s old at that point. Every other clip is under 28 s and never cut. Splicing the
-old text by timestamps was put aside as unsafe. Transcribing the rest first, or both at once on halves of the
-threads, would shorten the gap; neither is measured.
-
-## F321. The 28 s piece cut cost words on the one long clip
-
-On `recordings/dialect/24.wav`, beam 5, counted as `score` counts: small 27 wrong, missing and invented as a
-whole, 29 in live pieces (`score --live`); medium 26 and 29. The pieces recover a sentence both whole runs lost
-and lose others. One clip says little. Every clip under 28 s gives the same text both ways, except silence:
-clip 22 of `recordings/second` gets no text in pieces, against "Au!" from small and a sentence from medium as a
-whole.
-
-## F330. The live bench cannot show a job stopped halfway
-
-`brokkr bench live` replays with one job at a time, run to its end before the audio, the cut or the end
-after it reaches `Live`. A cancellation of a stale job, as the performance notes propose for the final
-text, would change nothing it measures. Measuring that needs a second replay, with audio and events
-delivered on their own clock while a worker runs the job, as røst's threads do. It must exist, under its
-own name, before the cancellation lands, or that change has no before.
-
 ## F331. A tool that downloads the models
 
 The whisper models (190 MB to 1 GB) and the Silero detector are pinned by digest in `brokkr.d/bench.toml`
@@ -145,3 +120,11 @@ not known. Whether `long` makes the second window encode audio the first had see
 recording makes the engine split a window and decode both halves, is not shown. A change that batches
 the temperatures or the halves, or stops re-encoding, needs that known on the input first.
 
+## F390. Faster live previews shorten the text on screen more often
+
+On bygg at four threads, `live-clock` on npsc-window, the median number of changes that shortened
+the text went from 12.5 to 81 for small and 2 to 15 for medium over two replays. Invocations
+3de219b7656248f586e527f235a3d711 and 5c0ab2fa8bda4abc92e2d499a5637ecd. More changes also mean
+fresher text. The counter compares byte lengths, so it cannot say how many words disappeared or
+how distracting a correction was. Check what a reader sees at the target speed before pacing
+updates or changing the preview window. Keep all previews tentative and the final text raw.

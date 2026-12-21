@@ -47,18 +47,15 @@ and a phone ringing, each from three starting points. What is left:
 
 ### P6. Words shown while the person speaks
 
-`crates/rost-live` gives the text while someone speaks, and `brokkr run rost-bench -- live` replays
-recordings through it on a clock. Estimated from bygg, small keeps up on kdbrain and medium does not. What is
-left:
+Time live text on kdbrain at six threads, with audio arriving during a job. Compare gaps,
+ages, cancellations and final latency across every replay at slowdown 1. Check the final digests
+against the ordinary live replay. The Xeon timings before cancellation were estimates from bygg.
 
-- Time it on kdbrain, small and medium, at 6 threads:
-  `brokkr run rost-bench -- live --model models/stt/nb-whisper-small-q5_0.bin --recording
-  recordings/second/20.wav --recording recordings/second/21.wav --recording recordings/dialect/24.wav
-  --recording dump.wav`, then the same with `nb-whisper-medium-q5_0.bin`. Slowdown stays at its default of 1.
-- Medium on kdbrain, estimated: an update every 2 s, text up to 7 s behind, the final text up to 15 s after
-  the end. Try the bf16 audio cache there (F120), or shorter pieces for medium, which changes its final text.
-- The final text waits for a running stale transcription and then a whole one, up to 5 s with small on
-  kdbrain. Cancelling the stale one at the end would save part of that.
-- røst does not use it: `src/dictation.rs` has its own copy of the same piece rule.
+```sh
+for clip in npsc-short npsc-window npsc-long; do
+    brokkr bench --rounds 1 --versus model live-clock --threads 6 --slowdown 1 \
+        --recording "$clip" --model nb-whisper-small-q5_0,nb-whisper-medium-q5_0
+done
+```
 
 `whisper-rs` stays in `crates/rost-bench`, for testing and development, to check our engine against.
