@@ -2,7 +2,7 @@ local function kernel(response, params)
     return run { bench = "kernel", params = params, calls = { response } }
 end
 
-local report = { isa = "avx", threads = 2, count = 9, setup_us = 5, kernel_us = 80,
+local report = { report_schema = 1, isa = "avx", threads = 2, count = 9, setup_us = 5, kernel_us = 80,
     output = "00112233445566ff" }
 
 test("the kernel's name and count, the instructions and the threads reach the harness", function()
@@ -27,6 +27,6 @@ test("a CPU without the instructions, or a missing field, fails the run", functi
     local words = { "--kernel", "softmax", "--isa", "avx2" }
     local r = kernel({ exit = 1, stderr = "Error: this CPU does not have them\n" }, words)
     assert(r.outcome == "failed" and string.find(r.reason, "this CPU", 1, true), r.reason)
-    r = kernel({ stdout = "{}" }, words)
+    r = kernel({ stdout = json.encode({ report_schema = 1 }) }, words)
     assert(r.outcome == "failed" and string.find(r.reason, "reported no isa", 1, true), r.reason)
 end)

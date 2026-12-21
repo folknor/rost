@@ -41,7 +41,7 @@ function bench(params)
     }
     flags.prompt = params.prompt.text
     local r = binary_with({ warm = inputs, measured = true }, "transcribe", flags):ok()
-    local report = json.decode(r.stdout)
+    local report = fields.decode(r.stdout)
     -- Only these, so that nothing the harness may print one day is stored by accident.
     fields.copy_required(report, record, FIELDS)
     -- Older builds and whisper.cpp have no work counts.

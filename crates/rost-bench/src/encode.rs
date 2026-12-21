@@ -97,6 +97,7 @@ pub fn run(args: &Args) -> Result<()> {
     let pass_us: Vec<u64> = passes.into_iter().map(micros).collect();
     let mel_us: Vec<u64> = mel_times.into_iter().map(micros).collect();
     let report = json!({
+        "report_schema": crate::REPORT_SCHEMA,
         "build": crate::build(compute.isa()),
         "threads": compute.threads(),
         "positions": positions,

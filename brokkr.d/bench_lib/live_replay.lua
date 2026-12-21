@@ -30,7 +30,7 @@ function M.bench(params, clocked)
         slowdown = params.slowdown,
         passes = passes,
     }):ok()
-    local report = json.decode(r.stdout)
+    local report = fields.decode(r.stdout)
     fields.copy_required(report, record, FIELDS)
     fields.copy_required(report, {}, { "passes" })
     if #report.passes ~= passes then

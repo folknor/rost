@@ -123,6 +123,7 @@ pub fn run(args: &Args) -> Result<()> {
     }
     let passes: Vec<u64> = outcome.passes.iter().copied().map(micros).collect();
     let report = json!({
+        "report_schema": crate::REPORT_SCHEMA,
         "engine": args.engine.to_possible_value().map(|v| v.get_name().to_owned()),
         "build": outcome.build,
         "threads": outcome.threads,

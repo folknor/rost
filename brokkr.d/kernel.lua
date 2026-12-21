@@ -12,7 +12,7 @@ function bench(params, keys)
         isa = params.isa,
         threads = params.threads,
     }):ok()
-    local report = json.decode(r.stdout)
+    local report = fields.decode(r.stdout)
     fields.copy_required(report, record, FIELDS)
     if report.output == nil then fail("the harness reported no digest of the output") end
     return report.output

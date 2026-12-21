@@ -12,6 +12,7 @@ local function report(passes)
     local list = {}
     for i = 1, passes do list[i] = replay() end
     return {
+        report_schema = 1,
         build = "rost-whisper, Avx2", threads = 6, slowdown = 1, samples = 430960,
         passes = list, text = "00112233445566ff",
     }

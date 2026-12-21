@@ -153,6 +153,7 @@ pub fn run(args: &Args) -> Result<()> {
     };
     let timed = measure(args.kernel, count, &compute)?;
     let report = json!({
+        "report_schema": crate::REPORT_SCHEMA,
         "isa": args.isa.to_possible_value().map(|v| v.get_name().to_owned()),
         "threads": compute.threads(),
         "count": count,

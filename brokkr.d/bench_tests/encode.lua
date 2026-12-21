@@ -5,6 +5,7 @@ local function report(passes)
     local list = {}
     for i = 1, passes do list[i] = 500 + i end
     return {
+        report_schema = 1,
         build = "rost-whisper, Avx2", threads = 6, positions = 1447, frames = 2894,
         samples = 430960, load_us = 80, best_pass_us = 501, pass_us = list, mel_us = list,
     }

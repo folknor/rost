@@ -27,7 +27,7 @@ function bench(params)
         ["encoder-weights"] = params["encoder-weights"],
         ["audio-cache"] = params["audio-cache"],
     }):ok()
-    local report = json.decode(r.stdout)
+    local report = fields.decode(r.stdout)
     fields.copy_required(report, record, FIELDS)
     if #report.pass_us ~= passes then
         fail("the harness reported " .. #report.pass_us .. " passes, not " .. passes)

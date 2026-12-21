@@ -10,6 +10,9 @@
 # runs are compared by name. Work that changes gets a new name, or the bench a new version with a
 # changelog entry. Brokkr's comparison shows version changes as annotations, so compare walls
 # only within the same version.
+# With --commit, the current scripts require the selected harness to emit the current
+# report schema. Bump REPORT_SCHEMA in rost-bench and report.lua together when the
+# JSON contract changes. This schema is independent of the timing versions below.
 #
 # Every bench does enough work that what it measures takes a minute or so on bygg at its defaults,
 # and several times that on kdbrain: a change of a few percent must stand clear of the noise between

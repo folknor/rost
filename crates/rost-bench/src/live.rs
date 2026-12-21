@@ -244,6 +244,7 @@ fn json_report(
     }
     let text = text.unwrap_or_default();
     let report = json!({
+        "report_schema": crate::REPORT_SCHEMA,
         "build": crate::build(engine.compute().isa()),
         "threads": engine.compute().threads(),
         "slowdown": args.slowdown,

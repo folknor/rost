@@ -1,4 +1,21 @@
 local M = {}
+-- Must match REPORT_SCHEMA in rost-bench. This is independent of timing versions.
+local report_schema = 1
+
+function M.decode(stdout)
+    local report = json.decode(stdout)
+    if type(report) ~= "table" or report == json.null then
+        fail("the harness did not report a JSON object")
+    end
+    if report.report_schema ~= report_schema then
+        local actual = report.report_schema
+        if type(actual) ~= "number" then
+            actual = (actual == nil or actual == json.null) and "missing" or "invalid"
+        end
+        fail("incompatible harness report schema (expected " .. report_schema .. ", got " .. actual .. ")")
+    end
+    return report
+end
 
 local work_fields = { "windows", "overlap_frames", "fallbacks", "recovery_halves",
     "recovery_failures", "computed_frames", "reused_frames" }

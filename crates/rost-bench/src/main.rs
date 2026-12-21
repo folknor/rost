@@ -17,6 +17,8 @@ use std::time::Duration;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+// Bump when the timed harness JSON contract changes, and update report.lua.
+const REPORT_SCHEMA: u32 = 1;
 
 #[derive(Parser)]
 #[command(name = "rost-bench")]

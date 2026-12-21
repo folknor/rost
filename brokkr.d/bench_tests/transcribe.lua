@@ -10,6 +10,7 @@ end
 
 local function report(changes)
     local all = {
+        report_schema = 1,
         engine = "whisper.cpp", build = "whisper.cpp 1", threads = 6, beam = 5, fallback = true,
         audio_context = 1447, samples = 430960, load_us = 100, best_pass_us = 900,
         pass_us = pass_list(PASSES), text = "00112233445566ff",
@@ -129,4 +130,15 @@ test("rost work counts are stored without other fields", function()
     assert(r.record.work.text == nil)
     work.fallbacks = nil
     expect_failure(transcribe({ stdout = json.encode(all) }, {}, "rost"), "missing count")
+end)
+
+test("historical harness reports must match the current schema", function()
+    local old = report()
+    old.report_schema = nil
+    old.work = { windows = 1 }
+    expect_failure(transcribe({ stdout = json.encode(old) }),
+        "incompatible harness report schema (expected 1, got missing)")
+    old.report_schema = 2
+    expect_failure(transcribe({ stdout = json.encode(old) }),
+        "incompatible harness report schema (expected 1, got 2)")
 end)

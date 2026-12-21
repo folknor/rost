@@ -70,12 +70,3 @@ so the feature split is the real answer; at the least, document the override in
 AGENTS.md next to "Its BLAS include path is set in `.cargo/config.toml`".
 Enforcement: the feature split is structural, and a brokkr check could verify
 the configured path exists before building. (bench-tooling 11.1)
-
-## BEN-118 - Current benchmark scripts require fields from historical harnesses
-
-`brokkr bench --commit` runs a historical harness with the working tree's
-scripts. `bench_lib/report.lua` requires every listed work counter whenever
-the harness emits work. Adding a required counter therefore prevents a
-comparison with any older harness that reported work without that counter.
-For example, historical harness reports lack `recovery_failures`. Decide
-which report versions can be compared and how the scripts should detect them.
