@@ -195,7 +195,7 @@ fn join_and_filter(segments: &[Segment]) -> String {
         .filter(|text| {
             let filtered = is_hallucination(text);
             if filtered {
-                debug!("Filtered hallucination: {text:?}");
+                debug!(bytes = text.len(), "Filtered hallucination");
             }
             !filtered && !text.is_empty()
         })
@@ -271,10 +271,7 @@ fn remove_repetition_loops(text: &str) -> String {
 
             if reps > MAX_REPETITIONS {
                 // Keep only the first occurrence
-                debug!(
-                    "Repetition loop detected: {:?} x{reps}, keeping first",
-                    ngram.join(" ")
-                );
+                debug!(words = n, repetitions = reps, "Collapsed repetition loop");
                 result_words.extend_from_slice(ngram);
                 i = j; // skip past all repetitions
                 found_loop = true;

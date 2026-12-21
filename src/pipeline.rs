@@ -198,10 +198,10 @@ fn worker(
 /// `None` if whisper failed or `cancel` stopped it.
 fn transcribe(audio: &[f32], transcriber: &Transcriber, cancel: Cancel<'_>) -> Option<String> {
     let duration = audio.len() as f32 / 16000.0;
-    info!("Transcribing {duration:.1}s");
+    let started = std::time::Instant::now();
     match transcriber.transcribe(audio, cancel) {
         Ok(text) => {
-            info!("Transcribed: {text:?}");
+            info!(audio_seconds = duration, elapsed = ?started.elapsed(), bytes = text.len(), "Transcribed audio");
             Some(text)
         }
         Err(Error::Cancelled) => None,
