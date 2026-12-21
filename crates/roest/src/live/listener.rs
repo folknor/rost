@@ -4,8 +4,9 @@ use std::ops::Range;
 use roest_whisper::Transcript;
 
 use crate::listen::{self, Listener, RecordingHook};
-use crate::live::{FinalText, Job, Live, Snapshot, TextState};
+use crate::live::{Job, Live, Snapshot, TextState};
 use crate::segmentation::{Boundary, Sealed};
+use crate::transcribe::FinalText;
 
 /// What happened in the audio, as [`listen::Event`] but with sample ranges
 /// in place of audio. The text is read from the [`LiveListener`].

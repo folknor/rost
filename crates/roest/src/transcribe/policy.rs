@@ -56,6 +56,22 @@ pub fn options(language: Language, beam: NonZeroU8, prompt: String) -> Transcrib
     }
 }
 
+/// Use a fast, untimed search for previews, keeping the prompt of the final.
+pub fn preview_options(options: &TranscribeOptions) -> TranscribeOptions {
+    // A timestamp-free decode also skips recovery. Keep the caller's static
+    // prompt. Feeding guesses back into the next window can propagate errors.
+    TranscribeOptions {
+        search: Search::Greedy,
+        timestamps: false,
+        fallback_temperatures: Vec::new(),
+        // Bound preview cost with the usual fitted context even when a
+        // caller requests full context or a different margin for finals.
+        // Whole-recording transcription never schedules previews.
+        audio_context: fit(CONTEXT_MARGIN),
+        ..options.clone()
+    }
+}
+
 /// Repeat the same search with all available audio positions. The app decides
 /// from its filtered text whether to retry. The benchmark's `fit-then-full` times both calls.
 pub fn full_context_retry(first: &TranscribeOptions) -> TranscribeOptions {
@@ -88,6 +104,19 @@ mod tests {
         assert_eq!(positions(5 * SAMPLE_RATE), 250 + margin);
         assert_eq!(positions(5 * SAMPLE_RATE + 1), 250 + margin);
         assert_eq!(positions(5 * SAMPLE_RATE + SAMPLES_PER_FRAME), 251 + margin);
+    }
+
+    #[test]
+    fn only_previews_change_the_search() {
+        let mut options = options(LANGUAGE, BEAM, "Bergen".into());
+        options.audio_context = roest_whisper::AudioContext::Full;
+        let preview = preview_options(&options);
+        assert_eq!(preview.search, Search::Greedy);
+        assert_eq!(preview.audio_context, fit(CONTEXT_MARGIN));
+        assert!(!preview.timestamps);
+        assert!(preview.fallback_temperatures.is_empty());
+        assert_eq!(preview.prompt, options.prompt);
+        assert!(options.timestamps && !options.fallback_temperatures.is_empty());
     }
 
     #[test]

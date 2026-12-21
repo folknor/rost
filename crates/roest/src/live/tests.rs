@@ -3,6 +3,7 @@ use std::time::Duration;
 use roest_whisper::Segment;
 
 use super::*;
+use crate::segmentation::PIECE_FRAMES;
 
 const SPEECH: Option<f32> = Some(0.9);
 const QUIET: Option<f32> = Some(0.1);
@@ -120,7 +121,7 @@ fn a_late_preview_cannot_complete_or_requeue_the_same_range() {
 
 #[test]
 fn piece_uses_every_whole_frame_that_leaves_the_margin() {
-    let limit = policy::LONGEST_CLIP;
+    let limit = crate::transcribe::policy::LONGEST_CLIP;
     assert!(PIECE_FRAMES * FRAME_SAMPLES <= limit);
     assert!((PIECE_FRAMES + 1) * FRAME_SAMPLES > limit);
 }

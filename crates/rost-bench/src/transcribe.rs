@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
-use roest::live::policy;
+use roest::transcribe::policy;
 use roest_whisper::{AudioContext, Cancel, EngineOptions, Search, TranscribeOptions};
 use serde_json::json;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};

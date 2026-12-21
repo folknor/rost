@@ -29,8 +29,8 @@ use roest_whisper::{
 };
 
 use crate::listen::Listener;
-use crate::live::filter::{self, Cleaner, Note};
-use crate::live::{FinalText, Job, ListenerEvent, LiveListener, Snapshot};
+use crate::live::{Job, ListenerEvent, LiveListener, Snapshot};
+use crate::transcribe::{Cleaner, FinalText, Note, policy, preview_text};
 use crate::vad::{SAMPLE_RATE, Stream, Threshold};
 
 /// Audio waiting in the mailbox before [`Dictation::push`] refuses more: 30 s.
@@ -55,7 +55,6 @@ pub const WORKER_DIED: &str = "the transcription thread panicked";
 /// The engine and how it is asked, for finals and, optionally, previews.
 pub struct Decoders {
     engine: Arc<Engine>,
-    final_decode: PreparedOptions,
     preview: Option<PreparedPreview>,
     cleaner: Cleaner,
 }
@@ -66,13 +65,11 @@ impl Decoders {
     /// The engine can be shared, such as by decoders with other options.
     pub fn new(engine: Arc<Engine>, options: TranscribeOptions, previews: bool) -> Result<Self> {
         let preview = previews
-            .then(|| Job::prepare_preview(&engine, &options))
+            .then(|| engine.prepare_preview_options(policy::preview_options(&options)))
             .transpose()?;
-        let cleaner = Cleaner::new(&engine, &options)?;
-        let final_decode = engine.prepare_options(options)?;
+        let cleaner = Cleaner::new(&engine, options)?;
         Ok(Self {
             engine,
-            final_decode,
             preview,
             cleaner,
         })
@@ -84,7 +81,7 @@ impl Decoders {
 
     /// The prepared options of the finals.
     pub fn final_options(&self) -> &PreparedOptions {
-        &self.final_decode
+        self.cleaner.options()
     }
 
     pub fn previews(&self) -> bool {
@@ -691,26 +688,22 @@ fn run(
     shutdown: &AtomicBool,
     notes: &mut fn(Note<'_>),
 ) -> Result<Outcome> {
-    let stop = || shutdown.load(Ordering::SeqCst);
+    let stop = || job.cancelled() || shutdown.load(Ordering::SeqCst);
     let cancel = Cancel::when(&stop);
-    {
-        match &decoders.preview {
-            Some(preview) if job.is_preview() => job
-                .run(
-                    (&decoders.engine, &decoders.final_decode),
-                    (&decoders.engine, preview),
-                    cancel,
-                )
-                .map(|report| {
-                    let text = filter::preview_text(&report.transcript, notes);
-                    Outcome::Preview(report.transcript, text)
-                }),
-            // Previews are never handed out without their options.
-            _ if job.is_preview() => Err(Error::Cancelled),
-            _ => decoders
+    let len = job.range().len();
+    if job.is_preview() {
+        // Previews are never handed out without their options.
+        let preview = decoders.preview.as_ref().ok_or(Error::Cancelled)?;
+        let report = decoders
+            .engine
+            .preview_mel(&job.clip, 0..len, preview, &job.draft, cancel)?;
+        let text = preview_text(&report.transcript, notes);
+        Ok(Outcome::Preview(report.transcript, text))
+    } else {
+        let (text, work) =
+            decoders
                 .cleaner
-                .final_text(job, &decoders.engine, &decoders.final_decode, cancel, notes)
-                .map(|(text, work)| Outcome::Final(text, work)),
-        }
+                .transcribe_mel(&decoders.engine, &job.clip, len, cancel, notes)?;
+        Ok(Outcome::Final(text, work))
     }
 }

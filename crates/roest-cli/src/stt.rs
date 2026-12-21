@@ -2,8 +2,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use roest::live::filter::Note;
-use roest::live::{Decoders, Dictation, Settings, Source, Update, policy};
+use roest::live::{Decoders, Dictation, Settings, Source, Update};
+use roest::transcribe::{Note, policy};
 use roest_whisper::{Cancel, Engine, EngineOptions, SAMPLE_RATE, TranscribeOptions};
 use tracing::{debug, info, warn};
 

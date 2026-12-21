@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
-use roest::live::{Decoders, Dictation, Settings, Source, Update, policy};
+use roest::live::{Decoders, Dictation, Settings, Source, Update};
+use roest::transcribe::{Cleaner, policy};
 use roest_whisper::{Cancel, Engine, EngineOptions, Language, TranscribeOptions};
 use serde::Deserialize;
 
@@ -312,10 +313,7 @@ pub fn run(args: &Args) -> Result<()> {
                     silero,
                     Arc::new(Decoders::new(Arc::clone(engine), raw, false)?),
                 ),
-                None if args.clean => How::Clean(
-                    roest::live::filter::Cleaner::new(engine, &raw)?,
-                    engine.prepare_options(raw)?,
-                ),
+                None if args.clean => How::Clean(Cleaner::new(engine, raw)?),
                 None => How::Raw(engine.prepare_options(raw)?),
             };
             for (clip, samples, reference) in &clips {
@@ -340,7 +338,7 @@ enum How<'a> {
     /// One whole decode, as the model wrote it.
     Raw(roest_whisper::PreparedOptions),
     /// One whole decode, cleaned as røst cleans a piece.
-    Clean(roest::live::filter::Cleaner, roest_whisper::PreparedOptions),
+    Clean(Cleaner),
     /// One dictation through the driver røst runs: its pieces, cleaned.
     Live(&'a roest::vad::Silero, Arc<Decoders>),
 }
@@ -353,9 +351,7 @@ fn transcribe(engine: &Engine, how: &How<'_>, samples: &[f32]) -> Result<String>
             .transcribe(samples, options, never)?
             .transcript
             .text(),
-        How::Clean(cleaner, options) => {
-            cleaner.transcribe(engine, samples, options, never, &mut |_| {})?
-        }
+        How::Clean(cleaner) => cleaner.transcribe(engine, samples, never, &mut |_| {})?,
         How::Live(silero, decoders) => {
             let source = Source::Whole {
                 vad: silero.stream(),

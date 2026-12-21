@@ -112,6 +112,7 @@ impl WakeWords {
     }
 
     /// The caller has reported the reset itself.
+    #[cfg(feature = "live")]
     pub(crate) fn reset_reported(&mut self) {
         self.was_reset = false;
     }

@@ -291,7 +291,7 @@ fn replay(
                     !text
                         .pieces
                         .iter()
-                        .any(|p| matches!(p, roest::live::PieceText::Failed)),
+                        .any(|p| matches!(p, roest::transcribe::PieceText::Failed)),
                     "a piece failed to transcribe"
                 );
                 replay.text = text.render("");

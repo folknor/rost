@@ -4,7 +4,7 @@
 use std::num::NonZeroU8;
 
 use clap::ValueEnum;
-use roest::live::policy;
+use roest::transcribe::policy;
 use roest_whisper::kernels::Format;
 use roest_whisper::options::MAX_BEAM_WIDTH;
 use roest_whisper::{AudioContext, Language, SAMPLES_PER_FRAME, TranscribeOptions, WeightFormat};

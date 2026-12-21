@@ -4,7 +4,7 @@
 //! a whole file, and gives [`Update`]s. Every consumer runs it, the program that types as much as
 //! one that shows: while someone speaks, [`Update::Text`] gives a [`Snapshot`] in two parts, words
 //! that will not change any more and words that still may; at the end, [`Update::Done`] gives the
-//! [`FinalText`] and the snapshot last given before the end, since the two can differ.
+//! [`FinalText`](crate::transcribe::FinalText) and the last snapshot before the end. The two can differ.
 //!
 //! What the final text is:
 //!
@@ -16,8 +16,9 @@
 //!   audio sent to it.
 //! - A piece is left out if every whole frame of it is clearly quiet. A frame the detector failed on
 //!   is not quiet. Less than a frame at the very end goes with the last piece.
-//! - Each piece is cleaned by [`filter::Cleaner`]. A piece whose final failed is
-//!   [`PieceText::Failed`], which [`FinalText::render`] marks.
+//! - Each piece is cleaned by [`Cleaner`](crate::transcribe::Cleaner). A piece whose final failed is
+//!   [`PieceText::Failed`](crate::transcribe::PieceText::Failed), which
+//!   [`FinalText::render`](crate::transcribe::FinalText::render) marks.
 //!
 //! What is shown while someone speaks:
 //!
@@ -30,43 +31,34 @@
 //! - Nothing is shown before the detector has heard speech. That does not decide the final text.
 //! - Without previews ([`Decoders::new`]), only committed text is shown. The final text is the same.
 
-// Without the listener nothing drives the text.
-#![cfg_attr(not(feature = "listen"), allow(dead_code))]
-
 use std::ops::Range;
 
-use crate::vad::{FRAME_SAMPLES, FrameBuffer, SAMPLE_RATE};
+use crate::vad::FrameBuffer;
 #[cfg(test)]
-use crate::vad::{Stream, Threshold};
+use crate::vad::{FRAME_SAMPLES, SAMPLE_RATE, Stream, Threshold};
 #[cfg(test)]
 use roest_whisper::Transcript;
 
-#[cfg(feature = "listen")]
 mod dictation;
-pub mod filter;
 mod job;
-#[cfg(feature = "listen")]
 mod listener;
-pub mod policy;
 mod preview;
 #[cfg(test)]
 mod tests;
 mod text;
 
-use crate::segmentation::{Boundary, PIECE_FRAMES};
+use crate::segmentation::Boundary;
+use crate::transcribe::join;
 
-const _: () = assert!(SAMPLE_RATE == roest_whisper::SAMPLE_RATE);
-const _: () = assert!(PIECE_FRAMES * FRAME_SAMPLES == policy::LONGEST_CLIP);
-#[cfg(feature = "listen")]
+const _: () = assert!(crate::vad::SAMPLE_RATE == roest_whisper::SAMPLE_RATE);
+
 pub use dictation::{
     CONSUMER_LAG, Decoders, Diagnostic, Dictation, JobOutcome, OVERFLOW, Overflow, SHUTDOWN,
     Settings, Source, Update, Updates,
 };
 pub(crate) use job::Job;
-#[cfg(feature = "listen")]
 use listener::{ListenerEvent, LiveListener};
 use text::TextState;
-pub use text::{FinalText, PieceText};
 
 /// One recording divided into pieces, and the text of each. The listener
 /// feeds and cuts the recording; a test can also feed one itself.
@@ -134,7 +126,6 @@ fn after(part: &str, from: usize) -> &str {
 
 impl Live {
     /// A recording that the listener has ended, with its text so far.
-    #[cfg(feature = "listen")]
     fn ended(boundary: Boundary, text: TextState) -> Self {
         debug_assert!(boundary.ended());
         Self {
@@ -179,7 +170,7 @@ impl Live {
     }
 
     /// Adds audio. A full piece stays open until the next whole frame,
-    /// so ending at exactly [`PIECE_FRAMES`] still gives one piece.
+    /// so ending at exactly [`crate::segmentation::PIECE_FRAMES`] still gives one piece.
     /// Audio that arrives after the recording has ended is ignored.
     pub fn push(&mut self, mut samples: &[f32]) {
         if self.boundary.ended() {
@@ -263,15 +254,4 @@ impl Live {
     pub fn pieces(&self) -> impl Iterator<Item = Range<usize>> + '_ {
         self.text.pieces()
     }
-}
-
-/// Joins the texts of two pieces with one space.
-fn join(text: &mut String, more: &str) {
-    if more.is_empty() {
-        return;
-    }
-    if !text.is_empty() {
-        text.push(' ');
-    }
-    text.push_str(more);
 }

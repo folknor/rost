@@ -1,6 +1,6 @@
 use std::num::NonZeroU8;
 
-use roest::live::policy;
+use roest::transcribe::policy;
 use roest::vad::{EndpointOptions, Threshold};
 use serde::de::Error;
 use serde::{Deserialize, Deserializer};

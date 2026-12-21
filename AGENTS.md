@@ -63,10 +63,11 @@ The root `Cargo.toml` is a virtual workspace manifest. Version and shared metada
 
 - **crates/roest-cli/** - The program, package `roest-cli`, binary `rost`. Everything is in its library target `roest_cli` (`src/lib.rs`, not an API); `src/main.rs` only calls `roest_cli::run()`. Targets are declared, not discovered
 - **crates/roest-whisper/** - Whisper speech-to-text library in pure Rust, shared with a second program on a CPU without AVX2. No dependencies, no C
-- **crates/roest/** - The rest of the library, one module per Cargo feature of the same name. Depends only on `roest-whisper` (for `live`)
+- **crates/roest/** - The rest of the library, one module per Cargo feature of the same name. Depends only on `roest-whisper` (for `transcribe` and thus `live`)
   - `src/onnx/` - Reads what is in an ONNX file, without running it. Private to the crate, apart from `roest::fnv1a`
   - `src/vad/` (`vad`) - Silero VAD in pure Rust, and what decides where speech starts and stops, for live audio and for whole clips. Also for the second program
-  - `src/live/` (`live`) - Dictation, for røst and for the second program alike: `Dictation`, the driver from audio to `Update`s, through the listener into pieces, each transcribed by `roest-whisper` and cleaned, with the text that will not change told apart from the text that may while someone speaks, and the final text at the end. `brokkr bench live` replays recordings through it and times it, and `rost-bench score --live` scores its text
+  - `src/transcribe/` (`transcribe`) - Whisper options for finals and previews, the window limit used to cut pieces, `Cleaner` for a piece or whole clip and `FinalText` for rendering pieces
+  - `src/live/` (`live`) - Dictation, for røst and for the second program alike: `Dictation`, the driver from audio to `Update`s, through the listener into pieces, each transcribed and cleaned by `transcribe`, with the text that will not change told apart from the text that may while someone speaks, and the final text at the end. `brokkr bench live` replays recordings through it and times it, and `rost-bench score --live` scores its text
   - `src/wake/` (`wake`) - Mel, streaming embeddings and openWakeWord classifiers in Rust. Reads ONNX files at startup. `brokkr test -p roest word` checks the installed classifiers and compares with saved ONNX Runtime results
   - `src/listen/` (`listen`) - The listener: wake word, recording and end of a dictation, from `vad` and `wake`. Logs nothing; an observer gets what is worth reporting, and the program's `crates/roest-cli/src/listener.rs` and `wakeword.rs` turn that into log lines
   - `src/wav/` (`wav`) - PCM-16 WAV for recordings and benchmarks

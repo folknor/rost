@@ -2,10 +2,11 @@ use std::ops::Range;
 
 use roest_whisper::Transcript;
 
+use crate::live::Snapshot;
 use crate::live::job::{Inputs, Job, Pending};
 use crate::live::preview::Preview;
-use crate::live::{PIECE_FRAMES, Snapshot, join};
-use crate::segmentation::{Boundary, Sealed};
+use crate::segmentation::{Boundary, PIECE_FRAMES, Sealed};
+use crate::transcribe::{FinalText, PieceText, join};
 use crate::vad::{FRAME_SAMPLES, SAMPLE_RATE};
 
 /// Attempts at the final of a cut piece that [`TextState::retry`] gives
@@ -27,42 +28,6 @@ pub(super) struct TextState {
     /// Hand out preview jobs. Without them the final text is the same: the
     /// pieces and their speculative finals do not depend on previews.
     previews: bool,
-}
-
-/// The text of one piece of a finished recording.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PieceText {
-    Text(String),
-    /// The final of the piece failed for good.
-    Failed,
-}
-
-/// The final text of a recording, piece by piece.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct FinalText {
-    pub pieces: Vec<PieceText>,
-}
-
-impl FinalText {
-    /// Whether any piece has text. A recording whose every piece failed or
-    /// came back empty has nothing to type.
-    pub fn has_text(&self) -> bool {
-        self.pieces
-            .iter()
-            .any(|piece| matches!(piece, PieceText::Text(text) if !text.is_empty()))
-    }
-
-    /// The texts joined with one space, with `mark` where a piece failed.
-    pub fn render(&self, mark: &str) -> String {
-        let mut text = String::new();
-        for piece in &self.pieces {
-            match piece {
-                PieceText::Text(piece) => join(&mut text, piece),
-                PieceText::Failed => join(&mut text, mark),
-            }
-        }
-        text
-    }
 }
 
 struct Piece {
@@ -258,7 +223,6 @@ impl TextState {
     }
 
     /// Whether `job` is a request still outstanding here.
-    #[cfg_attr(not(feature = "listen"), allow(dead_code))]
     pub fn owns(&self, job: &Job) -> bool {
         self.preview
             .pending
@@ -267,7 +231,6 @@ impl TextState {
             || self.piece(job).is_some()
     }
 
-    #[cfg_attr(not(feature = "listen"), allow(dead_code))]
     fn piece(&self, job: &Job) -> Option<&Piece> {
         self.pieces
             .iter()

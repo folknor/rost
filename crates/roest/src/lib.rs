@@ -4,15 +4,16 @@
 //!
 //! - `vad`: finds speech in audio with Silero VAD.
 //! - `wake`: streaming openWakeWord inference.
-//! - `listen`: wake word, recording and end of a dictation, with `vad` and `wake`.
-//! - `live`: text while someone speaks, with `roest-whisper` and `vad`.
+//! - `listen`: wake, submit and cancel words, plus the listener when `live` is enabled.
+//! - `transcribe`: transcription settings, cleaned text and piece rendering with `roest-whisper`.
+//! - `live`: dictation while someone speaks, with `listen` and `transcribe`.
 //! - `wav`: PCM-16 WAV for recordings and benchmarks.
 //!
 //! Some parts are adapted from other projects. `THIRD-PARTY-NOTICES.md` in this crate lists them with
 //! their copyright notices, and has to go along with every copy.
 
 /// The examples in the crate's readme, compiled as doctests.
-#[cfg(all(doctest, feature = "listen", feature = "live"))]
+#[cfg(all(doctest, feature = "live"))]
 #[doc = include_str!("../README.md")]
 struct Readme;
 
@@ -35,11 +36,10 @@ pub use onnx::fnv1a;
 pub mod listen;
 #[cfg(feature = "live")]
 pub mod live;
-// Read by the listener and the live text together, so without both much of
-// it goes unused.
-#[cfg(feature = "vad")]
-#[cfg_attr(not(all(feature = "live", feature = "listen")), allow(dead_code))]
+#[cfg(feature = "live")]
 mod segmentation;
+#[cfg(feature = "transcribe")]
+pub mod transcribe;
 #[cfg(feature = "vad")]
 pub mod vad;
 #[cfg(feature = "wake")]

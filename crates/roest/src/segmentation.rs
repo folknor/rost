@@ -7,14 +7,14 @@
 
 use std::ops::Range;
 
+use crate::transcribe::policy::LONGEST_CLIP;
 use crate::vad::{
     Cut, End, EndpointOptions, Endpointer, FRAME_SAMPLES, SAMPLE_RATE, Threshold, cut_point,
 };
 
-/// Whole detector frames that fit in 28 s, Whisper's 30 s window less its
-/// default margin of silence (`live::policy::LONGEST_CLIP`, checked there). A
-/// final incomplete frame can follow them and use a little of the margin.
-pub const PIECE_FRAMES: usize = 28 * SAMPLE_RATE / FRAME_SAMPLES;
+/// Whole detector frames that leave the default margin of silence in
+/// Whisper's window. A final partial frame can use a little of the margin.
+pub const PIECE_FRAMES: usize = LONGEST_CLIP / FRAME_SAMPLES;
 
 const _: () = assert!(MIN_PIECE_FRAMES <= PIECE_FRAMES);
 

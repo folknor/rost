@@ -26,7 +26,7 @@ Filed from the hygiene hunt. This file covers `crates/rost-vad`, `crates/rost-on
 - `lib.rs` `prepare`: `PIECE_FRAMES - 2 * SAMPLE_RATE / FRAME_SAMPLES` is a 2 s
   head start before a forced cut. It equals `MAX_WORD_FRAMES` by coincidence and
   means something else (call it `CUT_HEAD_START`).
-- `job.rs` `preview_options` overrides the caller's search, timestamps, fallback
+- `transcribe::policy::preview_options` overrides the caller's search, timestamps, fallback
   and audio context with greedy search, no timestamps, no fallback and
   `Fit { margin: 100, minimum: 0 }`.
 

@@ -3,12 +3,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use roest_whisper::mel::Spectrogram;
-use roest_whisper::{
-    Cancel, Engine, PreparedOptions, PreparedPreview, Result, Search, TranscribeOptions,
-    TranscriptionReport,
-};
-
-use crate::live::policy;
 
 /// One request still wanted by Live. Its identity distinguishes even a
 /// tentative and a final for exactly the same samples.
@@ -66,8 +60,7 @@ impl Input {
 /// result so a late answer cannot satisfy another request for the same audio.
 pub struct Job {
     range: Range<usize>,
-    clip: Arc<Spectrogram>,
-    len: usize,
+    pub(super) clip: Arc<Spectrogram>,
     preview: bool,
     pub(super) draft: Vec<u32>,
     cancelled: Arc<AtomicBool>,
@@ -85,7 +78,6 @@ impl Job {
         *pending = Some(Pending(Arc::clone(&cancelled)));
         Self {
             clip: input.through(audio, &range),
-            len: range.len(),
             range,
             preview,
             draft: Vec::new(),
@@ -99,11 +91,12 @@ impl Job {
     }
 
     /// The samples to transcribe.
+    #[cfg(test)]
     pub fn samples(&self) -> &[f32] {
-        &self.clip.samples()[..self.len]
+        &self.clip.samples()[..self.range.len()]
     }
 
-    /// Only a preview may run on a different, smaller model.
+    /// Whether the worker should run the short, tentative search.
     pub fn is_preview(&self) -> bool {
         self.preview
     }
@@ -111,57 +104,6 @@ impl Job {
     /// Live no longer needs this job. It is safe to abandon it.
     pub fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)
-    }
-
-    /// Prepare the shorter search used by preview jobs on their chosen engine.
-    pub fn prepare_preview(
-        engine: &Engine,
-        options: &TranscribeOptions,
-    ) -> Result<PreparedPreview> {
-        engine.prepare_preview_options(preview_options(options))
-    }
-
-    /// Keep the same final engine and options throughout the recording.
-    /// A preview can use a smaller engine and never becomes final.
-    /// Either the caller or Live can stop the job.
-    pub fn run(
-        &self,
-        final_decode: (&Engine, &PreparedOptions),
-        preview: (&Engine, &PreparedPreview),
-        cancel: Cancel<'_>,
-    ) -> Result<TranscriptionReport> {
-        let stop = || self.cancelled() || cancel.check().is_err();
-        let cancel = Cancel::when(&stop);
-        if !self.preview {
-            return self.run_final(final_decode.0, final_decode.1, cancel);
-        }
-        let (engine, options) = preview;
-        engine.preview_mel(&self.clip, 0..self.len, options, &self.draft, cancel)
-    }
-
-    pub(super) fn run_final(
-        &self,
-        engine: &Engine,
-        options: &PreparedOptions,
-        cancel: Cancel<'_>,
-    ) -> Result<TranscriptionReport> {
-        debug_assert!(!self.preview);
-        engine.transcribe_mel(&self.clip, 0..self.len, options, cancel)
-    }
-}
-
-fn preview_options(options: &TranscribeOptions) -> TranscribeOptions {
-    // A timestamp-free decode also skips recovery. Keep the caller's static
-    // prompt. Feeding guesses back into the next window can propagate errors.
-    TranscribeOptions {
-        search: Search::Greedy,
-        timestamps: false,
-        fallback_temperatures: Vec::new(),
-        // Bound preview cost with the usual fitted context even when a
-        // caller requests full context or a different margin for finals.
-        // Whole-recording transcription never schedules previews.
-        audio_context: policy::fit(policy::CONTEXT_MARGIN),
-        ..options.clone()
     }
 }
 
@@ -184,18 +126,5 @@ mod tests {
         assert_eq!(next.samples(), &audio[5..60]);
         assert_eq!(longer.samples(), &audio[5..]);
         assert_eq!(input.through(&audio, &(20..30)).samples(), &audio[20..30]);
-    }
-
-    #[test]
-    fn only_previews_change_the_search() {
-        let mut options = policy::options(policy::LANGUAGE, policy::BEAM, "Bergen".into());
-        options.audio_context = roest_whisper::AudioContext::Full;
-        let preview = preview_options(&options);
-        assert_eq!(preview.search, Search::Greedy);
-        assert_eq!(preview.audio_context, policy::fit(policy::CONTEXT_MARGIN));
-        assert!(!preview.timestamps);
-        assert!(preview.fallback_temperatures.is_empty());
-        assert_eq!(preview.prompt, options.prompt);
-        assert!(options.timestamps && !options.fallback_temperatures.is_empty());
     }
 }

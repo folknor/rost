@@ -1,7 +1,6 @@
 use super::*;
 use crate::listen::{Heard, Observation, Script as Scores, lose, record};
-use crate::live::PIECE_FRAMES;
-use crate::segmentation::Recording;
+use crate::segmentation::{PIECE_FRAMES, Recording};
 use crate::vad::{EndpointOptions, FRAME_SAMPLES, Threshold};
 
 const SPEECH: Option<f32> = Some(0.9);

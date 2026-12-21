@@ -28,7 +28,8 @@ default = ["vad", "wake", "listen", "live", "wav"]
 vad = []
 wake = []
 listen = ["vad", "wake"]
-live = ["vad", "dep:roest-whisper"]
+transcribe = ["dep:roest-whisper"]
+live = ["listen", "transcribe"]
 wav = []
 
 # Nothing in this crate's tree may compile C or C++ or link a native library.

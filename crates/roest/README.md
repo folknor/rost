@@ -1,7 +1,7 @@
 # roest
 
 Speech detection, wake words and text while someone speaks, in pure Rust. No C, no C++, no
-native libraries. The only dependency is `roest-whisper`, for the `live` feature.
+native libraries. The only dependency is `roest-whisper`, for `transcribe` and thus `live`.
 
 All audio is 16 kHz mono `f32`. Models are read from the bytes of their files, which you
 download yourself: Silero VAD and openWakeWord as ONNX, Whisper as GGML.
@@ -14,8 +14,11 @@ All are on by default. Each is a module of the same name.
   and where the speech is in a whole clip.
 - `wake`: openWakeWord in Rust. The mel front end, the streaming embeddings and the word
   classifiers.
-- `listen`: the listener. Wake word, recording and end of a dictation, from `vad` and `wake`.
-- `live`: dictation, from `listen` and `roest-whisper`: text while someone speaks, telling the
+- `listen` detects wake, submit and cancel words. With `live`, its `Listener` also follows
+  the recording and end of a dictation using `vad` and `wake`.
+- `transcribe` supplies the tuned Whisper options in `policy`, cleans a clip with `Cleaner`
+  and renders the pieces of a recording with `FinalText`. It works without a listener.
+- `live` uses `listen` and `transcribe` for text while someone speaks, telling the
   text that will not change apart from the text that may, and the final text at the end.
 - `wav`: reading and writing PCM-16 WAV files.
 

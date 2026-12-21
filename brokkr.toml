@@ -39,50 +39,57 @@ allow = [
   "serde_json", "socket2", "symphonia", "tempfile", "toml", "tracing", "tracing-subscriber",
 ]
 
-# Inside the library, a module may use only those below it, so each feature brings only what it
-# names: onnx and the error type at the bottom, then vad and wake, segmentation on vad, listen on
-# vad, wake and segmentation, live on vad, segmentation, the engine and, for its adapter, listen.
-# wav stands alone. The patterns catch both crate::name and crate::{.., name}.
+# transcribe needs only the engine. listen alone has no engine dependency. Its recording
+# code builds with live, which brings both listen and transcribe. Segmentation needs only
+# vad and the clip limit from transcribe. wav stands alone.
+# The patterns catch both crate::name and crate::{.., name}.
 [[textlint]]
 name = "onnx-uses-no-other-module"
 paths = ["crates/roest/src/onnx/**/*.rs"]
 region = "code"
-pattern = '\bcrate::(?:\{[^}]*?)?\b(?:vad|wake|segmentation|listen|live|wav)\b|\broest_whisper\b'
+pattern = '\bcrate::(?:\{[^}]*?)?\b(?:vad|wake|transcribe|segmentation|listen|live|wav)\b|\broest_whisper\b'
 message = "The ONNX reader is the bottom of the library and uses no other module"
 
 [[textlint]]
 name = "vad-uses-only-onnx"
 paths = ["crates/roest/src/vad/**/*.rs"]
 region = "code"
-pattern = '\bcrate::(?:\{[^}]*?)?\b(?:wake|segmentation|listen|live|wav)\b|\broest_whisper\b'
+pattern = '\bcrate::(?:\{[^}]*?)?\b(?:wake|transcribe|segmentation|listen|live|wav)\b|\broest_whisper\b'
 message = "vad builds with only the ONNX reader, for callers that want nothing else"
 
 [[textlint]]
 name = "wake-uses-only-onnx"
 paths = ["crates/roest/src/wake/**/*.rs"]
 region = "code"
-pattern = '\bcrate::(?:\{[^}]*?)?\b(?:vad|segmentation|listen|live|wav)\b|\broest_whisper\b'
+pattern = '\bcrate::(?:\{[^}]*?)?\b(?:vad|transcribe|segmentation|listen|live|wav)\b|\broest_whisper\b'
 message = "wake builds with only the ONNX reader and the error type"
 
 [[textlint]]
 name = "wav-stands-alone"
 paths = ["crates/roest/src/wav/**/*.rs"]
 region = "code"
-pattern = '\bcrate::(?:\{[^}]*?)?\b(?:onnx|vad|wake|segmentation|listen|live)\b|\broest_whisper\b'
+pattern = '\bcrate::(?:\{[^}]*?)?\b(?:onnx|vad|wake|transcribe|segmentation|listen|live)\b|\broest_whisper\b'
 message = "wav uses no other module"
 
 [[textlint]]
-name = "segmentation-uses-only-vad"
+name = "transcribe-uses-only-the-engine"
+paths = ["crates/roest/src/transcribe/**/*.rs"]
+region = "code"
+pattern = '\bcrate::(?:\{[^}]*?)?\b(?:onnx|error|vad|wake|segmentation|listen|live|wav)\b'
+message = "transcribe works on its own, without the driver or speech detection"
+
+[[textlint]]
+name = "segmentation-uses-vad-and-transcription-policy"
 paths = ["crates/roest/src/segmentation.rs"]
 region = "code"
 pattern = '\bcrate::(?:\{[^}]*?)?\b(?:wake|listen|live|wav)\b|\broest_whisper\b'
-message = "segmentation is shared by listen and live, so it needs neither, nor the engine"
+message = "segmentation uses vad and the clip limit from transcribe, never the driver or engine directly"
 
 [[textlint]]
 name = "listen-never-uses-live"
 paths = ["crates/roest/src/listen/**/*.rs"]
 region = "code"
-pattern = '\bcrate::(?:\{[^}]*?)?\b(?:live|wav)\b|\broest_whisper\b'
+pattern = '\bcrate::(?:\{[^}]*?)?\b(?:transcribe|live|wav)\b|\broest_whisper\b'
 message = "listen must build without the engine; live adapts to it, never the reverse"
 
 [[textlint]]

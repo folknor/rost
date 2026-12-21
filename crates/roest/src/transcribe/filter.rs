@@ -8,7 +8,7 @@ use roest_whisper::{
     TranscribeOptions, Transcript, TranscriptionReport, WindowReport, transcript::Work,
 };
 
-use crate::live::{Job, policy};
+use super::{join, policy};
 
 const BRACKETED_SEGMENT_LIMIT_BYTES: usize = 30;
 
@@ -55,40 +55,43 @@ pub enum Note<'a> {
     Loop { words: usize, repetitions: usize },
 }
 
-/// Cleans final text. Holds the options for the full-context retry.
+/// The first decode and its full-context retry, prepared together so they
+/// always use the same search and prompt.
 pub struct Cleaner {
+    first: PreparedOptions,
     full_context: PreparedOptions,
 }
 
 impl Cleaner {
-    /// `options` are the final options, before they are prepared. Use the
-    /// same engine here as for the finals.
-    pub fn new(engine: &Engine, options: &TranscribeOptions) -> Result<Self> {
-        let full_context = engine.prepare_options(policy::full_context_retry(options))?;
-        Ok(Self { full_context })
+    /// Use the same engine here and when transcribing.
+    pub fn new(engine: &Engine, options: TranscribeOptions) -> Result<Self> {
+        let full_context = engine.prepare_options(policy::full_context_retry(&options))?;
+        let first = engine.prepare_options(options)?;
+        Ok(Self {
+            first,
+            full_context,
+        })
     }
 
-    /// The clean text of a final job, to give back with `apply_final`, and
-    /// the work of every decode it took. Either the caller or Live can stop
-    /// it, as with [`Job::run`]. A preview has no final text and gives
-    /// `Error::Cancelled`.
-    pub fn final_text(
+    /// Options for the first decode, for example to warm up the engine.
+    pub fn options(&self) -> &PreparedOptions {
+        &self.first
+    }
+
+    /// Decode a piece from the start of a cached spectrogram. A cut can
+    /// leave samples beyond the end of the piece in the cache.
+    #[cfg(feature = "live")]
+    pub(crate) fn transcribe_mel(
         &self,
-        job: &Job,
         engine: &Engine,
-        options: &PreparedOptions,
+        clip: &roest_whisper::mel::Spectrogram,
+        len: usize,
         cancel: Cancel<'_>,
         observe: &mut dyn FnMut(Note<'_>),
     ) -> Result<(String, Work)> {
-        if job.is_preview() {
-            return Err(Error::Cancelled);
-        }
-        let stop = || job.cancelled() || cancel.check().is_err();
-        let cancel = Cancel::when(&stop);
         self.clean(
-            |options| job.run_final(engine, options, cancel),
-            job.samples().len(),
-            options,
+            |options| engine.transcribe_mel(clip, 0..len, options, cancel),
+            len,
             observe,
         )
     }
@@ -98,14 +101,12 @@ impl Cleaner {
         &self,
         engine: &Engine,
         audio: &[f32],
-        options: &PreparedOptions,
         cancel: Cancel<'_>,
         observe: &mut dyn FnMut(Note<'_>),
     ) -> Result<String> {
         self.clean(
             |options| engine.transcribe(audio, options, cancel),
             audio.len(),
-            options,
             observe,
         )
         .map(|(text, _)| text)
@@ -119,10 +120,9 @@ impl Cleaner {
         &self,
         decode: impl Fn(&PreparedOptions) -> Result<TranscriptionReport>,
         n_samples: usize,
-        options: &PreparedOptions,
         observe: &mut dyn FnMut(Note<'_>),
     ) -> Result<(String, Work)> {
-        let first = decode(options)?;
+        let first = decode(&self.first)?;
         let mut work = first.transcript.work;
         let mut text = filtered(&first, observe);
         if is_impossibly_long(&text, n_samples) {
@@ -142,9 +142,7 @@ impl Cleaner {
     }
 }
 
-/// The text to show for a preview, to give back with `apply_preview`: the
-/// same filters as a final, without the second decode, which a preview is
-/// too fast and too short-lived to be worth.
+/// Apply the same filters to a preview, skipping the full-context retry.
 pub fn preview_text(transcript: &Transcript, observe: &mut dyn FnMut(Note<'_>)) -> String {
     remove_repetition_loops(&join_and_filter(&transcript.segments, observe), observe)
 }
@@ -163,19 +161,17 @@ fn filtered(report: &TranscriptionReport, observe: &mut dyn FnMut(Note<'_>)) -> 
 /// it is sometimes high for speech, so the engine itself drops a window only if
 /// its text is unlikely as well. `avg_logprob` alone does not separate them
 /// either: that of a real short phrase can be lower than that of made-up text.
-pub fn join_and_filter(segments: &[Segment], observe: &mut dyn FnMut(Note<'_>)) -> String {
-    let texts: Vec<&str> = segments
-        .iter()
-        .map(|segment| segment.text.trim())
-        .filter(|text| {
-            let filtered = is_hallucination(text);
-            if filtered {
-                observe(Note::Hallucination { bytes: text.len() });
-            }
-            !filtered && !text.is_empty()
-        })
-        .collect();
-    texts.join(" ")
+fn join_and_filter(segments: &[Segment], observe: &mut dyn FnMut(Note<'_>)) -> String {
+    let mut text = String::new();
+    for segment in segments {
+        let part = segment.text.trim();
+        if is_hallucination(part) {
+            observe(Note::Hallucination { bytes: part.len() });
+        } else {
+            join(&mut text, part);
+        }
+    }
+    text
 }
 
 /// Retries are based on length after removing hallucinated segments.
@@ -219,7 +215,7 @@ fn is_short_sound_label(text: &str) -> bool {
 /// Finds 3+ consecutive identical N-gram sequences and keeps only the first occurrence.
 /// Works with word-level N-grams of size `NGRAM_SIZE` and up. Shorter phrases and
 /// fewer repeats are often really said, so they are left alone.
-pub fn remove_repetition_loops(text: &str, observe: &mut dyn FnMut(Note<'_>)) -> String {
+fn remove_repetition_loops(text: &str, observe: &mut dyn FnMut(Note<'_>)) -> String {
     let words: Vec<&str> = text.split_whitespace().collect();
     if words.len() < NGRAM_SIZE * MAX_REPETITIONS {
         return text.to_string();

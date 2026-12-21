@@ -1,6 +1,3 @@
-// The listener is driven only by `live`, through its hook.
-#![cfg_attr(not(feature = "live"), allow(dead_code))]
-
 use crate::listen::{Heard, Observation, Role, WakeWords};
 use crate::segmentation::{Boundary, Recording, Sealed};
 use crate::vad::{End, EndpointOptions, FRAME_SAMPLES, FrameBuffer, Stream, Threshold};
@@ -38,7 +35,7 @@ type Observer = Box<dyn FnMut(u64, Observation<'_>) + Send>;
 
 /// Gives each frame its words and its speech probability, `None` for a
 /// failed frame.
-#[cfg(all(test, feature = "live"))]
+#[cfg(test)]
 pub(crate) type Script = Box<dyn FnMut(&[f32; FRAME_SAMPLES]) -> (Heard, Option<f32>) + Send>;
 
 /// What hears the words and the speech. Outside tests there is one kind.
@@ -58,7 +55,7 @@ enum Ears {
         started: bool,
     },
     /// Scores from a test, in place of the models.
-    #[cfg(all(test, feature = "live"))]
+    #[cfg(test)]
     Scripted {
         script: Script,
         /// The probability the script gave the current frame.
@@ -109,7 +106,7 @@ impl Listener {
 
     /// A listener whose words and scores come from `script`, which hears
     /// a submit word.
-    #[cfg(all(test, feature = "live"))]
+    #[cfg(test)]
     pub(crate) fn scripted(script: Script, endpoint: EndpointOptions) -> Self {
         Self::with_ears(Ears::Scripted { script, next: None }, Some(endpoint))
     }
@@ -211,23 +208,20 @@ impl Listener {
     }
 
     /// The recording going on, if any.
-    #[cfg_attr(not(feature = "live"), allow(dead_code))]
     pub(crate) fn recording(&self) -> Option<&Boundary> {
         self.dictation.as_ref().map(Recording::boundary)
     }
 
     /// Samples received that do not make a whole frame yet.
-    #[cfg_attr(not(feature = "live"), allow(dead_code))]
     pub(crate) fn waiting_samples(&self) -> usize {
         self.partial.tail().len()
     }
 
-    #[cfg_attr(not(feature = "live"), allow(dead_code))]
     pub(crate) fn has_submit_word(&self) -> bool {
         match &self.ears {
             Ears::Models { wake_words, .. } => wake_words.word(Role::Submit).is_some(),
             Ears::Speech { .. } => false,
-            #[cfg(all(test, feature = "live"))]
+            #[cfg(test)]
             Ears::Scripted { .. } => true,
         }
     }
@@ -255,7 +249,7 @@ impl Listener {
                 })
             }
             Ears::Speech { .. } => Heard::default(),
-            #[cfg(all(test, feature = "live"))]
+            #[cfg(test)]
             Ears::Scripted { script, next } => {
                 let (heard, probability) = script(frame);
                 *next = probability;
@@ -299,7 +293,7 @@ impl Listener {
                     None
                 }
             },
-            #[cfg(all(test, feature = "live"))]
+            #[cfg(test)]
             Ears::Scripted { next, .. } => *next,
         };
         let mut observe = |observation: Observation<'_>| {

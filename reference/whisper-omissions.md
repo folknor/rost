@@ -98,7 +98,7 @@ left, round up to pairs, add the margin and cap at 1500 positions. A 3 s
 clip uses 250 positions. A 28 s clip still gets the whole margin.
 
 The loader enforces the full window size exported by `roest-whisper`.
-`roest::live::policy` reserves the margin and `Boundary` takes as many whole
+`roest::transcribe::policy` reserves the margin and `Boundary` takes as many whole
 detector frames as fit in the remaining positions. Live can append a final
 partial frame, using a little of the margin. Whole-recording scoring with
 `--live` runs only final jobs and applies the requested margin to each
