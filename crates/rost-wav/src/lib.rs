@@ -3,6 +3,8 @@ use std::path::Path;
 use anyhow::{Context, Result, bail, ensure};
 const SAMPLE_RATE: u32 = 16_000;
 
+pub const MAX_MONO_SAMPLES: u32 = (u32::MAX - 36) / 2;
+
 pub const PCM_FULL_SCALE: f32 = i16::MAX as f32;
 
 /// Reads a 16 kHz mono PCM-16 WAV file, using the same full scale as the dump writer.
@@ -16,7 +18,13 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<f32>> {
         bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE",
         "not a WAV file"
     );
-    let mut rest = &bytes[12..];
+    let (size, payload) = bytes[4..]
+        .split_first_chunk::<4>()
+        .context("missing RIFF size")?;
+    let size = usize::try_from(u32::from_le_bytes(*size))?;
+    let mut rest = payload
+        .get(4..size)
+        .context("invalid or truncated RIFF container")?;
     let mut format_is_right = None;
     while let Some((header, body)) = rest.split_first_chunk::<8>() {
         let [a, b, c, d, size @ ..] = *header;
@@ -59,8 +67,8 @@ pub fn wav_header(num_samples: u32, sample_rate: u32) -> [u8; 44] {
     let bits: u16 = 16;
     let byte_rate = sample_rate * u32::from(channels) * u32::from(bits) / 8;
     let block_align = channels * bits / 8;
-    let data_size = num_samples.saturating_mul(u32::from(block_align));
-    let riff_size = 36u32.saturating_add(data_size);
+    let data_size = num_samples.min(MAX_MONO_SAMPLES) * u32::from(block_align);
+    let riff_size = 36 + data_size;
 
     let mut h = [0u8; 44];
     h[0..4].copy_from_slice(b"RIFF");
@@ -87,7 +95,24 @@ mod tests {
         let mut bytes = b"RIFF\0\0\0\0WAVEjunk\x01\0\0\0x\0fmt \x10\0\0\0".to_vec();
         bytes.extend([1, 0, channels, 0, 0x80, 0x3e, 0, 0, 0, 0, 0, 0, 2, 0, 16, 0]);
         bytes.extend(b"data\x04\0\0\0\xff\x7f\x01\x80");
+        set_riff_size(&mut bytes);
         bytes
+    }
+
+    fn set_riff_size(bytes: &mut [u8]) {
+        let size = u32::try_from(bytes.len() - 8).expect("fixture fits RIFF");
+        bytes[4..8].copy_from_slice(&size.to_le_bytes());
+    }
+
+    #[test]
+    fn riff_bounds_the_chunks() {
+        let mut bytes = file(1);
+        bytes.extend(b"outside RIFF");
+        assert!(parse(&bytes).is_ok());
+        bytes[4..8].copy_from_slice(&42u32.to_le_bytes());
+        assert!(parse(&bytes).is_err());
+        bytes[4..8].copy_from_slice(&100u32.to_le_bytes());
+        assert!(parse(&bytes).is_err());
     }
 
     #[test]
@@ -109,6 +134,7 @@ mod tests {
         assert!(parse(b"RIFF\0\0\0\0WAVEdata\x02\0\0\0\0\0").is_err());
         let mut empty = good[..good.len() - 4].to_vec();
         empty[good.len() - 8] = 0;
+        set_riff_size(&mut empty);
         assert!(parse(&empty).is_err());
     }
 }

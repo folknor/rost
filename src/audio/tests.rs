@@ -1,12 +1,21 @@
 use super::*;
 use crate::pulse::tests::{Event, FakeServer, recording};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A stream from a microphone that the test plays.
 fn stream(config: &AudioConfig) -> Result<(AudioStream<'_>, FakeServer)> {
+    stream_with(config, CaptureTiming::DEFAULT, capture_time)
+}
+
+fn stream_with(
+    config: &AudioConfig,
+    timing: CaptureTiming,
+    clock: impl Fn() -> Result<Duration> + Send + 'static,
+) -> Result<(AudioStream<'_>, FakeServer)> {
     let (connection, server) = recording()?;
     let stream = AudioStream {
         config,
-        capture: Ok(Capture::read(connection)?),
+        capture: Ok(Capture::read(connection, timing, clock)?),
         device: None,
         dump: None,
     };
@@ -55,17 +64,38 @@ fn audio_comes_whole_whatever_the_server_cuts_it_into() -> Result<()> {
 #[test]
 fn a_microphone_that_stops_without_a_word_is_lost() -> Result<()> {
     let config = config()?;
-    let (mut stream, mut server) = stream(&config)?;
+    let idle = Duration::from_millis(200);
+    let timing = CaptureTiming {
+        idle,
+        ..CaptureTiming::DEFAULT
+    };
+    let (mut stream, mut server) = stream_with(&config, timing, capture_time)?;
     server.send_audio(&[0.5; CHUNK_SAMPLES])?;
     assert_eq!(stream.recv()?, [0.5; CHUNK_SAMPLES]);
     let started = Instant::now();
     // Other messages are not audio, and neither are empty frames.
-    std::thread::sleep(NO_AUDIO_TIMEOUT / 2);
+    std::thread::sleep(idle / 2);
     server.tell(Event::Suspended(false))?;
     server.send_bytes(&[])?;
     let why = error(&mut stream);
     assert!(why.contains("No audio"), "{why}");
-    assert!(started.elapsed() < NO_AUDIO_TIMEOUT * 3 / 2);
+    assert!(started.elapsed() < NO_AUDIO_TIMEOUT);
+    Ok(())
+}
+
+#[test]
+fn a_packet_queued_across_suspend_is_rejected() -> Result<()> {
+    let config = config()?;
+    let first_read = AtomicBool::new(true);
+    let (mut stream, mut server) = stream_with(&config, CaptureTiming::DEFAULT, move || {
+        if first_read.swap(false, Ordering::Relaxed) {
+            Ok(Duration::ZERO)
+        } else {
+            Ok(FIRST_AUDIO_TIMEOUT + Duration::from_secs(1))
+        }
+    })?;
+    server.send_audio(&[0.5; CHUNK_SAMPLES])?;
+    assert!(error(&mut stream).contains("No audio"));
     Ok(())
 }
 
@@ -109,7 +139,7 @@ fn dropping_a_silent_capture_does_not_hang() -> Result<()> {
 
 #[test]
 fn the_dump_is_a_wav_file_of_what_was_heard() -> Result<()> {
-    let folder = tempfile::tempdir()?;
+    let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
     let path = folder.path().join("dump.wav");
     let config = config()?;
     let (mut stream, mut server) = stream(&config)?;
@@ -130,6 +160,24 @@ fn the_dump_is_a_wav_file_of_what_was_heard() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn dump_finalizes_at_the_riff_limit() -> Result<()> {
+    let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+    let path = folder.path().join("limit.wav");
+    let mut dump = WavDump::create(&path)?;
+    // Simulate the preceding samples without writing a multi-gigabyte fixture.
+    dump.samples_written = MAX_MONO_SAMPLES - 1;
+    dump.write_samples(&[1.0, -1.0]);
+    assert!(dump.writer.is_none());
+    dump.write_samples(&[0.0]);
+    let bytes = std::fs::read(&path)?;
+    assert_eq!(bytes.len(), 46);
+    assert_eq!(bytes[4..8], (u32::MAX - 1).to_le_bytes());
+    assert_eq!(bytes[40..44], (MAX_MONO_SAMPLES * 2).to_le_bytes());
+    assert_eq!(bytes[44..], i16::MAX.to_le_bytes());
+    Ok(())
+}
+
 /// Against a real sound server, for example one started for the purpose and
 /// named in `PULSE_SERVER`. `ROST_TEST_INPUT` and `ROST_TEST_OUTPUT` choose the
 /// devices. `ROST_TEST_SECONDS` is how long to listen. Gaps are printed and the
@@ -138,7 +186,7 @@ fn the_dump_is_a_wav_file_of_what_was_heard() -> Result<()> {
 #[ignore = "needs a sound server and a microphone"]
 fn a_real_server_is_heard() -> Result<()> {
     tracing_subscriber::fmt().init();
-    let env = |name: &str| std::env::var(name).ok();
+    let env = |name: &str| env::var(name).and_then(|value| value.into_string().ok());
     let mut config = config()?;
     if let Some(input) = env("ROST_TEST_INPUT") {
         config.input_device = input;

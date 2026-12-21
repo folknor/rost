@@ -360,7 +360,7 @@ fn the_socket_is_looked_for_in_order() -> Result<()> {
     let paths = |vars: &'static [(&str, &str)]| {
         let env = |name: &str| {
             let found = vars.iter().find(|(n, _)| *n == name);
-            found.map(|(_, v)| (*v).to_string())
+            found.map(|(_, v)| OsString::from(*v))
         };
         socket_paths(env, 1000, Some("f00")).map(|paths| {
             let text = paths.iter().map(|p| p.display().to_string());

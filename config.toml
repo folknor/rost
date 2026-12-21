@@ -1,7 +1,7 @@
 [audio]
 input_device = "MXL"
 output_device = "default"
-# wake_sound = "/path/to/wake.wav"       # played on wake word detection
+# wake_sound = "/path/to/wake.wav"       # WAV, MP3, Ogg, FLAC, MP4 or AAC played on wake word detection
 sound_volume = 1.0                       # sound effects volume (0.0-1.0)
 
 [wake_word]

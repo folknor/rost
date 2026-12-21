@@ -1,6 +1,8 @@
 use std::fs::File;
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -14,11 +16,7 @@ use symphonia::core::meta::MetadataOptions;
 use tracing::{debug, info, warn};
 
 use crate::audio::choose_device;
-use crate::pulse::{Connection, Direction};
-
-/// How long everything but the sound itself can take. A sound that comes later
-/// than this says nothing about what røst is doing.
-const SERVER_LIMIT: Duration = Duration::from_secs(5);
+use crate::pulse::{Connection, Direction, SERVER_LIMIT};
 
 const MAX_CLIP_SECONDS: usize = 10;
 const MAX_CLIP_SAMPLES: usize = 1_920_000;
@@ -125,12 +123,19 @@ pub struct AudioPlayer {
     sink: Option<String>,
     /// The last sound, which may be playing still.
     thread: Option<JoinHandle<()>>,
+    stop: Arc<Mutex<PlaybackStop>>,
+}
+
+#[derive(Default)]
+struct PlaybackStop {
+    stopping: bool,
+    socket: Option<UnixStream>,
 }
 
 impl AudioPlayer {
     /// Fails if the sound server cannot be reached or has no such speaker.
     pub fn new(clip: &SoundClip, output_device: &str, volume: f32) -> Result<Self> {
-        let mut connection = Connection::open(SERVER_LIMIT)?;
+        let mut connection = Connection::open()?;
         let sink = choose_device(&mut connection, Direction::Playback, output_device, None)?;
         info!(
             device = sink.as_deref().unwrap_or("default"),
@@ -147,6 +152,7 @@ impl AudioPlayer {
                 + SERVER_LIMIT,
             sink,
             thread: None,
+            stop: Arc::default(),
         })
     }
 
@@ -161,10 +167,29 @@ impl AudioPlayer {
         let rate = self.rate;
         let limit = self.limit;
         let sink = self.sink.clone();
+        let stop = Arc::clone(&self.stop);
         let spawned = std::thread::Builder::new()
             .name("wake-sound".into())
             .spawn(move || {
-                if let Err(e) = play(&audio, rate, sink.as_deref(), limit) {
+                let result = Connection::open_with(|socket| {
+                    let mut stop = stop
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    ensure!(!stop.stopping, "Playback stopped");
+                    stop.socket = Some(socket.try_clone()?);
+                    Ok(())
+                })
+                .and_then(|mut connection| {
+                    connection.set_deadline(limit);
+                    connection.play(sink.as_deref(), &audio, rate)
+                });
+                let mut stop = stop
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                stop.socket = None;
+                if let Err(e) = result
+                    && !stop.stopping
+                {
                     warn!("Could not play the sound: {e:#}");
                 }
             });
@@ -175,8 +200,31 @@ impl AudioPlayer {
     }
 }
 
+impl Drop for AudioPlayer {
+    fn drop(&mut self) {
+        {
+            let mut stop = self
+                .stop
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            stop.stopping = true;
+            if let Some(socket) = stop.socket.take() {
+                socket.shutdown(Shutdown::Both).ok();
+            }
+        }
+        if self
+            .thread
+            .take()
+            .is_some_and(|thread| thread.join().is_err())
+        {
+            warn!("Wake sound thread panicked");
+        }
+    }
+}
+
+#[cfg(test)]
 fn play(audio: &[u8], rate: u32, sink: Option<&str>, limit: Duration) -> Result<()> {
-    let mut connection = Connection::open(SERVER_LIMIT)?;
+    let mut connection = Connection::open()?;
     connection.set_deadline(limit);
     connection.play(sink, audio, rate)
 }
@@ -207,7 +255,7 @@ mod tests {
 
     #[test]
     fn stereo_files_become_mono_at_their_own_rate() -> Result<()> {
-        let folder = tempfile::tempdir()?;
+        let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
         let path = folder.path().join("wake.wav");
         std::fs::write(&path, wav(2, 44_100, &[16384, 0, -16384, -16384]))?;
         let clip = SoundClip::load(&path.to_string_lossy())?;
@@ -241,8 +289,10 @@ mod tests {
     #[test]
     #[ignore = "needs a sound server"]
     fn a_real_server_plays() -> Result<()> {
-        let output = std::env::var("ROST_TEST_OUTPUT").unwrap_or_else(|_| "default".into());
-        let mut connection = Connection::open(SERVER_LIMIT)?;
+        let output = crate::audio::env::var("ROST_TEST_OUTPUT")
+            .and_then(|value| value.into_string().ok())
+            .unwrap_or_else(|| "default".into());
+        let mut connection = Connection::open()?;
         let sink = choose_device(&mut connection, Direction::Playback, &output, None)?;
         let tone: Vec<f32> = (0..66_150)
             .map(|i| 0.5 * (i as f32 * std::f32::consts::TAU / 50.0).sin())
@@ -273,7 +323,7 @@ mod tests {
 
     #[test]
     fn other_files_are_refused() -> Result<()> {
-        let folder = tempfile::tempdir()?;
+        let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
         let path = folder.path().join("wake.wav");
         std::fs::write(&path, b"not a sound at all")?;
         assert!(SoundClip::load(&path.to_string_lossy()).is_err());

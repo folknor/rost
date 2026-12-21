@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, anyhow, bail};
 use crossbeam_channel::{Receiver, Sender, TrySendError};
-use rost_wav::{PCM_FULL_SCALE, wav_header};
+use rost_wav::{MAX_MONO_SAMPLES, PCM_FULL_SCALE, wav_header};
 use std::fs::File;
 use std::io::{BufWriter, Seek, Write};
 use std::net::Shutdown;
@@ -12,13 +12,11 @@ use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
 
 use crate::config::AudioConfig;
+pub mod env;
 use crate::pulse::{self, Connection, Device, Direction};
 
 /// Sample rate of the entire pipeline (VAD, wake word and STT all require 16kHz).
 const SAMPLE_RATE: u32 = 16_000;
-
-/// How long the sound server has to open a device.
-const OPEN_LIMIT: Duration = Duration::from_secs(5);
 
 /// How long a device that has just been opened has to deliver audio. A
 /// Bluetooth headset first has to switch its microphone on.
@@ -27,6 +25,19 @@ const FIRST_AUDIO_TIMEOUT: Duration = Duration::from_secs(5);
 /// A working microphone delivers audio many times per second, silent or not.
 /// After this long without any, it is considered lost.
 const NO_AUDIO_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy)]
+struct CaptureTiming {
+    first: Duration,
+    idle: Duration,
+}
+
+impl CaptureTiming {
+    const DEFAULT: Self = Self {
+        first: FIRST_AUDIO_TIMEOUT,
+        idle: NO_AUDIO_TIMEOUT,
+    };
+}
 
 /// Samples in a chunk (32ms).
 const CHUNK_SAMPLES: usize = 512;
@@ -37,7 +48,7 @@ const CHANNEL_CHUNKS: usize = 256;
 /// Log every microphone and speaker, to choose `input_device` and
 /// `output_device` from.
 pub fn list_devices() -> Result<()> {
-    let mut connection = Connection::open(OPEN_LIMIT)?;
+    let mut connection = Connection::open()?;
     for device in connection.devices(Direction::Capture)? {
         if !device.monitor {
             info!("Microphone: {:?} ({})", device.description, device.name);
@@ -200,7 +211,7 @@ impl Drop for Capture {
 
 impl Capture {
     fn start(config: &AudioConfig, previous: Option<&str>) -> Result<(Self, Device)> {
-        let mut connection = Connection::open(OPEN_LIMIT)?;
+        let mut connection = Connection::open()?;
         let source = choose_device(
             &mut connection,
             Direction::Capture,
@@ -210,11 +221,18 @@ impl Capture {
         let device = connection
             .record(source.as_deref(), SAMPLE_RATE)
             .context("Failed to open the microphone")?;
-        Ok((Self::read(connection)?, device))
+        Ok((
+            Self::read(connection, CaptureTiming::DEFAULT, capture_time)?,
+            device,
+        ))
     }
 
     /// Read the stream that `connection` records.
-    fn read(mut connection: Connection) -> Result<Self> {
+    fn read(
+        mut connection: Connection,
+        timing: CaptureTiming,
+        clock: impl Fn() -> Result<Duration> + Send + 'static,
+    ) -> Result<Self> {
         let socket = connection.socket()?;
         let (sender, receiver) = crossbeam_channel::bounded(CHANNEL_CHUNKS);
         let ended = Arc::new(OnceLock::new());
@@ -222,7 +240,7 @@ impl Capture {
         let thread = std::thread::Builder::new()
             .name("audio-capture".into())
             .spawn(move || {
-                if let Err(e) = read_audio(&mut connection, &sender) {
+                if let Err(e) = read_audio(&mut connection, &sender, timing, clock) {
                     // Nobody else sets it.
                     reason.set(format!("{e:#}")).ok();
                 }
@@ -264,10 +282,15 @@ fn capture_time() -> Result<Duration> {
 
 /// Pass audio on until there is a gap in it, which is the error, or until
 /// nobody wants it.
-fn read_audio(connection: &mut Connection, sender: &Sender<Vec<f32>>) -> Result<()> {
+fn read_audio(
+    connection: &mut Connection,
+    sender: &Sender<Vec<f32>>,
+    timing: CaptureTiming,
+    clock: impl Fn() -> Result<Duration>,
+) -> Result<()> {
     let mut bytes = Vec::new();
-    let mut timeout = FIRST_AUDIO_TIMEOUT;
-    let mut capture_deadline = capture_time()? + timeout;
+    let mut timeout = timing.first;
+    let mut capture_deadline = clock()? + timeout;
     let mut socket_deadline = Instant::now() + timeout;
     let gap = loop {
         let audio = match connection.recorded(socket_deadline) {
@@ -277,7 +300,7 @@ fn read_audio(connection: &mut Connection, sender: &Sender<Vec<f32>>) -> Result<
         };
         // Socket waits use Instant, which stops during system suspend on Linux.
         // Check the capture clock before accepting even a packet already queued.
-        let now = match capture_time() {
+        let now = match clock() {
             Ok(now) => now,
             Err(e) => break e,
         };
@@ -286,7 +309,7 @@ fn read_audio(connection: &mut Connection, sender: &Sender<Vec<f32>>) -> Result<
         }
         if !audio.is_empty() {
             bytes.extend(audio);
-            timeout = NO_AUDIO_TIMEOUT;
+            timeout = timing.idle;
             capture_deadline = now + timeout;
             socket_deadline = Instant::now() + timeout;
         }
@@ -344,7 +367,9 @@ impl WavDump {
         let Some(writer) = &mut self.writer else {
             return;
         };
-        for &s in samples {
+        let remaining = (MAX_MONO_SAMPLES - self.samples_written) as usize;
+        let count = remaining.min(samples.len());
+        for &s in &samples[..count] {
             let scaled = (s.clamp(-1.0, 1.0) * PCM_FULL_SCALE).round();
             #[allow(clippy::cast_possible_truncation)]
             let pcm = scaled.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
@@ -360,13 +385,14 @@ impl WavDump {
                 return;
             }
         }
-        let added = u32::try_from(samples.len()).unwrap_or(u32::MAX);
-        self.samples_written = self.samples_written.saturating_add(added);
+        self.samples_written += u32::try_from(count).expect("count fits in RIFF");
+        if self.samples_written == MAX_MONO_SAMPLES {
+            warn!("Reached the RIFF size limit for WAV dump {:?}", self.path);
+            self.finish();
+        }
     }
-}
 
-impl Drop for WavDump {
-    fn drop(&mut self) {
+    fn finish(&mut self) {
         let Some(mut writer) = self.writer.take() else {
             return;
         };
@@ -383,6 +409,12 @@ impl Drop for WavDump {
             ),
             Err(e) => warn!("Failed to finish WAV dump {:?}: {e}", self.path),
         }
+    }
+}
+
+impl Drop for WavDump {
+    fn drop(&mut self) {
+        self.finish();
     }
 }
 

@@ -83,8 +83,20 @@ enum Command {
 }
 
 fn main() -> Result<()> {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    use tracing_subscriber::EnvFilter;
+    let filter = match audio::env::var("RUST_LOG") {
+        Some(value) => match value.to_str() {
+            Some(value) => EnvFilter::try_new(value).unwrap_or_else(|e| {
+                eprintln!("Invalid RUST_LOG: {e}");
+                EnvFilter::new("info")
+            }),
+            None => {
+                eprintln!("Invalid RUST_LOG: expected UTF-8");
+                EnvFilter::new("info")
+            }
+        },
+        None => EnvFilter::new("info"),
+    };
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     let cli = Cli::parse();
@@ -141,7 +153,7 @@ fn main() -> Result<()> {
 
     let mut audio_stream =
         audio::AudioStream::start(&config.audio).context("Failed to start audio capture")?;
-    if let Some(path) = std::env::var_os("ROST_DUMP_WAV") {
+    if let Some(path) = audio::env::var("ROST_DUMP_WAV") {
         audio_stream.enable_dump(std::path::Path::new(&path));
     }
     info!("Audio capture started");
@@ -179,6 +191,7 @@ fn main() -> Result<()> {
     run_main_loop(&mut audio_stream, &mut listener, &mut session, &shutdown);
 
     audio_stream.stop();
+    drop(session.wake_sound.take());
     info!("Røst v2 stopped.");
     Ok(())
 }

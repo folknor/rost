@@ -4,18 +4,24 @@
 //! linked. The server converts to and from the sample rate that is asked for.
 
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use tracing::debug;
+use tracing::{debug, info};
+
+use crate::audio::env;
 
 mod wire;
 
 use wire::{Message, Reader, UNSET, Writer, command};
+
+pub const SERVER_LIMIT: Duration = Duration::from_secs(5);
 
 const COOKIE_LENGTH: usize = 256;
 const MAX_PENDING_MESSAGES: usize = 256;
@@ -66,6 +72,45 @@ pub fn matching<'d>(
     found
 }
 
+struct Server {
+    paths: Vec<PathBuf>,
+    cookie: Vec<u8>,
+}
+
+static SERVER: LazyLock<Result<Server>> = LazyLock::new(Server::discover);
+
+impl Server {
+    fn discover() -> Result<Self> {
+        let vars = [
+            "PULSE_SERVER",
+            "PULSE_RUNTIME_PATH",
+            "XDG_RUNTIME_DIR",
+            "PULSE_COOKIE",
+            "XDG_CONFIG_HOME",
+            "HOME",
+        ]
+        .map(|name| (name, env::var(name)));
+        let env = |name: &str| {
+            vars.iter()
+                .find(|(key, _)| *key == name)
+                .and_then(|(_, value)| value.clone())
+        };
+        // SAFETY: getuid takes no arguments and has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        let machine_id = ["/etc/machine-id", "/var/lib/dbus/machine-id"]
+            .into_iter()
+            .find_map(|path| {
+                let id = std::fs::read_to_string(path).ok()?;
+                let id = id.trim();
+                (!id.is_empty()).then(|| id.to_owned())
+            });
+        Ok(Self {
+            paths: socket_paths(env, uid, machine_id.as_deref())?,
+            cookie: cookie(env),
+        })
+    }
+}
+
 /// A connection to the sound server, used for one stream at most.
 pub struct Connection {
     socket: UnixStream,
@@ -80,27 +125,26 @@ pub struct Connection {
 }
 
 impl Connection {
-    /// Connect to the user's sound server. Everything up to `set_deadline` has
-    /// to be done within `limit`, so that a server that hangs cannot hang røst.
-    pub fn open(limit: Duration) -> Result<Self> {
-        let deadline = Instant::now() + limit;
-        let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-        // SAFETY: getuid takes no arguments and has no preconditions.
-        let uid = unsafe { libc::getuid() };
-        let machine_id = ["/etc/machine-id", "/var/lib/dbus/machine-id"]
-            .into_iter()
-            .find_map(|path| {
-                let id = std::fs::read_to_string(path).ok()?;
-                let id = id.trim();
-                (!id.is_empty()).then(|| id.to_owned())
-            });
+    /// Connect and authenticate within the sound server setup budget.
+    pub fn open() -> Result<Self> {
+        Self::open_with(|_| Ok(()))
+    }
+
+    /// Expose the socket before authentication so a worker can be interrupted.
+    pub fn open_with(on_connect: impl FnOnce(&UnixStream) -> Result<()>) -> Result<Self> {
+        let server = SERVER.as_ref().map_err(|e| anyhow!("{e:#}"))?;
+        let deadline = Instant::now() + SERVER_LIMIT;
         let mut failures = Vec::new();
-        for path in socket_paths(env, uid, machine_id.as_deref())? {
-            match connect(&path) {
+        for path in &server.paths {
+            match connect(path) {
                 Ok(socket) => {
-                    return Self::handshake(socket, &cookie(env), deadline).with_context(|| {
-                        format!("The sound server at {} did not let us in", path.display())
-                    });
+                    on_connect(&socket)?;
+                    let connection = Self::handshake(socket, &server.cookie, deadline)
+                        .with_context(|| {
+                            format!("The sound server at {} did not let us in", path.display())
+                        })?;
+                    info!(socket = %path.display(), "Connected to the sound server");
+                    return Ok(connection);
                 }
                 Err(e) => failures.push(format!("{}: {e}", path.display())),
             }
@@ -196,7 +240,7 @@ impl Connection {
             debug!(fragment, granted, "The sound server chose a fragment size");
         }
         values.expect_mono_float(rate)?;
-        values.index()?;
+        values.index()?; // Source index precedes the source name used for device lookup.
         let device = self.device(Direction::Capture, values.string()?)?;
         if let Some(source) = source {
             ensure!(
@@ -531,11 +575,12 @@ fn connect(path: &PathBuf) -> std::io::Result<UnixStream> {
 
 /// Where the sound server's socket can be, best first.
 fn socket_paths(
-    env: impl Fn(&str) -> Option<String>,
+    env: impl Fn(&str) -> Option<OsString>,
     uid: u32,
     machine_id: Option<&str>,
 ) -> Result<Vec<PathBuf>> {
     if let Some(servers) = env("PULSE_SERVER") {
+        let servers = servers.to_str().context("PULSE_SERVER must be UTF-8")?;
         // Several can be given, each with the machine it counts for in braces.
         let paths: Vec<PathBuf> = servers
             .split_whitespace()
@@ -569,7 +614,7 @@ fn socket_paths(
 
 /// What proves to the server that we are the same user, where it does not see
 /// that by itself. Servers that do still want something of this length.
-fn cookie(env: impl Fn(&str) -> Option<String>) -> Vec<u8> {
+fn cookie(env: impl Fn(&str) -> Option<OsString>) -> Vec<u8> {
     let in_folder = |name: &str, file: &str| env(name).map(|f| PathBuf::from(f).join(file));
     [
         env("PULSE_COOKIE").map(PathBuf::from),
