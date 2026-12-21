@@ -13,7 +13,7 @@ fn noise(count: usize, seed: u32) -> Vec<f32> {
             state ^= state >> 17;
             state ^= state << 5;
             let [_, _, low, high] = state.to_le_bytes();
-            // Reference PCM uses a signed 16-bit scale: -32768 maps to -1.0.
+            // Map the signed high word to [-1, 1) in exact steps of 1/32768.
             f32::from(i16::from_le_bytes([low, high])) / 32768.0
         })
         .collect()
@@ -360,7 +360,7 @@ fn packed_scales_widen_exactly() {
             }
             let scales = std::array::from_fn(|i| base + u16::try_from(i).expect("lane"));
             let packed = Packed {
-                scales,
+                scales: scales.map(q5_0::F16),
                 ..Packed::default()
             };
             vector::unpack(isa, &[packed], std::slice::from_mut(&mut group));
@@ -572,15 +572,15 @@ fn shared_histories_match_independent_caches_bit_for_bit() {
 /// Keys and values in 16 bits give what `f32` ones holding the same rounded values give, to the bit,
 /// and the scalar kernels agree as they do for `f32`.
 #[test]
-fn attention_to_halves_is_attention_to_their_values() {
-    use super::buffer::{from_half, to_half};
+fn attention_to_bf16_matches_rounded_floats() {
+    use super::buffer::Bf16;
     for (heads, width) in [(3, 20), (2, 64), (1, 1)] {
         let state = heads * width;
         for (count, len) in [(1, 1), (5, 16), (7, 17), (3, 150), (6, 280)] {
             let queries = noise(count * state, 19);
             let queries = Rows::dense(&queries, state);
             let rows = noise(2 * state * len, 20);
-            let rounded: Vec<f32> = rows.iter().map(|&x| from_half(to_half(x))).collect();
+            let rounded: Vec<f32> = rows.iter().map(|&x| f32::from(Bf16::from(x))).collect();
             let run = |isa, threads, format, rows: &[f32]| {
                 let compute = compute(isa, threads);
                 let mut cache = compute.audio_cache(heads, state, 300, format);
@@ -592,16 +592,16 @@ fn attention_to_halves_is_attention_to_their_values() {
                 compute.attention(queries, &[run], &mut out);
                 out
             };
-            let expected = run(Isa::Scalar, 1, Format::Bf16, &rows);
+            let expected = run(Isa::Scalar, 1, CacheFormat::Bf16, &rows);
             assert_eq!(
                 bits(&expected),
-                bits(&run(Isa::Scalar, 1, Format::F32, &rounded))
+                bits(&run(Isa::Scalar, 1, CacheFormat::F32, &rounded))
             );
             for isa in vectors() {
-                let got = run(isa, 1, Format::Bf16, &rows);
-                assert_eq!(bits(&got), bits(&run(isa, 1, Format::F32, &rounded)));
+                let got = run(isa, 1, CacheFormat::Bf16, &rows);
+                assert_eq!(bits(&got), bits(&run(isa, 1, CacheFormat::F32, &rounded)));
                 assert_close(&got, &expected, 1e-6);
-                assert_eq!(bits(&got), bits(&run(isa, 4, Format::Bf16, &rows)));
+                assert_eq!(bits(&got), bits(&run(isa, 4, CacheFormat::Bf16, &rows)));
             }
         }
     }
@@ -804,9 +804,6 @@ fn every_kernel_quantizes_activations_alike() {
 /// weight and K tiles and the overlapping stride of the second convolution.
 #[test]
 fn window_products_match_row_blocks_bit_for_bit() {
-    use super::gemm::{Gemm, Input};
-    use super::products::InputBlock;
-
     let (count, cols, width) = (101, 1056, 69);
     let data = noise(count * cols, 32);
     let input = Rows::dense(&data, cols);
@@ -815,19 +812,12 @@ fn window_products_match_row_blocks_bit_for_bit() {
         let parallel = compute(isa, 5);
         for make in LAYERS {
             let layer = make(&serial, width, cols);
-            let mut blocks = vec![InputBlock::default(); data.len() / Q5_0_BLOCK];
-            let x = if let Some(isa) = serial.block_kernel(&layer) {
-                vector::quantize(isa, &data, &mut blocks);
-                Input::Blocks(&blocks)
-            } else {
-                Input::Floats(input)
-            };
             for op in [Epilogue::Store, Epilogue::Gelu, Epilogue::Add] {
                 let mut expected = vec![0.25; count * width];
                 serial.linear(&layer, input, &mut expected, op);
                 for compute in [&serial, &parallel] {
                     let mut got = vec![0.25; expected.len()];
-                    Gemm::new(compute, &layer, x).write(&mut got, op);
+                    compute.consumer(&layer).write_rows(input, &mut got, op);
                     assert_eq!(bits(&got), bits(&expected));
                 }
             }
@@ -948,13 +938,9 @@ fn flash_matches_scalar_across_tiles_and_is_thread_independent() {
                     Rows::dense(&vec![f32::NAN; 1504 * 2 * state], 2 * state),
                 );
                 source.store(compute.pool(), Rows::dense(&kv, 2 * state));
-                let mut inputs = AudioInputs::default();
-                let next = floats(&compute, state, state);
-                let gemm::Input::Floats(rows) = inputs.attend(&compute, queries, &source, &next)
-                else {
-                    panic!("float projection")
-                };
-                rows.data.to_vec()
+                let mut out = vec![0.; count * state];
+                compute.window_attention(queries, &source, &mut out);
+                out
             };
             let expected = run(Isa::Scalar, 1);
             for isa in vectors() {
@@ -981,12 +967,13 @@ fn stacked_audio_matches_independent_products_bit_for_bit() {
             let mut stacks = vec![quantized(&serial, 4 * STATE, STATE)];
             if mixed {
                 stacks.push(floats(&serial, 2 * STATE, STATE));
+                stacks.push(quantized(&serial, 2 * STATE, STATE));
             }
             let projection = AudioProjection {
                 norm: norm(),
                 stacks,
             };
-            for format in [Format::F32, Format::Bf16] {
+            for format in [CacheFormat::F32, CacheFormat::Bf16] {
                 for heads in [1, 2, 4] {
                     let cache = || serial.audio_cache(heads, STATE, count, format);
                     let mut expected = Vec::new();
@@ -1013,7 +1000,7 @@ fn stacked_audio_matches_independent_products_bit_for_bit() {
                                         .iter()
                                         .flat_map(|line| line.0.map(f32::to_bits))
                                         .collect(),
-                                    key_values::Source::Halves(lines) => {
+                                    key_values::Source::Bf16(lines) => {
                                         lines.iter().flat_map(|line| line.0).collect()
                                     }
                                 }

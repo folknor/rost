@@ -1,6 +1,7 @@
 //! The vector instructions, behind one trait for both instruction sets.
 
-use super::buffer::{Half, Line};
+use super::buffer::{Bf16Line, Line};
+use super::q5_0::F16;
 
 /// Operations on vectors of 256 bits. A value of an implementing type is proof that this CPU has the
 /// instructions, since it can only be made from an [`super::Isa`].
@@ -23,9 +24,9 @@ pub trait Simd: Copy {
     /// Uses that the memory is aligned. Built for Sandy Bridge, every other 256-bit load is split.
     fn load_line(self, x: &Line) -> [Self::F; 2];
     /// The same for a line in 16 bits, widened exactly.
-    fn load_half(self, x: &Half) -> [Self::F; 2];
+    fn load_bf16(self, x: &Bf16Line) -> [Self::F; 2];
     /// Widen eight finite IEEE binary16 scales, including signed zeros and subnormals.
-    fn scales(self, bits: &[u16; 8]) -> Self::F;
+    fn load_f16_scales(self, bits: &[F16; 8]) -> Self::F;
     fn store(self, x: Self::F, out: &mut [f32; 8]);
     fn add(self, a: Self::F, b: Self::F) -> Self::F;
     fn sub(self, a: Self::F, b: Self::F) -> Self::F;
@@ -72,7 +73,7 @@ mod x86 {
     use std::arch::x86_64::*;
 
     use super::super::isa::{Avx, Avx2};
-    use super::{Half, Line, Simd};
+    use super::{Bf16Line, F16, Line, Simd};
 
     /// Calls an intrinsic. Only for the methods of [`Avx`] and [`Avx2`], and the functions they call.
     macro_rules! cpu {
@@ -107,7 +108,7 @@ mod x86 {
             }
 
             #[inline(always)]
-            fn scales(self, bits: &[u16; 8]) -> __m256 {
+            fn load_f16_scales(self, bits: &[F16; 8]) -> __m256 {
                 // Put each sign in bit 31 and move the exponent and fraction
                 // down three places. Multiplying by 2^(127-15) fixes the bias
                 // and normalizes subnormals exactly. No F16C on Sandy Bridge.
@@ -211,10 +212,10 @@ mod x86 {
         };
     }
 
-    /// The words of a [`Half`], and the first eight values of it as floats.
+    /// The words of a [`Bf16Line`], and the first eight values of it as floats.
     #[inline(always)]
-    fn half_words(x: &Half) -> (__m256i, __m256) {
-        // A `Half` is aligned to 32 bytes, as this load needs.
+    fn bf16_words(x: &Bf16Line) -> (__m256i, __m256) {
+        // A `Bf16Line` is aligned to 32 bytes, as this load needs.
         let words = cpu!(_mm256_load_si256(x.0.as_ptr().cast()));
         let mask = cpu!(_mm256_castsi256_ps(_mm256_set1_epi32(-0x1_0000)));
         (words, cpu!(_mm256_and_ps(_mm256_castsi256_ps(words), mask)))
@@ -244,8 +245,8 @@ mod x86 {
         type I = __m256i;
 
         #[inline(always)]
-        fn load_half(self, x: &Half) -> [__m256; 2] {
-            let (words, first) = half_words(x);
+        fn load_bf16(self, x: &Bf16Line) -> [__m256; 2] {
+            let (words, first) = bf16_words(x);
             let (low, high) = halves(words);
             let shift = |x| cpu!(_mm_slli_epi32::<16>(x));
             [
@@ -364,8 +365,8 @@ mod x86 {
         type I = __m256i;
 
         #[inline(always)]
-        fn load_half(self, x: &Half) -> [__m256; 2] {
-            let (words, first) = half_words(x);
+        fn load_bf16(self, x: &Bf16Line) -> [__m256; 2] {
+            let (words, first) = bf16_words(x);
             [
                 first,
                 cpu!(_mm256_castsi256_ps(_mm256_slli_epi32::<16>(words))),

@@ -27,6 +27,7 @@ mod products;
 mod q5_0;
 mod scalar;
 mod simd;
+mod stacked;
 #[cfg(test)]
 mod tests;
 mod vector;
@@ -39,13 +40,14 @@ use std::num::NonZeroUsize;
 
 pub use isa::{Isa, Level, VectorIsa};
 use key_values::Seen;
-pub use key_values::{AudioCache, Format, Run, TextCache};
+pub use key_values::{AudioCache, CacheFormat, Run, TextCache, WindowCache};
 pub use matrix::Matrix;
 use matrix::Product;
 pub use q5_0::{BLOCK as Q5_0_BLOCK, BLOCK_BYTES as Q5_0_BLOCK_BYTES, dequantize, f16_to_f32};
+pub use stacked::Qkv;
 
 pub(crate) use buffer::{LINE as PANEL, with_floats};
-pub(crate) use key_values::{StepTable, WindowCache};
+pub(crate) use key_values::StepTable;
 
 use crate::error::Result;
 use crate::pool::Pool;
@@ -364,7 +366,7 @@ impl Compute {
         store: impl FnOnce(Rows<'_>) -> T,
     ) -> T {
         let (wide, count, state) = (layer.weight.rows(), input.count(), input.width());
-        assert_eq!(wide, 3 * state);
+        assert_eq!(wide, Qkv::width(state));
         assert_eq!(queries.len(), count * state);
         assert_eq!(input.stride, state);
         // The product already divides long prompts into row blocks. Keep
@@ -374,13 +376,11 @@ impl Compute {
                 self.layer_norm(norm, &input.data[..count * state], normed);
                 self.linear(layer, Rows::dense(normed, state), products, Epilogue::Store);
             });
-            for (to, from) in queries
-                .chunks_exact_mut(state)
-                .zip(products.chunks_exact(wide))
-            {
-                to.copy_from_slice(&from[..state]);
+            let qkv = Qkv::new(products, state);
+            for (i, to) in queries.chunks_exact_mut(state).enumerate() {
+                to.copy_from_slice(qkv.queries.row(i));
             }
-            store(Rows::dense(products, wide).columns(state, 2 * state))
+            store(qkv.keys_values)
         })
     }
 }

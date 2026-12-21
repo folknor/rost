@@ -23,6 +23,24 @@ pub struct InputBlock {
     pub values: [[i8; 4]; BLOCK / 4],
 }
 
+impl InputBlock {
+    /// Quantize whole rows, including strided or overlapping views.
+    pub(super) fn with_rows<R>(
+        isa: VectorIsa,
+        input: Rows<'_>,
+        task: impl FnOnce(&[Self]) -> R,
+    ) -> R {
+        assert!(input.width().is_multiple_of(BLOCK));
+        let stride = input.width() / BLOCK;
+        buffer::with_inputs(input.count() * stride, |blocks| {
+            for (i, row) in blocks.chunks_exact_mut(stride).enumerate() {
+                vector::quantize(isa, input.row(i), row);
+            }
+            task(blocks)
+        })
+    }
+}
+
 impl super::Compute {
     pub(crate) fn vector_product<'a>(&'a self, layer: &'a Linear) -> Option<VectorProduct<'a>> {
         match self.bind(layer) {
@@ -112,10 +130,7 @@ impl VectorProduct<'_> {
             }
             Panels::Q5_0(groups) => {
                 let per_row = layer.weight.cols() / BLOCK;
-                buffer::with_inputs(input.count() * per_row, |blocks| {
-                    for (i, blocks) in blocks.chunks_exact_mut(per_row).enumerate() {
-                        vector::quantize(isa, input.row(i), blocks);
-                    }
+                InputBlock::with_rows(isa, input, |blocks| {
                     spread(GROUP, &|to| integers(groups, blocks, per_row, to));
                 });
             }

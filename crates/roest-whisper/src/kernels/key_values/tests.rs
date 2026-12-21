@@ -15,7 +15,7 @@ fn read(run: Run<'_>, position: usize) -> Vec<f32> {
         match run.source {
             Source::Rows(data) => data[at],
             Source::Floats(data) => data[at / LINE].0[at % LINE],
-            Source::Halves(data) => from_half(data[at / LINE].get(at % LINE)),
+            Source::Bf16(data) => f32::from(data[at / LINE].get(at % LINE)),
         }
     };
     let keys = (0..4).map(|i| get(i, shape.key(lane, i % 2)));
@@ -24,45 +24,45 @@ fn read(run: Run<'_>, position: usize) -> Vec<f32> {
 }
 
 /// What the cache keeps of `rows`.
-fn kept(format: Format, rows: &[f32]) -> Vec<f32> {
+fn kept(format: CacheFormat, rows: &[f32]) -> Vec<f32> {
     match format {
-        Format::F32 => rows.to_vec(),
-        Format::Bf16 => rows.iter().map(|&x| from_half(to_half(x))).collect(),
+        CacheFormat::F32 => rows.to_vec(),
+        CacheFormat::Bf16 => rows.iter().map(|&x| f32::from(Bf16::from(x))).collect(),
     }
 }
 
 #[test]
-fn halves_round_to_nearest_even_and_keep_what_is_not_a_number() {
-    assert_eq!(to_half(1.0), 0x3f80);
+fn bf16_rounds_to_nearest_even_and_preserves_nan() {
+    assert_eq!(Bf16::from(1.0), Bf16(0x3f80));
     // Halfway between two: to the even one, either way.
-    assert_eq!(to_half(f32::from_bits(0x3f80_8000)), 0x3f80);
-    assert_eq!(to_half(f32::from_bits(0x3f81_8000)), 0x3f82);
-    assert_eq!(to_half(f32::from_bits(0x3f80_8001)), 0x3f81);
-    assert_eq!(to_half(-0.0), 0x8000);
-    assert_eq!(to_half(f32::INFINITY), 0x7f80);
-    assert_eq!(to_half(f32::MAX), 0x7f80);
-    assert!(from_half(to_half(f32::from_bits(0x7f80_0001))).is_nan());
-    assert!(from_half(to_half(f32::NAN)).is_nan());
-    let mut half = Half::default();
-    half.set(3, 0x1234);
-    half.set(11, 0xabcd);
+    assert_eq!(Bf16::from(f32::from_bits(0x3f80_8000)), Bf16(0x3f80));
+    assert_eq!(Bf16::from(f32::from_bits(0x3f81_8000)), Bf16(0x3f82));
+    assert_eq!(Bf16::from(f32::from_bits(0x3f80_8001)), Bf16(0x3f81));
+    assert_eq!(Bf16::from(-0.0), Bf16(0x8000));
+    assert_eq!(Bf16::from(f32::INFINITY), Bf16(0x7f80));
+    assert_eq!(Bf16::from(f32::MAX), Bf16(0x7f80));
+    assert!(f32::from(Bf16::from(f32::from_bits(0x7f80_0001))).is_nan());
+    assert!(f32::from(Bf16::from(f32::NAN)).is_nan());
+    let mut line = Bf16Line::default();
+    line.set(3, Bf16(0x1234));
+    line.set(11, Bf16(0xabcd));
     assert_eq!(
-        (half.get(3), half.get(11), half.0[3]),
-        (0x1234, 0xabcd, 0x1234_abcd)
+        (line.get(3), line.get(11), line.0[3]),
+        (Bf16(0x1234), Bf16(0xabcd), 0x1234_abcd)
     );
 }
 
 #[test]
-fn rows_come_back_rounded_in_halves() {
+fn rows_come_back_rounded_in_bf16() {
     let rows: Vec<f32> = rows(31).iter().map(|x| x * 1.001 + 0.3).collect();
     for isa in Isa::all() {
         for (first, count) in [(0, 31), (16, 15), (5, 7), (14, 17), (17, 1)] {
-            let mut cache = compute(isa, 1).audio_cache(2, 4, 33, Format::Bf16);
+            let mut cache = compute(isa, 1).audio_cache(2, 4, 33, CacheFormat::Bf16);
             cache.store(0, Rows::dense(&rows[..8 * first.max(1)], 8));
             let new: Vec<f32> = rows[..8 * count].iter().map(|x| -x).collect();
             cache.store(first, Rows::dense(&new, 8));
             let expected = [&rows[..8 * first], &new[..]].concat();
-            check(cache.all(1), &[&kept(Format::Bf16, &expected)]);
+            check(cache.all(1), &[&kept(CacheFormat::Bf16, &expected)]);
         }
     }
 }
@@ -131,7 +131,7 @@ fn touched(cache: &AudioCache) -> usize {
     match cache.source() {
         Source::Rows(data) => data.len().div_ceil(LINE),
         Source::Floats(data) => data.len(),
-        Source::Halves(data) => data.len(),
+        Source::Bf16(data) => data.len(),
     }
 }
 
@@ -139,7 +139,7 @@ fn touched(cache: &AudioCache) -> usize {
 fn only_chunks_that_were_written_are_initialized() {
     let rows = rows(20);
     for isa in Isa::all() {
-        for format in [Format::F32, Format::Bf16] {
+        for format in [CacheFormat::F32, CacheFormat::Bf16] {
             let mut cache = compute(isa, 1).audio_cache(2, 4, 1000, format);
             assert_eq!(touched(&cache), 0);
             cache.store(0, Rows::dense(&rows, 8));
@@ -178,7 +178,7 @@ fn audio_strips_can_start_inside_a_line_and_leave_padding() {
         .collect();
     for isa in Isa::all().filter(|isa| matches!(isa, Isa::Vector(_))) {
         let compute = compute(isa, 2);
-        for format in [Format::F32, Format::Bf16] {
+        for format in [CacheFormat::F32, CacheFormat::Bf16] {
             let mut cache = compute.audio_cache(HEADS, STATE, COUNT, format);
             AudioCache::write_heads(
                 std::slice::from_mut(&mut cache),
@@ -198,7 +198,7 @@ fn audio_strips_can_start_inside_a_line_and_leave_padding() {
             let get = |line: usize, lane: usize| match run.source {
                 Source::Rows(_) => panic!("expected panels"),
                 Source::Floats(data) => data[line].0[lane],
-                Source::Halves(data) => from_half(data[line].get(lane)),
+                Source::Bf16(data) => f32::from(data[line].get(lane)),
             };
             for (position, row) in kept(format, &rows)
                 .as_chunks::<{ 2 * STATE }>()

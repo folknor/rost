@@ -1,6 +1,6 @@
 use super::buffer::{Buffer, LINE};
 use super::isa::Layout;
-use super::q5_0::{self, BLOCK, BLOCK_BYTES};
+use super::q5_0::{self, BLOCK, BLOCK_BYTES, F16};
 use super::{Compute, Isa, Linear, VectorIsa};
 use crate::error::{Error, Result};
 use crate::pool::Pool;
@@ -66,12 +66,12 @@ pub(super) struct Group {
     pub weights: [[u8; 4 * GROUP]; BLOCK / 4],
 }
 
-/// Eight file blocks, transposed without expanding even the half-precision scales.
+/// Eight file blocks, transposed without expanding even the binary16 scales.
 /// Alignment above 16 would pad each 176-byte group back to 192 bytes.
 #[derive(Clone, Debug, Default)]
 #[repr(C, align(16))]
 pub(super) struct Packed {
-    pub scales: [u16; GROUP],
+    pub scales: [F16; GROUP],
     /// Bit `i` is the fifth bit of the same byte in `weights[i]` of the group.
     pub high: [u8; 4 * GROUP],
     /// The other bits: of `weights[2 * i]` in the low half of a byte, of the next one in the high half.
@@ -124,8 +124,8 @@ impl Compute {
             .and_then(|n| n.checked_mul(BLOCK_BYTES));
         check(rows, cols, blocks.len(), bytes)?;
         let (blocks, _) = blocks.as_chunks::<BLOCK_BYTES>();
-        // The vector conversion uses the exponent range of finite halves.
-        if blocks.iter().any(|b| b[1] & 0x7c == 0x7c) {
+        // The vector conversion uses the exponent range of finite binary16 scales.
+        if blocks.iter().any(|b| !F16::scale(b).is_finite()) {
             return Err(Error::Model("nonfinite q5_0 scale".into()));
         }
         let weights = if self.isa().layout() == Layout::Rows {
@@ -250,8 +250,8 @@ impl Block {
 
 impl Packed {
     fn set_file_block(&mut self, row: usize, block: &[u8; BLOCK_BYTES]) {
-        let [low_scale, high_scale, h0, h1, h2, h3, low @ ..] = *block;
-        self.scales[row] = u16::from_le_bytes([low_scale, high_scale]);
+        let [_, _, h0, h1, h2, h3, low @ ..] = *block;
+        self.scales[row] = F16::scale(block);
         let high = u32::from_le_bytes([h0, h1, h2, h3]);
         for lane in 0..4 {
             let at = 4 * row + lane;
@@ -288,7 +288,7 @@ impl Packed {
             *weight = (low | (self.high[at] >> quad & 1) << 4).cast_signed() - 16;
         }
         Block {
-            scale: q5_0::f16_to_f32(self.scales[row]),
+            scale: f32::from(self.scales[row]),
             weights,
         }
     }

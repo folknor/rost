@@ -23,12 +23,12 @@ pub const VOCAB: usize = 40;
 type Table = Vec<Vec<f64>>;
 
 #[derive(Clone, Copy, Debug)]
-pub enum Format {
+pub enum TestWeights {
     F32,
     Q5_0,
 }
 
-impl Format {
+impl TestWeights {
     /// The errors allowed, relative to the size of the result. The reference has the same weights
     /// for both, but q5_0 products round the activations to 8 bits.
     pub const WITH_TOLERANCE: [(Self, f64); 2] = [(Self::F32, 1e-5), (Self::Q5_0, 0.1)];
@@ -78,7 +78,7 @@ impl Random {
     }
 
     fn number(&mut self) -> f32 {
-        // Reference PCM uses a signed 16-bit scale: -32768 maps to -1.0.
+        // Map a signed word to [-1, 1) in exact steps of 1/32768.
         f32::from(i16::from_le_bytes(self.bytes())) / 32768.0
     }
 
@@ -100,7 +100,7 @@ impl Plain {
         let mut blocks = vec![0; rows * cols / Q5_0_BLOCK * Q5_0_BLOCK_BYTES];
         for block in blocks.as_chunks_mut::<Q5_0_BLOCK_BYTES>().0 {
             block.as_chunks_mut().0.fill_with(|| random.bytes());
-            // 1/64 as a half-precision float, which makes the largest weight 1/4.
+            // 1/64 as IEEE binary16, which makes the largest weight 1/4.
             block[..2].copy_from_slice(&0x2400u16.to_le_bytes());
         }
         let mut weights = vec![0.0; rows * cols];
@@ -114,14 +114,14 @@ impl Plain {
     }
 
     /// Stacks matrices the way the model wants them.
-    fn pack(compute: &Compute, format: Format, parts: &[&Self]) -> Linear {
+    fn pack(compute: &Compute, format: TestWeights, parts: &[&Self]) -> Linear {
         let cols = parts[0].cols;
         let blocks: Vec<u8> = parts.iter().flat_map(|p| p.blocks.clone()).collect();
         let weights: Vec<f32> = parts.iter().flat_map(|p| p.weights.clone()).collect();
         let rows = weights.len() / cols;
         let weight = match format {
-            Format::F32 => compute.matrix_f32(rows, cols, &weights),
-            Format::Q5_0 => compute.matrix_q5_0(rows, cols, &blocks),
+            TestWeights::F32 => compute.matrix_f32(rows, cols, &weights),
+            TestWeights::Q5_0 => compute.matrix_q5_0(rows, cols, &blocks),
         };
         let bias = parts.iter().any(|p| p.bias.is_some()).then(|| {
             parts
@@ -176,14 +176,14 @@ impl Attention {
         }
     }
 
-    fn packed(&self, compute: &Compute, format: Format) -> SelfAttention {
+    fn packed(&self, compute: &Compute, format: TestWeights) -> SelfAttention {
         SelfAttention {
             query_key_value: Plain::pack(compute, format, &[&self.query, &self.key, &self.value]),
             out: Plain::pack(compute, format, &[&self.out]),
         }
     }
 
-    fn packed_cross(&self, compute: &Compute, format: Format) -> CrossAttention {
+    fn packed_cross(&self, compute: &Compute, format: TestWeights) -> CrossAttention {
         CrossAttention {
             query: Plain::pack(compute, format, &[&self.query]),
             out: Plain::pack(compute, format, &[&self.out]),
@@ -234,7 +234,7 @@ impl Hidden {
         }
     }
 
-    fn packed(&self, compute: &Compute, format: Format) -> FeedForward {
+    fn packed(&self, compute: &Compute, format: TestWeights) -> FeedForward {
         FeedForward {
             expand: Plain::pack(compute, format, &[&self.expand]),
             contract: Plain::pack(compute, format, &[&self.contract]),
@@ -262,7 +262,7 @@ pub struct Tiny {
 }
 
 impl Tiny {
-    pub fn new(compute: &Compute, format: Format) -> Self {
+    pub fn new(compute: &Compute, format: TestWeights) -> Self {
         let random = &mut Random::new(5);
         let conv1 = Plain::new(random, STATE, 3 * BINS, true);
         let conv2 = Plain::new(random, STATE, 3 * STATE, true);

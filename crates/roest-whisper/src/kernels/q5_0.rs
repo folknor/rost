@@ -1,6 +1,6 @@
 //! ggml's q5_0 format: blocks of 32 weights that share a scale, at five bits each.
 //!
-//! A block is a half-precision scale, 32 bits with the top bit of each weight, then 16 bytes with the
+//! A block is an IEEE binary16 scale, 32 bits with the top bit of each weight, then 16 bytes with the
 //! low four bits: weight `i` in the low half of byte `i`, weight `i + 16` in the high half. A weight
 //! is its five bits minus 16, times the scale.
 
@@ -10,9 +10,24 @@ pub const BLOCK: usize = 32;
 /// Bytes per block.
 pub const BLOCK_BYTES: usize = 22;
 
+/// IEEE binary16 as stored in a q5_0 block, including in packed panels.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct F16(pub u16);
+
+impl F16 {
+    pub(super) fn scale(block: &[u8; BLOCK_BYTES]) -> Self {
+        Self(u16::from_le_bytes([block[0], block[1]]))
+    }
+
+    pub(super) fn is_finite(self) -> bool {
+        self.0 & 0x7c00 != 0x7c00
+    }
+}
+
 /// The scale and the weights, from -16 to 15, of one block.
 pub(super) fn unpack(block: &[u8; BLOCK_BYTES]) -> (f32, [i8; BLOCK]) {
-    let scale = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+    let scale = f32::from(F16::scale(block));
     let high = u32::from_le_bytes([block[2], block[3], block[4], block[5]]);
     let bit = |i: usize| if high >> i & 1 == 1 { 0 } else { -16 };
     let mut weights = [0; BLOCK];
@@ -35,19 +50,25 @@ pub fn dequantize(blocks: &[u8], out: &mut [f32]) {
     }
 }
 
-/// Widens a half-precision float, given as its bits. Not every supported CPU can do it in hardware.
+/// Widens an IEEE binary16 float, given as its bits. Not every supported CPU can do it in hardware.
 pub fn f16_to_f32(bits: u16) -> f32 {
-    let sign = u32::from(bits >> 15) << 31;
-    let exponent = u32::from(bits >> 10 & 31);
-    let fraction = u32::from(bits & 1023);
-    match exponent {
-        // Zero, and numbers too small for an exponent of their own: units of 2^-24.
-        0 => {
-            let size = f32::from(bits & 1023) / 16_777_216.0;
-            f32::from_bits(size.to_bits() | sign)
+    f32::from(F16(bits))
+}
+
+impl From<F16> for f32 {
+    fn from(F16(bits): F16) -> Self {
+        let sign = u32::from(bits >> 15) << 31;
+        let exponent = u32::from(bits >> 10 & 31);
+        let fraction = u32::from(bits & 1023);
+        match exponent {
+            // Zero, and numbers too small for an exponent of their own: units of 2^-24.
+            0 => {
+                let size = f32::from(bits & 1023) / 16_777_216.0;
+                f32::from_bits(size.to_bits() | sign)
+            }
+            31 => f32::from_bits(sign | 0x7f80_0000 | fraction << 13),
+            _ => f32::from_bits(sign | (exponent + 127 - 15) << 23 | fraction << 13),
         }
-        31 => f32::from_bits(sign | 0x7f80_0000 | fraction << 13),
-        _ => f32::from_bits(sign | (exponent + 127 - 15) << 23 | fraction << 13),
     }
 }
 
@@ -56,7 +77,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn half_precision_widens_exactly() {
+    fn binary16_widens_exactly() {
         let cases = [
             (0x0000, 0.0),
             (0x8000, -0.0),

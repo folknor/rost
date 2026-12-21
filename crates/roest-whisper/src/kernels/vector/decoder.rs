@@ -59,7 +59,7 @@ fn attention_body<S: Simd>(
         Source::Floats(lines) => {
             attention_in(s, queries, run, lines, head, positions, scores, result);
         }
-        Source::Halves(lines) => {
+        Source::Bf16(lines) => {
             attention_in(s, queries, run, lines, head, positions, scores, result);
         }
     }

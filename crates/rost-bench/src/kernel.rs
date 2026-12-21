@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 use roest_whisper::kernels::{
-    Compute, Epilogue, Format, Isa, LayerNorm, Level, Linear, Matrix, Q5_0_BLOCK, Q5_0_BLOCK_BYTES,
-    Rows, Run, TextCache,
+    CacheFormat, Compute, Epilogue, Isa, LayerNorm, Level, Linear, Matrix, Q5_0_BLOCK,
+    Q5_0_BLOCK_BYTES, Qkv, Rows, Run, TextCache,
 };
 use serde_json::json;
 
@@ -79,8 +79,11 @@ enum Kernel {
     /// The same for one text, as in a greedy search. Reading the weights takes most of the time
     #[value(name = "logits-one-q5_0")]
     LogitsOneQ5_0,
-    /// The encoder's self-attention over a full window
+    /// Historical full-window case using decoder attention
     AttentionEncoder,
+    /// Encoder self-attention over a full window, with f32 output
+    #[value(name = "attention-encoder-v2")]
+    AttentionEncoderV2,
     /// One step of every beam, each looking at its own short text
     AttentionText,
     /// The same with a long text behind every beam
@@ -191,6 +194,7 @@ fn measure(kernel: Kernel, count: u32, compute: &Compute) -> Result<Timed> {
             linear(compute, count, weight, BEAMS, Epilogue::Store)
         }
         Kernel::AttentionEncoder => attention_audio(compute, count, AUDIO),
+        Kernel::AttentionEncoderV2 => attention_encoder(compute, count, AUDIO),
         Kernel::AttentionText => attention_text(compute, count, TEXT),
         Kernel::AttentionTextLong => attention_text(compute, count, LONG_TEXT),
         Kernel::AttentionPrefill => {
@@ -199,14 +203,14 @@ fn measure(kernel: Kernel, count: u32, compute: &Compute) -> Result<Timed> {
             attention(compute, count, &[run])
         }
         Kernel::AttentionAudio => attention_audio(compute, count, BEAMS),
-        Kernel::AttentionAudioSmallBeam1F32 => audio_layers(SMALL, 1, Format::F32),
-        Kernel::AttentionAudioSmallBeam1Bf16 => audio_layers(SMALL, 1, Format::Bf16),
-        Kernel::AttentionAudioSmallBeam5F32 => audio_layers(SMALL, 5, Format::F32),
-        Kernel::AttentionAudioSmallBeam5Bf16 => audio_layers(SMALL, 5, Format::Bf16),
-        Kernel::AttentionAudioMediumBeam1F32 => audio_layers(MEDIUM, 1, Format::F32),
-        Kernel::AttentionAudioMediumBeam1Bf16 => audio_layers(MEDIUM, 1, Format::Bf16),
-        Kernel::AttentionAudioMediumBeam5F32 => audio_layers(MEDIUM, 5, Format::F32),
-        Kernel::AttentionAudioMediumBeam5Bf16 => audio_layers(MEDIUM, 5, Format::Bf16),
+        Kernel::AttentionAudioSmallBeam1F32 => audio_layers(SMALL, 1, CacheFormat::F32),
+        Kernel::AttentionAudioSmallBeam1Bf16 => audio_layers(SMALL, 1, CacheFormat::Bf16),
+        Kernel::AttentionAudioSmallBeam5F32 => audio_layers(SMALL, 5, CacheFormat::F32),
+        Kernel::AttentionAudioSmallBeam5Bf16 => audio_layers(SMALL, 5, CacheFormat::Bf16),
+        Kernel::AttentionAudioMediumBeam1F32 => audio_layers(MEDIUM, 1, CacheFormat::F32),
+        Kernel::AttentionAudioMediumBeam1Bf16 => audio_layers(MEDIUM, 1, CacheFormat::Bf16),
+        Kernel::AttentionAudioMediumBeam5F32 => audio_layers(MEDIUM, 5, CacheFormat::F32),
+        Kernel::AttentionAudioMediumBeam5Bf16 => audio_layers(MEDIUM, 5, CacheFormat::Bf16),
         Kernel::LayerNorm => {
             let norm = LayerNorm {
                 gain: noise(STATE, 1),
@@ -285,9 +289,21 @@ fn attention_text(compute: &Compute, count: u32, text: usize) -> Timed {
     attention(compute, count, &runs)
 }
 
+/// Keep cache preparation out of the timing. As in the encoder, queries
+/// are the first state-wide columns of the projected QKV rows.
+fn attention_encoder(compute: &Compute, count: u32, positions: usize) -> Timed {
+    let mut source = compute.window_cache(HEADS, STATE, positions);
+    let rows = noise(positions * Qkv::width(STATE), 2);
+    let qkv = Qkv::new(&rows, STATE);
+    source.store(compute.pool(), qkv.keys_values);
+    repeat(count, positions * STATE, |out| {
+        compute.window_attention(black_box(qkv.queries), &source, out);
+    })
+}
+
 /// All queries see the same full window, with one layer of f32 keys and values.
 fn attention_audio(compute: &Compute, count: u32, queries: usize) -> Timed {
-    let mut source = compute.audio_cache(HEADS, STATE, AUDIO, Format::F32);
+    let mut source = compute.audio_cache(HEADS, STATE, AUDIO, CacheFormat::F32);
     let rows = noise(AUDIO * 2 * STATE, 3);
     source.store(0, Rows::dense(&rows, 2 * STATE));
     attention(compute, count, &[source.all(queries)])
@@ -303,7 +319,7 @@ fn attention_audio_layers(
         state,
     }: Dims,
     beams: usize,
-    format: Format,
+    format: CacheFormat,
 ) -> Timed {
     let caches: Vec<_> = (3..layers + 3)
         .map(|seed| {
@@ -348,7 +364,7 @@ fn q5_0(compute: &Compute, rows: usize, cols: usize) -> Result<Matrix> {
     let size = rows * (cols / Q5_0_BLOCK) * Q5_0_BLOCK_BYTES;
     let mut bytes: Vec<u8> = random(1).flat_map(u32::to_le_bytes).take(size).collect();
     for block in bytes.as_chunks_mut::<Q5_0_BLOCK_BYTES>().0 {
-        // The scale, 1/16 in half precision.
+        // The scale, 1/16 in IEEE binary16.
         block[..2].copy_from_slice(&0x2c00u16.to_le_bytes());
     }
     Ok(compute.matrix_q5_0(rows, cols, &bytes)?)
@@ -359,7 +375,7 @@ fn noise(count: usize, seed: u32) -> Vec<f32> {
     random(seed)
         .map(|bits| {
             let [_, _, low, high] = bits.to_le_bytes();
-            // Reference PCM uses a signed 16-bit scale: -32768 maps to -1.0.
+            // Map the signed high word to [-1, 1) in exact steps of 1/32768.
             f32::from(i16::from_le_bytes([low, high])) / 32768.0
         })
         .take(count)
@@ -380,6 +396,22 @@ fn random(seed: u32) -> impl Iterator<Item = u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoder_attention_crosses_a_tile_boundary() {
+        let [one, three] = [1, 3].map(|threads| {
+            let threads = NonZeroU16::new(threads).expect("not zero");
+            let compute = Compute::new(Isa::detect(), threads.into()).expect("threads start");
+            attention_encoder(&compute, 1, 65).out
+        });
+        assert_eq!(one.len(), 65 * STATE);
+        assert!(one.iter().any(|&x| x.abs() > 0.0));
+        assert!(
+            one.iter()
+                .zip(three)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+    }
 
     #[test]
     fn every_kernel_runs_and_gives_the_same_on_more_threads() {

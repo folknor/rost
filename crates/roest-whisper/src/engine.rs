@@ -9,7 +9,7 @@ use crate::decoding::{self, DecodedWindow, Prepared, Prompt, TOO_SHORT, Window};
 use crate::encoder::{EncoderState, encode};
 use crate::error::{OptionError, Result};
 use crate::frame_time;
-use crate::kernels::{Compute, Format};
+use crate::kernels::{CacheFormat, Compute};
 use crate::loader::{self, WeightFormat};
 use crate::mel::{Mel, Spectrogram, log_mel};
 use crate::model::Model;
@@ -34,8 +34,8 @@ pub struct EngineOptions {
     /// activation quantization and can change the text. Explicit formats are exercised by rost-bench.
     pub encoder_weights: WeightFormat,
     pub decoder_weights: WeightFormat,
-    /// Storage for decoder cross-attention keys and values. Defaults to [`Format::F32`].
-    pub audio_cache: Format,
+    /// Storage for decoder cross-attention keys and values. Defaults to [`CacheFormat::F32`].
+    pub audio_cache: CacheFormat,
 }
 
 /// A loaded model, ready to transcribe.
@@ -46,7 +46,7 @@ pub struct Engine {
     identity: Arc<()>,
     model: Model,
     compute: Compute,
-    audio_cache: Format,
+    audio_cache: CacheFormat,
     /// What finished transcriptions computed in, for the next ones: one for each that ran at the
     /// same time. Allocating and touching hundreds of megabytes of caches anew would otherwise cost
     /// every call, and a dictation is short.

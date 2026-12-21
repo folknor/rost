@@ -7,6 +7,7 @@ use super::buffer::{self, LINE, Line};
 use super::matrix::{GROUP, Packed, Panels, Product, ScalarProduct, VectorProduct};
 use super::products::InputBlock;
 use super::q5_0::BLOCK;
+use super::stacked::Kv;
 use super::{AudioCache, Compute, Epilogue, Linear, Rows, VectorIsa, vector};
 
 /// One strip is a whole quantization block. No two tasks can own part of the
@@ -22,23 +23,87 @@ const POSITIONS: usize = 48;
 const FLOAT_DEPTH: usize = 256;
 const BLOCKS: usize = 16;
 
-/// The input is in the format of its consumer. The scalar reference still
-/// quantizes plain rows itself.
+/// The scalar kernel quantizes its own float rows, even for q5_0.
+/// Only q5_0 panels can consume blocks directly from a producer.
 #[derive(Clone, Copy)]
-pub(super) enum Input<'a> {
-    Floats(Rows<'a>),
-    Blocks(&'a [InputBlock]),
+pub(super) enum Consumer<'a> {
+    Floats(FloatWeights<'a>),
+    Blocks(BlockWeights<'a>),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum FloatWeights<'a> {
+    Scalar(ScalarProduct<'a>),
+    Panels(VectorProduct<'a>, &'a [Line]),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct BlockWeights<'a> {
+    product: VectorProduct<'a>,
+    weights: &'a [Packed],
 }
 
 impl Compute {
-    /// Only the quantized panel kernel consumes blocks prepared by the producer.
-    pub(super) fn block_kernel(&self, layer: &Linear) -> Option<VectorIsa> {
-        let product = self.vector_product(layer)?;
-        matches!(product.panels, Panels::Q5_0(_)).then_some(product.isa)
+    pub(super) fn consumer<'a>(&'a self, layer: &'a Linear) -> Consumer<'a> {
+        match self.bind(layer) {
+            Product::Scalar(p) => Consumer::Floats(FloatWeights::Scalar(p)),
+            Product::Vector(p) => match p.panels {
+                Panels::F32(w) => Consumer::Floats(FloatWeights::Panels(p, w.lines())),
+                Panels::Q5_0(weights) => Consumer::Blocks(BlockWeights {
+                    product: p,
+                    weights,
+                }),
+            },
+        }
+    }
+}
+
+impl<'a> FloatWeights<'a> {
+    pub(super) fn with(self, rows: Rows<'a>) -> Gemm<'a> {
+        match self {
+            Self::Scalar(p) => {
+                assert_eq!(rows.width(), p.layer.weight.cols());
+                Gemm::Scalar(p, rows)
+            }
+            Self::Panels(p, w) => {
+                assert_eq!(rows.width(), p.layer.weight.cols());
+                Gemm::Vector(VectorGemm::new(p, Pair::Floats(w, rows), rows.count()))
+            }
+        }
+    }
+}
+
+impl<'a> BlockWeights<'a> {
+    pub(super) fn isa(self) -> VectorIsa {
+        self.product.isa
+    }
+
+    pub(super) fn with(self, blocks: &'a [InputBlock], width: usize) -> Gemm<'a> {
+        assert_eq!(width, self.product.layer.weight.cols());
+        let stride = width / BLOCK;
+        assert!(blocks.len().is_multiple_of(stride));
+        Gemm::Vector(VectorGemm::new(
+            self.product,
+            Pair::Blocks(self.weights, blocks),
+            blocks.len() / stride,
+        ))
+    }
+}
+
+impl Consumer<'_> {
+    /// Already materialized rows, possibly overlapping as in a convolution.
+    pub(super) fn write_rows(self, input: Rows<'_>, out: &mut [f32], op: Epilogue) {
+        match self {
+            Self::Floats(w) => w.with(input).write(out, op),
+            Self::Blocks(w) => InputBlock::with_rows(w.isa(), input, |blocks| {
+                w.with(blocks, input.width()).write(out, op);
+            }),
+        }
     }
 }
 
 /// Pair the inputs with their weights once, before scheduling any strips.
+#[must_use]
 pub(super) enum Gemm<'a> {
     Scalar(ScalarProduct<'a>, Rows<'a>),
     Vector(VectorGemm<'a>),
@@ -58,18 +123,7 @@ pub(super) struct VectorGemm<'a> {
     count: usize,
 }
 
-impl<'a> Gemm<'a> {
-    pub(super) fn new(compute: &'a Compute, layer: &'a Linear, input: Input<'a>) -> Self {
-        if let Input::Floats(rows) = input {
-            assert_eq!(rows.width(), layer.weight.cols());
-        }
-        match (compute.bind(layer), input) {
-            (Product::Scalar(product), Input::Floats(rows)) => Self::Scalar(product, rows),
-            (Product::Scalar(_), Input::Blocks(_)) => panic!("scalar products take float rows"),
-            (Product::Vector(product), input) => Self::Vector(VectorGemm::new(product, input)),
-        }
-    }
-
+impl Gemm<'_> {
     pub(super) fn write(&self, out: &mut [f32], op: Epilogue) {
         match self {
             Self::Scalar(product, rows) => product.linear(*rows, out, op),
@@ -98,41 +152,26 @@ fn audio_rows(
     write: impl Fn(usize, usize, &mut [f32]),
 ) {
     let width = layer.weight.rows();
-    let pair = 2 * layer.weight.cols();
-    assert_eq!(width, caches.len() * pair);
+    let kv = Kv(layer.weight.cols());
+    assert_eq!(kv.layers(width), caches.len());
     for first in (0..positions).step_by(LINE) {
         let count = LINE.min(positions - first);
         buffer::with_floats(count * width, |out| {
             write(first, count, out);
             let rows = Rows::dense(out, width);
             for (layer, cache) in caches.iter_mut().enumerate() {
-                cache.store(first, rows.columns(layer * pair, pair));
+                cache.store(first, kv.layer(rows, layer));
             }
         });
     }
 }
 
 impl<'a> VectorGemm<'a> {
-    fn new(product: VectorProduct<'a>, input: Input<'a>) -> Self {
-        let VectorProduct {
-            pool,
-            isa,
-            layer,
-            panels,
-        } = product;
-        let (pair, count) = match (panels, input) {
-            (Panels::F32(w), Input::Floats(x)) => (Pair::Floats(w.lines(), x), x.count()),
-            (Panels::Q5_0(w), Input::Blocks(x)) => {
-                let per_row = layer.weight.cols() / BLOCK;
-                assert!(x.len().is_multiple_of(per_row));
-                (Pair::Blocks(w, x), x.len() / per_row)
-            }
-            _ => panic!("input format does not match the weights"),
-        };
+    fn new(product: VectorProduct<'a>, pair: Pair<'a>, count: usize) -> Self {
         Self {
-            pool,
-            isa,
-            layer,
+            pool: product.pool,
+            isa: product.isa,
+            layer: product.layer,
             pair,
             count,
         }
@@ -154,9 +193,10 @@ impl<'a> VectorGemm<'a> {
     /// is a strip of sums, even when the caches are bf16.
     fn audio(&self, caches: &mut [AudioCache]) {
         let state = self.layer.weight.cols();
-        let width = caches[0].shape().width;
-        let heads = caches[0].shape().heads;
-        assert_eq!(self.layer.weight.rows(), caches.len() * 2 * state);
+        let kv = Kv(state);
+        assert_eq!(kv.layers(self.layer.weight.rows()), caches.len());
+        let shape = caches[0].shape();
+        let width = shape.width;
         if !width.is_multiple_of(STRIP) {
             return audio_rows(self.layer, self.count, caches, |first, count, out| {
                 let pair = match self.pair {
@@ -175,13 +215,13 @@ impl<'a> VectorGemm<'a> {
             });
         }
         AudioCache::write_heads(caches, self.count, self.pool, |i, dst| {
-            let first = i / heads * 2 * state + i % heads * width;
-            for offset in [0, state] {
+            let (key, value) = kv.head(shape, i);
+            for (first, is_key) in [(key, true), (value, false)] {
                 for col in (0..width).step_by(STRIP) {
-                    self.strip(first + offset + col, |pos, sums, bias| {
+                    self.strip(first + col, |pos, sums, bias| {
                         let mut row = [0.0; STRIP];
                         vector::finish(self.isa, sums, bias, Epilogue::Store, &mut row);
-                        dst.write(pos, col, offset == 0, &row);
+                        dst.write(pos, col, is_key, &row);
                     });
                 }
             }

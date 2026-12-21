@@ -8,12 +8,12 @@ mod shape;
 #[cfg(test)]
 mod tests;
 
-pub use audio::{AudioCache, Format};
+pub use audio::{AudioCache, CacheFormat};
 pub use run::Run;
 pub(super) use run::Seen;
 pub(super) use shape::Shape;
 
-use super::buffer::{Buffer, Half, LINE, Line, from_half, to_half};
+use super::buffer::{Bf16, Bf16Line, Buffer, LINE, Line};
 use super::isa::Layout;
 use super::{Compute, Rows};
 
@@ -90,7 +90,7 @@ impl Cache<Buffer> {
 enum Head<'a> {
     Floats(&'a mut [f32]),
     Rounded(&'a mut [f32]),
-    Halves(&'a mut [Half]),
+    Bf16(&'a mut [Bf16Line]),
 }
 
 impl Head<'_> {
@@ -113,13 +113,13 @@ impl Head<'_> {
             }
             Self::Rounded(data) => {
                 for (to, &x) in data[at..].iter_mut().step_by(step).zip(row) {
-                    *to = from_half(to_half(x));
+                    *to = f32::from(Bf16::from(x));
                 }
             }
-            Self::Halves(data) => {
+            Self::Bf16(data) => {
                 for (i, &x) in row.iter().enumerate() {
                     let index = at + i * step;
-                    data[index / LINE].set(index % LINE, to_half(x));
+                    data[index / LINE].set(index % LINE, Bf16::from(x));
                 }
             }
         }
@@ -144,9 +144,9 @@ impl Shape {
         rows: Rows<'_>,
         mut put: impl FnMut(usize, usize, &[f32], &[f32]),
     ) {
-        assert_eq!(rows.width(), 2 * self.state());
+        let kv = super::stacked::Kv(self.state());
         for i in 0..rows.count() {
-            let (keys, values) = rows.row(i).split_at(self.state());
+            let (keys, values) = kv.split(rows.row(i));
             let heads = keys
                 .chunks_exact(self.width)
                 .zip(values.chunks_exact(self.width));
@@ -164,7 +164,7 @@ impl Shape {
 
 /// Encoder self-attention replaces the entire window in parallel.
 #[derive(Debug)]
-pub(crate) struct WindowCache(Cache<Buffer>);
+pub struct WindowCache(Cache<Buffer>);
 
 /// A decoder prefix or a complete panel shared by surviving beams.
 #[derive(Debug)]
@@ -175,7 +175,8 @@ pub struct TextCache(Cache<Buffer>);
 pub(crate) struct StepTable(Cache<Buffer>);
 
 impl Compute {
-    pub(crate) fn window_cache(&self, heads: usize, state: usize, capacity: usize) -> WindowCache {
+    /// Reserve a window for encoder self-attention.
+    pub fn window_cache(&self, heads: usize, state: usize, capacity: usize) -> WindowCache {
         let shape = Shape::new(self.isa().layout(), heads, state);
         WindowCache(Cache::new(shape, capacity, Buffer::reserved))
     }
@@ -210,7 +211,8 @@ impl WindowCache {
         self.0.data.lines()
     }
 
-    pub(super) fn store(&mut self, pool: &crate::pool::Pool, rows: Rows<'_>) {
+    /// Replace the window. Each row is a key followed by its value.
+    pub fn store(&mut self, pool: &crate::pool::Pool, rows: Rows<'_>) {
         let shape = self.shape();
         let write = self.0.begin(0, rows.count());
         let size = shape.size(write.end);
@@ -324,7 +326,7 @@ impl StepTable {
 pub(super) enum Source<'a> {
     Rows(&'a [f32]),
     Floats(&'a [Line]),
-    Halves(&'a [Half]),
+    Bf16(&'a [Bf16Line]),
 }
 
 impl<'a> Source<'a> {

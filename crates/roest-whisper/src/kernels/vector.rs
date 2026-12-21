@@ -8,7 +8,7 @@
 //! Matrices and caches keep [`LINE`] rows of weights, or positions, side by side. One input value is
 //! multiplied with all of them at once, so there are no sums across a vector.
 
-use super::buffer::{Half, LINE, Line};
+use super::buffer::{Bf16Line, LINE, Line};
 use super::isa::{Avx, Avx2, VectorIsa};
 use super::key_values::{Shape, Source, TextCache, WindowCache};
 use super::matrix::{Group, Matrix, Packed};
@@ -136,10 +136,10 @@ impl Unit for Line {
     }
 }
 
-impl Unit for Half {
+impl Unit for Bf16Line {
     #[inline(always)]
     fn load<S: Simd>(&self, s: S) -> [S::F; 2] {
-        s.load_half(self)
+        s.load_bf16(self)
     }
 }
 
@@ -360,7 +360,7 @@ fn packed_tile<S: Simd, const T: usize>(
                 }
             },
         );
-        let scales = s.scales(&packed.scales);
+        let scales = s.load_f16_scales(&packed.scales);
         for t in 0..T {
             let exact = s.to_floats(s.widen(narrow[t]));
             let scale = s.mul(scales, s.splat(rows[t][b].scale));
@@ -375,7 +375,7 @@ fn packed_tile<S: Simd, const T: usize>(
 #[inline(always)]
 fn unpack_body<S: Simd>(s: S, packed: &[Packed], groups: &mut [Group]) {
     for (packed, group) in packed.iter().zip(groups) {
-        s.store(s.scales(&packed.scales), &mut group.scales);
+        s.store(s.load_f16_scales(&packed.scales), &mut group.scales);
         quads(
             s,
             packed,

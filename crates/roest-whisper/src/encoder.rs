@@ -6,7 +6,7 @@ pub(crate) mod reference;
 use crate::FRAMES_PER_POSITION;
 use crate::cancel::Cancel;
 use crate::error::Result;
-use crate::kernels::{AudioCache, AudioInputs, Compute, Format, Rows, Window, WindowCache};
+use crate::kernels::{AudioCache, AudioInputs, CacheFormat, Compute, Rows, Window, WindowCache};
 use crate::mel::Mel;
 use crate::model::{CONV_KERNEL, DecoderWeights, EncoderWeights};
 
@@ -42,7 +42,7 @@ impl EncoderState {
         &self,
         compute: &Compute,
         weights: &DecoderWeights,
-        format: Format,
+        format: CacheFormat,
         audio: &mut Audio,
         cancel: Cancel<'_>,
     ) -> Result<()> {
@@ -163,7 +163,7 @@ fn between_zeros(buffer: &mut Vec<f32>, count: usize, width: usize) -> &mut [f32
 mod tests {
     use std::cell::Cell;
 
-    use super::reference::{self, AUDIO_CONTEXT, BINS, Format, STATE, Tiny, compute};
+    use super::reference::{self, AUDIO_CONTEXT, BINS, STATE, TestWeights, Tiny, compute};
     use super::*;
     use crate::error::Error;
 
@@ -197,7 +197,7 @@ mod tests {
     #[test]
     fn windows_of_any_length_match_the_reference() {
         let compute = compute(3);
-        for (format, tolerance) in Format::WITH_TOLERANCE {
+        for (format, tolerance) in TestWeights::WITH_TOLERANCE {
             let tiny = Tiny::new(&compute, format);
             // One state for all, so that nothing of a longer window may leak into a shorter one.
             let mut state = EncoderState::default();
@@ -212,7 +212,7 @@ mod tests {
 
     #[test]
     fn the_threads_do_not_change_a_bit() {
-        for (format, _) in Format::WITH_TOLERANCE {
+        for (format, _) in TestWeights::WITH_TOLERANCE {
             let run = |threads| {
                 let compute = compute(threads);
                 let mut state = EncoderState::default();
@@ -226,7 +226,7 @@ mod tests {
     #[test]
     fn a_cancelled_window_is_no_window() {
         let compute = compute(2);
-        let tiny = Tiny::new(&compute, Format::F32);
+        let tiny = Tiny::new(&compute, TestWeights::F32);
         let mut state = EncoderState::default();
         encoded(&tiny, &compute, 0, 6, &mut state);
         let expected = reference::bits(&state.rows);
@@ -252,7 +252,7 @@ mod tests {
     #[should_panic(expected = "13 positions")]
     fn more_positions_than_the_model_has_are_refused() {
         let compute = compute(1);
-        let tiny = Tiny::new(&compute, Format::F32);
+        let tiny = Tiny::new(&compute, TestWeights::F32);
         encoded(&tiny, &compute, 0, 13, &mut EncoderState::default());
     }
 }

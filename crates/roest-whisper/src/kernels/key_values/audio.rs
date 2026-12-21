@@ -3,13 +3,13 @@ use crate::pool::Pool;
 
 /// How a cache keeps its keys and values.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Format {
+pub enum CacheFormat {
     #[default]
     F32,
     /// Rounded to the upper 16 bits of their `f32`, bfloat16, to halve what attention reads. The
     /// vector kernels keep them so, and widen them back exactly as they read; the scalar kernels keep
     /// the rounded values as `f32`. Every kernel sees the same values, and the arithmetic on them is
-    /// as with [`Format::F32`].
+    /// as with [`CacheFormat::F32`].
     ///
     /// Meant for the keys and values of the audio, which every step of the decoder reads in full.
     Bf16,
@@ -23,17 +23,17 @@ pub struct AudioCache(Cache<AudioData>);
 enum AudioData {
     Floats(Buffer),
     Rounded(Buffer),
-    Halves(Vec<Half>),
+    Bf16(Vec<Bf16Line>),
 }
 
 impl Storage for AudioData {
     fn initialize(&mut self, elements: usize) {
         match self {
             Self::Floats(data) | Self::Rounded(data) => data.grow(elements),
-            Self::Halves(data) => {
+            Self::Bf16(data) => {
                 let lines = elements / LINE;
                 if data.len() < lines {
-                    data.resize(lines, Half::default());
+                    data.resize(lines, Bf16Line::default());
                 }
             }
         }
@@ -47,15 +47,15 @@ impl Compute {
         heads: usize,
         state: usize,
         capacity: usize,
-        format: Format,
+        format: CacheFormat,
     ) -> AudioCache {
         let shape = Shape::new(self.isa().layout(), heads, state);
         AudioCache(Cache::new(shape, capacity, |size| {
             match (format, shape.layout) {
-                (Format::F32, _) => AudioData::Floats(Buffer::reserved(size)),
-                (Format::Bf16, Layout::Rows) => AudioData::Rounded(Buffer::reserved(size)),
-                (Format::Bf16, Layout::Panels) => {
-                    AudioData::Halves(Vec::with_capacity(size / LINE))
+                (CacheFormat::F32, _) => AudioData::Floats(Buffer::reserved(size)),
+                (CacheFormat::Bf16, Layout::Rows) => AudioData::Rounded(Buffer::reserved(size)),
+                (CacheFormat::Bf16, Layout::Panels) => {
+                    AudioData::Bf16(Vec::with_capacity(size / LINE))
                 }
             }
         }))
@@ -81,11 +81,11 @@ impl AudioCache {
         heads: usize,
         state: usize,
         capacity: usize,
-        format: Format,
+        format: CacheFormat,
     ) -> bool {
         let stored = match self.0.data {
-            AudioData::Floats(_) => Format::F32,
-            AudioData::Rounded(_) | AudioData::Halves(_) => Format::Bf16,
+            AudioData::Floats(_) => CacheFormat::F32,
+            AudioData::Rounded(_) | AudioData::Bf16(_) => CacheFormat::Bf16,
         };
         self.0.shape.fits(compute, heads, state) && self.0.capacity >= capacity && stored == format
     }
@@ -107,7 +107,7 @@ impl AudioCache {
             AudioData::Floats(data) | AudioData::Rounded(data) => {
                 Source::floats(self.shape(), data)
             }
-            AudioData::Halves(data) => Source::Halves(data),
+            AudioData::Bf16(data) => Source::Bf16(data),
         }
     }
 
@@ -120,9 +120,9 @@ impl AudioCache {
             AudioData::Rounded(data) => shape.scatter(first, rows, |at, lane, key, value| {
                 Head::Rounded(&mut data[at..][..shape.part()]).pair(shape, lane, key, value);
             }),
-            AudioData::Halves(data) => shape.scatter(first, rows, |at, lane, key, value| {
+            AudioData::Bf16(data) => shape.scatter(first, rows, |at, lane, key, value| {
                 let part = &mut data[at / LINE..][..shape.part_lines()];
-                Head::Halves(part).pair(shape, lane, key, value);
+                Head::Bf16(part).pair(shape, lane, key, value);
             }),
         }
         write.commit();
@@ -170,13 +170,13 @@ impl Write<'_, AudioData> {
                     }
                 }
             }
-            AudioData::Halves(data) => {
+            AudioData::Bf16(data) => {
                 for chunk in data.chunks_exact_mut(shape.chunk_lines()).take(chunks) {
                     for (head, part) in heads
                         .iter_mut()
                         .zip(chunk.chunks_exact_mut(shape.part_lines()))
                     {
-                        head.chunks.push(Head::Halves(part));
+                        head.chunks.push(Head::Bf16(part));
                     }
                 }
             }

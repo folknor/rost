@@ -6,7 +6,7 @@ use crate::beams::BeamCache;
 use crate::cancel::Cancel;
 use crate::encoder::{Audio, EncoderState};
 use crate::error::Result;
-use crate::kernels::{Compute, Epilogue, Format, Rows};
+use crate::kernels::{CacheFormat, Compute, Epilogue, Rows};
 use crate::model::DecoderWeights;
 use crate::token_model::scoring::{Output, Tiles};
 use crate::token_model::{Scored, Selection, Step, TokenModel};
@@ -39,7 +39,7 @@ pub struct Decoder<'a> {
     /// another temperature.
     storage: &'a mut Storage,
     /// Storage for the audio's keys and values.
-    audio_cache: Format,
+    audio_cache: CacheFormat,
 }
 
 impl<'a> Decoder<'a> {
@@ -55,7 +55,7 @@ impl<'a> Decoder<'a> {
         storage: &'a mut Storage,
         audio: &EncoderState,
         max_beams: usize,
-        audio_cache: Format,
+        audio_cache: CacheFormat,
         cancel: Cancel<'_>,
     ) -> Result<Self> {
         assert!(max_beams > 0, "no beams");
@@ -384,11 +384,11 @@ mod tests {
 
     use super::*;
     use crate::encoder::reference::{
-        self, AUDIO_CONTEXT, Format, STATE, TEXT_CONTEXT, Tiny, VOCAB, bits, compute,
+        self, AUDIO_CONTEXT, STATE, TEXT_CONTEXT, TestWeights, Tiny, VOCAB, bits, compute,
     };
     use crate::error::Error;
 
-    const F32: crate::kernels::Format = crate::kernels::Format::F32;
+    const F32: crate::kernels::CacheFormat = crate::kernels::CacheFormat::F32;
 
     /// An encoded window that is nothing but noise.
     fn audio(positions: usize, seed: u32) -> EncoderState {
@@ -423,7 +423,7 @@ mod tests {
         storage: &'a mut Storage,
         audio: &EncoderState,
         beams: usize,
-        audio_cache: crate::kernels::Format,
+        audio_cache: crate::kernels::CacheFormat,
     ) -> Decoder<'a> {
         let (weights, cancel) = (&tiny.decoder, Cancel::never());
         Decoder::new(weights, compute, storage, audio, beams, audio_cache, cancel)
@@ -488,7 +488,7 @@ mod tests {
     #[test]
     fn prompts_and_branching_beams_match_the_reference() {
         let compute = compute(3);
-        for (format, tolerance) in Format::WITH_TOLERANCE {
+        for (format, tolerance) in TestWeights::WITH_TOLERANCE {
             let tiny = Tiny::new(&compute, format);
             for positions in [AUDIO_CONTEXT, 5, 1] {
                 let audio = audio(positions, 21);
@@ -529,7 +529,7 @@ mod tests {
         use crate::vocab::{SpecialTokens, Vocab};
 
         let compute = compute(2);
-        let tiny = Tiny::new(&compute, Format::F32);
+        let tiny = Tiny::new(&compute, TestWeights::F32);
         let mut model = decoder(&tiny, &compute, &audio(4, 22));
         let special = SpecialTokens {
             end_of_text: 20,
@@ -589,7 +589,7 @@ mod tests {
     #[test]
     fn a_prompt_can_go_unscored() {
         let compute = compute(2);
-        let tiny = Tiny::new(&compute, Format::F32);
+        let tiny = Tiny::new(&compute, TestWeights::F32);
         let mut decoder = decoder(&tiny, &compute, &audio(4, 22));
         prefill(&mut decoder, &[1, 2], &[]);
         assert!(catch_unwind(AssertUnwindSafe(|| decoder.logits(0).len())).is_err());
@@ -616,10 +616,10 @@ mod tests {
     fn independent_streams_match_alone_even_when_one_restarts_or_stops() {
         let cancel = Cancel::never();
         let compute = compute(3);
-        for (format, _) in Format::WITH_TOLERANCE {
+        for (format, _) in TestWeights::WITH_TOLERANCE {
             let mut tiny = Tiny::new(&compute, format);
             tiny.decoder.positions = reference::noise(56 * STATE, 51);
-            for cache in [F32, crate::kernels::Format::Bf16] {
+            for cache in [F32, crate::kernels::CacheFormat::Bf16] {
                 let make = || {
                     [
                         in_format(&tiny, &compute, fresh(), &audio(4, 50), 3, cache),
@@ -678,7 +678,7 @@ mod tests {
     #[test]
     fn sampling_rows_match_single_paths_when_other_rows_drop_out() {
         let compute = compute(3);
-        for (format, _) in Format::WITH_TOLERANCE {
+        for (format, _) in TestWeights::WITH_TOLERANCE {
             let mut tiny = Tiny::new(&compute, format);
             tiny.decoder.positions = reference::noise(64 * STATE, 12);
             let make = || {
@@ -709,7 +709,7 @@ mod tests {
     #[test]
     fn causal_draft_and_rewound_suffix_match_greedy_bit_for_bit() {
         let compute = compute(4);
-        for (format, _) in Format::WITH_TOLERANCE {
+        for (format, _) in TestWeights::WITH_TOLERANCE {
             let mut tiny = Tiny::new(&compute, format);
             tiny.decoder.positions = reference::noise(64 * STATE, 6);
             let make = || decoder(&tiny, &compute, &audio(9, 22));
@@ -735,7 +735,7 @@ mod tests {
 
     #[test]
     fn the_threads_do_not_change_a_bit() {
-        for (format, _) in Format::WITH_TOLERANCE {
+        for (format, _) in TestWeights::WITH_TOLERANCE {
             let run = |threads| {
                 let compute = compute(threads);
                 let tiny = Tiny::new(&compute, format);
@@ -748,7 +748,7 @@ mod tests {
     #[test]
     fn the_next_window_leaves_nothing_of_the_last() {
         let compute = compute(2);
-        let tiny = Tiny::new(&compute, Format::F32);
+        let tiny = Tiny::new(&compute, TestWeights::F32);
         let mut used = decoder(&tiny, &compute, &audio(7, 24));
         // Shorter, then longer than any before.
         for (positions, seed) in [(3, 25), (AUDIO_CONTEXT, 26)] {
@@ -782,8 +782,8 @@ mod tests {
     #[test]
     fn storage_that_was_used_changes_nothing() {
         let compute = compute(2);
-        for audio_cache in [F32, crate::kernels::Format::Bf16] {
-            let tiny = Tiny::new(&compute, Format::F32);
+        for audio_cache in [F32, crate::kernels::CacheFormat::Bf16] {
+            let tiny = Tiny::new(&compute, TestWeights::F32);
             let mut storage = Storage::default();
             // All three slots written, then two, then all three again over shorter audio, which
             // brings back a slot that was idle with the text of before.
@@ -880,7 +880,7 @@ mod tests {
     #[test]
     fn after_a_cancel_only_a_new_prompt_works() {
         let compute = compute(2);
-        let tiny = Tiny::new(&compute, Format::F32);
+        let tiny = Tiny::new(&compute, TestWeights::F32);
         let audio = audio(6, 27);
         let made = stop_everywhere(|cancel| {
             Decoder::new(&tiny.decoder, &compute, fresh(), &audio, 2, F32, cancel).map(drop)
@@ -912,7 +912,7 @@ mod tests {
     #[test]
     fn bad_calls_panic_and_change_nothing() {
         let compute = compute(1);
-        let tiny = Tiny::new(&compute, Format::F32);
+        let tiny = Tiny::new(&compute, TestWeights::F32);
         let audio = audio(6, 28);
         let mut other = decoder(&tiny, &compute, &audio);
         scores(&mut other);

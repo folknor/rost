@@ -20,22 +20,22 @@ pub struct Line(pub [f32; LINE]);
 /// others.
 #[repr(C, align(32))]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Half(pub [u32; LINE / 2]);
+pub struct Bf16Line(pub [u32; LINE / 2]);
 
-impl Half {
+impl Bf16Line {
     #[cfg(test)]
-    pub fn get(&self, i: usize) -> u16 {
+    pub fn get(&self, i: usize) -> Bf16 {
         let word = self.0[i % 8];
         // The cast keeps the half that is asked for.
         #[allow(clippy::cast_possible_truncation)]
         if i < 8 {
-            (word >> 16) as u16
+            Bf16((word >> 16) as u16)
         } else {
-            word as u16
+            Bf16(word as u16)
         }
     }
 
-    pub fn set(&mut self, i: usize, x: u16) {
+    pub fn set(&mut self, i: usize, Bf16(x): Bf16) {
         let word = &mut self.0[i % 8];
         *word = if i < 8 {
             (*word & 0xffff) | u32::from(x) << 16
@@ -45,23 +45,30 @@ impl Half {
     }
 }
 
-/// `x` in 16 bits, rounded to nearest with ties to even. What is not a number stays so.
-pub fn to_half(x: f32) -> u16 {
-    let bits = x.to_bits();
-    // The casts keep the upper half, which is what is meant.
-    #[allow(clippy::cast_possible_truncation)]
-    if x.is_nan() {
-        // The quiet bit, so that a payload only in the lower half does not become infinity.
-        (bits >> 16) as u16 | 0x0040
-    } else {
-        // At most 0xff7f_ffff + 0x8000 for a finite value, so this cannot wrap.
-        ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
+/// The upper 16 bits of an f32, rounded to nearest with ties to even.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bf16(pub u16);
+
+impl From<f32> for Bf16 {
+    fn from(x: f32) -> Self {
+        let bits = x.to_bits();
+        // The casts keep the upper half, which is what is meant.
+        #[allow(clippy::cast_possible_truncation)]
+        if x.is_nan() {
+            // The quiet bit, so that a payload only in the lower half does not become infinity.
+            Self((bits >> 16) as u16 | 0x0040)
+        } else {
+            // At most 0xff7f_ffff + 0x8000 for a finite value, so this cannot wrap.
+            Self(((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16)
+        }
     }
 }
 
-/// The `f32` that [`to_half`] gave `x` for.
-pub fn from_half(x: u16) -> f32 {
-    f32::from_bits(u32::from(x) << 16)
+impl From<Bf16> for f32 {
+    fn from(Bf16(x): Bf16) -> Self {
+        f32::from_bits(u32::from(x) << 16)
+    }
 }
 
 /// Floats that start on a cache line. The length is rounded up to whole lines.
