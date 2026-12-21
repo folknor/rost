@@ -71,7 +71,8 @@ impl Silero {
         Ok(probabilities)
     }
 
-    /// The ranges of samples in a clip where someone speaks, in order. None if nobody does.
+    /// The ranges of samples in a clip where someone speaks, in order. Returns an empty
+    /// vector if nobody speaks.
     pub fn speech(&self, clip: &[f32], options: &ClipOptions) -> Result<Vec<Range<usize>>> {
         speech_ranges(&self.probabilities(clip)?, clip.len(), options)
     }

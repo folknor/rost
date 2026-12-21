@@ -89,10 +89,3 @@ applied and abandoned; a test that a candidate-sourced final equals
 `transcribe`; a rate checked at `Live::new`, or a 16 kHz mono buffer type.
 Enforcement: the single entry point. (live 4.4, 5.1, 5.2, 7.2, 10.1 to 10.4, 11,
 lateral)
-
-## VL-131 - Silero::speech documents a return value it cannot produce
-
-The rustdoc in `crates/rost-vad/src/silero.rs` says `None` means nobody
-spoke. The method returns `Result<Vec<Range<usize>>>` and
-`speech_ranges` returns an empty vector for a clip without speech.
-Describe the empty vector in the method's rustdoc.
