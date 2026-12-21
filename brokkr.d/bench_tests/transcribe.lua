@@ -1,5 +1,9 @@
 local model = project_root .. "/models/stt/nb-whisper-small-q5_0.bin"
 local recording = project_root .. "/brokkr.d/speech/window.wav"
+-- Keep the fixture counts in sync with the recording passes in bench.toml.
+-- Brokkr takes static responses before it exposes the observed argv. A probe
+-- run would add another invocation and derive the expected count from the
+-- same script whose argv this test checks.
 local PASSES = 50
 
 local function pass_list(n)

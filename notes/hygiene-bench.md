@@ -15,13 +15,6 @@
 
 Filed from the hygiene hunt. This file covers `crates/rost-bench`, `brokkr.d/`, `brokkr.toml` and `.cargo/config.toml`. The other areas are in `notes/hygiene-app.md`, `notes/hygiene-whisper.md`, `notes/hygiene-vad-live.md` and `notes/hygiene-bench.md`, and the defects in `notes/bugs.md`. Each entry names the scope reports it came from, in parentheses. Unverified: hunters read the code and did not run it.
 
-## BEN-002 - Bench contract tests duplicate pass counts
-
-The transcribe and encode fixtures still duplicate the pass counts from
-bench.toml. Once brokkr#281 exposes resolved project data to contract test
-scripts, construct fixture reports and pass-count expectations from the
-configured counts for each recording.
-
 ## BEN-005 - Bench calibration is tied to named hosts, and nothing checks the 30 s floor or the threads behind a run
 
 `passes` and `count` are tuned so a run takes 30 to 60 s "on bygg". On kdbrain,
@@ -70,3 +63,12 @@ so the feature split is the real answer; at the least, document the override in
 AGENTS.md next to "Its BLAS include path is set in `.cargo/config.toml`".
 Enforcement: the feature split is structural, and a brokkr check could verify
 the configured path exists before building. (bench-tooling 11.1)
+
+## BEN-138 - Live contract fixtures pin the window replay count
+
+`brokkr.d/bench_tests/live.lua` asserts `--passes 2` and builds two-replay
+reports for the default window recording. Changing only that recording's
+`passes.live` in `brokkr.d/bench.toml` would break the fixtures. Several cases
+also inspect the second replay to check replay-specific fields. If revisiting
+this coupling, preserve those multi-replay assertions while deciding how to
+keep calibration changes independent of the fixtures.
