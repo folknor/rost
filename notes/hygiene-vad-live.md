@@ -171,14 +171,6 @@ to `Live::new`, and bench flags or a TOML for it. `PIECE_FRAMES` and
 `first.saturating_sub(LEAD_IN)`, or a const assert `LEAD_IN < ROLL / FRAME_SAMPLES`.
 Enforcement: the struct, the const assert. (live 1.4, 1.7, 2.1, 2.2, 2.3)
 
-## VL-007 - `MAX_WORD_FRAMES` restates a fact owned by rost-wake
-
-How much audio an openWakeWord classifier looks at (2 s) belongs to `rost-wake`.
-`rost-live` cannot depend on `rost-wake`, because the second program does not
-use it, so the value has to be duplicated, and nothing keeps the copies in step.
-The binary depends on both and could carry a const assert that `rost-wake`'s
-window `<= MAX_WORD_FRAMES * FRAME_SAMPLES`, if both export the constant. (live 1.5)
-
 ## VL-008 - Three FNV-1a fingerprints and two copies of "a known network's weights"
 
 FNV-1a with the same offset basis and prime is implemented in

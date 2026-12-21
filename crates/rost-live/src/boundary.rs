@@ -15,8 +15,9 @@ pub const MIN_PIECE_FRAMES: usize = 10 * SAMPLE_RATE / FRAME_SAMPLES;
 /// said before it. A phrase like "Hey Jarvis" can have a pause of 260ms inside.
 const MIN_WORD_GAP: usize = 10;
 
-/// The submit word begins at most this long (2s) before it is heard, since that
-/// is how much audio an openWakeWord classifier looks at.
+/// Maximum post-pause audio we are willing to discard as a submit word.
+/// Classifier windows depend on the model, and a score rise does not locate
+/// the start of the word. This two-second limit protects dictated speech.
 const MAX_WORD_FRAMES: usize = 2 * SAMPLE_RATE / FRAME_SAMPLES;
 
 /// A non-quiet piece of a recording that is still going on.
