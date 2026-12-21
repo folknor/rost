@@ -33,3 +33,11 @@ writer. The drop path then skips header finalization, even if earlier PCM
 already reached the file. Preserve the complete samples already written
 where possible, and truncate any incomplete sample before rewriting the
 header.
+
+## BUG-125 - Enrollment can keep embeddings from after the VAD endpoint
+
+`src/enroll.rs` passes the whole received chunk through the extractor before
+checking each complete VAD frame. If the endpoint is in an earlier frame of
+the chunk, the saved template and printed duration can include trailing audio.
+Test with the same samples split at different receive boundaries and stop
+embedding at the accepted endpoint.
