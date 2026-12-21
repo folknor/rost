@@ -1,7 +1,7 @@
 use std::path::Path;
 
+use super::error::{Context, Result};
 use crate::Probability;
-use crate::error::{Context, Result};
 
 /// The detection threshold, independent of an ONNX verifier's internal cutoff.
 #[derive(Debug, Clone, Copy, PartialEq)]

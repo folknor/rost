@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::error::{Context, Result};
+use super::error::{Context, Result};
 use crate::onnx::recognize::{KnownNetwork, ModelError, Recognize, finite_weight};
 use crate::onnx::{Graph, data_type};
 

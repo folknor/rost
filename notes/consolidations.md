@@ -25,27 +25,12 @@ APP-015 and APP-020 in `notes/hygiene-app.md`, BEN-006 in
 `notes/hygiene-bench.md`. Each entry names the scope reports it came from, in
 parentheses. Unverified: hunters read the code and did not run it.
 
-## CON-008 - Decide who owns the listener's recording limit
-
-`crates/roest-cli/src/listener.rs` supplies a 300 second limit to
-`VadConfig::endpoint`. Consider a listener default if other callers
-should share that limit. The driver budgets audio in samples and
-updates in bytes independently of the recording limit.
-
 ## CON-010 - Whether the last partial frame is judged
 
 `Silero::probabilities` pads the last partial frame with zeros, so the clip path
 can turn a ragged ending into an extra quiet frame that gives padding. `live`
 and `listen` hand the partial tail to `finish` unscored. Both deliberate, two
 answers. (vad lateral)
-
-## CON-018 - Move the wake score rechunking test beside the model fixtures
-
-Move `wake_probe_scores_and_times_survive_rechunking` from
-`roest-cli/src/commands/probe.rs` to the library's listener tests, where it can
-use the wake test fixtures. It feeds `WakeWords::process` directly and checks
-classifier score bits, rise flags and positions. The existing embedding
-rechunking test does not cover that classifier output.
 
 ## CON-020 - The shared wake front end is configured on one classifier
 
@@ -76,16 +61,9 @@ The design is settled: one table for the subsystem in the CLI's config.
   config. That is intended.
 - Fold `embedding.rs` into `wakeword.rs`, and update `config.toml` and README.
 
-It has to change `roest-cli/src/commands/probe.rs`, both the parameter of
-`run_probe_wakeword` and the rechunking test (CON-018), and a needless borrow in
-`listener.rs`. (wake-listen 2.7)
-
-## CON-030 - Use the window's clip boundary when starting the next window
-
-`transcribe_windows` in `crates/roest-whisper/src/engine.rs` still compares
-`frames - first > TOO_SHORT` directly. Have the loop ask the same question as
-`Window::is_clip_end` at offset zero, before choosing an audio context. Keep
-the frame threshold private to `token_model/window.rs` and drop its re-exports.
+It has to change the parameter of `run_probe_wakeword` in
+`roest-cli/src/commands/probe.rs`, and a needless borrow in `listener.rs`.
+(wake-listen 2.7)
 
 ## CON-032 - Whether text is too long to have been said: two crates, two units
 
@@ -169,20 +147,6 @@ infinities and NaNs, a precondition that lives far from the code that needs it.
 Owner: a `FiniteF16` newtype held by `Packed::scales`, next to `scales`.
 (whisper-kernels 2.8, 2.9)
 
-## CON-049 - Document which listener state survives an audio gap
-
-State the boundary in `Listener::audio_lost_with`: a gap resets wake words and
-clears partial audio. VAD state is reset when the next model-backed dictation
-starts. Both microphone commands already share one receive and reopen loop.
-
-## CON-052 - PCM scale differs across the wake front end, WAV and test inputs
-
-`roest::wav` uses `PCM_FULL_SCALE = 32767` in both directions. The wake
-front end in `wake/front_end.rs` scales by `i16::MAX` independently, while
-Silero tests use 32768. A PCM value of -32768 reads back as -1.00003,
-slightly outside [-1, 1]. Decide which scales need to agree and document
-any deliberate differences. (live D9; cli-io 3.1; bench 1.5)
-
 ## CON-053 - Run transcribe validation from the selected harness before measurement
 
 Brokkr validate is pure and preflight runs before the selected harness is
@@ -209,8 +173,34 @@ vad 1.4)
 ## CON-310 - roest-whisper lists its ISA levels beside `Level::ALL`
 
 `Level::ALL` and `Level::name()` are in `kernels/isa.rs`, away from the enum in
-`cpu.rs`. `Isa::detect`, `Isa::all`, a test in `cpu.rs` and one in `engine.rs`
-still write the levels out. Move the two beside the enum and let the others
+`cpu.rs`. `Isa::detect`, `Isa::all`, a test in `cpu.rs` and one in
+`engine/tests.rs` still write the levels out. Move the two beside the enum and let the others
 iterate `ALL`, with `detect` going from the last. A level missing from `ALL` is
 then never detected either. The spellings in `rost-bench/src/report.rs::build`
 stay as they are, for stored records. (kernel bench lateral)
+
+## CON-360 - The CLI's config repeats the endpoint defaults of the library
+
+`EndpointOptions::default()` in `crates/roest/src/vad/policy/endpoint.rs` owns
+the dictation policy, the longest recording included. In
+`crates/roest-cli/src/config.rs`, `default_silence`, `default_min_speech` and
+`default_no_speech_timeout` write three of its values again: take them from it.
+`VadConfig::endpoint` takes the longest recording as an argument, which
+`listener.rs` fills from the default. Drop the argument and end the struct with
+`..EndpointOptions::default()`, so that no caller has to know which fields the
+config leaves out. `live/listener/tests.rs` copies the values too, with a 90 s
+onset timeout on purpose. (lateral)
+
+## CON-361 - Benchmark versions do not say that WAV samples changed scale
+
+`roest::wav` now divides 16-bit samples by 32768, before that by 32767. So
+`transcribe`, `encode` and `live` compute on samples that are 0.003 percent
+quieter than before, from the same files, and a text digest can differ for that
+reason alone. The digests in `fasit.json` are of the files and stay valid.
+`kernel` reads no WAV.
+
+Give the three benches in `brokkr.d/bench.toml` a new version, with a changelog
+entry that names the commit titled "Give 16-bit samples one scale and WAV files
+typed errors" and warns that a build from before it decodes the same file
+differently. Brokkr uses the working tree's bench definitions for `--commit`
+too, so the version number alone does not tell the two apart. (lateral)

@@ -164,25 +164,73 @@ mod tests {
     use super::*;
     use crate::wake::{HOP, fixtures};
 
+    /// Hey Jarvis, with a threshold that every score reaches, so that exactly
+    /// the first after a reset rises. Also gives the samples up to that one.
+    fn jarvis() -> Option<(WakeWords, usize)> {
+        let dir = fixtures::model_dir();
+        let front_end = fixtures::front_end(&dir)?;
+        let bytes = fixtures::model(&dir, fixtures::JARVIS)?;
+        // Only missing files may skip a test.
+        let Some(threshold) = crate::Probability::new(0.0) else {
+            panic!("zero is a probability");
+        };
+        let word = Word::from_bytes("jarvis", &bytes, threshold).expect("classifier");
+        let first = FrontEnd::FIRST_EMBEDDING_SAMPLES + (word.window() - 1) * HOP;
+        Some((WakeWords::new(front_end, Words::wake_only(word)), first))
+    }
+
+    #[test]
+    #[ignore = "requires the openWakeWord v0.5.1 files"]
+    fn word_scores_do_not_depend_on_how_the_audio_is_cut() {
+        let audio: Vec<_> = (0..4 * crate::audio::SAMPLE_RATE)
+            .map(|i| 0.5 * (i as f32 * 0.1).sin())
+            .collect();
+        let mut one_way = None;
+        // Smaller than a hop, as captured, across several hops, and all at once.
+        for size in [160, crate::vad::FRAME_SAMPLES, 2003, audio.len()] {
+            let Some((mut words, first)) = jarvis() else {
+                return;
+            };
+            let (mut times, mut rises, mut scores) = (Vec::new(), Vec::new(), Vec::new());
+            for chunk in audio.chunks(size) {
+                words.process(chunk, |_, event| {
+                    let WordObservation::Chunk {
+                        classifications, ..
+                    } = event
+                    else {
+                        panic!("nothing was reset");
+                    };
+                    for found in classifications.expect("embeddings") {
+                        assert_eq!(found.role, Role::Wake);
+                        let score = found.result.as_ref().expect("a score");
+                        times.push(found.at);
+                        rises.push(score.rose);
+                        scores.push(score.confidence.get().to_bits());
+                    }
+                });
+            }
+            let expected: Vec<_> = (first..=audio.len())
+                .step_by(HOP)
+                .map(|n| StreamPosition::START + n)
+                .collect();
+            assert_eq!((first, expected.len()), (32_480, 25));
+            assert_eq!(times, expected, "{size}");
+            assert!(rises[0] && !rises[1..].contains(&true), "{size}");
+            assert_eq!(
+                one_way.get_or_insert_with(|| scores.clone()),
+                &scores,
+                "{size}"
+            );
+        }
+    }
+
     #[test]
     #[ignore = "requires the openWakeWord v0.5.1 files"]
     fn word_scores_follow_the_callers_clock_across_resets() {
-        let dir = fixtures::model_dir();
-        let Some(front_end) = fixtures::front_end(&dir) else {
+        let Some((mut words, first)) = jarvis() else {
             return;
         };
-        let Some(bytes) = fixtures::model(&dir, fixtures::JARVIS) else {
-            return;
-        };
-        let word = Word::from_bytes(
-            "jarvis",
-            &bytes,
-            crate::Probability::new(0.0).expect("zero"),
-        )
-        .expect("classifier");
-        let first = FrontEnd::FIRST_EMBEDDING_SAMPLES + (word.window() - 1) * HOP;
         let audio = vec![0.0; first + HOP + 13];
-        let mut words = WakeWords::new(front_end, Words::wake_only(word));
 
         words.process(&audio[..7], |_, _| {});
         words.reset();

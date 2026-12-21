@@ -78,6 +78,7 @@ impl FrameSource for Models {
         (heard, result.map_or(Score::Failed, Score::Heard))
     }
 
+    /// Only the words, which hear all audio. The wake word resets the VAD.
     fn reset(&mut self) {
         if let Some(words) = &mut self.words {
             words.reset();
@@ -91,7 +92,25 @@ enum Mode {
 }
 
 /// Turns microphone audio into dictations. The VAD starts afresh at each
-/// wake word. Whole frames preserve word order across input chunk boundaries.
+/// wake word that starts one. Whole frames preserve word order across input chunk boundaries.
+///
+/// When audio is lost, what comes next does not follow what came before:
+///
+/// - The words start over at once, with a [`WordObservation::Reset`]. A word
+///   is not heard until new audio has filled its window, which typically takes
+///   about two seconds.
+/// - A recording under way ends. It is kept if it had enough speech in its
+///   whole frames, and then ends with the samples of the unfinished frame,
+///   which are not judged. An unfinished frame never continues after the gap.
+/// - The VAD keeps its state until the next wake word resets it. Until then it
+///   gets no audio.
+/// - Positions and dictation IDs go on. A position counts every sample
+///   received, also of an unfinished frame that was dropped, but not the time
+///   or the samples that were lost.
+///
+/// An [open-ended](Self::open_ended) listener keeps its recording whatever is
+/// in it. That was its only one, so it ignores all audio after a gap, unless
+/// the gap came before the first sample.
 pub struct Listener {
     mode: Mode,
     source: Box<dyn FrameSource>,
@@ -278,9 +297,7 @@ impl<T> Listening<T> {
         }
     }
 
-    /// A gap clears word history immediately. The partial frame can end
-    /// this recording but never crosses the gap. Speech detection starts
-    /// fresh at the next wake, when the VAD is reset.
+    /// End at a gap in the audio. [`Listener`] says what survives it.
     pub fn lost(&mut self, reason: Lost, hook: &mut impl RecordingHook<State = T>) {
         let whole = matches!(self.listener.mode, Mode::Whole(_));
         if !whole {

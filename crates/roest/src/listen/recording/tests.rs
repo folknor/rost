@@ -9,18 +9,12 @@ const PIECE_FRAMES: usize = crate::segmentation::PIECE_FRAMES.get();
 const SPEECH: Score = Score::heard(0.9);
 const QUIET: Score = Score::heard(0.1);
 
-fn options(no_speech_timeout: Duration) -> EndpointOptions {
-    EndpointOptions {
-        threshold: Threshold::default(),
-        silence: Duration::from_secs(2),
-        min_speech: Duration::from_millis(250),
-        no_speech_timeout,
-        max: Duration::from_secs(300),
-    }
-}
-
 fn recording() -> Recording {
-    Recording::endpointed(&options(Duration::from_secs(5)))
+    Recording::endpointed(&EndpointOptions {
+        // Longer than any pause fed here.
+        silence: Duration::from_secs(2),
+        ..EndpointOptions::default()
+    })
 }
 
 /// Feed one probability per frame, cutting as the listener does. Every
@@ -159,7 +153,10 @@ fn a_pause_that_was_cut_in_two_still_counts() {
 
 #[test]
 fn quiet_cuts_are_discarded_while_waiting_for_speech() {
-    let mut recording = Recording::endpointed(&options(Duration::from_secs(90)));
+    let mut recording = Recording::endpointed(&EndpointOptions {
+        no_speech_timeout: Duration::from_secs(90),
+        ..EndpointOptions::default()
+    });
     assert!(feed(&mut recording, &[QUIET; PIECE_FRAMES * 2]).is_empty());
     assert!(recording.boundary.open() > 0);
     assert!(!recording.qualified());
@@ -171,9 +168,10 @@ fn quiet_cuts_are_discarded_while_waiting_for_speech() {
 #[test]
 fn continuous_speech_ends_at_the_injected_limit() {
     for limit in [31, PIECE_FRAMES] {
-        let mut options = options(Duration::from_secs(5));
-        options.max = Frames::new(limit).duration();
-        let mut recording = Recording::endpointed(&options);
+        let mut recording = Recording::endpointed(&EndpointOptions {
+            max: Frames::new(limit).duration(),
+            ..EndpointOptions::default()
+        });
         assert!(feed(&mut recording, &vec![SPEECH; limit - 1]).is_empty());
         assert!(matches!(
             recording.push(&[0.0; FRAME_SAMPLES], SPEECH, Heard::default()),
@@ -203,9 +201,10 @@ fn without_endpoint_options_only_the_caller_ends_it() {
 
 #[test]
 fn one_threshold_decides_speech_and_quiet_for_the_whole_recording() {
-    let mut options = options(Duration::from_secs(5));
-    options.threshold = Threshold::new(0.8).expect("threshold");
-    let mut recording = Recording::endpointed(&options);
+    let mut recording = Recording::endpointed(&EndpointOptions {
+        threshold: Threshold::new(0.8).expect("threshold"),
+        ..EndpointOptions::default()
+    });
     feed(&mut recording, &[Score::heard(0.6); 20]);
     assert!(!recording.qualified());
     assert!(recording.boundary.preview(&(0..0)).is_none());

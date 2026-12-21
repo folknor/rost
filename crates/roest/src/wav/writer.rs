@@ -1,7 +1,8 @@
 use std::fs::File;
 use std::io::{self, BufWriter, Seek, Write};
 
-use super::{MAX_MONO_SAMPLES, PCM_FULL_SCALE, wav_header};
+use super::{MAX_MONO_SAMPLES, wav_header};
+use crate::audio::to_pcm16;
 
 /// A 16 kHz mono PCM-16 recording. Finalizes the header on drop, on a write
 /// failure or at the RIFF size limit. Call `finish` to check for errors.
@@ -29,10 +30,7 @@ impl Writer {
         let remaining = (MAX_MONO_SAMPLES - self.samples_written) as usize;
         let count = remaining.min(samples.len());
         for &s in &samples[..count] {
-            let scaled = (s.clamp(-1.0, 1.0) * PCM_FULL_SCALE).round();
-            #[allow(clippy::cast_possible_truncation)]
-            let pcm = scaled.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
-            if let Err(e) = writer.write_all(&pcm.to_le_bytes()) {
+            if let Err(e) = writer.write_all(&to_pcm16(s).to_le_bytes()) {
                 self.finalize(true)?;
                 return Err(e);
             }

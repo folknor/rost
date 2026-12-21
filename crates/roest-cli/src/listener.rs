@@ -1,10 +1,9 @@
 //! The listener of `roest::listen`, built from the config, with what it
 //! observes in the log.
 
-use std::time::Duration;
-
 use anyhow::{Context, Result};
 use roest::listen::{Dropped, Kept, Observation, WakeWords};
+use roest::vad::EndpointOptions;
 use tracing::{info, warn};
 
 pub use roest::listen::Listener;
@@ -12,10 +11,6 @@ pub use roest::listen::Listener;
 use crate::config::ListenConfig;
 use crate::vad::VadDiag;
 use crate::wakeword::WakeDiag;
-
-/// The longest dictation. Without a limit, a noise that the VAD
-/// takes for speech would keep røst from ever hearing the wake word again.
-const MAX_DICTATION: Duration = Duration::from_secs(300);
 
 /// Load the words and the VAD. Whisper can lose sentences when it gets more
 /// than its window of 30s at once, so a long dictation is cut into pieces that
@@ -26,11 +21,11 @@ pub fn new(config: &ListenConfig<'_>) -> Result<Listener> {
     let vad = crate::vad::load(config.vad)
         .context("Failed to initialize Silero VAD")?
         .stream();
+    // The config has no setting for the longest dictation.
+    let endpoint = config.vad.endpoint(EndpointOptions::default().max);
     let mut diag = ListenerDiag::new(&words);
-    Ok(
-        Listener::new(words, vad, config.vad.endpoint(MAX_DICTATION))
-            .with_observer(move |_, observation| diag.observe(observation)),
-    )
+    Ok(Listener::new(words, vad, endpoint)
+        .with_observer(move |_, observation| diag.observe(observation)))
 }
 
 /// The log lines of a listener.

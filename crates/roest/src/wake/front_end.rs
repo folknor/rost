@@ -1,7 +1,8 @@
 use std::path::Path;
 
+use super::error::{Context, Result, ensure};
 use super::{Embedding, HOP, SAMPLES, embedding::Encoder, file, mel::Mel};
-use crate::error::{Context, Result, ensure};
+use crate::audio::to_pcm16;
 
 pub const MEL_FILE: &str = "melspectrogram.onnx";
 pub const ENCODER_FILE: &str = "embedding_model.onnx";
@@ -71,15 +72,11 @@ impl FrontEnd {
             audio.iter().all(|s| s.is_finite()),
             "non-finite wake word audio"
         );
-        // openWakeWord expects rounded PCM-16 amplitudes. The sound server
-        // supplies normalized floats, including when its source uses s16,
-        // so all input goes through the same scaling and rounding here.
+        // openWakeWord expects whole PCM-16 amplitudes. The sound server
+        // supplies normalized floats, including when its source uses s16.
         let previous = self.audio.len();
-        self.audio.extend(audio.iter().map(|s| {
-            (s * f32::from(i16::MAX))
-                .clamp(f32::from(i16::MIN), f32::from(i16::MAX))
-                .round()
-        }));
+        self.audio
+            .extend(audio.iter().map(|&s| f32::from(to_pcm16(s))));
         let mut embeddings = Vec::new();
         consume_hops(&mut self.audio, |end, input| {
             let frames = self.mel.compute(input)?;

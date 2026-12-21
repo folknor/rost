@@ -62,7 +62,7 @@ name = "wake-uses-only-onnx"
 paths = ["crates/roest/src/wake/**/*.rs"]
 region = "code"
 pattern = '\bcrate::(?:\{[^}]*?)?\b(?:vad|transcribe|segmentation|listen|live|wav)\b|\broest_whisper\b'
-message = "wake builds with only the ONNX reader and the error type"
+message = "wake builds with only the ONNX reader"
 
 [[textlint]]
 name = "wav-stands-alone"
@@ -75,7 +75,7 @@ message = "wav uses no other module"
 name = "transcribe-uses-only-the-engine"
 paths = ["crates/roest/src/transcribe/**/*.rs"]
 region = "code"
-pattern = '\bcrate::(?:\{[^}]*?)?\b(?:onnx|error|vad|wake|segmentation|listen|live|wav)\b'
+pattern = '\bcrate::(?:\{[^}]*?)?\b(?:onnx|vad|wake|segmentation|listen|live|wav)\b'
 message = "transcribe works on its own, without the driver or speech detection"
 
 [[textlint]]

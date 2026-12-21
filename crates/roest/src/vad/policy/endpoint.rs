@@ -35,7 +35,23 @@ pub struct EndpointOptions {
     pub no_speech_timeout: Duration,
     /// The recording ends here whatever is in it.
     /// This cap can end a recording before the no-speech timeout.
+    ///
+    /// Without it, a noise that the detector takes for speech would keep a
+    /// recording open for good. A listener starts no dictation meanwhile.
     pub max: Duration,
+}
+
+/// A dictation after a wake word, as `rost` records it.
+impl Default for EndpointOptions {
+    fn default() -> Self {
+        Self {
+            threshold: Threshold::default(),
+            silence: Duration::from_secs(2),
+            min_speech: Duration::from_millis(250),
+            no_speech_timeout: Duration::from_secs(5),
+            max: Duration::from_secs(300),
+        }
+    }
 }
 
 /// Decides from speech probabilities when a recording is over, while it is being made.
@@ -138,14 +154,24 @@ mod tests {
     const FAILED: Score = Score::Failed;
 
     /// 62 frames of silence end it, 7 of speech qualify, 156 without are too many.
-    fn endpointer() -> Endpointer {
-        Endpointer::new(&EndpointOptions {
+    /// Written out, since the tests count on these numbers.
+    fn options() -> EndpointOptions {
+        EndpointOptions {
             threshold: Threshold::default(),
             silence: Duration::from_secs(2),
             min_speech: Duration::from_millis(250),
             no_speech_timeout: Duration::from_secs(5),
             max: Duration::from_secs(300),
-        })
+        }
+    }
+
+    fn endpointer() -> Endpointer {
+        Endpointer::new(&options())
+    }
+
+    #[test]
+    fn the_defaults_are_the_policy_tested_here() {
+        assert_eq!(EndpointOptions::default(), options());
     }
 
     /// How it ended, and on which frame, counted from 1.

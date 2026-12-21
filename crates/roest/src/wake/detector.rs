@@ -1,6 +1,6 @@
+use super::error::{Context, Result};
 use super::{Classifier, Embedding};
 use crate::Probability;
-use crate::error::{Context, Result};
 
 /// One openWakeWord classifier and the score at which its word is heard.
 pub struct Word {

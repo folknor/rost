@@ -1,4 +1,5 @@
-//! The audio that every part of this crate takes, 16 kHz mono, and time in it.
+//! The audio that every part of this crate takes, 16 kHz mono with a full scale of 1, and time in
+//! it. [`from_pcm16`] and [`to_pcm16`] are the only conversions to and from 16-bit samples.
 //!
 //! A bare `usize` offset into audio is a number of samples from the start of the slice, clip or
 //! recording it belongs to. [`StreamPosition`] is the clock of a stream that goes on across
@@ -20,6 +21,28 @@ const _: () = assert!(SAMPLE_NANOS * SAMPLE_RATE as u64 == 1_000_000_000);
 /// How long this many samples last, exactly.
 pub const fn duration(samples: usize) -> Duration {
     Duration::from_nanos(samples as u64 * SAMPLE_NANOS)
+}
+
+/// What a sample of 1.0 is in 16-bit PCM. The magnitude of `i16::MIN`, not `i16::MAX`: it is what
+/// sound servers and audio decoders use, every `i16` then has an exact `f32` within -1 to 1, and
+/// dividing by it and multiplying by it lose nothing.
+const PCM16_FULL_SCALE: f32 = -(i16::MIN as f32);
+
+/// The sample that a 16-bit PCM value stands for. Exact, and [`to_pcm16`] gives the value back.
+pub fn from_pcm16(value: i16) -> f32 {
+    f32::from(value) / PCM16_FULL_SCALE
+}
+
+/// The nearest 16-bit PCM value. The ends of the range hold what lies beyond them, so 1.0 becomes
+/// `i16::MAX`. What is not a number becomes 0.
+///
+/// Recordings are written and the wake word models are fed through this one conversion, so the
+/// models get the same numbers from a recording as from the audio it was made of, if that was all
+/// finite.
+#[allow(clippy::cast_possible_truncation)]
+pub fn to_pcm16(sample: f32) -> i16 {
+    // A cast from float to integer saturates.
+    (sample * PCM16_FULL_SCALE).round() as i16
 }
 
 /// Samples since a stream began, which every sample fed counts toward, whatever is made of it.
@@ -72,6 +95,19 @@ impl fmt::Display for StreamPosition {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pcm16_survives_a_round_trip() {
+        for value in i16::MIN..=i16::MAX {
+            let sample = from_pcm16(value);
+            assert!((-1.0..1.0).contains(&sample));
+            assert_eq!(to_pcm16(sample), value);
+        }
+        assert_eq!(from_pcm16(i16::MIN).to_bits(), (-1.0f32).to_bits());
+        assert_eq!(to_pcm16(1.0), i16::MAX);
+        assert_eq!(to_pcm16(-1.5), i16::MIN);
+        assert_eq!(to_pcm16(0.6 / 32768.0), 1);
+    }
 
     #[test]
     fn time_in_the_audio_is_exact() {

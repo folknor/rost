@@ -2,6 +2,7 @@ use super::embedding::Encoder;
 use super::fixtures::{JARVIS, front_end, model, model_dir};
 use super::mel::Mel;
 use super::*;
+use crate::audio::from_pcm16;
 use std::{fs, io::ErrorKind};
 
 #[test]
@@ -98,19 +99,24 @@ fn wake_word_matches_onnx_runtime() {
         }
     };
     let samples = SAMPLES + 26 * HOP;
-    let audio: Vec<_> = (0..u32::try_from(samples).expect("sample count"))
+    let pcm: Vec<i16> = (0..u32::try_from(samples).expect("sample count"))
         .map(|i| {
             let noise =
                 (i.wrapping_mul(2_654_435_761) ^ i.wrapping_mul(i).wrapping_mul(987_654_321)) >> 16;
-            if i < 640 { 0.0 } else { noise as f32 - 32768.0 }
+            if i < 640 {
+                0
+            } else {
+                i16::try_from(noise.cast_signed() - 32768).expect("a signed word")
+            }
         })
         .collect();
+    let audio: Vec<_> = pcm.iter().copied().map(f32::from).collect();
     let frames = Mel::read(&mel)
         .expect("mel")
         .compute(audio.first_chunk().expect("first hop"))
         .expect("frames");
     compare(frames.as_flattened(), 0, 1e-3);
-    let normalized: Vec<_> = audio.iter().map(|s| s / f32::from(i16::MAX)).collect();
+    let normalized: Vec<_> = pcm.iter().copied().map(from_pcm16).collect();
     let embeddings = front_end.process(&normalized).expect("embeddings");
     assert_eq!(embeddings.len(), 18);
     for (index, (end, _)) in embeddings.iter().enumerate() {

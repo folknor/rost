@@ -58,3 +58,13 @@ Cut placement is chosen at three sites that share `cut_point` but pick
 `Dictation::push` accepts any `&[f32]` with no rate, so audio at the wrong rate
 gives a wrong answer silently: a rate checked at `Dictation::start`, or a 16 kHz
 mono buffer type (CON-001). (live 4.4, 5.1, 7.2, 11; live T2, D2, S4)
+
+## VL-362 - After a gap a `Source::Whole` driver takes audio and makes nothing of it
+
+Once a driver started with `Source::Whole` has got its first sample,
+`Dictation::lost`, or a `push` refused for lack of room, ends its only dictation.
+The caller gets `Ended`, but the driver goes on accepting audio without a word,
+and still needs `end_of_input`. The rustdoc of `Listener`
+says so for `open_ended`, but `Source::Whole` and `Dictation::lost` in
+`crates/roest/src/live/dictation.rs`, which is what a caller sees, do not. Say it
+there. `Dictation::feed` waits for room, so files are not affected. (lateral)

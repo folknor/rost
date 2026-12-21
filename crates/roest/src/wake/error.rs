@@ -1,12 +1,11 @@
-//! The error of the wake word and WAV modules: what went wrong, in words, and
-//! the error that caused it, if any.
+//! What went wrong, in words, and the error that caused it, if any.
 
 use std::borrow::Cow;
 use std::fmt;
 
 type Source = Box<dyn std::error::Error + Send + Sync + 'static>;
 
-/// A failure to read or run a model, or to read a recording.
+/// A failure to read or run a model.
 #[derive(Debug)]
 pub struct Error {
     message: Option<Cow<'static, str>>,
@@ -53,14 +52,12 @@ impl std::error::Error for Error {
     }
 }
 
-#[cfg(feature = "wake")]
 impl From<crate::onnx::Error> for Error {
     fn from(error: crate::onnx::Error) -> Self {
         crate::onnx::recognize::ModelError::Damaged(error).into()
     }
 }
 
-#[cfg(feature = "wake")]
 impl From<crate::onnx::recognize::ModelError> for Error {
     fn from(error: crate::onnx::recognize::ModelError) -> Self {
         Self {
@@ -119,7 +116,7 @@ impl<T> Context<T> for Option<T> {
 
 macro_rules! bail {
     ($($arg:tt)*) => {
-        return Err($crate::error::Error::msg(format!($($arg)*)))
+        return Err($crate::wake::error::Error::msg(format!($($arg)*)))
     };
 }
 
@@ -128,7 +125,7 @@ macro_rules! ensure {
         // NaN must fail the condition, as with anyhow's ensure.
         #[allow(clippy::neg_cmp_op_on_partial_ord)]
         if !$cond {
-            $crate::error::bail!($($arg)*);
+            $crate::wake::error::bail!($($arg)*);
         }
     };
 }

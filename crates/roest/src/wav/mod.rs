@@ -1,10 +1,14 @@
+//! 16 kHz mono PCM-16 WAV files, read whole and written as the audio comes.
+
+mod error;
 mod writer;
+pub use error::{ReadError, WavError};
 pub use writer::Writer;
 
+use std::fmt;
 use std::path::Path;
 
-use crate::error::{Context, bail, ensure};
-pub use crate::error::{Error, Result};
+use crate::audio::from_pcm16;
 
 /// The rate as a header has it.
 #[allow(clippy::cast_possible_truncation)]
@@ -12,62 +16,117 @@ const HEADER_RATE: u32 = crate::audio::SAMPLE_RATE as u32;
 
 pub const MAX_MONO_SAMPLES: u32 = (u32::MAX - 36) / 2;
 
-// Recording dumps and probes use symmetric full scale. Keep this conversion
-// paired with the dump writer to preserve existing recordings.
-pub const PCM_FULL_SCALE: f32 = i16::MAX as f32;
-
-/// Reads a 16 kHz mono PCM-16 WAV file, using the same full scale as the dump writer.
-pub fn read(path: &Path) -> Result<Vec<f32>> {
-    let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
-    parse(&bytes).with_context(|| format!("cannot use {}", path.display()))
+/// What a fmt chunk says about the samples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Format {
+    /// The format tag. 1 is PCM.
+    pub encoding: u16,
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub bits: u16,
 }
 
-pub fn parse(bytes: &[u8]) -> Result<Vec<f32>> {
-    ensure!(
-        bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE",
-        "not a WAV file"
-    );
-    let (size, payload) = bytes[4..]
-        .split_first_chunk::<4>()
-        .context("missing RIFF size")?;
-    let size = usize::try_from(u32::from_le_bytes(*size))?;
-    let mut rest = payload
-        .get(4..size)
-        .context("invalid or truncated RIFF container")?;
-    let mut format_is_right = None;
-    while let Some((header, body)) = rest.split_first_chunk::<8>() {
-        let [a, b, c, d, size @ ..] = *header;
-        let size = usize::try_from(u32::from_le_bytes(size))?;
-        let Some(chunk) = body.get(..size) else {
-            bail!("a chunk is cut off");
-        };
+impl Format {
+    /// The only format that is read.
+    pub const SUPPORTED: Self = Self {
+        encoding: 1,
+        channels: 1,
+        sample_rate: HEADER_RATE,
+        bits: 16,
+    };
+
+    fn from_chunk(chunk: &[u8]) -> Option<Self> {
+        // The two fields between the rate and the bits follow from the others.
+        let &[e0, e1, c0, c1, r0, r1, r2, r3, _, _, _, _, _, _, b0, b1] = chunk.first_chunk()?;
+        Some(Self {
+            encoding: u16::from_le_bytes([e0, e1]),
+            channels: u16::from_le_bytes([c0, c1]),
+            sample_rate: u32::from_le_bytes([r0, r1, r2, r3]),
+            bits: u16::from_le_bytes([b0, b1]),
+        })
+    }
+}
+
+impl fmt::Display for Format {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.encoding == 1 {
+            f.write_str("PCM")?;
+        } else {
+            write!(f, "encoding {:#06x}", self.encoding)?;
+        }
+        write!(
+            f,
+            " with {} bits, {} Hz and {} channel{}",
+            self.bits,
+            self.sample_rate,
+            self.channels,
+            if self.channels == 1 { "" } else { "s" }
+        )
+    }
+}
+
+/// Reads a WAV file in the [supported format](Format::SUPPORTED).
+pub fn read(path: &Path) -> Result<Vec<f32>, ReadError> {
+    let bytes = std::fs::read(path).map_err(|source| ReadError::Io {
+        path: path.to_owned(),
+        source,
+    })?;
+    parse(&bytes).map_err(|source| ReadError::Wav {
+        path: path.to_owned(),
+        source,
+    })
+}
+
+/// Reads the contents of a WAV file in the [supported format](Format::SUPPORTED).
+pub fn parse(bytes: &[u8]) -> Result<Vec<f32>, WavError> {
+    let Some((&[b'R', b'I', b'F', b'F', size @ .., b'W', b'A', b'V', b'E'], payload)) =
+        bytes.split_first_chunk::<12>()
+    else {
+        return Err(WavError::NotWav);
+    };
+    // The size counts the four bytes before the chunks too.
+    let mut rest = u32::from_le_bytes(size)
+        .checked_sub(4)
+        .and_then(|size| payload.get(..size as usize))
+        .ok_or(WavError::Truncated)?;
+    let mut format = None;
+    while let Some((&[a, b, c, d, size @ ..], body)) = rest.split_first_chunk::<8>() {
+        let size = u32::from_le_bytes(size) as usize;
+        let chunk = body.get(..size).ok_or(WavError::Truncated)?;
         match &[a, b, c, d] {
-            b"fmt " => {
-                let rate = HEADER_RATE.to_le_bytes();
-                format_is_right = Some(
-                    chunk.len() >= 16
-                        && chunk[..4] == [1, 0, 1, 0]
-                        && chunk[4..8] == rate
-                        && chunk[14..16] == [16, 0],
-                );
-            }
+            b"fmt " => format = Format::from_chunk(chunk),
             b"data" => {
-                let valid = format_is_right.context("data chunk precedes the fmt chunk")?;
-                ensure!(valid, "not 16 kHz mono 16-bit PCM");
-                let (samples, remainder) = chunk.as_chunks::<2>();
-                ensure!(remainder.is_empty(), "incomplete PCM-16 sample");
-                ensure!(!samples.is_empty(), "no audio");
-                return Ok(samples
-                    .iter()
-                    .map(|s| f32::from(i16::from_le_bytes(*s)) / PCM_FULL_SCALE)
-                    .collect());
+                let format = format.ok_or(WavError::NoFormat)?;
+                if format != Format::SUPPORTED {
+                    return Err(WavError::UnsupportedFormat(format));
+                }
+                return samples(chunk);
             }
             _ => {}
         }
         // Chunks start at even offsets.
         rest = body.get(size + size % 2..).unwrap_or_default();
     }
-    bail!("missing data chunk")
+    // Part of a chunk header can be left over.
+    Err(if rest.is_empty() {
+        WavError::NoData
+    } else {
+        WavError::Truncated
+    })
+}
+
+fn samples(data: &[u8]) -> Result<Vec<f32>, WavError> {
+    let (samples, remainder) = data.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err(WavError::PartialSample);
+    }
+    if samples.is_empty() {
+        return Err(WavError::Empty);
+    }
+    Ok(samples
+        .iter()
+        .map(|&s| from_pcm16(i16::from_le_bytes(s)))
+        .collect())
 }
 
 /// Builds the header for a recording in the format accepted by the reader.
@@ -104,50 +163,131 @@ pub fn pcm16_header(num_samples: u32, sample_rate: u32, channels: u16) -> [u8; 4
 mod tests {
     use super::*;
 
-    fn file(channels: u8) -> Vec<u8> {
-        let mut bytes = b"RIFF\0\0\0\0WAVEjunk\x01\0\0\0x\0fmt \x10\0\0\0".to_vec();
-        bytes.extend([1, 0, channels, 0, 0x80, 0x3e, 0, 0, 0, 0, 0, 0, 2, 0, 16, 0]);
-        bytes.extend(b"data\x04\0\0\0\xff\x7f\x01\x80");
-        set_riff_size(&mut bytes);
+    const MONO: &[u8] = &[1, 0, 1, 0, 0x80, 0x3e, 0, 0, 0, 0, 0, 0, 2, 0, 16, 0];
+    const STEREO: &[u8] = &[1, 0, 2, 0, 0x44, 0xac, 0, 0, 0, 0, 0, 0, 4, 0, 16, 0];
+    /// The highest and the lowest value.
+    const DATA: &[u8] = &[0xff, 0x7f, 0x00, 0x80];
+
+    /// A file with these chunks, padded to even offsets.
+    fn file(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let mut bytes = b"RIFF\0\0\0\0WAVE".to_vec();
+        for (id, body) in chunks {
+            bytes.extend(*id);
+            bytes.extend(length(body.len()));
+            bytes.extend(*body);
+            bytes.extend(&[0][..body.len() % 2]);
+        }
+        resize(&mut bytes);
         bytes
     }
 
-    fn set_riff_size(bytes: &mut [u8]) {
-        let size = u32::try_from(bytes.len() - 8).expect("fixture fits RIFF");
-        bytes[4..8].copy_from_slice(&size.to_le_bytes());
+    fn length(bytes: usize) -> [u8; 4] {
+        u32::try_from(bytes).expect("fixture fits").to_le_bytes()
     }
 
-    #[test]
-    fn riff_bounds_the_chunks() {
-        let mut bytes = file(1);
-        bytes.extend(b"outside RIFF");
-        assert!(parse(&bytes).is_ok());
-        bytes[4..8].copy_from_slice(&42u32.to_le_bytes());
-        assert!(parse(&bytes).is_err());
-        bytes[4..8].copy_from_slice(&100u32.to_le_bytes());
-        assert!(parse(&bytes).is_err());
+    /// Declare the whole of the bytes as the file.
+    fn resize(bytes: &mut [u8]) {
+        let size = length(bytes.len() - 8);
+        bytes[4..8].copy_from_slice(&size);
+    }
+
+    fn good() -> Vec<u8> {
+        file(&[(b"junk", b"x"), (b"fmt ", MONO), (b"data", DATA)])
     }
 
     #[test]
     fn samples_come_from_the_data_chunk() {
-        let samples = parse(&file(1)).expect("a good file");
+        let samples = parse(&good()).expect("a good file");
+        assert_eq!(samples, [from_pcm16(i16::MAX), -1.0]);
         assert_eq!(
-            samples.iter().map(|s| s.to_bits()).collect::<Vec<_>>(),
-            [1.0f32, -1.0].map(f32::to_bits)
+            parse(&[&wav_header(2)[..], DATA].concat()).as_ref(),
+            Ok(&samples)
         );
     }
 
     #[test]
-    fn other_formats_and_cut_off_files_are_refused() {
-        assert!(parse(&file(2)).is_err());
-        let good = file(1);
-        assert!(parse(&good[..good.len() - 1]).is_err());
-        assert!(parse(&good[..40]).is_err());
-        assert!(parse(b"hello").is_err());
-        assert!(parse(b"RIFF\0\0\0\0WAVEdata\x02\0\0\0\0\0").is_err());
-        let mut empty = good[..good.len() - 4].to_vec();
-        empty[good.len() - 8] = 0;
-        set_riff_size(&mut empty);
-        assert!(parse(&empty).is_err());
+    fn riff_bounds_the_chunks() {
+        let mut bytes = good();
+        bytes.extend(b"outside RIFF");
+        assert!(parse(&bytes).is_ok());
+        let inside = bytes.len() - 8;
+        bytes[4..8].copy_from_slice(&length(inside + 1));
+        assert_eq!(parse(&bytes), Err(WavError::Truncated));
+        bytes[4..8].copy_from_slice(&length(0));
+        assert_eq!(parse(&bytes), Err(WavError::Truncated));
+    }
+
+    #[test]
+    fn a_file_cut_off_anywhere_says_so() {
+        let good = good();
+        for len in 12..good.len() {
+            assert_eq!(parse(&good[..len]), Err(WavError::Truncated), "{len}");
+            // Also if it declares the length it was cut to, unless that is the
+            // end of a chunk. The first chunk is whole without its padding.
+            let mut cut = good[..len].to_vec();
+            resize(&mut cut);
+            let expected = if [12, 21, 22, 46].contains(&len) {
+                WavError::NoData
+            } else {
+                WavError::Truncated
+            };
+            assert_eq!(parse(&cut), Err(expected), "{len}");
+        }
+        assert_eq!(parse(&good[..11]), Err(WavError::NotWav));
+        assert_eq!(parse(b"RIFF\x04\0\0\0AVI "), Err(WavError::NotWav));
+    }
+
+    #[test]
+    fn the_last_format_before_the_samples_counts() {
+        let short = &MONO[..8];
+        let stereo = WavError::UnsupportedFormat(Format {
+            encoding: 1,
+            channels: 2,
+            sample_rate: 44_100,
+            bits: 16,
+        });
+        let cases: [(&[&[u8]], _); 6] = [
+            (&[MONO], Ok(())),
+            (&[short, MONO], Ok(())),
+            (&[STEREO, MONO], Ok(())),
+            (&[MONO, STEREO], Err(stereo)),
+            (&[MONO, short], Err(WavError::NoFormat)),
+            (&[], Err(WavError::NoFormat)),
+        ];
+        for (formats, expected) in cases {
+            let mut chunks: Vec<_> = formats.iter().map(|&body| (b"fmt ", body)).collect();
+            assert_eq!(parse(&file(&chunks)), Err(WavError::NoData));
+            chunks.push((b"data", DATA));
+            assert_eq!(parse(&file(&chunks)).map(drop), expected);
+        }
+        assert_eq!(
+            stereo.to_string(),
+            "expected PCM with 16 bits, 16000 Hz and 1 channel, \
+             got PCM with 16 bits, 44100 Hz and 2 channels"
+        );
+    }
+
+    #[test]
+    fn the_samples_must_be_whole_and_present() {
+        let with = |data| parse(&file(&[(b"fmt ", MONO), (b"data", data)]));
+        assert_eq!(with(&DATA[..3]), Err(WavError::PartialSample));
+        assert_eq!(with(&[]), Err(WavError::Empty));
+    }
+
+    #[test]
+    fn a_failed_read_names_the_file_and_leaves_the_cause_to_its_source() {
+        use std::error::Error;
+
+        let missing = read(Path::new("no such file.wav")).expect_err("missing");
+        assert!(matches!(missing, ReadError::Io { .. }));
+        assert_eq!(missing.to_string(), "cannot read no such file.wav");
+        let cause = missing.source().expect("why");
+        assert!(cause.is::<std::io::Error>());
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let other = read(&path).expect_err("not audio");
+        assert_eq!(other.to_string(), format!("cannot use {}", path.display()));
+        let cause = other.source().expect("why");
+        assert_eq!(cause.downcast_ref(), Some(&WavError::NotWav));
     }
 }

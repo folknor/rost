@@ -1,4 +1,4 @@
-use crate::error::{Result, ensure};
+use super::error::{Result, ensure};
 use crate::wake::{BINS, FRAMES, SAMPLES, accumulate, file};
 
 const WINDOW: usize = 512;

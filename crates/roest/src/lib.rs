@@ -19,8 +19,6 @@
 #[doc = include_str!("../README.md")]
 struct Readme;
 
-#[cfg(any(feature = "wake", feature = "wav"))]
-mod error;
 // With only one of its two users, the other's parts of the reader go unused.
 // The default build, with both, still fails on truly dead code.
 #[cfg(any(feature = "vad", feature = "wake"))]

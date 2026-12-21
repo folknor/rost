@@ -2,7 +2,7 @@
 //! either one or three rows. Each pool consumes one or two. Together they
 //! advance by one hop for each result.
 
-use crate::error::{Context, Result, bail, ensure};
+use super::error::{Context, Result, bail, ensure};
 use crate::onnx::{Graph, Node, Value};
 use crate::wake::{BINS, DIM, Embedding, FRAMES, accumulate, file};
 

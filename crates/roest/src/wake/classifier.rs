@@ -4,8 +4,8 @@
 
 mod read;
 
+use super::error::{Context, Result, ensure};
 use crate::Probability;
-use crate::error::{Context, Result, ensure};
 use crate::wake::{DIM, Embedding, accumulate};
 
 pub struct Classifier {

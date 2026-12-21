@@ -7,6 +7,7 @@
 mod classifier;
 mod detector;
 mod embedding;
+mod error;
 mod file;
 #[cfg(test)]
 pub(crate) mod fixtures;
@@ -14,10 +15,10 @@ mod front_end;
 mod mel;
 mod threshold;
 
-pub use crate::error::{Error, Result};
 pub use crate::onnx::recognize::ModelError;
 pub use classifier::Classifier;
 pub use detector::{Detector, Score, Word};
+pub use error::{Error, Result};
 pub use front_end::{ENCODER_FILE, FrontEnd, MEL_FILE};
 pub use threshold::ThresholdSource;
 

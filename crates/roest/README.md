@@ -3,7 +3,8 @@
 Speech detection, wake words and text while someone speaks, in pure Rust. No C, no C++, no
 native libraries. The only dependency is `roest-whisper`, for `transcribe` and thus `live`.
 
-All audio is 16 kHz mono `f32`. Models are read from the bytes of their files, which you
+All audio is 16 kHz mono `f32` with a full scale of 1. `audio::from_pcm16` converts 16-bit
+samples, dividing by 32768. Models are read from the bytes of their files, which you
 download yourself: Silero VAD and openWakeWord as ONNX, Whisper as GGML.
 
 ## Features
@@ -20,7 +21,8 @@ All are on by default. Each is a module of the same name.
   and renders the pieces of a recording with `FinalText`. It works without a listener.
 - `live` uses `listen` and `transcribe` for text while someone speaks, telling the
   text that will not change apart from the text that may, and the final text at the end.
-- `wav`: reading and writing PCM-16 WAV files.
+- `wav`: reading and writing 16 kHz mono PCM-16 WAV files. A `WavError` tells a file in another
+  format from one that is damaged.
 
 Nothing in the library logs. A listener can be given an observer, which gets what is worth
 reporting. `WakeWords::process` reports all classifications for a chunk together.
@@ -51,11 +53,10 @@ starts the VAD afresh on the next wake.
 
 ```rust,no_run
 use std::sync::Arc;
-use std::time::Duration;
 
 use roest::listen::{Listener, WakeWords, Word, Words};
 use roest::live::{Decoders, Dictation, Settings, Source, Update};
-use roest::vad::{EndpointOptions, Silero, Threshold};
+use roest::vad::{EndpointOptions, Silero};
 use roest::wake::{FrontEnd, ThresholdSource};
 use roest_whisper::{Engine, EngineOptions, Language, TranscribeOptions};
 
@@ -72,14 +73,8 @@ fn listener() -> Result<Listener> {
     // Use the submit and cancel fields of Words for optional ending words.
     let words = WakeWords::new(front_end, Words::wake_only(wake));
     let vad = Silero::from_bytes(&read("models/vad/silero_vad.onnx")?)?.stream();
-    let endpoint = EndpointOptions {
-        threshold: Threshold::default(),
-        silence: Duration::from_secs(2),
-        min_speech: Duration::from_millis(250),
-        no_speech_timeout: Duration::from_secs(5),
-        max: Duration::from_secs(300),
-    };
-    Ok(Listener::new(words, vad, endpoint))
+    // About two seconds of silence after speech end a dictation, and five minutes in any case.
+    Ok(Listener::new(words, vad, EndpointOptions::default()))
 }
 
 fn dictate(microphone: impl Iterator<Item = Vec<f32>>) -> Result<()> {

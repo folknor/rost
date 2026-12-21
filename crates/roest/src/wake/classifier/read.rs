@@ -6,8 +6,8 @@
 use std::path::Path;
 
 use super::{Classifier, Dense, Hidden, Network};
-use crate::error::{Context, Result, bail, ensure};
 use crate::onnx::{Graph, Model, Node, Value};
+use crate::wake::error::{Context, Result, bail, ensure};
 use crate::wake::{DIM, file};
 
 impl Classifier {
