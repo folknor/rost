@@ -185,7 +185,7 @@ impl<'a> Session<'a> {
             for (i, &temperature) in temperatures.iter().enumerate().take(end).skip(self.started) {
                 self.active.push(Attempt::new(Choice::Draw {
                     temperature,
-                    random: Random::new(i as u64),
+                    random: Random::for_attempt(i, model.context_limit()),
                 }));
             }
             self.started = end;

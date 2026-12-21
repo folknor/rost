@@ -297,13 +297,22 @@ fn draw(isa: Isa, scores: &[f32], temperature: f32, random: &mut Random) -> u32 
 pub(super) struct Random(u64);
 
 impl Random {
+    const INCREMENT: u64 = 0x9e37_79b9_7f4a_7c15;
+
+    /// Reserve a full context of draws for each ladder position. There
+    /// is at least one prompt token, so even the last choice fits.
+    pub fn for_attempt(index: usize, context: usize) -> Self {
+        let skip = (index as u64).wrapping_mul(context as u64);
+        Self::new(Self::INCREMENT.wrapping_mul(skip))
+    }
+
     pub fn new(seed: u64) -> Self {
         Self(seed)
     }
 
     /// From 0 up to but not including 1.
     fn next(&mut self) -> f64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        self.0 = self.0.wrapping_add(Self::INCREMENT);
         let mut x = self.0;
         x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
@@ -318,6 +327,17 @@ impl Random {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_temperature_has_its_own_context_of_draws() {
+        let mut sequence = Random::new(0);
+        for index in 0..5 {
+            let mut attempt = Random::for_attempt(index, 448);
+            for _ in 0..448 {
+                assert_eq!(attempt.next().to_bits(), sequence.next().to_bits());
+            }
+        }
+    }
 
     #[test]
     fn the_likeliest_tokens_come_in_order() {
