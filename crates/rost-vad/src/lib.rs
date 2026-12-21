@@ -20,6 +20,7 @@ mod cut;
 mod endpoint;
 mod error;
 mod file;
+mod frame;
 mod network;
 mod silero;
 mod threshold;
@@ -28,6 +29,7 @@ pub use clip::{ClipOptions, speech_ranges};
 pub use cut::{Cut, cut_point};
 pub use endpoint::{End, EndpointOptions, Endpointer};
 pub use error::{Error, OptionError, Result};
+pub use frame::FrameBuffer;
 pub use silero::{Silero, Stream};
 pub use threshold::Threshold;
 

@@ -3,7 +3,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use rost_vad::{End, Endpointer, FRAME_SAMPLES};
+use rost_vad::{End, Endpointer, FRAME_SAMPLES, FrameBuffer};
 use serde::{Deserialize, Serialize};
 
 use crate::audio::AudioStream;
@@ -303,13 +303,11 @@ fn record(
     let mut endpointer = Endpointer::new(&vad_config.endpoint(MAX_SAMPLE_SECONDS));
     let mut embeddings = Vec::new();
     let mut total_samples = 0usize;
-    let mut partial: Vec<f32> = Vec::new();
+    let mut partial = FrameBuffer::default();
     loop {
         let chunk = recv()?;
-        partial.extend_from_slice(&chunk);
-        let (frames, rest) = partial.as_chunks::<FRAME_SAMPLES>();
-        let consumed = partial.len() - rest.len();
-        for frame in frames {
+        let mut samples = chunk.as_slice();
+        while let Some(frame) = partial.next(&mut samples) {
             let end = endpointer.push(Some(speech_probability(frame)?));
             embeddings.extend(embed(frame)?);
             total_samples += frame.len();
@@ -321,7 +319,6 @@ fn record(
                 Some(_) => return Ok(None),
             }
         }
-        partial.drain(..consumed);
     }
 }
 

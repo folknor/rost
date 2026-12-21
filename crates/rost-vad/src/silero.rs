@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::network::{Network, State};
-use crate::{ClipOptions, Error, FRAME_SAMPLES, Result, file, speech_ranges};
+use crate::{ClipOptions, Error, FRAME_SAMPLES, FrameBuffer, Result, file, speech_ranges};
 
 /// No audio with a full scale of 1 has samples beyond this. Far beyond it the network's numbers
 /// overflow. Loud audio in whole numbers of 16 bits, not scaled down, also ends up here.
@@ -56,11 +56,13 @@ impl Silero {
     /// The probability of speech in every frame of a clip. Silence is added to fill the last one.
     pub fn probabilities(&self, clip: &[f32]) -> Result<Vec<f32>> {
         let mut stream = self.stream();
-        let (frames, rest) = clip.as_chunks();
-        let mut probabilities = Vec::with_capacity(frames.len() + 1);
-        for frame in frames {
+        let mut samples = clip;
+        let mut frames = FrameBuffer::default();
+        let mut probabilities = Vec::with_capacity(clip.len().div_ceil(FRAME_SAMPLES));
+        while let Some(frame) = frames.next(&mut samples) {
             probabilities.push(stream.push(frame)?);
         }
+        let rest = frames.tail();
         if !rest.is_empty() {
             let mut last = [0.0; FRAME_SAMPLES];
             last[..rest.len()].copy_from_slice(rest);

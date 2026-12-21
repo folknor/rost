@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use rost_vad::{End, FRAME_SAMPLES};
+use rost_vad::{End, FRAME_SAMPLES, FrameBuffer};
 use tracing::{info, warn};
 
 use crate::config::{VadConfig, WakeWordConfig};
@@ -35,7 +35,7 @@ pub struct Listener<'a> {
     vad_failures: usize,
     dictation_id: u64,
     /// Audio waiting to become a whole frame.
-    partial: Vec<f32>,
+    partial: FrameBuffer,
     dictation: Option<Dictation>,
 }
 
@@ -53,7 +53,7 @@ impl<'a> Listener<'a> {
             vad: SileroVad::new(config).context("Failed to initialize Silero VAD")?,
             vad_failures: 0,
             dictation_id: 0,
-            partial: Vec::new(),
+            partial: FrameBuffer::default(),
             dictation: None,
         })
     }
@@ -62,19 +62,15 @@ impl<'a> Listener<'a> {
     ///
     /// Events go to `handle` before any later audio is looked at. If it returns
     /// `false`, the current dictation is dropped.
-    pub fn process(&mut self, audio: &[f32], mut handle: impl FnMut(Event) -> bool) {
-        self.partial.extend_from_slice(audio);
+    pub fn process(&mut self, mut audio: &[f32], mut handle: impl FnMut(Event) -> bool) {
         let mut partial = std::mem::take(&mut self.partial);
-        let (frames, rest) = partial.as_chunks::<FRAME_SAMPLES>();
-        let consumed = partial.len() - rest.len();
-        for frame in frames {
+        while let Some(frame) = partial.next(&mut audio) {
             if let Some(event) = self.frame(frame)
                 && !handle(event)
             {
                 self.dictation = None;
             }
         }
-        partial.drain(..consumed);
         self.partial = partial;
     }
 
@@ -87,7 +83,7 @@ impl<'a> Listener<'a> {
         Some(if dictation.has_speech() {
             Event::Finished {
                 reason,
-                audio: dictation.finish(&tail),
+                audio: dictation.finish(tail.tail()),
             }
         } else {
             Event::Abandoned { reason }

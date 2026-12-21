@@ -38,7 +38,7 @@
 
 use std::ops::Range;
 
-use rost_vad::{FRAME_SAMPLES, SAMPLE_RATE, Stream, Threshold};
+use rost_vad::{FRAME_SAMPLES, FrameBuffer, SAMPLE_RATE, Stream, Threshold};
 use rost_whisper::{Cancel, Engine, PreparedOptions, Result, Transcript};
 
 mod boundary;
@@ -68,7 +68,7 @@ pub struct Live {
     detector: Option<Stream>,
     boundary: Boundary,
     /// Samples waiting for a complete detector frame.
-    partial: Vec<f32>,
+    partial: FrameBuffer,
     inputs: job::Inputs,
     pieces: Vec<Piece>,
     preview: Preview,
@@ -125,7 +125,7 @@ impl Live {
         Self {
             detector,
             boundary: Boundary::new(threshold),
-            partial: Vec::new(),
+            partial: FrameBuffer::default(),
             inputs: job::Inputs::default(),
             pieces: Vec::new(),
             preview: Preview::default(),
@@ -187,24 +187,11 @@ impl Live {
         if self.boundary.ended() {
             return;
         }
-        if !self.partial.is_empty() {
-            let need = FRAME_SAMPLES - self.partial.len();
-            if samples.len() < need {
-                self.partial.extend_from_slice(samples);
-                return;
-            }
-            let mut partial = std::mem::take(&mut self.partial);
-            partial.extend_from_slice(&samples[..need]);
-            self.frame(partial.as_slice().try_into().expect("a whole frame"));
-            partial.clear();
-            self.partial = partial;
-            samples = &samples[need..];
-        }
-        let (frames, rest) = samples.as_chunks::<FRAME_SAMPLES>();
-        for frame in frames {
+        let mut partial = std::mem::take(&mut self.partial);
+        while let Some(frame) = partial.next(&mut samples) {
             self.frame(frame);
         }
-        self.partial.extend_from_slice(rest);
+        self.partial = partial;
     }
 
     fn frame(&mut self, frame: &[f32; FRAME_SAMPLES]) {
@@ -306,7 +293,7 @@ impl Live {
         if self.boundary.ended() {
             return;
         }
-        let piece = self.boundary.finish(&self.partial);
+        let piece = self.boundary.finish(self.partial.tail());
         self.partial.clear();
         if !piece.quiet
             && let Some(shown) = self.preview.shown(piece.range.start)
@@ -428,7 +415,7 @@ impl Live {
             committed_range,
             tentative,
             tentative_range,
-            received: self.boundary.audio().len() + self.partial.len(),
+            received: self.boundary.audio().len() + self.partial.tail().len(),
             done: self.boundary.ended() && pending.is_none(),
         }
     }
