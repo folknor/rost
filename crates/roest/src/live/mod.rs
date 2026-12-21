@@ -33,12 +33,6 @@
 
 use std::ops::Range;
 
-use crate::vad::FrameBuffer;
-#[cfg(test)]
-use crate::vad::{FRAME_SAMPLES, SAMPLE_RATE, Stream, Threshold};
-#[cfg(test)]
-use roest_whisper::Transcript;
-
 mod dictation;
 mod job;
 mod listener;
@@ -60,14 +54,9 @@ pub(crate) use job::Job;
 use listener::{ListenerEvent, LiveListener};
 use text::TextState;
 
-/// One recording divided into pieces, and the text of each. The listener
-/// feeds and cuts the recording; a test can also feed one itself.
+/// A recording that has ended, with jobs possibly still in flight.
 pub(crate) struct Live {
-    #[cfg(test)]
-    detector: Option<Stream>,
     boundary: Boundary,
-    /// Samples waiting for a complete detector frame.
-    partial: FrameBuffer,
     text: TextState,
 }
 
@@ -128,13 +117,7 @@ impl Live {
     /// A recording that the listener has ended, with its text so far.
     fn ended(boundary: Boundary, text: TextState) -> Self {
         debug_assert!(boundary.ended());
-        Self {
-            #[cfg(test)]
-            detector: None,
-            boundary,
-            partial: FrameBuffer::default(),
-            text,
-        }
+        Self { boundary, text }
     }
 
     pub fn job(&mut self) -> Option<Job> {
@@ -142,107 +125,13 @@ impl Live {
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        let received = self.boundary.audio().len() + self.partial.tail().len();
+        let received = self.boundary.audio().len();
         self.text.snapshot(&self.boundary, received)
     }
 }
 
-/// A recording a test feeds itself, to try the text's rules without a
-/// listener. It cuts a full piece when the next frame arrives.
 #[cfg(test)]
 impl Live {
-    /// `detector` hears the audio from its start. Without one, no frame is taken for speech or
-    /// silence, so nothing is shown before the end.
-    pub fn new(detector: Option<Stream>, threshold: Threshold) -> Self {
-        Self {
-            detector,
-            boundary: Boundary::new(threshold),
-            partial: FrameBuffer::default(),
-            text: TextState::new(false),
-        }
-    }
-
-    /// Prepare for a possible [`Self::end_before_submit`] after a clear pause.
-    #[must_use]
-    pub fn with_submit_word(mut self) -> Self {
-        self.text.with_submit_word();
-        self
-    }
-
-    /// Adds audio. A full piece stays open until the next whole frame,
-    /// so ending at exactly [`crate::segmentation::PIECE_FRAMES`] still gives one piece.
-    /// Audio that arrives after the recording has ended is ignored.
-    pub fn push(&mut self, mut samples: &[f32]) {
-        if self.boundary.ended() {
-            return;
-        }
-        let mut partial = std::mem::take(&mut self.partial);
-        while let Some(frame) = partial.next(&mut samples) {
-            self.frame(frame);
-        }
-        self.partial = partial;
-    }
-
-    fn frame(&mut self, frame: &[f32; FRAME_SAMPLES]) {
-        let probability = self.detector.as_mut().and_then(|d| d.push(frame).ok());
-        self.judged(frame, probability);
-    }
-
-    /// Standalone, a full piece is cut when the next frame arrives, before
-    /// that frame is added.
-    fn judged(&mut self, frame: &[f32; FRAME_SAMPLES], probability: Option<f32>) {
-        if let Some(piece) = self.boundary.cut() {
-            self.text.cut(piece);
-        }
-        self.boundary.push_frame(frame, probability);
-        self.text.prepare(&self.boundary);
-    }
-
-    /// Finish with all the samples received, including trailing silence.
-    pub fn end(&mut self) {
-        if self.boundary.ended() {
-            return;
-        }
-        let piece = self.boundary.finish(self.partial.tail());
-        self.partial.clear();
-        self.text.end(piece);
-    }
-
-    /// End after a submit detection. Remove only a short last word clearly
-    /// separated from the dictation, and report whether it was removed.
-    /// As in the listener, never undo a piece cut to remove a split word.
-    pub fn end_before_submit(&mut self) -> bool {
-        if self.boundary.ended() {
-            return false;
-        }
-        let removed = self.boundary.remove_last_word();
-        if removed {
-            self.partial.clear();
-            self.text.word_removed();
-        }
-        self.end();
-        removed
-    }
-
-    /// Accept only a result for the request still outstanding. A worker may
-    /// finish just before a cancellation and deliver its answer afterwards.
-    pub fn apply(&mut self, job: &Job, transcript: &Transcript) {
-        self.text.apply(job, transcript);
-    }
-
-    /// The final text of a piece. Ignored for a request no longer
-    /// outstanding. Given a preview, it releases the request as
-    /// [`Self::abandon`] does, since a preview has no final text.
-    pub fn apply_final(&mut self, job: &Job, text: String) {
-        self.text.apply_final(job, text);
-    }
-
-    /// Give up a job, which is handed out again if still needed, with no
-    /// limit. Unlike [`Self::retry`], it never fails a piece.
-    pub fn abandon(&mut self, job: &Job) {
-        self.text.release(job);
-    }
-
     /// The final text, once [`Snapshot::done`]. Pieces whose final failed
     /// are left out; [`Snapshot::committed_with`] marks them.
     pub fn text(&self) -> Option<String> {

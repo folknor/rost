@@ -1,6 +1,6 @@
 use super::*;
-use crate::listen::{Heard, Observation, Script as Scores, lose, record};
-use crate::segmentation::{PIECE_FRAMES, Recording};
+use crate::listen::{Heard, Observation, Recording, Script as Scores, lose, record};
+use crate::segmentation::PIECE_FRAMES;
 use crate::vad::{EndpointOptions, FRAME_SAMPLES, Threshold};
 
 const SPEECH: Option<f32> = Some(0.9);
@@ -81,7 +81,7 @@ impl Script {
         self.dictations += 1;
         self.frames = 0;
         let mut driver = driver!(self);
-        self.recording = Some(Recording::new(Threshold::default(), Some(&endpoint())));
+        self.recording = Some(Recording::endpointed(&endpoint()));
         let started = listen::Event::Started {
             dictation_id: self.dictations,
         };
@@ -420,16 +420,24 @@ fn a_failed_speculative_final_is_asked_again_whenever_it_fails() {
 
 #[test]
 fn abandon_gives_a_final_back_without_limit_or_gap() {
-    let mut live = Live::new(None, Threshold::default());
-    live.push(&[0.25; 20 * FRAME_SAMPLES]);
-    live.end();
+    let mut script = Script::new();
+    script.wake();
+    script.feed(&[SPEECH; 20]);
+    script.lost(0);
     for _ in 0..10 {
-        let job = live.job().expect("asked again");
-        live.abandon(&job);
+        let job = script.job().expect("asked again");
+        script.sessions.with(&job, |text| text.release(&job));
     }
-    let job = live.job().expect("asked again");
-    live.apply_final(&job, "hei".into());
-    let snapshot = live.snapshot();
+    let job = script.job().expect("asked again");
+    script
+        .sessions
+        .with(&job, |text| text.apply_final(&job, "hei".into()));
+    let snapshot = script
+        .sessions
+        .pop_finished()
+        .expect("done")
+        .live
+        .snapshot();
     assert!(snapshot.done && snapshot.gaps.is_empty());
     assert_eq!(snapshot.committed, "hei");
 }

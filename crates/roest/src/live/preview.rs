@@ -1,17 +1,9 @@
 use std::ops::Range;
 
-use crate::vad::{FRAME_SAMPLES, SAMPLE_RATE, cut_point};
-
 use crate::live::job::{Inputs, Job, Pending};
 use crate::segmentation::Boundary;
 use crate::transcribe::join;
-
-// Refresh the tail, usually rolling over at a pause between 6 and 8 s.
-// If the worker falls behind, cover the backlog in order, at most 10 s
-// per decode. All of this text remains tentative.
-const PREFER: usize = 6 * SAMPLE_RATE;
-const ROLL: usize = 8 * SAMPLE_RATE;
-const LIMIT: usize = 10 * SAMPLE_RATE;
+use crate::vad::FRAME_SAMPLES;
 
 /// Consecutive, disjoint previews of a single growing piece. Keep the text
 /// before the window for display only. Scheduling follows the latest
@@ -33,15 +25,7 @@ impl Preview {
     /// A cut can leave more than one preview window after it. Keep the
     /// earlier display until all the speech it covered has a replacement.
     pub fn missing(&self, through: usize, boundary: &Boundary) -> bool {
-        let open = boundary.open();
-        let start = self.visible_end.max(open);
-        // The held display comes from accepted jobs over whole frames
-        // already received. Its end remains within the recorded audio.
-        start < through
-            && boundary.probabilities()
-                [(start - open) / FRAME_SAMPLES..(through - open) / FRAME_SAMPLES]
-                .iter()
-                .any(|&p| boundary.is_speech(p))
+        boundary.has_speech(&(self.visible_end..through))
     }
 
     pub fn shown(&self, open: usize) -> Option<(Range<usize>, String)> {
@@ -91,47 +75,17 @@ impl Preview {
     }
 
     pub fn job(&mut self, inputs: &mut Inputs, boundary: &Boundary) -> Option<Job> {
-        let open = boundary.open();
-        let frames = boundary.probabilities();
-        let arrived = boundary.audio().len();
-        if self.pending.is_some() || self.range.end == arrived {
+        if self.pending.is_some() {
             return None;
         }
-        let through = self.range.end.saturating_sub(open) / FRAME_SAMPLES;
-        let pause = through >= 3
-            && frames[through - 3..through]
-                .iter()
-                .all(|&p| boundary.is_quiet(p));
-        let roll = self.range.len() >= ROLL || (self.range.len() >= PREFER && pause);
-        let mut start = if roll {
-            self.range.end
-        } else {
-            self.range.start.max(open)
-        };
-        let mut from = (start - open) / FRAME_SAMPLES;
-        // Never open a new preview on silence alone. A long silent stretch
-        // can exceed the limit. Leave a little lead-in for soft beginnings.
-        let first = frames[from..].iter().position(|&p| boundary.is_speech(p))?;
-        if first >= ROLL / FRAME_SAMPLES {
-            from += first - 10;
-            start = open + from * FRAME_SAMPLES;
-        }
-        let mut end = arrived;
-        if end - start > LIMIT {
-            let window = &frames[from..from + LIMIT / FRAME_SAMPLES];
-            let cut = cut_point(window, boundary.threshold(), ROLL / FRAME_SAMPLES);
-            end = open + (from + cut.at) * FRAME_SAMPLES;
-        }
-        // Below this the engine has too little audio to give text.
-        if end <= self.range.end || end - start < 4 * FRAME_SAMPLES {
-            return None;
-        }
-        let input = if start == open {
+        let range = boundary.preview(&self.range)?;
+        let start = range.start;
+        let input = if start == boundary.open() {
             &mut inputs.piece
         } else {
             &mut inputs.tail
         };
-        let mut job = Job::request(&mut self.pending, input, boundary.audio(), start..end, true);
+        let mut job = Job::request(&mut self.pending, input, boundary.audio(), range, true);
         // Only verify the last accepted preview of this same window.
         // Rolling the display never supplies a prefix for a new window.
         if start == self.range.start {

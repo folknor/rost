@@ -272,13 +272,10 @@ impl<F: FnMut(ListenerEvent) -> bool> RecordingHook for Driver<'_, F> {
     fn continued(&mut self, boundary: &Boundary, cut: Option<Sealed>) {
         // The listener's recording and the active text start and stop together.
         let active = self.sessions.active.as_mut().expect("an active dictation");
-        if let Some(cut) = cut {
-            if !cut.quiet {
-                self.cut = Some((cut.range.clone(), cut.forced));
-            }
-            active.text.cut(cut);
+        if let Some(piece) = cut.as_ref().filter(|piece| !piece.quiet) {
+            self.cut = Some((piece.range.clone(), piece.forced));
         }
-        active.text.prepare(boundary);
+        active.text.continued(boundary, cut);
     }
 
     fn finished(&mut self, boundary: Boundary, rest: Sealed, word_removed: bool) {
@@ -286,10 +283,7 @@ impl<F: FnMut(ListenerEvent) -> bool> RecordingHook for Driver<'_, F> {
             dictation_id,
             mut text,
         } = self.sessions.active.take().expect("an active dictation");
-        if word_removed {
-            text.word_removed();
-        }
-        text.end(rest);
+        text.end(rest, word_removed);
         self.ended = Some((dictation_id, Live::ended(boundary, text)));
     }
 

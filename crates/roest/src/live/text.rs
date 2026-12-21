@@ -5,9 +5,8 @@ use roest_whisper::Transcript;
 use crate::live::Snapshot;
 use crate::live::job::{Inputs, Job, Pending};
 use crate::live::preview::Preview;
-use crate::segmentation::{Boundary, PIECE_FRAMES, Sealed};
+use crate::segmentation::{Boundary, Sealed};
 use crate::transcribe::{FinalText, PieceText, join};
-use crate::vad::{FRAME_SAMPLES, SAMPLE_RATE};
 
 /// Attempts at the final of a cut piece that [`TextState::retry`] gives
 /// again before the piece counts as failed, so that a final that always
@@ -120,42 +119,21 @@ impl TextState {
     // word errors either way and medium had 15 whole, 17 in pieces.
     // One clip cannot justify changing the cut or stitching the texts.
     /// A full piece was cut off the boundary.
-    pub fn cut(&mut self, piece: Sealed) {
+    fn cut(&mut self, piece: Sealed) {
         self.held = self
             .preview
             .shown(piece.range.start)
             .filter(|(r, _)| r.end > piece.range.end);
-        self.cancel_preview();
         self.preview = Preview::default();
         self.seal(piece);
     }
 
-    /// Only an already known sample can be a candidate end. Ordinary silence
-    /// adds real samples right up to end(), so trimming or predicting a silent
-    /// tail would change the transcription. Near the piece limit, get a head start on the
-    /// likely cut. A longer pause can still move it.
-    pub fn prepare(&mut self, boundary: &Boundary) {
-        let frames = boundary.probabilities();
-        let open = boundary.open();
-        let submit = if self.submit {
-            boundary.last_word_start()
-        } else {
-            None
-        };
-        let at = submit.or_else(|| {
-            if frames.len() < PIECE_FRAMES - 2 * SAMPLE_RATE / FRAME_SAMPLES {
-                return None;
-            }
-            let cut = boundary.proposed_cut();
-            // The midpoint of a pause still growing would change every
-            // other frame. Wait until it has ended or the piece is full.
-            (frames.len() == PIECE_FRAMES
-                || frames[cut.at..].iter().any(|&p| !boundary.is_quiet(p)))
-            .then_some(cut.at)
-        });
-        let range = at
-            .filter(|&at| frames[..at].iter().any(|&p| !boundary.is_quiet(p)))
-            .map(|at| open..open + at * FRAME_SAMPLES);
+    /// Apply the cut before considering candidates in the remaining audio.
+    pub fn continued(&mut self, boundary: &Boundary, cut: Option<Sealed>) {
+        if let Some(piece) = cut {
+            self.cut(piece);
+        }
+        let range = boundary.candidate(self.submit);
         if self.candidate.as_ref().map(|p| &p.range) != range.as_ref() {
             // Dropping the old candidate revokes its request.
             self.candidate = range.map(Piece::new);
@@ -182,22 +160,17 @@ impl TextState {
     }
 
     /// The recording ended with `piece`.
-    pub fn end(&mut self, piece: Sealed) {
-        if !piece.quiet
+    pub fn end(&mut self, piece: Sealed, word_removed: bool) {
+        if word_removed {
+            // Nothing shown of the submit word may survive its removal.
+            self.held = None;
+        } else if !piece.quiet
             && let Some(shown) = self.preview.shown(piece.range.start)
         {
             self.held = Some(shown);
         }
-        self.cancel_preview();
         self.preview = Preview::default();
         self.seal(piece);
-    }
-
-    /// A submit word was removed from the end, and with it what was shown of it.
-    pub fn word_removed(&mut self) {
-        self.cancel_preview();
-        self.preview = Preview::default();
-        self.held = None;
     }
 
     /// Cut pieces and possible finals take priority over a fresh preview.

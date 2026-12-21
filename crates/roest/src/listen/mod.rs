@@ -9,6 +9,8 @@ mod embedding;
 #[cfg(feature = "live")]
 mod listener;
 mod observation;
+#[cfg(feature = "live")]
+mod recording;
 mod words;
 
 pub use crate::wake::Error;
@@ -20,4 +22,6 @@ pub(crate) use listener::{Event, RecordingHook};
 #[cfg(all(feature = "live", test))]
 pub(crate) use listener::{Script, lose, record};
 pub use observation::{Observation, Role};
+#[cfg(all(feature = "live", test))]
+pub(crate) use recording::{Progress, Recording};
 pub use words::{Heard, Score, WakeWords, Word};

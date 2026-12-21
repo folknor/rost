@@ -17,15 +17,12 @@ Filed from the hygiene hunt. This file covers `crates/rost-vad`, `crates/rost-on
 
 ## VL-006 - rost-live's piece and preview policy are private consts, partly unnamed, and the bench cannot sweep them
 
-- `boundary.rs`: `PIECE_FRAMES`, `MIN_PIECE_FRAMES`, `MIN_WORD_GAP` (a raw 10
-  with "320ms" in prose, unlike its neighbours, which are written as
-  `seconds * SAMPLE_RATE / FRAME_SAMPLES`), `MAX_WORD_FRAMES`.
-- `preview.rs`: `PREFER` (6 s), `ROLL` (8 s) and `LIMIT` (10 s) are named. The
-  3-frame pause test, the 10-frame lead-in (`first - 10`), the 4-frame minimum
-  job (`4 * FRAME_SAMPLES`) and the 8-frame hold for agreement are not.
-- `lib.rs` `prepare`: `PIECE_FRAMES - 2 * SAMPLE_RATE / FRAME_SAMPLES` is a 2 s
-  head start before a forced cut. It equals `MAX_WORD_FRAMES` by coincidence and
-  means something else (call it `CUT_HEAD_START`).
+- `segmentation.rs` sets the piece limits, submit word gap and length,
+  the 2 s head start for a speculative cut and the preview window. Preview
+  rolls at a pause of at least 3 frames after 6 s or unconditionally after 8 s,
+  covers at most 10 s, keeps 10 frames of lead-in after long silence and
+  needs at least 4 frames of audio.
+- `live/preview.rs` holds a guess for agreement for up to 8 frames.
 - `transcribe::policy::preview_options` overrides the caller's search, timestamps, fallback
   and audio context with greedy search, no timestamps, no fallback and
   `Fit { margin: 100, minimum: 0 }`.
@@ -34,19 +31,13 @@ None of it is injected: `Dictation::start` takes a `Source`, the `Decoders` and
 `Settings`, and the threshold comes with the source. A second program that wants
 beam previews or a smaller margin has to fork the crate. `brokkr bench live`
 measures exactly the latency and revisions these knobs trade, but cannot sweep
-them. The lead-in subtraction cannot underflow only because
-`ROLL / FRAME_SAMPLES` (250) is above 10. Lowering `ROLL` or making the lead-in a
-tunable would underflow it (a panic in debug, a wrap in release). Suggested: a
-`LiveOptions` (piece policy plus preview policy) with documented units, passed
-in `Settings`, and bench flags or a TOML for it. `PIECE_FRAMES` and
-`MIN_PIECE_FRAMES` may stay fixed, since they define the rule røst types by. Use
-`first.saturating_sub(LEAD_IN)`, or a const assert `LEAD_IN < ROLL / FRAME_SAMPLES`.
-Enforcement: the struct, the const assert. (live 1.4, 1.7, 2.1, 2.2, 2.3)
+them. Consider passing
+`LiveOptions` (piece policy plus preview policy) with documented units
+in `Settings` and adding bench flags or a TOML for it. `PIECE_FRAMES` and
+`MIN_PIECE_FRAMES` may stay fixed, since they define the rule røst types by.
+(live 1.4, 1.7, 2.1, 2.2, 2.3)
 
-The design hunt (live T4, D10; vad 2.1) found the same constants from the unit
-side: `preview.rs` writes durations in samples, then converts with `ROLL /
-FRAME_SAMPLES` and `LIMIT / FRAME_SAMPLES` (312.5 truncated to 312) beside bare
-`8 * FRAME_SAMPLES`, `4 * FRAME_SAMPLES`, `first - 10` and `through >= 3`, and
+The design hunt (live T4, D10; vad 2.1) also found that
 `preview_options` forces `policy::fit(policy::CONTEXT_MARGIN)` whatever the
 final options are. The rounding is CON-002 and the margin's readers CON-008 in
 `notes/consolidations.md`.
@@ -69,7 +60,7 @@ for a hint, since correctness rests on the `Arc::ptr_eq` check in `apply_final`.
 
 Cut placement is chosen at three sites that share `cut_point` but pick
 "earliest" and the window ad hoc: `Boundary::proposed_cut` (earliest
-`MIN_PIECE_FRAMES`), `preview.rs` (`ROLL / FRAME_SAMPLES`) and `vad/clip.rs`.
+`MIN_PIECE_FRAMES`), `Boundary::preview` (`ROLL`) and `vad/clip.rs`.
 `Dictation::push` accepts any `&[f32]` with no rate, so audio at the wrong rate
 gives a wrong answer silently: a rate checked at `Dictation::start`, or a 16 kHz
 mono buffer type (CON-001). The job kind behind it is STR-018, the flag that

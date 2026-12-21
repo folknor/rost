@@ -1,6 +1,7 @@
+use super::recording::{Progress, Recording};
 use crate::listen::{Heard, Observation, Role, WakeWords};
-use crate::segmentation::{Boundary, Recording, Sealed};
-use crate::vad::{End, EndpointOptions, FRAME_SAMPLES, FrameBuffer, Stream, Threshold};
+use crate::segmentation::{Boundary, Sealed};
+use crate::vad::{EndpointOptions, FRAME_SAMPLES, FrameBuffer, Stream, Threshold};
 
 /// What happened in the audio. The audio itself stays in the recording, whose
 /// ranges count from its start; the hook reads it from there.
@@ -147,7 +148,7 @@ impl Listener {
             && len > 0
         {
             *started = true;
-            self.dictation = Some(Recording::new(*threshold, None));
+            self.dictation = Some(Recording::open_ended(*threshold));
             self.dictation_id += 1;
             let dictation_id = self.dictation_id;
             self.observe(start, Observation::RecordingStarted { dictation_id });
@@ -264,7 +265,7 @@ impl Listener {
             if let Ears::Models { vad, .. } = &mut self.ears {
                 vad.reset();
             }
-            self.dictation = Some(Recording::new(endpoint.threshold, Some(endpoint)));
+            self.dictation = Some(Recording::endpointed(endpoint));
             self.dictation_id += 1;
             self.observe(
                 at,
@@ -307,9 +308,7 @@ impl Listener {
     }
 }
 
-/// One frame of a recording, scored and with the words heard in it. Returns
-/// the recording if it goes on. A full piece is cut here, on the frame that
-/// filled it, once nothing about the frame ends the recording.
+/// Hand this frame's outcome to the hook and return the recording if it continues.
 pub(crate) fn record<H: RecordingHook>(
     mut dictation: Recording,
     frame: &[f32; FRAME_SAMPLES],
@@ -318,48 +317,24 @@ pub(crate) fn record<H: RecordingHook>(
     hook: &mut H,
     observe: &mut dyn FnMut(Observation<'_>),
 ) -> (Option<Recording>, Option<Event>) {
-    let end = dictation.push(frame, probability);
-    if matches!(end, Some(End::Fault)) {
-        observe(Observation::VadFault);
-    }
-
-    if heard.cancel {
-        let reason = "cancel word";
-        return (None, Some(Event::Abandoned { reason }));
-    }
-    let mut word_removed = false;
-    let reason = if heard.submit {
-        word_removed = dictation.remove_last_word();
-        if !word_removed {
-            observe(Observation::SubmitWithoutPause);
+    match dictation.push(frame, probability, heard, observe) {
+        Progress::Continued(cut) => {
+            let forced = cut.as_ref().filter(|cut| !cut.quiet).map(|cut| cut.forced);
+            hook.continued(dictation.boundary(), cut);
+            if forced == Some(true) {
+                observe(Observation::ForcedCut);
+            }
+            (Some(dictation), forced.map(|_| Event::Piece))
         }
-        "submit word"
-    } else {
-        match end {
-            Some(End::Silence) => "silence",
-            Some(End::Limit) => "it reached the maximum length",
-            Some(End::Fault) if dictation.has_speech() => "the VAD keeps failing",
-            Some(End::Fault) => {
-                let reason = "the VAD keeps failing";
-                return (None, Some(Event::Abandoned { reason }));
-            }
-            Some(End::NoSpeech) => {
-                let reason = "no speech";
-                return (None, Some(Event::Abandoned { reason }));
-            }
-            None => {
-                let cut = dictation.cut();
-                let forced = cut.as_ref().filter(|cut| !cut.quiet).map(|cut| cut.forced);
-                hook.continued(dictation.boundary(), cut);
-                if forced == Some(true) {
-                    observe(Observation::ForcedCut);
-                }
-                return (Some(dictation), forced.map(|_| Event::Piece));
-            }
+        Progress::Finished {
+            reason,
+            word_removed,
+        } => {
+            finish(dictation, &[], word_removed, hook);
+            (None, Some(Event::Finished { reason }))
         }
-    };
-    finish(dictation, &[], word_removed, hook);
-    (None, Some(Event::Finished { reason }))
+        Progress::Abandoned { reason } => (None, Some(Event::Abandoned { reason })),
+    }
 }
 
 /// The audio stopped in the middle of a recording. `tail` is less than a frame.
@@ -369,7 +344,7 @@ pub(crate) fn lose<H: RecordingHook>(
     reason: &'static str,
     hook: &mut H,
 ) -> Event {
-    if dictation.has_speech() {
+    if dictation.qualified() {
         finish(dictation, tail, false, hook);
         Event::Finished { reason }
     } else {
@@ -378,7 +353,6 @@ pub(crate) fn lose<H: RecordingHook>(
 }
 
 fn finish<H: RecordingHook>(dictation: Recording, tail: &[f32], word_removed: bool, hook: &mut H) {
-    let mut boundary = dictation.into_boundary();
-    let rest = boundary.finish(tail);
+    let (boundary, rest) = dictation.finish(tail);
     hook.finished(boundary, rest, word_removed);
 }
