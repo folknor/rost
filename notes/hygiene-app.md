@@ -239,10 +239,3 @@ identify it. Exercise any new policy with two dictations and a delayed worker.
 on metadata errors such as permission denied, triggering the missing-file
 instruction even when the caller needs to fix access. Read once and reserve
 that instruction for `ErrorKind::NotFound`.
-
-## APP-166 - Report the routed speaker when playback uses the server default
-
-Playback failure diagnostics identify the configured sink, or say server
-default. When the server chooses the sink, the create-stream reply can
-identify the routed device. Preserve that identity after the stream opens so
-a later playback failure can name the speaker.

@@ -172,6 +172,7 @@ impl AudioPlayer {
         let spawned = std::thread::Builder::new()
             .name("wake-sound".into())
             .spawn(move || {
+                let mut routed_sink = None;
                 let result = Connection::open_with(|socket| {
                     let mut stop = stop
                         .lock()
@@ -182,7 +183,7 @@ impl AudioPlayer {
                 })
                 .and_then(|mut connection| {
                     connection.set_deadline(limit);
-                    connection.play(sink.as_deref(), &audio, rate)
+                    connection.play(sink.as_deref(), &audio, rate, &mut routed_sink)
                 });
                 let mut stop = stop
                     .lock()
@@ -191,7 +192,8 @@ impl AudioPlayer {
                 if let Err(e) = result
                     && !stop.stopping
                 {
-                    warn!(sink = sink.as_deref().unwrap_or("server default"), error = %format_args!("{e:#}"), "Could not play the sound");
+                    let sink = routed_sink.as_deref().or(sink.as_deref());
+                    warn!(sink = sink.unwrap_or("server default"), error = %format_args!("{e:#}"), "Could not play the sound");
                 }
             });
         match spawned {
@@ -229,7 +231,7 @@ impl Drop for AudioPlayer {
 fn play(audio: &[u8], rate: u32, sink: Option<&str>, limit: Duration) -> Result<()> {
     let mut connection = Connection::open()?;
     connection.set_deadline(limit);
-    connection.play(sink, audio, rate)
+    connection.play(sink, audio, rate, &mut None)
 }
 
 #[cfg(test)]

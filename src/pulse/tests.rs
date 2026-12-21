@@ -321,12 +321,42 @@ fn a_refusal_says_why() -> Result<()> {
     finish(server)
 }
 
+const PLAYBACK_SINK: &str = "test-speaker";
+
+fn playback_reply(w: Writer) -> Writer {
+    w.u32(CHANNEL)
+        .u32(0)
+        .u32(8)
+        .u32(64)
+        .u32(32)
+        .u32(8)
+        .u32(4)
+        .mono_float(44_100)
+        .u32(1)
+        .string(Some(PLAYBACK_SINK))
+        .bool(false)
+}
+
+#[test]
+fn playback_failure_retains_the_routed_sink() -> Result<()> {
+    let (mut connection, server) = connected(|mut fake| {
+        fake.expect(command::CREATE_PLAYBACK_STREAM, playback_reply)?;
+        let (sequence, _) = fake.read_command(command::DRAIN_PLAYBACK_STREAM)?;
+        fake.send(Writer::new(command::ERROR, sequence).u32(5))
+    })?;
+    let mut routed_sink = None;
+    let error = connection
+        .play(None, &[], 44_100, &mut routed_sink)
+        .expect_err("the server refused to drain the stream");
+    assert!(error.to_string().contains("no such device"), "{error}");
+    assert_eq!(routed_sink.as_deref(), Some(PLAYBACK_SINK));
+    finish(server)
+}
+
 #[test]
 fn playing_sends_only_what_is_asked_for_and_waits_for_the_end() -> Result<()> {
     let (mut connection, server) = connected(|mut fake| {
-        fake.expect(command::CREATE_PLAYBACK_STREAM, |w| {
-            w.u32(CHANNEL).u32(0).u32(8)
-        })?;
+        fake.expect(command::CREATE_PLAYBACK_STREAM, playback_reply)?;
         let mut heard = Vec::new();
         let mut sizes = Vec::new();
         loop {
@@ -348,7 +378,7 @@ fn playing_sends_only_what_is_asked_for_and_waits_for_the_end() -> Result<()> {
     })?;
     let samples = [0.1f32, 0.2, 0.3, 0.4, 0.5];
     let audio: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-    connection.play(None, &audio, 44_100)?;
+    connection.play(None, &audio, 44_100, &mut None)?;
     let (mut heard, sizes) = finish(server)?;
     assert_eq!(sizes, [8, 8, 4]);
     assert_eq!(take_samples(&mut heard, 5), samples);
