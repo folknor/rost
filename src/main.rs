@@ -106,7 +106,11 @@ enum Command {
     /// each dictation in it
     ProbeDictation { path: PathBuf },
     /// Listen on the microphone and show each dictation live instead of typing it
-    LiveTest,
+    LiveTest {
+        /// Hide the log below warnings, so only the dictations show. RUST_LOG still wins
+        #[arg(short, long)]
+        quiet: bool,
+    },
     /// Listen and detect a previously enrolled word in real time
     Detect {
         /// Name of the enrolled word to detect
@@ -124,20 +128,20 @@ enum Command {
     },
 }
 
-fn init_tracing() {
+fn init_tracing(default: &str) {
     use tracing_subscriber::EnvFilter;
     let filter = match audio::env::var("RUST_LOG") {
         Some(value) => match value.to_str() {
             Some(value) => EnvFilter::try_new(value).unwrap_or_else(|e| {
                 eprintln!("Invalid RUST_LOG: {e}");
-                EnvFilter::new("info")
+                EnvFilter::new(default)
             }),
             None => {
                 eprintln!("Invalid RUST_LOG: expected UTF-8");
-                EnvFilter::new("info")
+                EnvFilter::new(default)
             }
         },
-        None => EnvFilter::new("info"),
+        None => EnvFilter::new(default),
     };
     tracing_subscriber::fmt()
         .with_env_filter(filter)
@@ -171,8 +175,9 @@ struct DictationProbeConfig {
 }
 
 fn main() -> Result<()> {
-    init_tracing();
     let cli = Cli::parse();
+    let quiet = matches!(cli.command, Some(Command::LiveTest { quiet: true }));
+    init_tracing(if quiet { "warn" } else { "info" });
 
     if matches!(cli.command, Some(Command::Devices)) {
         for device in audio::list_devices()? {
@@ -212,7 +217,7 @@ fn main() -> Result<()> {
         Some(Command::ProbeDictation { path }) => {
             return run_probe_dictation(&path, &parse_config(&contents)?);
         }
-        Some(Command::LiveTest) => {
+        Some(Command::LiveTest { .. }) => {
             return live_test::run(&parse_config(&contents)?);
         }
         Some(Command::Detect {

@@ -6,6 +6,7 @@
 //! main loop. The text shown while speaking comes from `rost-live`, fed the same
 //! frames, with its jobs run on a worker thread.
 
+use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -67,6 +68,25 @@ struct Dictation {
     busy: bool,
     shown: Snapshot,
     started: Instant,
+    /// Terminal rows the live text takes up, 0 when it is not being drawn.
+    rows: usize,
+}
+
+/// Columns of the terminal on stdout, 80 if it is not a terminal.
+fn terminal_width() -> usize {
+    let mut size = libc::winsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: TIOCGWINSZ writes one winsize into the struct it is given.
+    let ok = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &raw mut size) } == 0;
+    if ok && size.ws_col > 0 {
+        usize::from(size.ws_col)
+    } else {
+        80
+    }
 }
 
 impl Dictation {
@@ -80,6 +100,7 @@ impl Dictation {
             busy: false,
             shown: Snapshot::default(),
             started: Instant::now(),
+            rows: 0,
         }
     }
 
@@ -115,23 +136,60 @@ impl Dictation {
         }
     }
 
+    /// Redraw the text so far in place of the last drawing, which may have
+    /// wrapped over several terminal rows.
+    #[allow(clippy::print_stdout)]
     fn show(&mut self) {
         let now = self.live.snapshot();
         if now.committed == self.shown.committed && now.tentative == self.shown.tentative {
             return;
         }
         let at = self.started.elapsed().as_secs_f32();
-        say(format_args!(
-            "{GREEN}{ON}{RESET} {at:5.1}s  {}{DIM}{}{}{RESET}",
-            now.committed,
-            if now.committed.is_empty() || now.tentative.is_empty() {
-                ""
-            } else {
-                " "
-            },
-            now.tentative
-        ));
+        let gap = if now.committed.is_empty() || now.tentative.is_empty() {
+            ""
+        } else {
+            " "
+        };
+        let head = format!("{ON} {at:5.1}s  ");
+        let length = head.chars().count()
+            + now.committed.chars().count()
+            + gap.len()
+            + now.tentative.chars().count();
+        let mut out = std::io::stdout().lock();
+        self.erase(&mut out);
+        // Ignore a closed terminal, like println! would not.
+        write!(
+            out,
+            "{GREEN}{head}{RESET}{}{DIM}{gap}{}{RESET}",
+            now.committed, now.tentative
+        )
+        .and_then(|()| out.flush())
+        .ok();
+        self.rows = length.div_ceil(terminal_width()).max(1);
         self.shown = now;
+    }
+
+    /// Move to the first row of the live text and clear it and everything below.
+    fn erase(&mut self, out: &mut impl Write) {
+        if self.rows == 0 {
+            return;
+        }
+        let up = self.rows - 1;
+        let moved = if up > 0 {
+            write!(out, "\r\x1b[{up}A\x1b[J")
+        } else {
+            write!(out, "\r\x1b[J")
+        };
+        moved.ok();
+        self.rows = 0;
+    }
+
+    /// Leave the live text on screen and move below it, before other output.
+    fn release(&mut self) {
+        if self.rows > 0 {
+            say(format_args!(""));
+            self.rows = 0;
+        }
     }
 
     /// Wait for the final text of everything said.
@@ -142,6 +200,7 @@ impl Dictation {
                 // A cancelled preview may still be out. Take it back so the
                 // next dictation starts with an idle worker.
                 self.collect(done, true);
+                self.release();
                 return text;
             }
             if !self.busy {
@@ -226,6 +285,9 @@ pub fn run(config: &Config) -> Result<()> {
                         } else {
                             "in a pause"
                         };
+                        if let Some(d) = &mut dictation {
+                            d.release();
+                        }
                         say(format_args!("{DIM}  (listener cut {how}){RESET}"));
                     }
                     Event::Finished { reason, .. } => ended = Some(Ok(reason)),
@@ -263,6 +325,7 @@ fn end(
     done: &Receiver<Done>,
     jobs: &Sender<Job>,
 ) {
+    d.release();
     match ended {
         Ok(reason) => {
             let took = d.started.elapsed().as_secs_f32();
