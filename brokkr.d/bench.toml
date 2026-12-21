@@ -40,6 +40,7 @@ threads = { integer = "u16", min = 1, default = "6", help = "threads to compute 
 beam = { integer = "u8", min = 1, max = 8, default = "5", help = "decoder beams, 1 for greedy decoding" }
 margin = { integer = "u16", default = "100", help = "encoder positions of silence after the audio when fitting" }
 encoder-weights = { choices = ["as-stored", "f32"], default = "as-stored", help = "the form of the encoder weights, only for rost" }
+audio-cache = { choices = ["f32", "bf16"], default = "f32", help = "the storage of the audio's keys and values, only for rost" }
 
 [bench_params.replay]
 slowdown = { number = true, min = 1, default = "1", help = "how many times longer each job takes on the clock" }
@@ -49,7 +50,11 @@ vad = { from = "data.vad", default_only = true, help = "the speech detector" }
 #
 #   brokkr bench --rounds 6 --versus engine transcribe --engine whisper.cpp,rost
 #
-# Compare audio cache storage using --versus engine and --engine rost,rost-bf16.
+# Compare audio cache storage:
+#
+#   brokkr bench --rounds 6 --versus audio-cache transcribe --engine rost --audio-cache f32,bf16
+#
+# Commit comparisons require both revisions to support this transcribe harness interface.
 #
 # One engine before and after a change:
 #
@@ -61,6 +66,7 @@ vad = { from = "data.vad", default_only = true, help = "the speech detector" }
 # each pass, and `load_us` that of the load. The first pass also pays for what the engine sets up
 # once and keeps.
 #
+# The record names the audio cache format for rost.
 # For rost builds reporting work, `work` counts one pass (both calls for fit-then-full).
 # For rost, threads is the engine count. For whisper.cpp, it is the configured count.
 # The harness verifies the counts repeat. `windows` excludes recovery, `overlap_frames`
@@ -93,8 +99,8 @@ vad = { from = "data.vad", default_only = true, help = "the speech detector" }
 #   brokkr run rost-bench -- score --folder brokkr.d/speech --model models/stt/nb-whisper-small-q5_0.bin
 #
 # scores the `npsc-` clips against their human transcripts in speech/fasit.json. It takes `--beam`
-# and `--fallback` as this bench does, and `--audio-cache f32` or `bf16` for the engines `rost` and
-# `rost-bf16`. It fits each window's context to the audio left, where this bench gives every window
+# and `--fallback` as this bench does, and the same `--audio-cache f32|bf16` as transcribe with rost.
+# It fits each window's context to the audio left, where this bench gives every window
 # the same, so on a clip it decodes in more than one window its text may differ from the verdict's.
 # With `--clean` it scores the text rost types instead of Whisper's own: without known
 # hallucinations and repetition loops, and decoded again where there is more text than fits.
@@ -112,16 +118,17 @@ vad = { from = "data.vad", default_only = true, help = "the speech detector" }
 uses = ["speech", "window"]
 script_file = "transcribe.lua"
 description = "Load a speech-to-text model and transcribe a recording many times"
-version = 5
+version = 6
 changelog = [
   { version = 2, note = "Committed made-up speech instead of dump.wav, passes per recording, and the context, margin, prompt and encoder weights as params" },
   { version = 3, note = "More passes for recordings that ran below 30 seconds on bygg" },
   { version = 4, note = "Actual rost thread count and whisper.cpp parameter setup outside pass timing" },
   { version = 5, note = "Prepare rost options and tokenize prompts once outside pass timing" },
+  { version = 6, note = "Separate the audio cache format from the engine and explicitly configure whisper.cpp decoding" },
 ]
 target = "rost-bench"
 profile = "release"
-params.engine = { choices = ["whisper.cpp", "rost", "rost-bf16"], required = true, help = "the engine to run" }
+params.engine = { choices = ["whisper.cpp", "rost"], required = true, help = "the engine to run" }
 params.fallback = { choices = ["on", "off"], default = "on", help = "on: decode a bad window again at higher temperatures, as røst does" }
 params.context = { choices = ["fit", "full", "fit-then-full"], default = "fit", help = "the audio context of a window" }
 params.prompt = { from = "data.prompts", default = "none", help = "text the model reads first; only rost" }
@@ -145,7 +152,6 @@ changelog = [{ version = 2, note = "More passes for recordings that ran below 30
 target = "rost-bench"
 profile = "release"
 params.context = { choices = ["fit", "full"], default = "fit", help = "fit: what the audio covers plus the margin; full: 30 s" }
-params.audio-cache = { choices = ["f32", "bf16"], default = "f32", help = "the storage of the audio's keys and values" }
 
 # Text while someone speaks: a recording replayed as if spoken now through roest::live::Dictation,
 # the driver røst and every other consumer runs, as one dictation with no wake word. Frames arrive

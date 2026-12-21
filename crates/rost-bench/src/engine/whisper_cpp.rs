@@ -1,0 +1,189 @@
+use std::path::Path;
+use std::time::Instant;
+
+use anyhow::{Context, Result, ensure};
+use roest_whisper::options::Thresholds;
+use roest_whisper::{Search, TranscribeOptions};
+use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+
+use super::{Outcome, Run};
+use crate::cli;
+
+pub fn transcribe(args: &Run<'_>, samples: &[f32], options: &TranscribeOptions) -> Result<Outcome> {
+    let mut params = parameters(options, args.threads.get().into())?;
+    // Without this whisper.cpp logs to stderr.
+    whisper_rs::install_logging_hooks();
+    let start = Instant::now();
+    let context = load(args.model)?;
+    let load = start.elapsed();
+
+    let audio_context = cli::positions(
+        options.audio_context,
+        samples.len(),
+        usize::try_from(context.n_audio_ctx())?,
+    )?;
+    let mut outcome = Outcome {
+        load,
+        passes: Vec::new(),
+        text: None,
+        // whisper.cpp exposes the configured thread count through FullParams only.
+        threads: args.threads.get().into(),
+        work: None,
+        audio_context,
+        build: format!(
+            "whisper.cpp {}, {}",
+            whisper_rs::WHISPER_CPP_VERSION,
+            whisper_rs::print_system_info().trim()
+        ),
+    };
+    params.set_audio_ctx(i32::try_from(audio_context)?);
+    for pass in 1..=args.passes.get() {
+        let start = Instant::now();
+        let mut state = context
+            .create_state()
+            .with_context(|| format!("pass {pass}: cannot create whisper.cpp state"))?;
+        state
+            .full(params.clone(), samples)
+            .with_context(|| format!("pass {pass}: whisper.cpp transcription failed"))?;
+        let mut text = String::new();
+        for i in 0..state.full_n_segments() {
+            let segment = state.get_segment(i).context("a segment is missing")?;
+            text.push_str(&segment.to_str_lossy()?);
+        }
+        outcome.passes.push(start.elapsed());
+        let text = text.trim();
+        ensure!(
+            outcome.text.get_or_insert_with(|| text.to_owned()) == text,
+            "pass {pass} produced different text than pass 1"
+        );
+    }
+    Ok(outcome)
+}
+
+fn load(path: &Path) -> Result<WhisperContext> {
+    WhisperContext::new_with_params(path, WhisperContextParameters::default())
+        .with_context(|| format!("cannot load {}", path.display()))
+}
+
+fn parameters(options: &TranscribeOptions, threads: i32) -> Result<FullParams<'static, 'static>> {
+    options.validate()?;
+    let TranscribeOptions {
+        language,
+        prompt,
+        search,
+        audio_context: _, // Resolved against the loaded model and recording.
+        timestamps,
+        recover_missed_speech,
+        suppress_non_speech,
+        max_tokens,
+        stop_on_repetition,
+        fallback_temperatures,
+        thresholds:
+            Thresholds {
+                avg_logprob,
+                no_speech_prob,
+                entropy,
+            },
+    } = options;
+    ensure!(
+        prompt.trim().is_empty(),
+        "whisper.cpp comparison requires an empty prompt"
+    );
+    ensure!(
+        max_tokens.is_none(),
+        "whisper.cpp has a per-segment token limit"
+    );
+    // Whisper.cpp uses native window advancement and entropy-based stopping.
+    // This comparison keeps both engines' native behavior for these policies.
+    ensure!(
+        *recover_missed_speech && *stop_on_repetition,
+        "whisper.cpp comparison requires the default recovery and repetition policies"
+    );
+    // Whisper.cpp adds a fixed increment up to temperature 1.0.
+    let increment = match fallback_temperatures.as_slice() {
+        [] => 0.0,
+        [a, b, c, d, e]
+            if [*a, *b, *c, *d, *e].map(f32::to_bits)
+                == [0.2, 0.4, 0.6, 0.8, 1.0].map(f32::to_bits) =>
+        {
+            0.2
+        }
+        _ => anyhow::bail!("whisper.cpp comparison supports the 0.2 through 1.0 ladder"),
+    };
+    let mut params = FullParams::new(match search {
+        Search::Greedy | Search::Beam { width: 1 } => SamplingStrategy::Greedy { best_of: 1 },
+        Search::Beam { width } => SamplingStrategy::BeamSearch {
+            beam_size: i32::try_from(*width)?,
+            patience: -1.0,
+        },
+    });
+    params.set_n_threads(threads);
+    params.set_language(Some(language.code()));
+    params.set_no_context(true);
+    params.set_no_timestamps(!timestamps);
+    params.set_suppress_nst(*suppress_non_speech);
+    params.set_temperature(0.0);
+    params.set_temperature_inc(increment);
+    params.set_logprob_thold(*avg_logprob);
+    params.set_no_speech_thold(*no_speech_prob);
+    params.set_entropy_thold(*entropy);
+    params.set_print_special(false);
+    params.set_print_progress(false);
+    params.set_print_realtime(false);
+    params.set_print_timestamps(false);
+    Ok(params)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use roest::transcribe::policy;
+
+    #[test]
+    fn comparison_accepts_the_current_policy_with_or_without_fallback() {
+        let mut options = policy::options(policy::LANGUAGE, policy::BEAM, String::new());
+        assert!(parameters(&options, 1).is_ok());
+        options.fallback_temperatures.clear();
+        assert!(parameters(&options, 1).is_ok());
+    }
+
+    #[test]
+    fn comparison_refuses_unsupported_policy_changes() {
+        let defaults = TranscribeOptions::new(policy::LANGUAGE);
+        for (options, field) in [
+            (
+                TranscribeOptions {
+                    max_tokens: Some(32),
+                    ..defaults.clone()
+                },
+                "token limit",
+            ),
+            (
+                TranscribeOptions {
+                    recover_missed_speech: false,
+                    ..defaults.clone()
+                },
+                "recovery",
+            ),
+            (
+                TranscribeOptions {
+                    stop_on_repetition: false,
+                    ..defaults.clone()
+                },
+                "repetition",
+            ),
+            (
+                TranscribeOptions {
+                    fallback_temperatures: vec![0.3],
+                    ..defaults
+                },
+                "ladder",
+            ),
+        ] {
+            let Err(error) = parameters(&options, 1) else {
+                panic!("accepted unsupported {field}");
+            };
+            assert!(error.to_string().contains(field), "{error}");
+        }
+    }
+}

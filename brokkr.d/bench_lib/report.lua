@@ -1,5 +1,5 @@
 local M = {}
--- Must match REPORT_SCHEMA in rost-bench. This is independent of timing versions.
+-- Must match report::SCHEMA in rost-bench. This is independent of timing versions.
 local report_schema = 1
 
 function M.decode(stdout)

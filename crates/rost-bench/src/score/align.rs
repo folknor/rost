@@ -1,0 +1,191 @@
+use anyhow::{Context, Result, ensure};
+
+use crate::corpus::Clip;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Counts {
+    pub(super) wrong: usize,
+    pub(super) missing: usize,
+    pub(super) invented: usize,
+}
+
+impl Counts {
+    fn rank(self) -> (usize, usize) {
+        let gaps = self.missing + self.invented;
+        (self.wrong + gaps, gaps)
+    }
+
+    pub(super) fn add(self, other: Self) -> Self {
+        Self {
+            wrong: self.wrong + other.wrong,
+            missing: self.missing + other.missing,
+            invented: self.invented + other.invented,
+        }
+    }
+}
+
+fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+// A sequence of groups, each with one or more interchangeable word sequences.
+// Locate spans in the original text before punctuation can change their boundaries.
+pub(super) type Reference = Vec<Vec<Vec<String>>>;
+
+pub(super) fn reference(clip: &Clip) -> Result<Reference> {
+    let mut spans = Vec::new();
+    for accept in &clip.accept {
+        ensure!(!accept.span.is_empty(), "empty accept span");
+        let mut matches = clip
+            .text
+            .match_indices(&accept.span)
+            .filter(|&(start, span)| {
+                let end = start + span.len();
+                !clip.text[..start].ends_with(char::is_alphanumeric)
+                    && !clip.text[end..].starts_with(char::is_alphanumeric)
+            });
+        let (start, span) = matches.next().context("accept span is absent")?;
+        ensure!(
+            matches.next().is_none(),
+            "accept span occurs more than once"
+        );
+        spans.push((start, start + span.len(), accept));
+    }
+    spans.sort_unstable_by_key(|&(start, _, _)| start);
+    let mut groups = Vec::new();
+    let mut previous = 0;
+    for (start, end, accept) in spans {
+        ensure!(start >= previous, "accept spans overlap");
+        groups.push(vec![words(&clip.text[previous..start])]);
+        groups.push(
+            std::iter::once(accept.span.as_str())
+                .chain(accept.forms.iter().map(String::as_str))
+                .map(words)
+                .collect(),
+        );
+        previous = end;
+    }
+    groups.push(vec![words(&clip.text[previous..])]);
+    Ok(groups)
+}
+
+pub(super) fn compare(reference: &Reference, transcript: &str, ignore: &[String]) -> Counts {
+    let ignored: Vec<_> = ignore.iter().flat_map(|word| words(word)).collect();
+    let mut heard = words(transcript);
+    heard.retain(|word| !ignored.contains(word));
+    let mut row: Vec<_> = (0..=heard.len())
+        .map(|invented| Counts {
+            invented,
+            ..Counts::default()
+        })
+        .collect();
+
+    // Run word-level edit distance along each branch from the same prefix row.
+    // The cheapest alignment for each transcript prefix can continue at the join.
+    for group in reference {
+        let mut branches = group.iter().map(|form| align(row.clone(), form, &heard));
+        if let Some(mut best) = branches.next() {
+            for branch in branches {
+                for (best, candidate) in best.iter_mut().zip(branch) {
+                    if candidate.rank() < best.rank() {
+                        *best = candidate;
+                    }
+                }
+            }
+            row = best;
+        }
+    }
+    row[heard.len()]
+}
+
+fn align(mut row: Vec<Counts>, form: &[String], heard: &[String]) -> Vec<Counts> {
+    for word in form {
+        let mut diagonal = row[0];
+        row[0].missing += 1;
+        for (index, heard) in heard.iter().enumerate() {
+            let left = row[index];
+            let above = &mut row[index + 1];
+            let replace = Counts {
+                wrong: diagonal.wrong + usize::from(word != heard),
+                ..diagonal
+            };
+            let delete = Counts {
+                missing: above.missing + 1,
+                ..*above
+            };
+            let insert = Counts {
+                invented: left.invented + 1,
+                ..left
+            };
+            diagonal = *above;
+            *above = [replace, delete, insert]
+                .into_iter()
+                .min_by_key(|counts| counts.rank())
+                .expect("three edit options");
+        }
+    }
+    row
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn score(json: &str, transcript: &str) -> Counts {
+        let clip: Clip = serde_json::from_str(json).expect("valid synthetic clip");
+        compare(
+            &reference(&clip).expect("valid spans"),
+            transcript,
+            &clip.ignore,
+        )
+    }
+
+    #[test]
+    fn accepted_spans_combine_and_keep_the_original() {
+        let clip = r#"{
+            "file":"synthetic.wav","digest":"unused",
+            "text": "Brygga åpner klokka ni. Prisen er tre komma sju.",
+            "accept": [
+                {"span": "tre komma sju", "forms": ["3,7"]},
+                {"span": "klokka ni", "forms": ["9.00", "ni"]}
+            ],
+            "ignore": ["eh"]
+        }"#;
+        for transcript in [
+            "Eh, brygga åpner 9.00\nprisen er 3,7",
+            "BRYGGA ÅPNER\u{a0}ni prisen er tre komma sju.",
+            "brygga åpner klokka ni prisen er 3,7",
+        ] {
+            assert_eq!(score(clip, transcript), Counts::default());
+        }
+    }
+
+    #[test]
+    fn separates_the_three_edits() {
+        let clip = r#"{"file":"synthetic.wav","digest":"unused","text":"a b c d e f","accept":[],"ignore":[]}"#;
+        assert_eq!(
+            score(clip, "a x c e f z"),
+            Counts {
+                wrong: 1,
+                missing: 1,
+                invented: 1
+            }
+        );
+    }
+
+    #[test]
+    fn silence_counts_all_words_after_ignores_as_inventions() {
+        let clip =
+            r#"{"file":"synthetic.wav","digest":"unused","text":"","accept":[],"ignore":["eh"]}"#;
+        assert_eq!(
+            score(clip, "EH! noe nytt"),
+            Counts {
+                invented: 2,
+                ..Counts::default()
+            }
+        );
+    }
+}

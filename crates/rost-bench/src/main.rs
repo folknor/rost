@@ -4,21 +4,23 @@
 //! which the bench's script stores. A recording is someone's speech, so its text must not end up
 //! there, nor on stderr, which brokkr keeps as well: only a digest of it is printed.
 
+mod cli;
+mod corpus;
 mod digest;
 mod encode;
+mod engine;
 mod kernel;
 mod live;
+mod report;
 mod score;
-mod settings;
 mod transcribe;
 mod wav;
 
-use std::time::Duration;
-
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-// Bump when the timed harness JSON contract changes, and update report.lua.
-const REPORT_SCHEMA: u32 = 1;
+
+// The kernel harness also uses the common report contract.
+use report::{SCHEMA as REPORT_SCHEMA, micros};
 
 #[derive(Parser)]
 #[command(name = "rost-bench")]
@@ -51,78 +53,9 @@ fn main() -> Result<()> {
     }
 }
 
-fn micros(time: Duration) -> u64 {
-    u64::try_from(time.as_micros()).unwrap_or(u64::MAX)
-}
-
-fn work(counts: roest_whisper::transcript::Work) -> serde_json::Value {
-    // The stored record deliberately names each public counter it exposes.
-    let roest_whisper::transcript::Work {
-        windows,
-        overlap_frames,
-        fallbacks,
-        recovery_halves,
-        recovery_failures,
-        reused_frames,
-        computed_frames,
-    } = counts;
-    serde_json::json!({
-        "windows": windows,
-        "overlap_frames": overlap_frames,
-        "fallbacks": fallbacks,
-        "recovery_halves": recovery_halves,
-        "recovery_failures": recovery_failures,
-        "reused_frames": reused_frames,
-        "computed_frames": computed_frames,
-    })
-}
-
-fn build(isa: roest_whisper::kernels::Isa) -> String {
-    use roest_whisper::kernels::Level;
-    // Keep the spellings used by historical records independent of Debug.
-    let name = match isa.level() {
-        Level::Scalar => "Scalar",
-        Level::Avx => "Avx",
-        Level::Avx2 => "Avx2",
-    };
-    format!("rost-whisper, {name}")
-}
-
 #[cfg(test)]
 mod tests {
     use clap::CommandFactory;
-
-    #[test]
-    fn work_report_matches_lua_allowlist() {
-        let lua = include_str!("../../../brokkr.d/bench_lib/report.lua");
-        // Read the literal list without starting Lua or running a benchmark.
-        let (_, fields) = lua
-            .split_once("local work_fields = {")
-            .expect("work_fields list in report.lua");
-        let (fields, _) = fields.split_once('}').expect("work_fields list is closed");
-        let mut allowed: Vec<_> = fields
-            .trim()
-            .split(',')
-            .map(|field| {
-                field
-                    .trim()
-                    .strip_prefix('"')
-                    .and_then(|field| field.strip_suffix('"'))
-                    .expect("expected a quoted work counter name")
-            })
-            .collect();
-        allowed.sort_unstable();
-
-        let report = super::work(roest_whisper::transcript::Work::default());
-        let mut emitted: Vec<_> = report
-            .as_object()
-            .expect("work report is a JSON object")
-            .keys()
-            .map(String::as_str)
-            .collect();
-        emitted.sort_unstable();
-        assert_eq!(emitted, allowed);
-    }
 
     #[test]
     fn benchmark_inputs_are_required() {
@@ -136,7 +69,12 @@ mod tests {
                 .filter(|arg| arg.get_action().takes_values())
             {
                 assert!(
-                    arg.is_required_set(),
+                    arg.is_required_set()
+                        || (bench.get_name() == "transcribe"
+                            && matches!(
+                                arg.get_id().as_str(),
+                                "prompt" | "encoder_weights" | "audio_cache"
+                            )),
                     "{} --{} must be explicit",
                     bench.get_name(),
                     arg.get_id()

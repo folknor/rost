@@ -48,7 +48,7 @@ test("the benchmark defaults reach the harness, on warm files, and the process i
     local expected = {
         ["--engine"] = "whisper.cpp", ["--model"] = model, ["--recording"] = recording,
         ["--beam"] = "5", ["--threads"] = "6", ["--fallback"] = "on", ["--passes"] = "50",
-        ["--context"] = "fit", ["--margin"] = "100", ["--encoder-weights"] = "as-stored", ["--prompt"] = "",
+        ["--context"] = "fit", ["--margin"] = "100",
     }
     for i = 2, #call.argv, 2 do
         local flag = call.argv[i]
@@ -71,20 +71,21 @@ test("params reach the harness, and the recording decides the passes", function(
     assert(value_of(argv, "--context") == "full" and value_of(argv, "--margin") == "50")
 end)
 
-test("the other engine is asked for by its name, with a prompt and weights", function()
-    local r = transcribe({ stdout = json.encode(report({ engine = "rost" })) },
-        { "--prompt", "words", "--encoder-weights", "f32" }, "rost")
+test("rost receives its prompt, weights, and cache format", function()
+    local r = transcribe({ stdout = json.encode(report({ engine = "rost", audio_cache = "bf16" })) },
+        { "--prompt", "words", "--encoder-weights", "f32", "--audio-cache", "bf16" }, "rost")
     assert(r.outcome == "completed", r.reason)
     local argv = r.calls[1].argv
     assert(value_of(argv, "--engine") == "rost")
     assert(string.find(value_of(argv, "--prompt"), "Stavanger", 1, true), "no prompt")
     assert(value_of(argv, "--encoder-weights") == "f32")
-    assert(r.record.engine == "rost", r.record.engine)
+    assert(value_of(argv, "--audio-cache") == "bf16")
+    assert(r.record.engine == "rost" and r.record.audio_cache == "bf16")
 end)
 
 test("whisper.cpp is refused what only this crate's engine has", function()
     for _, words in ipairs({ { "--prompt", "words" }, { "--encoder-weights", "f32" },
-        { "--context", "fit-then-full" } }) do
+        { "--context", "fit-then-full" }, { "--audio-cache", "bf16" } }) do
         local params = { "--engine", "whisper.cpp" }
         for _, word in ipairs(words) do params[#params + 1] = word end
         local r = run { bench = "transcribe", params = params }
@@ -126,7 +127,7 @@ test("rost work counts are stored without other fields", function()
     local work = { windows = 2, overlap_frames = 7, recovery_halves = 1,
         recovery_failures = 1,
         fallbacks = 4, computed_frames = 3001, reused_frames = 0, text = "secret" }
-    local all = report({ engine = "rost", work = work })
+    local all = report({ engine = "rost", audio_cache = "f32", work = work })
     local r = transcribe({ stdout = json.encode(all) }, {}, "rost")
     assert(r.outcome == "completed", r.reason)
     assert(r.record.work.overlap_frames == 7 and r.record.work.recovery_halves == 1)

@@ -18,8 +18,9 @@ use roest_whisper::mel::log_mel;
 use roest_whisper::{Cancel, EngineOptions, FRAMES_PER_POSITION};
 use serde_json::json;
 
-use crate::settings::{self, Cache, Weights, Window};
-use crate::{micros, wav};
+use crate::cli::{self, Cache, Weights, Window};
+use crate::report::micros;
+use crate::wav;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -29,7 +30,7 @@ pub struct Args {
     #[arg(long)]
     recording: PathBuf,
     /// Beams the decoder is made ready for
-    #[arg(long, value_parser = settings::beam)]
+    #[arg(long, value_parser = cli::beam)]
     beam: NonZeroU8,
     #[arg(long)]
     threads: NonZeroU16,
@@ -60,7 +61,7 @@ pub fn run(args: &Args) -> Result<()> {
     let load = start.elapsed();
     let (model, compute) = (engine.model(), engine.compute());
     let full = model.dims.audio_context;
-    let positions = settings::positions(args.context.context(args.margin), samples.len(), full)?;
+    let positions = cli::positions(args.context.context(args.margin), samples.len(), full)?;
     let format = args.audio_cache.into();
     let cancel = Cancel::never();
     let mut mel_times: Vec<Duration> = Vec::new();
@@ -97,8 +98,8 @@ pub fn run(args: &Args) -> Result<()> {
     let pass_us: Vec<u64> = passes.into_iter().map(micros).collect();
     let mel_us: Vec<u64> = mel_times.into_iter().map(micros).collect();
     let report = json!({
-        "report_schema": crate::REPORT_SCHEMA,
-        "build": crate::build(compute.isa()),
+        "report_schema": crate::report::SCHEMA,
+        "build": crate::report::build(compute.isa()),
         "threads": compute.threads(),
         "positions": positions,
         "frames": positions * FRAMES_PER_POSITION,
