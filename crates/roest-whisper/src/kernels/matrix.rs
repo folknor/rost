@@ -2,8 +2,44 @@ use super::buffer::{Buffer, LINE};
 use super::isa::Layout;
 use super::q5_0::{self, BLOCK, BLOCK_BYTES, F16};
 use super::{Compute, Isa, Linear, VectorIsa};
-use crate::error::{Error, Result};
 use crate::pool::Pool;
+use std::fmt;
+
+/// Invalid data passed to a matrix constructor. The file loader checks
+/// tensor records separately, while it still has their names and offsets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatrixError {
+    /// Length in input elements, floats for f32 or bytes for q5_0.
+    Shape {
+        rows: usize,
+        cols: usize,
+        len: usize,
+    },
+    PartialBlock {
+        cols: usize,
+    },
+    /// Zero-based block index in the original sequence of file blocks.
+    NonFiniteScale {
+        block: usize,
+    },
+}
+
+impl fmt::Display for MatrixError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Shape { rows, cols, len } => write!(
+                f,
+                "a {rows} by {cols} matrix cannot have data of length {len}"
+            ),
+            Self::PartialBlock { cols } => write!(
+                f,
+                "a q5_0 row of {cols} values does not contain whole blocks of {BLOCK}"
+            ),
+            Self::NonFiniteScale { block } => write!(f, "nonfinite q5_0 scale in block {block}"),
+        }
+    }
+}
+impl std::error::Error for MatrixError {}
 
 /// A weight matrix, packed by [`Compute`]: in plain rows for the scalar kernels, and with several
 /// rows side by side for the others.
@@ -90,7 +126,12 @@ impl Matrix {
 
 impl Compute {
     /// From `rows` rows of `cols` floats.
-    pub fn matrix_f32(&self, rows: usize, cols: usize, weights: &[f32]) -> Result<Matrix> {
+    pub fn matrix_f32(
+        &self,
+        rows: usize,
+        cols: usize,
+        weights: &[f32],
+    ) -> Result<Matrix, MatrixError> {
         check(rows, cols, weights.len(), rows.checked_mul(cols))?;
         let weights = if self.isa().layout() == Layout::Rows {
             Weights::Rows(Plain::F32(weights.to_vec()))
@@ -113,11 +154,14 @@ impl Compute {
 
     /// From `rows` rows of q5_0 blocks, as they are in a file. Matrices with equal `cols` can be
     /// stacked by joining their bytes. All scales must be finite.
-    pub fn matrix_q5_0(&self, rows: usize, cols: usize, blocks: &[u8]) -> Result<Matrix> {
+    pub fn matrix_q5_0(
+        &self,
+        rows: usize,
+        cols: usize,
+        blocks: &[u8],
+    ) -> Result<Matrix, MatrixError> {
         if !cols.is_multiple_of(BLOCK) {
-            return Err(Error::Model(format!(
-                "a q5_0 matrix with rows of {cols}, not whole blocks of {BLOCK}"
-            )));
+            return Err(MatrixError::PartialBlock { cols });
         }
         let bytes = rows
             .checked_mul(cols / BLOCK)
@@ -125,8 +169,8 @@ impl Compute {
         check(rows, cols, blocks.len(), bytes)?;
         let (blocks, _) = blocks.as_chunks::<BLOCK_BYTES>();
         // The vector conversion uses the exponent range of finite binary16 scales.
-        if blocks.iter().any(|b| !F16::scale(b).is_finite()) {
-            return Err(Error::Model("nonfinite q5_0 scale".into()));
+        if let Some(block) = blocks.iter().position(|b| !F16::scale(b).is_finite()) {
+            return Err(MatrixError::NonFiniteScale { block });
         }
         let weights = if self.isa().layout() == Layout::Rows {
             Weights::Rows(Plain::Q5_0(
@@ -185,7 +229,7 @@ pub(super) enum Product<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct ScalarProduct<'a> {
+pub(crate) struct ScalarProduct<'a> {
     pub(super) pool: &'a Pool,
     pub(super) layer: &'a Linear,
     pub(super) weights: &'a Plain,
@@ -294,11 +338,13 @@ impl Packed {
     }
 }
 
-fn check(rows: usize, cols: usize, got: usize, expected: Option<usize>) -> Result<()> {
+fn check(rows: usize, cols: usize, got: usize, expected: Option<usize>) -> Result<(), MatrixError> {
     if rows == 0 || cols == 0 || expected != Some(got) {
-        return Err(Error::Model(format!(
-            "a {rows} by {cols} matrix cannot have data of length {got}"
-        )));
+        return Err(MatrixError::Shape {
+            rows,
+            cols,
+            len: got,
+        });
     }
     Ok(())
 }
@@ -311,7 +357,16 @@ mod tests {
     fn wrong_sizes_are_errors() {
         let compute = super::super::tests::compute(Isa::detect(), 1);
         assert!(compute.matrix_f32(2, 3, &[0.0; 6]).is_ok());
-        assert!(compute.matrix_f32(2, 3, &[0.0; 5]).is_err());
+        assert_eq!(
+            compute
+                .matrix_f32(2, 3, &[0.0; 5])
+                .expect_err("invalid matrix"),
+            MatrixError::Shape {
+                rows: 2,
+                cols: 3,
+                len: 5
+            }
+        );
         assert!(compute.matrix_f32(usize::MAX, 3, &[0.0; 5]).is_err());
         assert!(compute.matrix_f32(0, 3, &[]).is_err());
         assert!(compute.matrix_q5_0(2, 64, &[0; 4 * BLOCK_BYTES]).is_ok());
@@ -320,7 +375,12 @@ mod tests {
                 .matrix_q5_0(2, 64, &[0; 4 * BLOCK_BYTES + 1])
                 .is_err()
         );
-        assert!(compute.matrix_q5_0(2, 33, &[0; 4 * BLOCK_BYTES]).is_err());
+        assert_eq!(
+            compute
+                .matrix_q5_0(2, 33, &[0; 4 * BLOCK_BYTES])
+                .expect_err("invalid matrix"),
+            MatrixError::PartialBlock { cols: 33 }
+        );
     }
 
     #[test]
@@ -328,9 +388,14 @@ mod tests {
         for isa in Isa::all() {
             let compute = super::super::tests::compute(isa, 1);
             for bits in [0x7c00u16, 0xfc00, 0xfe01] {
-                let mut block = [0; BLOCK_BYTES];
-                block[..2].copy_from_slice(&bits.to_le_bytes());
-                assert!(compute.matrix_q5_0(1, BLOCK, &block).is_err());
+                let mut block = [0; 4 * BLOCK_BYTES];
+                block[3 * BLOCK_BYTES..][..2].copy_from_slice(&bits.to_le_bytes());
+                assert_eq!(
+                    compute
+                        .matrix_q5_0(2, 2 * BLOCK, &block)
+                        .expect_err("invalid matrix"),
+                    MatrixError::NonFiniteScale { block: 3 }
+                );
             }
         }
     }

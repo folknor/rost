@@ -6,7 +6,10 @@ pub(crate) mod reference;
 use crate::FRAMES_PER_POSITION;
 use crate::cancel::Cancel;
 use crate::error::Result;
-use crate::kernels::{AudioCache, AudioInputs, CacheFormat, Compute, Rows, Window, WindowCache};
+use crate::kernels::{
+    AudioCache, CacheFormat, CacheShape, Compute, Inputs, RowLayout, Rows, WindowCache,
+};
+use crate::layers::{self, EncoderScratch};
 use crate::mel::Mel;
 use crate::model::{CONV_KERNEL, DecoderWeights, EncoderWeights};
 
@@ -21,7 +24,7 @@ pub struct EncoderState {
     convolved: Vec<f32>,
     /// Residual stream, one row per audio position.
     pub(crate) rows: Vec<f32>,
-    window: Window,
+    scratch: EncoderScratch,
     /// The keys and values of one layer at a time, with room for the model's whole audio context.
     keys_values: Option<WindowCache>,
     /// The model's audio context, once a window was encoded.
@@ -33,7 +36,7 @@ pub struct EncoderState {
 /// caches the decoder will read, even on the first call.
 #[derive(Debug, Default)]
 pub(crate) struct Audio {
-    inputs: AudioInputs,
+    inputs: Inputs,
     pub layers: Vec<AudioCache>,
 }
 
@@ -53,16 +56,25 @@ impl EncoderState {
         assert!(self.positions > 0, "no encoded window");
         assert_eq!(self.rows.len(), self.positions * state);
         assert_eq!(weights.audio.norm.gain.len(), state);
-        let fits = |c: &AudioCache| c.fits(compute, heads, state, context, format);
+        let shape = CacheShape {
+            heads,
+            state,
+            capacity: context,
+        };
+        let fits = |c: &AudioCache| c.fits(compute, shape, format);
         if audio.layers.len() != layers || !audio.layers.iter().all(fits) {
             audio.layers.clear();
-            audio.layers.resize_with(layers, || {
-                compute.audio_cache(heads, state, context, format)
-            });
+            audio
+                .layers
+                .resize_with(layers, || compute.audio_cache(shape, format));
         }
-        audio
-            .inputs
-            .audio(compute, &weights.audio, &self.rows, &mut audio.layers);
+        layers::audio(
+            &mut audio.inputs,
+            compute,
+            &weights.audio,
+            &self.rows,
+            &mut audio.layers,
+        );
         cancel.check()
     }
 
@@ -106,17 +118,33 @@ pub fn encode(
 
     let frames = FRAMES_PER_POSITION * positions;
     mel.copy_window(first_frame, between_zeros(&mut state.frames, frames, bins));
-    compute.convolve(
+    layers::convolve(
+        compute,
         &weights.conv1,
-        Rows::new(&state.frames, frames, CONV_KERNEL * bins, bins),
+        Rows::strided(
+            &state.frames,
+            RowLayout {
+                count: frames,
+                width: CONV_KERNEL * bins,
+                stride: bins,
+            },
+        ),
         between_zeros(&mut state.convolved, frames, width),
     );
     state.rows.resize(positions * width, 0.0);
     let rows = &mut state.rows;
     let stride = FRAMES_PER_POSITION * width;
-    compute.convolve(
+    layers::convolve(
+        compute,
         &weights.conv2,
-        Rows::new(&state.convolved, positions, CONV_KERNEL * width, stride),
+        Rows::strided(
+            &state.convolved,
+            RowLayout {
+                count: positions,
+                width: CONV_KERNEL * width,
+                stride,
+            },
+        ),
         rows,
     );
     for (x, position) in rows.iter_mut().zip(&weights.positions) {
@@ -124,15 +152,20 @@ pub fn encode(
     }
 
     state.context = most;
-    let fits = |cache: &WindowCache| cache.fits(compute, weights.heads, width, most);
+    let shape = CacheShape {
+        heads: weights.heads,
+        state: width,
+        capacity: most,
+    };
+    let fits = |cache: &WindowCache| cache.fits(compute, shape);
     if !state.keys_values.as_ref().is_some_and(fits) {
         // Reserved, not touched: only what windows write is ever initialized.
-        state.keys_values = Some(compute.window_cache(weights.heads, width, most));
+        state.keys_values = Some(compute.window_cache(shape));
     }
     let keys_values = state.keys_values.as_mut().expect("made above");
     for layer in &weights.layers {
         cancel.check()?;
-        state.window.self_attention(
+        state.scratch.self_attention(
             compute,
             &layer.attention_norm,
             &layer.attention,
@@ -140,7 +173,7 @@ pub fn encode(
             keys_values,
         );
         state
-            .window
+            .scratch
             .feed_forward(compute, &layer.feed_forward_norm, &layer.feed_forward, rows);
     }
 

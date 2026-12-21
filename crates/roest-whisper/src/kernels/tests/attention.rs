@@ -1,0 +1,349 @@
+use super::*;
+
+#[test]
+fn attention_gives_each_run_its_own_view() {
+    for isa in Isa::all() {
+        let (heads, width) = (2, 3);
+        let state = heads * width;
+        let compute = compute(isa, 3);
+        let source = |seed: u32| {
+            let mut cache = compute.text_cache(CacheShape {
+                heads,
+                state,
+                capacity: 8,
+            });
+            let rows = noise(5 * 2 * state, seed);
+            cache.store(0, Rows::dense(&rows, 2 * state));
+            (cache, rows)
+        };
+        let (a, a_rows) = source(6);
+        let (b, b_rows) = source(7);
+        let queries = noise(4 * state, 8);
+        let runs = [a.causal(1, 3), b.first(5, 1)];
+        let mut out = vec![9.0; 4 * state];
+        compute.attention(Rows::dense(&queries, state), &runs, &mut out);
+
+        let mut expected = Vec::new();
+        let seen = [(&a_rows, 2), (&a_rows, 3), (&a_rows, 4), (&b_rows, 5)];
+        for (query, (rows, seen)) in queries.chunks_exact(state).zip(seen) {
+            for head in 0..heads {
+                let part = head * width..(head + 1) * width;
+                let q = &query[part.clone()];
+                let rows: Vec<_> = rows.chunks_exact(2 * state).take(seen).collect();
+                let weight = |row: &&[f32]| {
+                    let k = &row[part.clone()];
+                    let dot: f32 = q.iter().zip(k).map(|(a, b)| a * b).sum();
+                    (dot / 3.0f32.sqrt()).exp()
+                };
+                let total: f32 = rows.iter().map(weight).sum();
+                for i in part.clone() {
+                    let sum: f32 = rows.iter().map(|r| weight(r) * r[state + i]).sum();
+                    expected.push(sum / total);
+                }
+            }
+        }
+        assert_close(&out, &expected, 1e-5);
+    }
+}
+
+#[test]
+#[should_panic(expected = "of 2 positions")]
+fn attention_cannot_see_unwritten_positions() {
+    let compute = compute(Isa::detect(), 1);
+    let mut cache = compute.text_cache(CacheShape {
+        heads: 1,
+        state: 2,
+        capacity: 8,
+    });
+    cache.store(0, Rows::dense(&[0.0; 8], 4));
+    let run = cache.first(3, 1);
+    compute.attention(Rows::dense(&[0.0; 2], 2), &[run], &mut [0.0; 2]);
+}
+
+#[test]
+fn a_short_neighbour_does_not_change_a_split_softmax() {
+    // An uneven number of heads, clipped final panel and peaks far
+    // apart. Only one position should contribute to the long query.
+    let mut data = vec![0.0; 401 * 4];
+    for row in data.as_chunks_mut::<4>().0 {
+        row[2..].fill(0.25);
+    }
+    for peak in [10, 170, 400] {
+        data[4 * peak..][..4].copy_from_slice(&[100., 100., 3., -2.]);
+        for isa in Isa::all() {
+            let serial = compute(isa, 1);
+            let mut cache = serial.text_cache(CacheShape {
+                heads: 2,
+                state: 2,
+                capacity: 401,
+            });
+            cache.store(0, Rows::dense(&data, 4));
+            let run = |n| cache.first(n, 1);
+            let queries = Rows::dense(&[1.0; 4], 2);
+            let mut out = [0.; 4];
+            compute(isa, 3).attention(queries, &[run(10), run(401)], &mut out);
+            assert_close(&out, &[0.25, 0.25, 3., -2.], 1e-6);
+            let mut alone = [0.; 2];
+            serial.attention(queries.slice(0, 1), &[run(10)], &mut alone);
+            assert_eq!(bits(&out[..2]), bits(&alone));
+        }
+        data[4 * peak..][..4].copy_from_slice(&[0., 0., 0.25, 0.25]);
+    }
+}
+
+#[test]
+fn attention_of_any_shape_matches_the_scalar_kernels() {
+    for (heads, width) in [(3, 20), (2, 64), (1, 1)] {
+        for (count, len) in [
+            (1, 1),
+            (5, 16),
+            (7, 17),
+            (30, 150),
+            (200, 33),
+            (3, 280),
+            (13, 265),
+        ] {
+            check_attention(heads, heads * width, count, len);
+        }
+    }
+}
+
+fn check_attention(heads: usize, state: usize, count: usize, len: usize) {
+    let queries = noise(count * state, 19);
+    let queries = Rows::dense(&queries, state);
+    let rows = noise(2 * state * len, 20);
+    let run = |isa, threads, seen| {
+        let compute = compute(isa, threads);
+        let mut cache = compute.text_cache(CacheShape {
+            heads,
+            state,
+            capacity: 300,
+        });
+        // What an earlier use left behind must not be seen.
+        let old = vec![f32::NAN; 2 * state * 300];
+        cache.store(0, Rows::dense(&old, 2 * state));
+        cache.store(0, Rows::dense(&rows, 2 * state));
+        let run = if let Some(before) = seen {
+            cache.causal(before, count)
+        } else {
+            cache.first(len, count)
+        };
+        let mut out = vec![9.0; count * state];
+        compute.attention(queries, &[run], &mut out);
+        out
+    };
+    for seen in [None].into_iter().chain(len.checked_sub(count).map(Some)) {
+        let expected = run(Isa::Scalar, 1, seen);
+        for isa in vectors() {
+            let got = run(isa, 1, seen);
+            assert_close(&got, &expected, 1e-6);
+            for threads in [2, 5] {
+                assert_eq!(bits(&got), bits(&run(isa, threads, seen)));
+            }
+        }
+    }
+}
+
+/// The same history must give the same bits as one contiguous cache, wherever
+/// the prefix ends. A wide run is cut into different blocks by the two pools.
+#[test]
+fn shared_histories_match_independent_caches_bit_for_bit() {
+    use crate::beams::BeamCache;
+    fn write<'a>(cache: &'a mut BeamCache, rows: Rows<'_>) -> Run<'a> {
+        cache.layer(0, rows)
+    }
+    for isa in Isa::all() {
+        let one = compute(isa, 1);
+        let many = compute(isa, 4);
+        for (heads, width, beams, shared, depth) in [
+            (2, 64, 5, 399, 1),
+            // Both boundaries inside ancestry panels, then one in
+            // the prefix and one in a panel. Neither prefix is aligned.
+            (2, 19, 5, 113, 287),
+            (2, 19, 5, 177, 223),
+            (3, 19, 5, 15, 18),
+            (2, 64, 5, 64, 3),
+            (1, 1, 2, 1, 1),
+            (2, 9, 33, 17, 37),
+            (2, 64, 5, 3, 128),
+            (2, 64, 5, 3, 95),
+        ] {
+            let state = heads * width;
+            let stride = state * 2;
+            let queries = noise(state * beams, 43);
+            let queries = Rows::dense(&queries, state);
+            let common = noise(stride * shared, 44);
+            let mut cache = one.beam_cache(
+                beams,
+                1,
+                CacheShape {
+                    heads,
+                    state,
+                    capacity: shared + depth,
+                },
+            );
+            cache.reset();
+            write(&mut cache, Rows::dense(&common, stride));
+            cache.commit(shared);
+            let suffix = noise(stride * beams * depth, 45);
+            let mut histories = vec![common];
+            let mut got = vec![0.; state * beams];
+            for (i, rows) in suffix.chunks_exact(stride * beams).enumerate() {
+                // Keep two lineages alive across many panels, with siblings
+                // sometimes adjacent and sometimes separated by other beams.
+                let parents: Vec<_> = (0..beams)
+                    .map(|b| match i {
+                        0 => 0,
+                        // Beam 0 and beam 1 keep distinct histories until the late collapse.
+                        96 => 1,
+                        _ if i.is_multiple_of(3) => b % 2,
+                        _ if b < 2 => 1 - b,
+                        _ => b,
+                    })
+                    .collect();
+                cache.begin(&parents);
+                histories = parents
+                    .iter()
+                    .zip(rows.chunks_exact(stride))
+                    .map(|(&p, row)| {
+                        let mut history = histories[p].clone();
+                        history.extend_from_slice(row);
+                        history
+                    })
+                    .collect();
+                let run = write(&mut cache, Rows::dense(rows, stride));
+                if i + 1 == depth {
+                    one.attention(queries, &[run], &mut got);
+                    let mut parallel = vec![0.; got.len()];
+                    many.attention(queries, &[run], &mut parallel);
+                    assert_eq!(bits(&got), bits(&parallel));
+                }
+                cache.commit(1);
+            }
+            for (i, history) in histories.iter().enumerate() {
+                let mut cache = one.text_cache(CacheShape {
+                    heads,
+                    state,
+                    capacity: shared + depth,
+                });
+                cache.store(0, Rows::dense(history, stride));
+                let run = cache.first(cache.len(), 1);
+                let mut expected = vec![0.0; state];
+                one.attention(queries.slice(i, 1), &[run], &mut expected);
+                assert_eq!(
+                    bits(&got[i * state..][..state]),
+                    bits(&expected),
+                    "{isa:?}, beam {i}, prefix {shared}"
+                );
+            }
+        }
+    }
+}
+
+/// Keys and values in 16 bits give what `f32` ones holding the same rounded values give, to the bit,
+/// and the scalar kernels agree as they do for `f32`.
+#[test]
+fn attention_to_bf16_matches_rounded_floats() {
+    use super::buffer::Bf16;
+    for (heads, width) in [(3, 20), (2, 64), (1, 1)] {
+        let state = heads * width;
+        for (count, len) in [(1, 1), (5, 16), (7, 17), (3, 150), (6, 280)] {
+            let queries = noise(count * state, 19);
+            let queries = Rows::dense(&queries, state);
+            let rows = noise(2 * state * len, 20);
+            let rounded: Vec<f32> = rows.iter().map(|&x| f32::from(Bf16::from(x))).collect();
+            let run = |isa, threads, format, rows: &[f32]| {
+                let compute = compute(isa, threads);
+                let mut cache = compute.audio_cache(
+                    CacheShape {
+                        heads,
+                        state,
+                        capacity: 300,
+                    },
+                    format,
+                );
+                let old = vec![f32::NAN; 2 * state * 300];
+                cache.store(0, Rows::dense(&old, 2 * state));
+                cache.store(0, Rows::dense(rows, 2 * state));
+                let run = cache.all(count);
+                let mut out = vec![9.0; count * state];
+                compute.attention(queries, &[run], &mut out);
+                out
+            };
+            let expected = run(Isa::Scalar, 1, CacheFormat::Bf16, &rows);
+            assert_eq!(
+                bits(&expected),
+                bits(&run(Isa::Scalar, 1, CacheFormat::F32, &rounded))
+            );
+            for isa in vectors() {
+                let got = run(isa, 1, CacheFormat::Bf16, &rows);
+                assert_eq!(bits(&got), bits(&run(isa, 1, CacheFormat::F32, &rounded)));
+                assert_close(&got, &expected, 1e-6);
+            }
+        }
+    }
+}
+
+#[test]
+fn flash_matches_scalar_across_tiles() {
+    let count = 53;
+    for (heads, width) in [(2, 64), (3, 17)] {
+        let state = heads * width;
+        let q = noise(count * state, 41);
+        let queries = Rows::dense(&q, state);
+        for len in [64, 65, 128, 129, 256, 1500] {
+            let kv = noise(len * 2 * state, 42);
+            let run = |isa, threads| {
+                let compute = compute(isa, threads);
+                let mut source = compute.window_cache(CacheShape {
+                    heads,
+                    state,
+                    capacity: 1504,
+                });
+                source.store(
+                    compute.pool(),
+                    Rows::dense(&vec![f32::NAN; 1504 * 2 * state], 2 * state),
+                );
+                source.store(compute.pool(), Rows::dense(&kv, 2 * state));
+                let mut out = vec![0.; count * state];
+                compute.window_attention(queries, &source, &mut out);
+                out
+            };
+            let expected = run(Isa::Scalar, 1);
+            for isa in vectors() {
+                let got = run(isa, 1);
+                assert_close(&got, &expected, 2e-6);
+            }
+        }
+    }
+}
+
+#[test]
+fn causal_tiles_follow_each_query_across_partition_boundaries() {
+    const WIDTH: usize = 40;
+    let values = noise(2 * WIDTH * 349, 80);
+    let data = noise(116 * WIDTH, 81);
+    let queries = Rows::dense(&data, WIDTH);
+    for isa in vectors() {
+        let serial = compute(isa, 1);
+        let mut cache = serial.text_cache(CacheShape {
+            heads: 2,
+            state: WIDTH,
+            capacity: 349,
+        });
+        cache.store(0, Rows::dense(&values, 2 * WIDTH));
+        let mut expected = vec![0.; data.len()];
+        for (i, row) in expected.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
+            let run = cache.first(234 + i, 1);
+            serial.attention(queries.slice(i, 1), &[run], row);
+        }
+        for threads in [1, 3, 6] {
+            let team = compute(isa, threads);
+            let mut got = vec![0.; data.len()];
+            let run = cache.causal(233, 116);
+            team.pool()
+                .region(|| team.attention(queries, &[run], &mut got));
+            assert_eq!(bits(&expected), bits(&got));
+        }
+    }
+}

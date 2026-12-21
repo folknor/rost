@@ -3,7 +3,81 @@
 
 use super::*;
 
-pub(in crate::kernels) const QUERIES: usize = 24;
+impl Compute {
+    /// Encoder self-attention with f32 output. Every query sees the entire window.
+    pub fn window_attention(&self, queries: Rows<'_>, source: &WindowCache, out: &mut [f32]) {
+        assert_eq!(
+            Some(out.len()),
+            queries.count().checked_mul(queries.width())
+        );
+        match self.isa() {
+            Isa::Scalar => self.attention(queries, &[source.all(queries.count())], out),
+            Isa::Vector(isa) => heads(
+                self,
+                isa,
+                queries,
+                source,
+                out,
+                source.shape().head_width,
+                |row, dst| dst.copy_from_slice(row),
+            ),
+        }
+    }
+}
+
+/// A task owns a head of a block of queries. Give out every block
+/// of one head before starting the next, so workers reuse its K/V.
+#[inline(always)]
+pub(in crate::kernels) fn heads<T: Send>(
+    compute: &Compute,
+    isa: VectorIsa,
+    queries: Rows<'_>,
+    source: &WindowCache,
+    out: &mut [T],
+    per_head: usize,
+    emit: impl Fn(&[f32], &mut [T]) + Sync,
+) {
+    let count = queries.count();
+    let shape = source.shape();
+    assert_eq!(shape.state(), queries.width());
+    assert!(source.len() > 0);
+    assert!(shape.accepts(compute));
+    let width = shape.head_width;
+    let padded = count.next_multiple_of(QUERIES);
+    // Transpose just the row references. Each task can then write directly
+    // to its disjoint columns in the row-major input of the next GEMM.
+    let mut rows: Vec<&mut [T]> = Vec::new();
+    rows.resize_with(shape.heads * padded, || &mut []);
+    for (i, row) in out.chunks_exact_mut(per_head * shape.heads).enumerate() {
+        for (h, dst) in row.chunks_exact_mut(per_head).enumerate() {
+            rows[h * padded + i] = dst;
+        }
+    }
+    compute
+        .pool()
+        .for_each_chunk(&mut rows, QUERIES, &|task, out| {
+            let head = task * QUERIES / padded;
+            let first = task * QUERIES % padded;
+            let n = QUERIES.min(count - first);
+            let q = queries.slice(first, n).columns(head * width, width);
+            buffer::with_floats(n * shape.padded + width, |scratch| {
+                let (sums, row) = scratch.split_at_mut(n * shape.padded);
+                let sums = sums.as_chunks_mut().0;
+                flash(isa, q, source, head, sums);
+                for (i, dst) in out[..n].iter_mut().enumerate() {
+                    for (to, from) in row
+                        .chunks_mut(buffer::LINE)
+                        .zip(sums[i..].iter().step_by(n))
+                    {
+                        to.copy_from_slice(&from[..to.len()]);
+                    }
+                    emit(row, dst);
+                }
+            });
+        });
+}
+
+const QUERIES: usize = 24;
 const POSITIONS: usize = 64;
 
 entry! {

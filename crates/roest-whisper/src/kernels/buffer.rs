@@ -5,10 +5,14 @@ use std::cell::RefCell;
 use std::ops::{Deref, DerefMut};
 use std::thread::LocalKey;
 
+use super::gemm::{Blocks, InputBlock};
 use super::matrix::Group;
-use super::products::InputBlock;
 
 pub const LINE: usize = 16;
+
+/// Distance in complete vectors of 16 values, for either f32 or bf16.
+#[derive(Clone, Copy)]
+pub(super) struct Lines(pub usize);
 
 /// A cache line of floats.
 #[repr(C, align(64))]
@@ -154,8 +158,8 @@ pub fn with_floats<R>(len: usize, task: impl FnOnce(&mut [f32]) -> R) -> R {
 }
 
 /// The same for quantized activations.
-pub fn with_inputs<R>(len: usize, task: impl FnOnce(&mut [InputBlock]) -> R) -> R {
-    reuse(&INPUTS, len, task)
+pub fn with_inputs<R>(len: Blocks, task: impl FnOnce(&mut [InputBlock]) -> R) -> R {
+    reuse(&INPUTS, len.count(), task)
 }
 
 /// The same for unpacked weights.
@@ -169,14 +173,20 @@ mod tests {
 
     #[test]
     fn nested_scratch_is_separate_and_aligned() {
-        with_floats(20, |outer| {
+        let (outer_ptr, inner_ptr) = with_floats(20, |outer| {
             outer.fill(1.0);
             assert_eq!(outer.as_ptr().align_offset(64), 0);
-            with_floats(40, |inner| {
+            let inner_ptr = with_floats(40, |inner| {
                 assert_eq!(inner.len(), 40);
                 inner.fill(2.0);
+                inner.as_ptr()
             });
             assert!(outer.iter().all(|&x| x < 1.5));
+            (outer.as_ptr(), inner_ptr)
+        });
+        with_floats(20, |outer| {
+            assert_eq!(outer.as_ptr(), outer_ptr);
+            with_floats(40, |inner| assert_eq!(inner.as_ptr(), inner_ptr));
         });
     }
 }

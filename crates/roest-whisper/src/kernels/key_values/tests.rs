@@ -11,7 +11,7 @@ fn read(run: Run<'_>, position: usize) -> Vec<f32> {
     let shape = *run.shape;
     let lane = position % shape.lanes();
     let get = |i: usize, offset| {
-        let at: usize = shape.head(i / 2, position) + offset;
+        let at: usize = shape.head(i / 2, shape.slot(position)).0 + offset;
         match run.source {
             Source::Rows(data) => data[at],
             Source::Floats(data) => data[at / LINE].0[at % LINE],
@@ -57,7 +57,14 @@ fn rows_come_back_rounded_in_bf16() {
     let rows: Vec<f32> = rows(31).iter().map(|x| x * 1.001 + 0.3).collect();
     for isa in Isa::all() {
         for (first, count) in [(0, 31), (16, 15), (5, 7), (14, 17), (17, 1)] {
-            let mut cache = compute(isa, 1).audio_cache(2, 4, 33, CacheFormat::Bf16);
+            let mut cache = compute(isa, 1).audio_cache(
+                CacheShape {
+                    heads: 2,
+                    state: 4,
+                    capacity: 33,
+                },
+                CacheFormat::Bf16,
+            );
             cache.store(0, Rows::dense(&rows[..8 * first.max(1)], 8));
             let new: Vec<f32> = rows[..8 * count].iter().map(|x| -x).collect();
             cache.store(first, Rows::dense(&new, 8));
@@ -80,7 +87,11 @@ fn rows_come_back_wherever_the_chunks_are_cut() {
     let rows = rows(31);
     for isa in Isa::all() {
         for (first, count) in [(0, 31), (16, 15), (5, 7), (14, 17), (17, 1)] {
-            let mut cache = compute(isa, 1).text_cache(2, 4, 33);
+            let mut cache = compute(isa, 1).text_cache(CacheShape {
+                heads: 2,
+                state: 4,
+                capacity: 33,
+            });
             cache.store(0, Rows::dense(&rows[..8 * first.max(1)], 8));
             let new: Vec<f32> = rows[..8 * count].iter().map(|x| -x).collect();
             cache.store(first, Rows::dense(&new, 8));
@@ -93,7 +104,11 @@ fn rows_come_back_wherever_the_chunks_are_cut() {
 fn abandoned_writes_hide_the_suffix_and_can_be_retried() {
     let rows = rows(20);
     for isa in Isa::all() {
-        let mut cache = compute(isa, 1).text_cache(2, 4, 33);
+        let mut cache = compute(isa, 1).text_cache(CacheShape {
+            heads: 2,
+            state: 4,
+            capacity: 33,
+        });
         cache.store(0, Rows::dense(&rows, 8));
         {
             let _abandoned = cache.0.begin(18, 15);
@@ -108,7 +123,11 @@ fn abandoned_writes_hide_the_suffix_and_can_be_retried() {
 
 #[test]
 fn runs_can_be_cut_anywhere() {
-    let mut cache = compute(Isa::detect(), 1).text_cache(1, 2, 9);
+    let mut cache = compute(Isa::detect(), 1).text_cache(CacheShape {
+        heads: 1,
+        state: 2,
+        capacity: 9,
+    });
     cache.store(0, Rows::dense(&[0.; 36], 4));
     let runs = [cache.causal(4, 3), cache.first(9, 0), cache.first(7, 2)];
     let seen = |runs: &[Run<'_>]| -> Vec<usize> {
@@ -140,10 +159,17 @@ fn only_chunks_that_were_written_are_initialized() {
     let rows = rows(20);
     for isa in Isa::all() {
         for format in [CacheFormat::F32, CacheFormat::Bf16] {
-            let mut cache = compute(isa, 1).audio_cache(2, 4, 1000, format);
+            let mut cache = compute(isa, 1).audio_cache(
+                CacheShape {
+                    heads: 2,
+                    state: 4,
+                    capacity: 1000,
+                },
+                format,
+            );
             assert_eq!(touched(&cache), 0);
             cache.store(0, Rows::dense(&rows, 8));
-            let lines = cache.shape().size(20).div_ceil(LINE);
+            let lines = cache.shape().size(20).0.div_ceil(LINE);
             assert_eq!(touched(&cache), lines);
             // Used again, it keeps what it has and shows only what is written now.
             let other: Vec<f32> = rows[..24].iter().map(|x| -x).collect();
@@ -157,13 +183,21 @@ fn only_chunks_that_were_written_are_initialized() {
 #[test]
 #[should_panic(expected = "cannot fit")]
 fn sizes_that_wrap_are_refused() {
-    compute(Isa::detect(), 1).text_cache(1, usize::MAX, 1);
+    compute(Isa::detect(), 1).text_cache(CacheShape {
+        heads: 1,
+        state: usize::MAX,
+        capacity: 1,
+    });
 }
 
 #[test]
 #[should_panic(expected = "missing")]
 fn gaps_are_refused() {
-    let mut cache = compute(Isa::detect(), 1).text_cache(1, 2, 3);
+    let mut cache = compute(Isa::detect(), 1).text_cache(CacheShape {
+        heads: 1,
+        state: 2,
+        capacity: 3,
+    });
     cache.store(1, Rows::dense(&[0.0; 4], 4));
 }
 
@@ -179,7 +213,14 @@ fn audio_strips_can_start_inside_a_line_and_leave_padding() {
     for isa in Isa::all().filter(|isa| matches!(isa, Isa::Vector(_))) {
         let compute = compute(isa, 2);
         for format in [CacheFormat::F32, CacheFormat::Bf16] {
-            let mut cache = compute.audio_cache(HEADS, STATE, COUNT, format);
+            let mut cache = compute.audio_cache(
+                CacheShape {
+                    heads: HEADS,
+                    state: STATE,
+                    capacity: COUNT,
+                },
+                format,
+            );
             AudioCache::write_heads(
                 std::slice::from_mut(&mut cache),
                 COUNT,

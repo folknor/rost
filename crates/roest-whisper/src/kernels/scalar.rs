@@ -1,10 +1,8 @@
 //! The kernels in plain Rust. They favour being obviously right over being fast.
 
-use super::key_values::Run;
 use super::matrix::{Block, Matrix, Plain, ScalarProduct};
 use super::q5_0::BLOCK;
 use super::{Epilogue, LAYER_NORM_EPSILON, LayerNorm, Rows};
-use crate::pool::Pool;
 
 /// Output values per task.
 const TASK: usize = 256;
@@ -95,7 +93,7 @@ fn dot_block(a: &Block, b: &Block) -> f32 {
 }
 
 /// Sums in eight lanes, which the compiler can turn into vector instructions any CPU has.
-fn dot(a: &[f32], b: &[f32]) -> f32 {
+pub(super) fn dot(a: &[f32], b: &[f32]) -> f32 {
     let (a, a_rest) = a.as_chunks::<8>();
     let (b, b_rest) = b.as_chunks::<8>();
     let mut lanes = [0.0f32; 8];
@@ -106,33 +104,6 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     }
     let rest: f32 = a_rest.iter().zip(b_rest).map(|(a, b)| a * b).sum();
     lanes.iter().sum::<f32>() + rest
-}
-
-pub(super) fn attention(pool: &Pool, queries: Rows<'_>, runs: &[Run<'_>], out: &mut [f32]) {
-    let rows: Vec<_> = runs
-        .iter()
-        .flat_map(|run| (0..run.queries).map(move |i| (run, i, run.seen(i))))
-        .collect();
-    pool.for_each_chunk(out, queries.width(), &|i, out| {
-        let (run, index, seen) = rows[i];
-        let width = run.shape.width;
-        let scale = run.shape.attention_scale();
-        let row = run.rows(index);
-        let query = queries.row(i);
-        for (head, out) in out.chunks_exact_mut(width).enumerate() {
-            let query = &query[head * width..][..width];
-            let mut scores: Vec<f32> = (0..seen)
-                .map(|at| dot(query, row(head, at).0) * scale)
-                .collect();
-            softmax(&mut scores);
-            out.fill(0.0);
-            for (at, score) in scores.iter().enumerate() {
-                for (out, value) in out.iter_mut().zip(row(head, at).1) {
-                    *out += score * value;
-                }
-            }
-        }
-    });
 }
 
 pub(super) fn layer_norm(norm: &LayerNorm, x: &[f32], out: &mut [f32]) {

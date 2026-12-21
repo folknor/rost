@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 use roest_whisper::kernels::{
-    CacheFormat, Compute, Epilogue, Isa, LayerNorm, Level, Linear, Matrix, Q5_0_BLOCK,
+    CacheFormat, CacheShape, Compute, Epilogue, Isa, LayerNorm, Level, Linear, Matrix, Q5_0_BLOCK,
     Q5_0_BLOCK_BYTES, Qkv, Rows, Run, TextCache,
 };
 use serde_json::json;
@@ -292,7 +292,11 @@ fn attention_text(compute: &Compute, count: u32, text: usize) -> Timed {
 /// Keep cache preparation out of the timing. As in the encoder, queries
 /// are the first state-wide columns of the projected QKV rows.
 fn attention_encoder(compute: &Compute, count: u32, positions: usize) -> Timed {
-    let mut source = compute.window_cache(HEADS, STATE, positions);
+    let mut source = compute.window_cache(CacheShape {
+        heads: HEADS,
+        state: STATE,
+        capacity: positions,
+    });
     let rows = noise(positions * Qkv::width(STATE), 2);
     let qkv = Qkv::new(&rows, STATE);
     source.store(compute.pool(), qkv.keys_values);
@@ -303,7 +307,14 @@ fn attention_encoder(compute: &Compute, count: u32, positions: usize) -> Timed {
 
 /// All queries see the same full window, with one layer of f32 keys and values.
 fn attention_audio(compute: &Compute, count: u32, queries: usize) -> Timed {
-    let mut source = compute.audio_cache(HEADS, STATE, AUDIO, CacheFormat::F32);
+    let mut source = compute.audio_cache(
+        CacheShape {
+            heads: HEADS,
+            state: STATE,
+            capacity: AUDIO,
+        },
+        CacheFormat::F32,
+    );
     let rows = noise(AUDIO * 2 * STATE, 3);
     source.store(0, Rows::dense(&rows, 2 * STATE));
     attention(compute, count, &[source.all(queries)])
@@ -323,7 +334,14 @@ fn attention_audio_layers(
 ) -> Timed {
     let caches: Vec<_> = (3..layers + 3)
         .map(|seed| {
-            let mut cache = compute.audio_cache(heads, state, AUDIO, format);
+            let mut cache = compute.audio_cache(
+                CacheShape {
+                    heads,
+                    state,
+                    capacity: AUDIO,
+                },
+                format,
+            );
             let rows = noise(AUDIO * 2 * state, seed);
             cache.store(0, Rows::dense(&rows, 2 * state));
             cache
@@ -344,7 +362,11 @@ fn attention_audio_layers(
 
 /// Keys and values for `positions` positions.
 fn cache(compute: &Compute, positions: usize, seed: u32) -> TextCache {
-    let mut cache = compute.text_cache(HEADS, STATE, positions);
+    let mut cache = compute.text_cache(CacheShape {
+        heads: HEADS,
+        state: STATE,
+        capacity: positions,
+    });
     let rows = noise(positions * 2 * STATE, seed);
     cache.store(0, Rows::dense(&rows, 2 * STATE));
     cache

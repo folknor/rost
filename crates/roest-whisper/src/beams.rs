@@ -1,6 +1,6 @@
 //! The self-attention cache of several texts that keep branching off each other.
 
-use crate::kernels::{Compute, PANEL, Rows, Run, StepTable, TextCache};
+use crate::kernels::{CacheShape, Compute, PANEL, Rows, Run, StepTable, TextCache};
 
 /// One packed prefix, then packed panels, then up to one panel of recent positions.
 /// Each recent position holds the beams in the order they were projected in, however
@@ -45,20 +45,13 @@ pub struct BeamCache {
 }
 
 impl Compute {
-    /// Room for texts of `capacity` tokens.
-    pub fn beam_cache(
-        &self,
-        max_beams: usize,
-        layers: usize,
-        heads: usize,
-        state: usize,
-        capacity: usize,
-    ) -> BeamCache {
+    /// Room for texts of `shape.capacity` tokens.
+    pub fn beam_cache(&self, max_beams: usize, layers: usize, shape: CacheShape) -> BeamCache {
         assert!(max_beams > 0 && layers > 0);
         BeamCache {
             layers: (0..layers)
                 .map(|_| Layer {
-                    prefix: self.text_cache(heads, state, capacity),
+                    prefix: self.text_cache(shape),
                     steps: Vec::new(),
                     panels: Vec::new(),
                 })
@@ -85,15 +78,8 @@ impl BeamCache {
 
     /// Whether it holds caches of this shape, for any number of texts.
     /// The prefix determines layout compatibility. Step tables always use rows.
-    pub fn fits(
-        &self,
-        compute: &Compute,
-        layers: usize,
-        heads: usize,
-        state: usize,
-        capacity: usize,
-    ) -> bool {
-        self.layers.len() == layers && self.layers[0].prefix.fits(compute, heads, state, capacity)
+    pub fn fits(&self, compute: &Compute, layers: usize, shape: CacheShape) -> bool {
+        self.layers.len() == layers && self.layers[0].prefix.fits(compute, shape)
     }
 
     /// Keeps the storage for a new search, which may have a different width.
@@ -339,7 +325,15 @@ mod tests {
     impl Checked {
         fn new(max_beams: usize, prompt: &[u8]) -> Self {
             let compute = Compute::new(Isa::detect(), NonZeroUsize::MIN).expect("no threads");
-            let mut cache = compute.beam_cache(max_beams, LAYERS, 1, 2, 32);
+            let mut cache = compute.beam_cache(
+                max_beams,
+                LAYERS,
+                CacheShape {
+                    heads: 1,
+                    state: 2,
+                    capacity: 32,
+                },
+            );
             cache.reset();
             for layer in 0..LAYERS {
                 let rows: Vec<f32> = prompt.iter().flat_map(|&t| row(layer, t)).collect();

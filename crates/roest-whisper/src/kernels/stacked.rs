@@ -28,7 +28,7 @@ impl<'a> Qkv<'a> {
 /// One key followed by one value, each spanning the full state.
 /// An audio projection concatenates one such pair per decoder layer.
 #[derive(Clone, Copy)]
-pub(super) struct Kv(pub usize);
+pub(crate) struct Kv(pub usize);
 
 impl Kv {
     fn width(self) -> usize {
@@ -40,7 +40,7 @@ impl Kv {
         row.split_at(self.0)
     }
 
-    pub(super) fn layers(self, width: usize) -> usize {
+    pub(crate) fn layers(self, width: usize) -> usize {
         assert!(width.is_multiple_of(self.width()));
         width / self.width()
     }
@@ -56,7 +56,7 @@ impl Kv {
     /// Cache writers visit all heads of a layer before the next layer.
     pub(super) fn head(self, shape: Shape, task: usize) -> (usize, usize) {
         assert_eq!(shape.state(), self.0);
-        let key = self.first(task / shape.heads) + task % shape.heads * shape.width;
+        let key = self.first(task / shape.heads) + task % shape.heads * shape.head_width;
         (key, key + self.0)
     }
 }

@@ -3,6 +3,7 @@
 use super::Decoder;
 use crate::beams::BeamCache;
 use crate::kernels::{Compute, Epilogue, LayerNorm, Rows, Run};
+use crate::layers;
 use crate::model::{CrossAttention, DecoderWeights, FeedForward, SelfAttention};
 use crate::{Cancel, Result};
 
@@ -131,19 +132,31 @@ impl Activations {
     ) {
         let state = norm.gain.len();
         let queries = part(&mut self.queries, self.rows.len());
-        let input = Rows::dense(&self.rows, state);
-        let runs = compute.project(norm, &weights.query_key_value, input, queries, |rows| {
-            let mut first = 0;
-            let runs = Streams::collect(texts.map(|(text, count)| {
-                let run = text.layer(layer, rows.slice(first, count));
-                first += count;
-                run
-            }));
-            assert_eq!(first, rows.count());
-            runs
-        });
+        let runs = layers::project(
+            compute,
+            norm,
+            &weights.query_key_value,
+            &self.rows,
+            queries,
+            |rows| {
+                let mut first = 0;
+                let runs = Streams::collect(texts.map(|(text, count)| {
+                    let run = text.layer(layer, rows.slice(first, count));
+                    first += count;
+                    run
+                }));
+                assert_eq!(first, rows.count());
+                runs
+            },
+        );
         let queries = Rows::dense(queries, state);
-        compute.add_attention(queries, runs.as_slice(), &weights.out, &mut self.rows);
+        layers::add_attention(
+            compute,
+            queries,
+            runs.as_slice(),
+            &weights.out,
+            &mut self.rows,
+        );
     }
 
     /// A single run per audio, however many texts share it.
@@ -161,11 +174,11 @@ impl Activations {
         let input = Rows::dense(normed, state);
         compute.linear(&weights.query, input, queries, Epilogue::Store);
         let queries = Rows::dense(queries, state);
-        compute.add_attention(queries, audio, &weights.out, &mut self.rows);
+        layers::add_attention(compute, queries, audio, &weights.out, &mut self.rows);
     }
 
     pub fn feed_forward(&mut self, compute: &Compute, norm: &LayerNorm, weights: &FeedForward) {
-        compute.feed_forward(norm, &weights.expand, &weights.contract, &mut self.rows);
+        layers::feed_forward(compute, norm, weights, &mut self.rows);
     }
 
     /// The rows numbered in `want`, normalized. They can come in any order and repeat.

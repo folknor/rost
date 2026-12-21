@@ -6,7 +6,7 @@ use crate::beams::BeamCache;
 use crate::cancel::Cancel;
 use crate::encoder::{Audio, EncoderState};
 use crate::error::Result;
-use crate::kernels::{CacheFormat, Compute, Epilogue, Rows};
+use crate::kernels::{CacheFormat, CacheShape, Compute, Epilogue, Rows};
 use crate::model::DecoderWeights;
 use crate::token_model::scoring::{Output, Tiles};
 use crate::token_model::{Scored, Selection, Step, TokenModel};
@@ -62,11 +62,16 @@ impl<'a> Decoder<'a> {
         let state = weights.norm.gain.len();
         let (layers, heads) = (weights.layers.len(), weights.heads);
         let capacity = weights.positions.len() / state;
-        let fits = |text: &BeamCache| text.fits(compute, layers, heads, state, capacity);
+        let shape = CacheShape {
+            heads,
+            state,
+            capacity,
+        };
+        let fits = |text: &BeamCache| text.fits(compute, layers, shape);
         match &mut storage.text {
             Some(text) if fits(text) => text.prepare(max_beams),
             text => {
-                *text = Some(compute.beam_cache(max_beams, layers, heads, state, capacity));
+                *text = Some(compute.beam_cache(max_beams, layers, shape));
             }
         }
         let decoder = Self {
@@ -165,9 +170,11 @@ impl<'a> Decoder<'a> {
         requests: &[Selection<'_>],
         cancel: Cancel<'_>,
     ) -> Result<()> {
+        // One team for the layer loop and the output projection.
         models[0]
             .compute
-            .decoder_step(|| Self::forward(models, inputs, want, requests, cancel))
+            .pool()
+            .region(|| Self::forward(models, inputs, want, requests, cancel))
     }
 
     fn forward(

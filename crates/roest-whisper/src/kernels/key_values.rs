@@ -11,11 +11,20 @@ mod tests;
 pub use audio::{AudioCache, CacheFormat};
 pub use run::Run;
 pub(super) use run::Seen;
+use shape::Elements;
 pub(super) use shape::Shape;
 
-use super::buffer::{Bf16, Bf16Line, Buffer, LINE, Line};
+use super::buffer::{Bf16, Bf16Line, Buffer, LINE, Line, Lines};
 use super::isa::Layout;
 use super::{Compute, Rows};
+
+/// Requested capacity in positions, with `state` values split evenly across heads.
+#[derive(Clone, Copy, Debug)]
+pub struct CacheShape {
+    pub heads: usize,
+    pub state: usize,
+    pub capacity: usize,
+}
 
 #[derive(Debug)]
 struct Cache<S> {
@@ -26,17 +35,17 @@ struct Cache<S> {
 }
 
 trait Storage {
-    fn initialize(&mut self, elements: usize);
+    fn initialize(&mut self, elements: Elements);
 }
 
 impl Storage for Buffer {
-    fn initialize(&mut self, elements: usize) {
-        self.grow(elements);
+    fn initialize(&mut self, elements: Elements) {
+        self.grow(elements.0);
     }
 }
 
 impl<S: Storage> Cache<S> {
-    fn new(shape: Shape, capacity: usize, reserve: impl FnOnce(usize) -> S) -> Self {
+    fn new(shape: Shape, capacity: usize, reserve: impl FnOnce(Elements) -> S) -> Self {
         assert!(capacity > 0);
         // Reserve the whole cache but only initialize chunks on first use.
         Self {
@@ -134,7 +143,7 @@ impl Head<'_> {
 impl Shape {
     fn store(self, data: &mut [f32], first: usize, rows: Rows<'_>) {
         self.scatter(first, rows, |at, lane, key, value| {
-            Head::Floats(&mut data[at..][..self.part()]).pair(self, lane, key, value);
+            Head::Floats(&mut data[at.0..][..self.part().0]).pair(self, lane, key, value);
         });
     }
 
@@ -142,21 +151,17 @@ impl Shape {
         self,
         first: usize,
         rows: Rows<'_>,
-        mut put: impl FnMut(usize, usize, &[f32], &[f32]),
+        mut put: impl FnMut(Elements, usize, &[f32], &[f32]),
     ) {
         let kv = super::stacked::Kv(self.state());
         for i in 0..rows.count() {
+            let slot = self.slot(first + i);
             let (keys, values) = kv.split(rows.row(i));
             let heads = keys
-                .chunks_exact(self.width)
-                .zip(values.chunks_exact(self.width));
+                .chunks_exact(self.head_width)
+                .zip(values.chunks_exact(self.head_width));
             for (head, (key, value)) in heads.enumerate() {
-                put(
-                    self.head(head, first + i),
-                    (first + i) % self.lanes(),
-                    key,
-                    value,
-                );
+                put(self.head(head, slot), slot.lane, key, value);
             }
         }
     }
@@ -176,34 +181,32 @@ pub(crate) struct StepTable(Cache<Buffer>);
 
 impl Compute {
     /// Reserve a window for encoder self-attention.
-    pub fn window_cache(&self, heads: usize, state: usize, capacity: usize) -> WindowCache {
-        let shape = Shape::new(self.isa().layout(), heads, state);
-        WindowCache(Cache::new(shape, capacity, Buffer::reserved))
+    pub fn window_cache(&self, request: CacheShape) -> WindowCache {
+        let shape = Shape::new(self.isa().layout(), request.heads, request.state);
+        WindowCache(Cache::new(shape, request.capacity, |n| {
+            Buffer::reserved(n.0)
+        }))
     }
 
     /// An empty prefix for up to `capacity` positions of `state` values each.
-    pub fn text_cache(&self, heads: usize, state: usize, capacity: usize) -> TextCache {
-        let shape = Shape::new(self.isa().layout(), heads, state);
-        TextCache(Cache::new(shape, capacity, Buffer::reserved))
+    pub fn text_cache(&self, request: CacheShape) -> TextCache {
+        let shape = Shape::new(self.isa().layout(), request.heads, request.state);
+        TextCache(Cache::new(shape, request.capacity, |n| {
+            Buffer::reserved(n.0)
+        }))
     }
 }
 
 impl WindowCache {
-    pub(crate) fn fits(
-        &self,
-        compute: &Compute,
-        heads: usize,
-        state: usize,
-        capacity: usize,
-    ) -> bool {
-        self.0.shape.fits(compute, heads, state) && self.0.capacity >= capacity
+    pub(crate) fn fits(&self, compute: &Compute, request: CacheShape) -> bool {
+        self.0.shape.fits(compute, request) && self.0.capacity >= request.capacity
     }
 
     pub(super) fn shape(&self) -> Shape {
         self.0.shape
     }
 
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.0.len
     }
 
@@ -217,7 +220,7 @@ impl WindowCache {
         let write = self.0.begin(0, rows.count());
         let size = shape.size(write.end);
         let data = &mut write.cache.data;
-        pool.for_each_chunk(&mut data[..size], shape.chunk(), &|i, chunk| {
+        pool.for_each_chunk(&mut data[..size.0], shape.chunk().0, &|i, chunk| {
             let first = i * shape.lanes();
             let count = shape.lanes().min(rows.count() - first);
             shape.store(chunk, 0, rows.slice(first, count));
@@ -227,14 +230,8 @@ impl WindowCache {
 }
 
 impl TextCache {
-    pub(crate) fn fits(
-        &self,
-        compute: &Compute,
-        heads: usize,
-        state: usize,
-        capacity: usize,
-    ) -> bool {
-        self.0.shape.fits(compute, heads, state) && self.capacity() == capacity
+    pub(crate) fn fits(&self, compute: &Compute, request: CacheShape) -> bool {
+        self.0.shape.fits(compute, request) && self.capacity() == request.capacity
     }
 
     pub fn capacity(&self) -> usize {
@@ -272,12 +269,12 @@ impl TextCache {
     }
 
     pub(crate) fn panel(&self) -> Self {
-        Self(Cache::new(self.shape(), LINE, Buffer::reserved))
+        Self(Cache::new(self.shape(), LINE, |n| Buffer::reserved(n.0)))
     }
 
     pub(crate) fn step_table(&self, beams: usize) -> StepTable {
         let shape = Shape::new(Layout::Rows, self.shape().heads, self.shape().state());
-        StepTable(Cache::new(shape, beams, Buffer::reserved))
+        StepTable(Cache::new(shape, beams, |n| Buffer::reserved(n.0)))
     }
 
     pub(crate) fn append_row(&mut self, table: &StepTable, row: usize) {
@@ -287,13 +284,9 @@ impl TextCache {
         let data = &mut write.cache.data;
         for head in 0..shape.heads {
             let (key, value) = table.row(head, row);
-            let at = shape.head(head, position);
-            Head::Floats(&mut data[at..][..shape.part()]).pair(
-                shape,
-                position % shape.lanes(),
-                key,
-                value,
-            );
+            let slot = shape.slot(position);
+            let at = shape.head(head, slot);
+            Head::Floats(&mut data[at.0..][..shape.part().0]).pair(shape, slot.lane, key, value);
         }
         write.commit();
     }

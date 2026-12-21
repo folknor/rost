@@ -1,11 +1,42 @@
-//! Products of the vector kernels with whole matrices.
-
-use super::buffer::{self, LINE, Line};
-use super::matrix::{GROUP, Packed, Panels, VectorProduct};
-use super::q5_0::BLOCK;
-use super::vector;
-use super::{Epilogue, Linear, Rows, VectorIsa};
+//! Products of decoder rows, including the tiled vocabulary projection.
+use super::*;
 use crate::pool::Tile;
+
+/// Rows that go through a single product together. The more there are, the less often the weights are
+/// read from memory.
+const LINEAR_BLOCK: usize = 48;
+
+impl Compute {
+    /// The product of every row of `input` with every row of the weights, plus bias.
+    ///
+    /// `out` is `[input rows][weight rows]`. With quantized weights the input is quantized too, and
+    /// has to be in the range given at [`crate::kernels::Matrix`].
+    pub fn linear(&self, layer: &Linear, input: Rows<'_>, out: &mut [f32], epilogue: Epilogue) {
+        let rows = layer.weight.rows();
+        assert_eq!(Some(out.len()), input.count().checked_mul(rows));
+        self.for_blocks(out, rows, LINEAR_BLOCK, &|first, out| {
+            let input = input.slice(first, out.len() / rows);
+            self.product(layer, input, out, epilogue);
+        });
+    }
+
+    /// [`Self::linear`] for one block of rows.
+    pub(crate) fn product(
+        &self,
+        layer: &Linear,
+        input: Rows<'_>,
+        out: &mut [f32],
+        epilogue: Epilogue,
+    ) {
+        let weight = &layer.weight;
+        assert_eq!(input.width(), weight.cols());
+        assert_eq!(Some(out.len()), input.count().checked_mul(weight.rows()));
+        match self.bind(layer) {
+            Product::Scalar(product) => product.linear(input, out, epilogue),
+            Product::Vector(product) => product.linear(input, out, epilogue),
+        }
+    }
+}
 
 /// Columns of float weights worked through at a time, so that a panel of them fits in the
 /// first-level cache with room for the inputs.
@@ -14,38 +45,11 @@ const FLOAT_DEPTH: usize = 256;
 /// The same for q5_0, in blocks of 32 columns.
 const INTEGER_DEPTH: usize = 32;
 
-/// 32 activations, quantized.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct InputBlock {
-    pub scale: f32,
-    /// Corrections for the two 16-bit pair sums, ready to broadcast together.
-    pub correction: i32,
-    pub values: [[i8; 4]; BLOCK / 4],
-}
-
-impl InputBlock {
-    /// Quantize whole rows, including strided or overlapping views.
-    pub(super) fn with_rows<R>(
-        isa: VectorIsa,
-        input: Rows<'_>,
-        task: impl FnOnce(&[Self]) -> R,
-    ) -> R {
-        assert!(input.width().is_multiple_of(BLOCK));
-        let stride = input.width() / BLOCK;
-        buffer::with_inputs(input.count() * stride, |blocks| {
-            for (i, row) in blocks.chunks_exact_mut(stride).enumerate() {
-                vector::quantize(isa, input.row(i), row);
-            }
-            task(blocks)
-        })
-    }
-}
-
-impl super::Compute {
+impl Compute {
     pub(crate) fn vector_product<'a>(&'a self, layer: &'a Linear) -> Option<VectorProduct<'a>> {
         match self.bind(layer) {
-            super::Product::Scalar(_) => None,
-            super::Product::Vector(product) => Some(product),
+            Product::Scalar(_) => None,
+            Product::Vector(product) => Some(product),
         }
     }
 }
@@ -64,7 +68,7 @@ impl VectorProduct<'_> {
     }
 
     /// The products of a few input rows. The threads divide the rows of the weights.
-    pub(super) fn linear(self, input: Rows<'_>, out: &mut [f32], epilogue: Epilogue) {
+    pub(in crate::kernels) fn linear(self, input: Rows<'_>, out: &mut [f32], epilogue: Epilogue) {
         let Self {
             pool, isa, layer, ..
         } = self;
@@ -121,17 +125,16 @@ impl VectorProduct<'_> {
     }
 
     fn prepared(self, input: Rows<'_>, spread: impl FnOnce(usize, &Task<'_>)) {
-        let Self {
-            isa, layer, panels, ..
-        } = self;
+        let Self { isa, panels, .. } = self;
         match panels {
             Panels::F32(weights) => {
                 spread(LINE, &|to| floats(weights.lines(), input, to));
             }
             Panels::Q5_0(groups) => {
-                let per_row = layer.weight.cols() / BLOCK;
                 InputBlock::with_rows(isa, input, |blocks| {
-                    spread(GROUP, &|to| integers(groups, blocks, per_row, to));
+                    spread(GROUP, &|to| {
+                        integers(groups, BlockRows::new(blocks, input.width()), to);
+                    });
                 });
             }
         }
@@ -158,7 +161,7 @@ impl Finish<'_, '_> {
         let bias = self.layer.bias.as_deref().map(|bias| &bias[at..][..count]);
         for (i, sums) in sums.iter().enumerate() {
             let out = &mut self.out.row(i)[skip..][..count];
-            vector::finish(self.isa, &sums[..count], bias, self.epilogue, out);
+            micro::finish(self.isa, &sums[..count], bias, self.epilogue, out);
         }
     }
 
@@ -177,20 +180,21 @@ fn floats(weights: &[Line], input: Rows<'_>, mut to: Finish<'_, '_>) {
             sums.fill([0.0; LINE]);
             for (i, panel) in panel.chunks(FLOAT_DEPTH).enumerate() {
                 let input = input.columns(i * FLOAT_DEPTH, panel.len());
-                vector::float_products(to.isa, input, panel, sums);
+                micro::float_products(to.isa, input, panel, sums);
             }
             to.panel(at, sums);
         }
     });
 }
 
-fn integers(groups: &[Packed], inputs: &[InputBlock], per_row: usize, mut to: Finish<'_, '_>) {
-    buffer::with_floats(inputs.len() / per_row * GROUP, |sums| {
+fn integers(groups: &[Packed], inputs: BlockRows<'_>, mut to: Finish<'_, '_>) {
+    let per_row = inputs.per_row.count();
+    buffer::with_floats(inputs.data.len() / per_row * GROUP, |sums| {
         let (sums, _) = sums.as_chunks_mut::<GROUP>();
         for at in to.panels(GROUP) {
             let panel = &groups[at / GROUP * per_row..][..per_row];
             if sums.len() <= 5 {
-                vector::packed_products(to.isa, inputs, panel, sums);
+                micro::packed_products(to.isa, inputs.data, panel, sums);
                 to.panel(at, sums);
                 continue;
             }
@@ -198,8 +202,13 @@ fn integers(groups: &[Packed], inputs: &[InputBlock], per_row: usize, mut to: Fi
             for (i, packed) in panel.chunks(INTEGER_DEPTH).enumerate() {
                 let skip = i * INTEGER_DEPTH;
                 buffer::with_groups(packed.len(), |groups| {
-                    vector::unpack(to.isa, packed, groups);
-                    vector::integer_products(to.isa, inputs, per_row, skip, groups, sums);
+                    micro::unpack(to.isa, packed, groups);
+                    micro::integer_products(
+                        to.isa,
+                        inputs.starting_at(0, Blocks(skip)),
+                        groups,
+                        sums,
+                    );
                 });
             }
             to.panel(at, sums);

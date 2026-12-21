@@ -38,6 +38,7 @@ pub mod engine;
 pub mod error;
 pub mod kernels;
 pub mod language;
+mod layers;
 pub mod loader;
 pub mod mel;
 pub mod model;

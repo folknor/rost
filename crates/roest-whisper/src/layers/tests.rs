@@ -1,0 +1,364 @@
+use super::*;
+use crate::kernels::tests::*;
+use crate::kernels::*;
+use crate::model::{AudioProjection, FeedForward, SelfAttention};
+
+const HEADS: usize = 2;
+const STATE: usize = 64;
+
+fn norm() -> LayerNorm {
+    LayerNorm {
+        gain: noise(STATE, 21),
+        bias: noise(STATE, 22),
+    }
+}
+
+/// Calls `check` with numbers of rows that are cut into blocks in different ways.
+fn joined(check: impl Fn(&Compute, fn(&Compute, usize, usize) -> Linear, usize)) {
+    for isa in Isa::all() {
+        for threads in [1, 4] {
+            let compute = compute(isa, threads);
+            for layer in LAYERS {
+                for count in [1, 5, 13, 31, 33, 100, 200] {
+                    check(&compute, layer, count);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn feed_forward_is_its_steps_one_by_one() {
+    joined(|compute, layer, count| {
+        let expand = layer(compute, 160, STATE);
+        let contract = layer(compute, STATE, 160);
+        let before = noise(count * STATE, 23);
+        let mut normed = before.clone();
+        compute.layer_norm(&norm(), &before, &mut normed);
+        let mut wide = vec![0.0; count * 160];
+        let input = Rows::dense(&normed, STATE);
+        compute.linear(&expand, input, &mut wide, Epilogue::Gelu);
+        let mut expected = before.clone();
+        let input = Rows::dense(&wide, 160);
+        compute.linear(&contract, input, &mut expected, Epilogue::Add);
+
+        let mut got = before;
+        feed_forward(
+            compute,
+            &norm(),
+            &FeedForward { expand, contract },
+            &mut got,
+        );
+        assert_eq!(bits(&got), bits(&expected));
+    });
+}
+
+#[test]
+fn projection_and_attention_are_their_steps_one_by_one() {
+    joined(|compute, layer, count| {
+        let wide = layer(compute, 3 * STATE, STATE);
+        let out = layer(compute, STATE, STATE);
+        let before = noise(count * STATE, 23);
+        // The caches begin with three rows, so the new ones start in the middle of a chunk.
+        let old = noise(3 * 2 * STATE, 24);
+        let [mut plain, mut joined] = [(); 2].map(|()| {
+            let mut cache = compute.text_cache(CacheShape {
+                heads: HEADS,
+                state: STATE,
+                capacity: 203,
+            });
+            cache.store(0, Rows::dense(&old, 2 * STATE));
+            cache
+        });
+
+        let mut normed = before.clone();
+        compute.layer_norm(&norm(), &before, &mut normed);
+        let mut products = vec![0.0; count * 3 * STATE];
+        let input = Rows::dense(&normed, STATE);
+        compute.linear(&wide, input, &mut products, Epilogue::Store);
+        let products = Rows::dense(&products, 3 * STATE);
+        plain.store(3, products.columns(STATE, 2 * STATE));
+
+        let mut found = vec![0.0; count * STATE];
+        compute.attention(
+            products.columns(0, STATE),
+            &[plain.causal(3, count)],
+            &mut found,
+        );
+        let mut expected = before.clone();
+        let input = Rows::dense(&found, STATE);
+        compute.linear(&out, input, &mut expected, Epilogue::Add);
+
+        let mut queries = vec![0.0; count * STATE];
+        project(compute, &norm(), &wide, &before, &mut queries, |rows| {
+            joined.store(3, rows);
+        });
+        let mut got = before;
+        let queries = Rows::dense(&queries, STATE);
+        add_attention(compute, queries, &[joined.causal(3, count)], &out, &mut got);
+        assert_eq!(bits(&got), bits(&expected));
+    });
+}
+
+/// Rows of several texts whose caches all start in the middle of a chunk, in batches that end inside
+/// a text and between two.
+#[test]
+fn projections_go_to_the_right_text_and_leave_old_positions() {
+    let before = noise(5 * 21 * STATE, 25);
+    for isa in Isa::all() {
+        for each in [1, 7, 16, 21] {
+            let layer = quantized(&compute(isa, 1), 3 * STATE, STATE);
+            let input = &before[..5 * each * STATE];
+            let compute = compute(isa, 3);
+            let mut caches = [0, 1, 2, 3, 4].map(|text| {
+                let mut cache = compute.text_cache(CacheShape {
+                    heads: HEADS,
+                    state: STATE,
+                    capacity: 40,
+                });
+                let old = noise(17 * 2 * STATE, 30 + text);
+                cache.store(0, Rows::dense(&old, 2 * STATE));
+                cache
+            });
+            let mut queries = vec![0.0; 5 * each * STATE];
+            project(&compute, &norm(), &layer, input, &mut queries, |rows| {
+                for (i, cache) in caches.iter_mut().enumerate() {
+                    cache.store(17, rows.slice(i * each, each));
+                }
+            });
+            let look = |cache: &TextCache| {
+                let run = cache.causal(0, 17 + each);
+                // Queries so large that each gets little but the position it likes best.
+                let probes: Vec<f32> = noise((17 + each) * STATE, 26)
+                    .iter()
+                    .map(|x| 40.0 * x)
+                    .collect();
+                let mut out = vec![0.0; probes.len()];
+                compute.attention(Rows::dense(&probes, STATE), &[run], &mut out);
+                bits(&out)
+            };
+            let found = caches.each_ref().map(look);
+
+            let mut normed = vec![0.0; 5 * each * STATE];
+            compute.layer_norm(&norm(), &before[..5 * each * STATE], &mut normed);
+            let mut products = vec![0.0; 5 * each * 3 * STATE];
+            let normed = Rows::dense(&normed, STATE);
+            compute.linear(&layer, normed, &mut products, Epilogue::Store);
+            let products = Rows::dense(&products, 3 * STATE);
+            for (text, found) in found.iter().enumerate() {
+                let mut cache = compute.text_cache(CacheShape {
+                    heads: HEADS,
+                    state: STATE,
+                    capacity: 40,
+                });
+                let seed = 30 + u32::try_from(text).expect("small");
+                cache.store(0, Rows::dense(&noise(17 * 2 * STATE, seed), 2 * STATE));
+                let rows = products.slice(text * each, each);
+                cache.store(17, rows.columns(STATE, 2 * STATE));
+                assert_eq!(*found, look(&cache), "text {text}");
+                for i in 0..each {
+                    let at = (text * each + i) * STATE;
+                    assert_eq!(bits(&queries[at..at + STATE]), bits(&rows.row(i)[..STATE]));
+                }
+            }
+        }
+    }
+}
+
+/// Adjacent matrices can have different weight formats. Include heads
+/// narrower than a quantization block. With one tile even the softmax
+/// rounds as in the decoder. Longer windows are checked separately.
+#[test]
+fn single_tile_window_layers_match_the_decoder_operations_bit_for_bit() {
+    for isa in Isa::all() {
+        let serial = compute(isa, 1);
+        let parallel = compute(isa, 4);
+        let mut window = EncoderScratch::default();
+        for first in LAYERS {
+            for second in LAYERS {
+                let ff = FeedForward {
+                    expand: first(&serial, 544, STATE),
+                    contract: second(&serial, STATE, 544),
+                };
+                let attention = SelfAttention {
+                    query_key_value: first(&serial, 3 * STATE, STATE),
+                    out: second(&serial, STATE, STATE),
+                };
+                for heads in [1, 4] {
+                    let mut cache = serial.window_cache(CacheShape {
+                        heads,
+                        state: STATE,
+                        capacity: 101,
+                    });
+                    for count in [63, 1, 17] {
+                        let before = noise(count * STATE, 33);
+                        let mut expected = before.clone();
+                        let mut queries = vec![0.0; before.len()];
+                        let mut old = serial.text_cache(CacheShape {
+                            heads,
+                            state: STATE,
+                            capacity: count,
+                        });
+                        project(
+                            &serial,
+                            &norm(),
+                            &attention.query_key_value,
+                            &before,
+                            &mut queries,
+                            |rows| old.store(0, rows),
+                        );
+                        let run = old.first(count, count);
+                        add_attention(
+                            &serial,
+                            Rows::dense(&queries, STATE),
+                            &[run],
+                            &attention.out,
+                            &mut expected,
+                        );
+                        let mut got = before;
+                        window.self_attention(&parallel, &norm(), &attention, &mut got, &mut cache);
+                        assert_eq!(cache.len(), count);
+                        assert_eq!(bits(&got), bits(&expected));
+
+                        // Start from well-scaled inputs in both paths.
+                        let mut got = noise(count * STATE, 34);
+                        let mut expected = got.clone();
+                        feed_forward(&serial, &norm(), &ff, &mut expected);
+                        window.feed_forward(&parallel, &norm(), &ff, &mut got);
+                        assert_eq!(bits(&got), bits(&expected));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn stacked_audio_matches_independent_products_bit_for_bit() {
+    let count = 51;
+    let rows = noise(count * STATE, 43);
+    for isa in Isa::all() {
+        let serial = compute(isa, 1);
+        let parallel = compute(isa, 5);
+        let mut normalized = vec![0.0; rows.len()];
+        serial.layer_norm(&norm(), &rows, &mut normalized);
+        let input = Rows::dense(&normalized, STATE);
+        for mixed in [false, true] {
+            let mut stacks = vec![quantized(&serial, 4 * STATE, STATE)];
+            if mixed {
+                stacks.push(floats(&serial, 2 * STATE, STATE));
+                stacks.push(quantized(&serial, 2 * STATE, STATE));
+            }
+            let projection = AudioProjection {
+                norm: norm(),
+                stacks,
+            };
+            for format in [CacheFormat::F32, CacheFormat::Bf16] {
+                for heads in [1, 2, 4] {
+                    let cache = || {
+                        serial.audio_cache(
+                            CacheShape {
+                                heads,
+                                state: STATE,
+                                capacity: count,
+                            },
+                            format,
+                        )
+                    };
+                    let mut expected = Vec::new();
+                    for stack in &projection.stacks {
+                        let width = stack.weight.rows();
+                        let mut out = vec![0.0; count * width];
+                        serial.linear(stack, input, &mut out, Epilogue::Store);
+                        for offset in (0..width).step_by(2 * STATE) {
+                            let mut layer = cache();
+                            layer.store(0, Rows::dense(&out, width).columns(offset, 2 * STATE));
+                            expected.push(layer);
+                        }
+                    }
+                    let mut got: Vec<_> = expected.iter().map(|_| cache()).collect();
+                    let mut inputs = Inputs::default();
+                    for compute in [&serial, &parallel] {
+                        audio(&mut inputs, compute, &projection, &rows, &mut got);
+                        for (actual, reference) in got.iter().zip(&expected) {
+                            assert_eq!(actual.len(), count);
+                            assert_eq!(actual.bits(), reference.bits());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn layers_across_threads() {
+    independent("layers", |team| {
+        let mut result = Vec::new();
+        let mut scratch = EncoderScratch::default();
+        let mut inputs = Inputs::default();
+        for make in LAYERS {
+            let attention = SelfAttention {
+                query_key_value: make(team, 3 * STATE, STATE),
+                out: make(team, STATE, STATE),
+            };
+            let ff = FeedForward {
+                expand: make(team, 96, STATE),
+                contract: make(team, STATE, 96),
+            };
+            for heads in [1, 4] {
+                let shape = CacheShape {
+                    heads,
+                    state: STATE,
+                    capacity: 273,
+                };
+                let mut cache = team.window_cache(shape);
+                for count in [273, 101] {
+                    let mut rows = noise(count * STATE, 33);
+                    scratch.self_attention(team, &norm(), &attention, &mut rows, &mut cache);
+                    result.extend_from_slice(&rows);
+                    scratch.feed_forward(team, &norm(), &ff, &mut rows);
+                    result.extend(rows);
+                }
+                let projection = AudioProjection {
+                    norm: norm(),
+                    stacks: vec![make(team, 2 * STATE, STATE)],
+                };
+                let mut audio_cache = team.audio_cache(shape, CacheFormat::Bf16);
+                let before = noise(51 * STATE, 43);
+                audio(
+                    &mut inputs,
+                    team,
+                    &projection,
+                    &before,
+                    std::slice::from_mut(&mut audio_cache),
+                );
+                result.extend(audio_cache.bits().into_iter().map(f32::from_bits));
+
+                let mut text = team.text_cache(shape);
+                let mut rows = noise(31 * STATE, 25);
+                let mut queries = vec![0.; rows.len()];
+                project(
+                    team,
+                    &norm(),
+                    &attention.query_key_value,
+                    &rows,
+                    &mut queries,
+                    |kv| text.store(0, kv),
+                );
+                result.extend_from_slice(&queries);
+                add_attention(
+                    team,
+                    Rows::dense(&queries, STATE),
+                    &[text.causal(0, 31)],
+                    &attention.out,
+                    &mut rows,
+                );
+                result.extend_from_slice(&rows);
+                feed_forward(team, &norm(), &ff, &mut rows);
+                result.extend(rows);
+            }
+        }
+        result
+    });
+}

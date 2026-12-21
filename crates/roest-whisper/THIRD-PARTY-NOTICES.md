@@ -20,8 +20,9 @@ https://github.com/KarpelesLab/oxinfer
 - Counting the physical cores a process may use, and one thread per core as the default:
   `linux_cores`, `cpu_list` and `physical_cores` in `src/cpu.rs`, and the explanation at
   `EngineOptions::threads` in `src/engine.rs`. Adapted from `src/pool.rs`.
-- Picking the highest scores: `likeliest` in `src/decoding/search.rs`, adapted from `top_k` in
-  `src/whisper/decode.rs`. Its test uses the same scores.
+- Picking the highest scores: `extend_best` in `src/token_model/scoring.rs`, adapted from
+  `top_k` in `src/whisper/decode.rs`. The test in `src/token_model/scoring/tests.rs`
+  uses the same scores.
 
 ### svod
 
@@ -30,7 +31,7 @@ https://github.com/npatsakula/svod
     Copyright (c) 2025 Patsakula Nikita
 
 - How one step of the search turns candidates into live and ended texts, with greedy decoding and
-  sampling as searches of width one: `Search::run` in `src/decoding/search.rs`, adapted from
+  sampling as searches of width one: `Attempt::pick` in `src/decoding/search.rs`, adapted from
   `model/src/whisper/decode.rs`.
 
 ### kjarni
@@ -44,8 +45,9 @@ The first line is from the license of its crate `kjarni-models`, the second from
 project. It is offered under the MIT License or the Apache License 2.0, and is used here under the
 former.
 
-- The form of `SYMBOLS` in `src/decoding/rules.rs`, its description, and how a lone space is kept
-  from starting a text. Adapted from `crates/kjarni-models/src/models/whisper/suppress.rs`.
+- The form of `SYMBOLS` in `src/vocab.rs`, its description, and how a lone space is kept
+  from starting a text in `src/token_model/scoring/rules.rs`. Adapted from
+  `crates/kjarni-models/src/models/whisper/suppress.rs`.
 
 ### wavo
 
@@ -74,11 +76,12 @@ https://github.com/openai/whisper
     Copyright (c) 2022 OpenAI
 
 - The languages and their order in `src/language.rs`, and the symbols that are not speech in
-  `src/decoding/rules.rs`. Both lists are from `whisper/tokenizer.py`.
-- The method of the beam search and the rules for timestamps, in `src/decoding/`.
+  `src/vocab.rs`. Both lists are from `whisper/tokenizer.py`.
+- The beam search in `src/decoding/search.rs` and the timestamp masks in
+  `src/token_model/scoring/rules.rs`.
 - How a text is split before it is encoded, GPT-2's pattern as Whisper's tokenizer uses it, in
   `split` in `src/vocab.rs`, and how the caller's text goes before the start of the transcript, in
-  `prompt` in `src/decoding.rs`. Both follow `whisper/tokenizer.py` and `whisper/decoding.py`.
+  `prompt` in `src/decoding/plan.rs`. Both follow `whisper/tokenizer.py` and `whisper/decoding.py`.
 - The expected tokens in the test of the Norwegian models in `src/loader/tests.rs`, worked out from
   the ranks in `whisper/assets/multilingual.tiktoken`.
 
@@ -124,7 +127,7 @@ https://netlib.org/cephes/
     Cephes Math Library Release 2.2:  June, 1992
     Copyright 1984, 1987, 1989 by Stephen L. Moshier
 
-- The approximation in `exp` in `src/kernels/vector.rs`: the polynomial and the two parts of ln 2 are
+- The approximation in `exp` in `src/kernels/micro/math.rs`: the polynomial and the two parts of ln 2 are
   those of `expf` in `single/expf.c`.
 
 The archive's readme gives these terms:

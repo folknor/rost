@@ -3,12 +3,8 @@
 //! over them before advancing. Only the task's sums survive from one slice to the
 //! next. Each sum follows the decoder kernel's K order, including across slices.
 
-use super::buffer::{self, LINE, Line};
-use super::matrix::{GROUP, Packed, Panels, Product, ScalarProduct, VectorProduct};
-use super::products::InputBlock;
-use super::q5_0::BLOCK;
-use super::stacked::Kv;
-use super::{AudioCache, Compute, Epilogue, Linear, Rows, VectorIsa, vector};
+use super::*;
+use crate::kernels::stacked::Kv;
 
 /// One strip is a whole quantization block. No two tasks can own part of the
 /// same block, even when expand and contract use different weight formats.
@@ -80,12 +76,11 @@ impl<'a> BlockWeights<'a> {
 
     pub(super) fn with(self, blocks: &'a [InputBlock], width: usize) -> Gemm<'a> {
         assert_eq!(width, self.product.layer.weight.cols());
-        let stride = width / BLOCK;
-        assert!(blocks.len().is_multiple_of(stride));
+        let input = BlockRows::new(blocks, width);
         Gemm::Vector(VectorGemm::new(
             self.product,
-            Pair::Blocks(self.weights, blocks),
-            blocks.len() / stride,
+            Pair::Blocks(self.weights, input),
+            blocks.len() / input.per_row.count(),
         ))
     }
 }
@@ -104,7 +99,7 @@ impl Consumer<'_> {
 
 /// Pair the inputs with their weights once, before scheduling any strips.
 #[must_use]
-pub(super) enum Gemm<'a> {
+pub(crate) enum Gemm<'a> {
     Scalar(ScalarProduct<'a>, Rows<'a>),
     Vector(VectorGemm<'a>),
 }
@@ -112,10 +107,10 @@ pub(super) enum Gemm<'a> {
 #[derive(Clone, Copy)]
 enum Pair<'a> {
     Floats(&'a [Line], Rows<'a>),
-    Blocks(&'a [Packed], &'a [InputBlock]),
+    Blocks(&'a [Packed], BlockRows<'a>),
 }
 
-pub(super) struct VectorGemm<'a> {
+pub(crate) struct VectorGemm<'a> {
     pool: &'a crate::pool::Pool,
     isa: VectorIsa,
     layer: &'a Linear,
@@ -124,14 +119,14 @@ pub(super) struct VectorGemm<'a> {
 }
 
 impl Gemm<'_> {
-    pub(super) fn write(&self, out: &mut [f32], op: Epilogue) {
+    pub(crate) fn write(&self, out: &mut [f32], op: Epilogue) {
         match self {
             Self::Scalar(product, rows) => product.linear(*rows, out, op),
             Self::Vector(product) => product.write(out, op),
         }
     }
 
-    pub(super) fn audio(&self, caches: &mut [AudioCache]) {
+    pub(crate) fn audio(&self, caches: &mut [AudioCache]) {
         match self {
             Self::Scalar(product, rows) => {
                 audio_rows(product.layer, rows.count(), caches, |first, count, out| {
@@ -183,7 +178,7 @@ impl<'a> VectorGemm<'a> {
         self.pool
             .for_each_tile(out, width, (self.count, STRIP), &|_, col, tile| {
                 self.strip(col, |i, sums, bias| {
-                    vector::finish(self.isa, sums, bias, op, tile.row(i));
+                    micro::finish(self.isa, sums, bias, op, tile.row(i));
                 });
             });
     }
@@ -196,14 +191,17 @@ impl<'a> VectorGemm<'a> {
         let kv = Kv(state);
         assert_eq!(kv.layers(self.layer.weight.rows()), caches.len());
         let shape = caches[0].shape();
-        let width = shape.width;
+        let width = shape.head_width;
         if !width.is_multiple_of(STRIP) {
             return audio_rows(self.layer, self.count, caches, |first, count, out| {
                 let pair = match self.pair {
                     Pair::Floats(w, x) => Pair::Floats(w, x.slice(first, count)),
                     Pair::Blocks(w, x) => {
-                        let stride = state / BLOCK;
-                        Pair::Blocks(w, &x[first * stride..][..count * stride])
+                        let start = x.row_start(first);
+                        Pair::Blocks(
+                            w,
+                            BlockRows::new(&start[..count * x.per_row.count()], state),
+                        )
                     }
                 };
                 Self {
@@ -220,7 +218,7 @@ impl<'a> VectorGemm<'a> {
                 for col in (0..width).step_by(STRIP) {
                     self.strip(first + col, |pos, sums, bias| {
                         let mut row = [0.0; STRIP];
-                        vector::finish(self.isa, sums, bias, Epilogue::Store, &mut row);
+                        micro::finish(self.isa, sums, bias, Epilogue::Store, &mut row);
                         dst.write(pos, col, is_key, &row);
                     });
                 }
@@ -230,12 +228,12 @@ impl<'a> VectorGemm<'a> {
 
     pub(super) fn gelu_blocks(&self, out: &mut [InputBlock]) {
         let width = self.layer.weight.rows();
-        assert!(width.is_multiple_of(BLOCK));
-        assert_eq!(Some(out.len()), self.count.checked_mul(width / BLOCK));
+        let per_row = Blocks::covering(width).count();
+        assert_eq!(Some(out.len()), self.count.checked_mul(per_row));
         self.pool
-            .for_each_tile(out, width / BLOCK, (self.count, 1), &|_, block, tile| {
+            .for_each_tile(out, per_row, (self.count, 1), &|_, block, tile| {
                 self.strip(block * BLOCK, |i, sums, bias| {
-                    vector::gelu_blocks(self.isa, sums, bias, tile.row(i));
+                    micro::gelu_blocks(self.isa, sums, bias, tile.row(i));
                 });
             });
     }
@@ -257,11 +255,11 @@ impl<'a> VectorGemm<'a> {
                     gather(sums, count, |i, row| emit(i, &row[..width], bias));
                 }
                 Pair::Blocks(w, x) => {
-                    let stride = self.layer.weight.cols() / BLOCK;
-                    let first = col / GROUP * stride;
-                    let weights = &w[first..][..width.div_ceil(GROUP) * stride];
+                    let blocks_per_row = x.per_row.count();
+                    let first = col / GROUP * blocks_per_row;
+                    let weights = &w[first..][..width.div_ceil(GROUP) * blocks_per_row];
                     let sums = sums.as_chunks_mut().0;
-                    integers(isa, weights, x, stride, sums);
+                    integers(isa, weights, x, sums);
                     gather(sums, count, |i, row| emit(i, &row[..width], bias));
                 }
             }
@@ -296,38 +294,33 @@ fn floats(isa: VectorIsa, weights: &[Line], input: Rows<'_>, sums: &mut [[f32; L
             let n = POSITIONS.min(count - i);
             let x = x.slice(i, n);
             for (w, y) in weights.chunks_exact(cols).zip(sums.chunks_exact_mut(count)) {
-                vector::float_products(isa, x, &w[k..][..depth], &mut y[i..][..n]);
+                micro::float_products(isa, x, &w[k..][..depth], &mut y[i..][..n]);
             }
         }
     }
 }
 
-fn integers(
-    isa: VectorIsa,
-    weights: &[Packed],
-    input: &[InputBlock],
-    stride: usize,
-    sums: &mut [[f32; GROUP]],
-) {
-    let count = input.len() / stride;
-    let panels = weights.len() / stride;
+fn integers(isa: VectorIsa, weights: &[Packed], input: BlockRows<'_>, sums: &mut [[f32; GROUP]]) {
+    let blocks_per_row = input.per_row.count();
+    let count = input.data.len() / blocks_per_row;
+    let panels = weights.len() / blocks_per_row;
     // Keeping the model packed saves a third of the weight traffic and space.
     // Unlike unpacking per query batch, this costs one unpack per window.
     buffer::with_groups(panels * BLOCKS, |scratch| {
-        for k in (0..stride).step_by(BLOCKS) {
-            let depth = BLOCKS.min(stride - k);
+        for k in (0..blocks_per_row).step_by(BLOCKS) {
+            let depth = BLOCKS.min(blocks_per_row - k);
             let groups = &mut scratch[..panels * depth];
             for (w, g) in weights
-                .chunks_exact(stride)
+                .chunks_exact(blocks_per_row)
                 .zip(groups.chunks_exact_mut(depth))
             {
-                vector::unpack(isa, &w[k..][..depth], g);
+                micro::unpack(isa, &w[k..][..depth], g);
             }
             for i in (0..count).step_by(POSITIONS) {
                 let n = POSITIONS.min(count - i);
-                let x = &input[i * stride..];
+                let x = input.starting_at(i, Blocks(k));
                 for (g, y) in groups.chunks_exact(depth).zip(sums.chunks_exact_mut(count)) {
-                    vector::integer_products(isa, x, stride, k, g, &mut y[i..][..n]);
+                    micro::integer_products(isa, x, g, &mut y[i..][..n]);
                 }
             }
         }
