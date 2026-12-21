@@ -10,7 +10,7 @@ use crate::wakeword::WakeWords;
 /// What happened in the audio.
 pub enum Event {
     /// The wake word was heard and a dictation began.
-    Started,
+    Started { dictation_id: u64 },
     /// Part of the dictation, which goes on.
     Piece(Piece),
     /// The dictation is over. `audio` is the rest of it, empty if quiet.
@@ -33,6 +33,7 @@ pub struct Listener<'a> {
     wake_words: WakeWords,
     vad: SileroVad,
     vad_failures: usize,
+    dictation_id: u64,
     /// Audio waiting to become a whole frame.
     partial: Vec<f32>,
     dictation: Option<Dictation>,
@@ -51,6 +52,7 @@ impl<'a> Listener<'a> {
                 .context("Failed to initialize wake, submit and cancel word detection")?,
             vad: SileroVad::new(config).context("Failed to initialize Silero VAD")?,
             vad_failures: 0,
+            dictation_id: 0,
             partial: Vec::new(),
             dictation: None,
         })
@@ -95,6 +97,16 @@ impl<'a> Listener<'a> {
     fn frame(&mut self, frame: &[f32; FRAME_SAMPLES]) -> Option<Event> {
         // In every state, so that no word starts from an empty window.
         let heard = self.wake_words.process(frame);
+        if let Some(faults) = heard.faults {
+            warn!(
+                front_end_failures = faults.front_end,
+                wake_failures = faults.wake,
+                submit_failures = faults.submit,
+                cancel_failures = faults.cancel,
+                window_samples = crate::DiagWindow::SAMPLES,
+                "Wake word inference failures in diagnostic window"
+            );
+        }
 
         // The wake word itself does nothing during a dictation: one false
         // alarm would otherwise cost everything said so far.
@@ -105,7 +117,10 @@ impl<'a> Listener<'a> {
             self.vad.reset();
             self.vad_failures = 0;
             self.dictation = Some(Dictation::new(self.config));
-            return Some(Event::Started);
+            self.dictation_id += 1;
+            return Some(Event::Started {
+                dictation_id: self.dictation_id,
+            });
         };
 
         let probability = match self.vad.process(frame) {
@@ -113,7 +128,7 @@ impl<'a> Listener<'a> {
             Err(e) => {
                 self.vad_failures += 1;
                 if self.vad_failures == 1 {
-                    warn!(error = %format_args!("{e:#}"), "VAD frame failed");
+                    warn!(dictation_id = self.dictation_id, failed_frames = self.vad_failures, error = %format_args!("{e:#}"), "VAD frame failed");
                 }
                 None
             }
@@ -121,6 +136,7 @@ impl<'a> Listener<'a> {
         let end = dictation.push(frame, probability);
         if matches!(end, Some(End::Fault)) {
             warn!(
+                dictation_id = self.dictation_id,
                 failed_frames = self.vad_failures,
                 "VAD fault ended recording"
             );

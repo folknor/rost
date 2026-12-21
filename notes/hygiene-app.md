@@ -106,19 +106,6 @@ derived from it and the rate; a `SampleFormat` with `bytes()`. Enforcement: a
 test that runs the listener at both chunk sizes and compares the events; beyond
 that, review. (app-host 1.4, 1.5, 10.2)
 
-## APP-010 - Route device listings through the CLI result reporter
-
-`src/audio.rs` emits microphone and speaker listings with `info!`.
-`rost devices` needs the listing even when tracing is filtered out. Return
-the listing to the command so it can report the result to stdout.
-
-## APP-011 - Identify failed audio devices and report persistent wake faults upstream
-
-Include the selected microphone in interruption logs and the sink in playback
-failures. Decide how to tell the listener when the wake front end or a
-classifier keeps failing and how often to report those counts. Associate VAD
-fault diagnostics with the dictation ID as well as the failed frame count.
-
 ## APP-013 - VAD frame assembly and tail handling are separate across callers
 
 `src/listener.rs` and `src/enroll.rs` each retain a partial frame.
@@ -226,14 +213,11 @@ this code. Enforcement: once it is wired in, a test that loads a config naming
 an enrollment and drives `Listener`. Until then, nothing. (wake "the big one",
 1, 4, 5, 6, 10; app-pipeline 8.3, 10.3)
 
-## APP-021 - Protect voice data outside the live transcription logger
+## APP-021 - Verify live benchmark scripts keep voice text out of logs
 
-- `ROST_DUMP_WAV` records outside dictations and uses default file permissions
-  under the umask. Create dumps privately, including when replacing files.
-- An invalid `PULSE_SERVER` setting can echo a hostname in the error.
-- Add explicit coverage that both live benchmark scripts omit `--show-text`.
-  The scripts already construct fixed argument sets without the flag, and the
-  transcribe benchmark test already checks its entire argument list.
+Add explicit coverage that both live benchmark scripts omit `--show-text`.
+The scripts construct fixed argument sets without the flag. The transcribe
+benchmark already checks its entire argument list.
 
 ## APP-025 - Wake sound and embedding conversion comments need updating
 
@@ -249,18 +233,16 @@ queued for typing. Window focus can change before or during typing. Decide
 whether the user should be able to withdraw a finished dictation and how to
 identify it. Exercise any new policy with two dictations and a delayed worker.
 
-## APP-146 - App call sites omit error context and dedupe retry text
-
-The microphone reopen loop compares rendered errors. Compare the typed cause
-so distinct messages for the same failure class can share the retry log policy.
-Keep the full chain available in the warning. `EmbeddingExtractor::new`
-should attach the mel and encoder model paths to their parse errors. The
-wake classifier caller can attach the window's first frame when reporting a
-scoring failure.
-
 ## APP-151 - Config lookup can report access errors as a missing file
 
 `read_config` checks `Path::exists` before reading. That check returns false
 on metadata errors such as permission denied, triggering the missing-file
 instruction even when the caller needs to fix access. Read once and reserve
 that instruction for `ErrorKind::NotFound`.
+
+## APP-166 - Report the routed speaker when playback uses the server default
+
+Playback failure diagnostics identify the configured sink, or say server
+default. When the server chooses the sink, the create-stream reply can
+identify the routed device. Preserve that identity after the stream opens so
+a later playback failure can name the speaker.

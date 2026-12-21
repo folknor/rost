@@ -16,6 +16,15 @@ pub struct Heard {
     pub wake: bool,
     pub submit: bool,
     pub cancel: bool,
+    pub faults: Option<WakeFaults>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WakeFaults {
+    pub front_end: u32,
+    pub wake: u32,
+    pub submit: u32,
+    pub cancel: u32,
 }
 
 /// The wake, submit and cancel detectors, fed by one shared extractor.
@@ -38,6 +47,7 @@ pub struct WakeWords {
     diag_window: crate::DiagWindow,
     diag_peak: f32,
     front_end_failed: bool,
+    front_end_failures: u32,
 }
 
 impl WakeWords {
@@ -55,6 +65,7 @@ impl WakeWords {
             diag_window: crate::DiagWindow::default(),
             diag_peak: 0.0,
             front_end_failed: false,
+            front_end_failures: 0,
         })
     }
 
@@ -65,6 +76,7 @@ impl WakeWords {
         self.diag_window = crate::DiagWindow::default();
         self.diag_peak = 0.0;
         self.front_end_failed = false;
+        self.front_end_failures = 0;
         for detector in std::iter::once(&mut self.wake)
             .chain(self.submit.as_mut())
             .chain(self.cancel.as_mut())
@@ -102,6 +114,7 @@ impl WakeWords {
                 embeddings
             }
             Err(e) => {
+                self.front_end_failures += 1;
                 if !std::mem::replace(&mut self.front_end_failed, true) {
                     warn!(error = %format_args!("{e:#}"), "Wake word front end error");
                 }
@@ -113,18 +126,28 @@ impl WakeWords {
         let mut hear = |name, d: &mut WakeWordDetector| {
             d.process(&embeddings, name, |score| observe(name, score))
         };
-        let heard = Heard {
+        let mut heard = Heard {
             wake: hear("wake", &mut self.wake),
             submit: self.submit.as_mut().is_some_and(|d| hear("submit", d)),
             cancel: self.cancel.as_mut().is_some_and(|d| hear("cancel", d)),
+            faults: None,
         };
         if self.diag_window.advance(audio.len()) {
             let peak = std::mem::take(&mut self.diag_peak);
-            self.wake.log_diagnostics("wake", peak);
-            for (role, detector) in [("submit", &mut self.submit), ("cancel", &mut self.cancel)] {
-                if let Some(detector) = detector {
-                    detector.log_diagnostics(role, peak);
-                }
+            let faults = WakeFaults {
+                front_end: std::mem::take(&mut self.front_end_failures),
+                wake: self.wake.log_diagnostics("wake", peak),
+                submit: self
+                    .submit
+                    .as_mut()
+                    .map_or(0, |d| d.log_diagnostics("submit", peak)),
+                cancel: self
+                    .cancel
+                    .as_mut()
+                    .map_or(0, |d| d.log_diagnostics("cancel", peak)),
+            };
+            if faults.front_end + faults.wake + faults.submit + faults.cancel > 0 {
+                heard.faults = Some(faults);
             }
         }
         heard
@@ -165,6 +188,8 @@ struct WakeWordDetector {
     /// Diagnostics: rolling stats since last info log.
     diag_max_conf: f32,
     diag_classifications: u32,
+    diag_failures: u32,
+    frames_seen: usize,
     failed: bool,
 }
 
@@ -233,6 +258,8 @@ impl WakeWordDetector {
             edge: RisingEdge::default(),
             diag_max_conf: 0.0,
             diag_classifications: 0,
+            diag_failures: 0,
+            frames_seen: 0,
             failed: false,
         })
     }
@@ -266,6 +293,7 @@ impl WakeWordDetector {
                 }
                 Ok(None) => {}
                 Err(e) => {
+                    self.diag_failures += 1;
                     // The other classifiers still have valid embeddings.
                     if !std::mem::replace(&mut self.failed, true) {
                         warn!(role, model = %self.model, error = %format_args!("{e:#}"), "Classifier error");
@@ -278,7 +306,7 @@ impl WakeWordDetector {
         heard
     }
 
-    fn log_diagnostics(&mut self, role: &str, peak: f32) {
+    fn log_diagnostics(&mut self, role: &str, peak: f32) -> u32 {
         debug!(
             role,
             model = %self.model,
@@ -289,17 +317,21 @@ impl WakeWordDetector {
             window_samples = crate::DiagWindow::SAMPLES,
             "Wake word diag"
         );
+        let failures = self.diag_failures;
         self.clear_diagnostics();
+        failures
     }
 
     fn clear_diagnostics(&mut self) {
         self.diag_max_conf = 0.0;
         self.diag_classifications = 0;
+        self.diag_failures = 0;
     }
 
     /// Add the next embedding and classify the latest window. `None` until
     /// the window is full.
     fn score(&mut self, embedding: &Embedding) -> Result<Option<Score>> {
+        self.frames_seen += 1;
         self.embedding_buffer.extend_from_slice(embedding);
         let window_len = self.classifier_window * EMBEDDING_DIM;
         let Some(excess) = self.embedding_buffer.len().checked_sub(window_len) else {
@@ -307,13 +339,20 @@ impl WakeWordDetector {
         };
         self.embedding_buffer.drain(..excess);
 
-        let confidence = self.classifier.score(&self.embedding_buffer)?;
+        let confidence = self
+            .classifier
+            .score(&self.embedding_buffer)
+            .with_context(|| {
+                let first_frame = self.frames_seen - self.classifier_window;
+                format!("Classifier window starts at embedding frame {first_frame} since reset")
+            })?;
         let rose = self.edge.update(confidence, self.threshold);
         Ok(Some(Score { confidence, rose }))
     }
 
     /// Forget all embeddings, for when the next one does not follow the last.
     fn reset(&mut self) {
+        self.frames_seen = 0;
         self.embedding_buffer.clear();
         self.edge = RisingEdge::default();
     }

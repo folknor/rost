@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
@@ -31,10 +31,6 @@ impl<'a> WordName<'a> {
         Ok(Self(name))
     }
 
-    fn legacy_path(&self) -> PathBuf {
-        Path::new("enrollments").join(format!("{}.json", self.0))
-    }
-
     fn path(&self) -> Result<PathBuf> {
         let base = crate::audio::env::var("XDG_DATA_HOME")
             .map(PathBuf::from)
@@ -51,29 +47,15 @@ impl<'a> WordName<'a> {
 
     pub(crate) fn load(&self) -> Result<(PathBuf, EnrollmentData)> {
         let path = self.path()?;
-        match std::fs::read_to_string(&path) {
-            Ok(contents) => {
-                let data = EnrollmentData::parse(&contents)
-                    .with_context(|| format!("Cannot use enrollment file {path:?}"))?;
-                Ok((path, data))
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let path = self.legacy_path();
-                let data = EnrollmentData::load(&path)?;
-                Ok((path, data))
-            }
-            Err(error) => {
-                Err(error).with_context(|| format!("Failed to read enrollment file: {path:?}"))
-            }
-        }
+        let data = EnrollmentData::load(&path)?;
+        Ok((path, data))
     }
 }
 
 /// Current on-disk format version. Bump when the schema changes in an
 /// incompatible way, and when `EmbeddingExtractor` starts producing different
 /// values or a different rate, since saved embeddings are compared with live
-/// ones. Files without `version` are version 1. The audio is not saved, so an
-/// old file cannot be converted and `load` refuses it.
+/// ones.
 ///
 /// 1: 5 mel frames per 80ms, and repeated embeddings at the start of a sample.
 /// 2: 8 mel frames per 80ms, one embedding per 80ms.
@@ -82,14 +64,9 @@ impl<'a> WordName<'a> {
 /// 5: identifies the mel and embedding exports used to record the takes.
 const ENROLLMENT_FORMAT_VERSION: u32 = 5;
 
-fn default_format_version() -> u32 {
-    1
-}
-
 /// The part of the file that is readable whatever its version.
 #[derive(Deserialize)]
 struct Header {
-    #[serde(default = "default_format_version")]
     version: u32,
 }
 
@@ -382,10 +359,7 @@ mod tests {
         for name in ["", "../../x", "a/b", "Word", "with space", "word.json"] {
             assert!(WordName::parse(name).is_err(), "{name:?}");
         }
-        assert_eq!(
-            WordName::parse("word_1-ok")?.legacy_path(),
-            Path::new("enrollments/word_1-ok.json")
-        );
+        WordName::parse("word_1-ok")?;
         Ok(())
     }
 
@@ -526,8 +500,7 @@ mod tests {
     #[test]
     fn other_versions_are_refused_before_the_rest_is_read() {
         let unversioned = parse_error(r#"{"name": "submit", "samples": []}"#);
-        assert!(unversioned.contains("format version 1"), "{unversioned}");
-        assert!(unversioned.contains("rost enroll"), "{unversioned}");
+        assert!(unversioned.contains("missing field"), "{unversioned}");
 
         let uncalibrated = parse_error(r#"{"version": 3, "name": "submit", "samples": []}"#);
         assert!(uncalibrated.contains("format version 3"), "{uncalibrated}");

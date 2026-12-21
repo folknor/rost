@@ -71,9 +71,9 @@ impl Pipeline {
     /// A false return tells the listener to drop the recording immediately.
     pub fn handle(&mut self, event: Event) -> bool {
         match event {
-            Event::Started => {
+            Event::Started { dictation_id } => {
                 self.abandon();
-                self.dictation_id += 1;
+                self.dictation_id = dictation_id;
                 info!(
                     dictation_id = self.dictation_id,
                     "Wake word detected! Listening..."
@@ -293,14 +293,14 @@ mod tests {
     #[test]
     fn waking_during_transcription_preserves_both_dictations_in_order() {
         let (mut pipeline, jobs) = Pipeline::channel();
-        assert!(pipeline.handle(Event::Started));
+        assert!(pipeline.handle(Event::Started { dictation_id: 1 }));
         assert!(pipeline.handle(finish(1)));
         let mut typed = Vec::new();
         jobs.try_iter().for_each(worker(
             Arc::default(),
             |audio, cancel| {
                 if audio.len() == 1 {
-                    assert!(pipeline.handle(Event::Started));
+                    assert!(pipeline.handle(Event::Started { dictation_id: 2 }));
                     assert!(pipeline.handle(finish(2)));
                 }
                 recognize(audio, cancel)
@@ -318,20 +318,20 @@ mod tests {
             typed.push(text.to_owned());
         });
         for event in [
-            Event::Started,
+            Event::Started { dictation_id: 1 },
             piece(1),
             piece(3),
             Event::Abandoned {
                 reason: "cancel word",
             },
-            Event::Started,
+            Event::Started { dictation_id: 2 },
             piece(2),
             piece(3),
             piece(1),
             finish(0),
-            Event::Started,
+            Event::Started { dictation_id: 3 },
             finish(0),
-            Event::Started,
+            Event::Started { dictation_id: 4 },
             finish(3),
         ] {
             assert!(pipeline.handle(event));
@@ -344,9 +344,9 @@ mod tests {
     #[test]
     fn losing_the_last_job_cancels_only_its_recording() {
         let (mut pipeline, jobs) = Pipeline::channel();
-        assert!(pipeline.handle(Event::Started));
+        assert!(pipeline.handle(Event::Started { dictation_id: 1 }));
         assert!(pipeline.handle(finish(1)));
-        assert!(pipeline.handle(Event::Started));
+        assert!(pipeline.handle(Event::Started { dictation_id: 2 }));
         for _ in 1..QUEUE_LEN {
             assert!(pipeline.handle(piece(4)));
         }
@@ -358,7 +358,7 @@ mod tests {
             typed.push(text.to_owned());
         });
         jobs.try_iter().for_each(&mut process);
-        assert!(pipeline.handle(Event::Started));
+        assert!(pipeline.handle(Event::Started { dictation_id: 3 }));
         assert!(pipeline.handle(finish(2)));
         jobs.try_iter().for_each(process);
         assert_eq!(typed, ["En.", "To."]);
@@ -367,7 +367,7 @@ mod tests {
     #[test]
     fn abandoning_interrupts_whisper_and_skips_queued_pieces() {
         let (mut pipeline, jobs) = Pipeline::channel();
-        assert!(pipeline.handle(Event::Started));
+        assert!(pipeline.handle(Event::Started { dictation_id: 1 }));
         assert!(pipeline.handle(piece(1)));
         assert!(pipeline.handle(piece(2)));
         let mut calls = 0;
@@ -389,7 +389,12 @@ mod tests {
     #[test]
     fn shutdown_stops_late_success_and_queued_dictations() {
         let (mut pipeline, jobs) = Pipeline::channel();
-        for event in [Event::Started, finish(1), Event::Started, finish(2)] {
+        for event in [
+            Event::Started { dictation_id: 1 },
+            finish(1),
+            Event::Started { dictation_id: 2 },
+            finish(2),
+        ] {
             assert!(pipeline.handle(event));
         }
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -410,9 +415,9 @@ mod tests {
     fn only_an_open_recording_can_send_audio() {
         let (mut pipeline, jobs) = Pipeline::channel();
         assert!(!pipeline.handle(piece(1)));
-        assert!(pipeline.handle(Event::Started));
+        assert!(pipeline.handle(Event::Started { dictation_id: 1 }));
         assert!(pipeline.handle(piece(4)));
-        assert!(pipeline.handle(Event::Started));
+        assert!(pipeline.handle(Event::Started { dictation_id: 2 }));
         assert!(pipeline.handle(finish(2)));
         assert!(!pipeline.handle(finish(1)));
         let mut typed = Vec::new();

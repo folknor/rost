@@ -36,15 +36,17 @@ pub struct EmbeddingExtractor {
 impl EmbeddingExtractor {
     pub fn new(models_dir: &Path) -> Result<Self> {
         info!(path = %models_dir.display(), "Loading embedding models");
-        let load = |name: &str| {
-            let path = models_dir.join(name);
-            std::fs::read(&path).with_context(|| format!("Cannot read {}", path.display()))
+        let mel_path = models_dir.join("melspectrogram.onnx");
+        let encoder_path = models_dir.join("embedding_model.onnx");
+        let load = |path: &Path| {
+            std::fs::read(path).with_context(|| format!("Cannot read {}", path.display()))
         };
-        let mel = load("melspectrogram.onnx")?;
-        let encoder = load("embedding_model.onnx")?;
+        let mel = load(&mel_path)?;
+        let encoder = load(&encoder_path)?;
         Ok(Self {
-            mel: Mel::read(&mel)?,
-            encoder: Encoder::read(&encoder)?,
+            mel: Mel::read(&mel).with_context(|| format!("Cannot parse {}", mel_path.display()))?,
+            encoder: Encoder::read(&encoder)
+                .with_context(|| format!("Cannot parse {}", encoder_path.display()))?,
             identity: ModelIdentity {
                 mel: rost_onnx::fnv1a(mel),
                 encoder: rost_onnx::fnv1a(encoder),

@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use anyhow::{Context, Result};
 use rost_vad::{FRAME_SAMPLES, Silero, Stream};
 use tracing::info;
@@ -22,12 +20,12 @@ pub struct SileroVad {
 pub fn load(config: &VadConfig) -> Result<Silero> {
     let model_path = &config.model_path;
     info!("Loading Silero VAD model from {model_path}");
-    // Read errors already carry the path. Model validation errors lack it.
-    let silero = match Silero::load(Path::new(model_path)) {
-        Err(error @ rost_vad::Error::Io { .. }) => return Err(error.into()),
-        result => result.with_context(|| format!("Cannot use {model_path} for VAD"))?,
-    };
-    info!("Silero VAD loaded");
+    let bytes = std::fs::read(model_path)
+        .with_context(|| format!("Cannot read Silero VAD model {model_path}"))?;
+    let silero =
+        Silero::from_bytes(&bytes).with_context(|| format!("Cannot use {model_path} for VAD"))?;
+    let file_fingerprint = rost_onnx::fnv1a(bytes);
+    info!(file_fingerprint = %format_args!("{file_fingerprint:016x}"), "Silero VAD loaded");
     Ok(silero)
 }
 

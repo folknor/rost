@@ -202,10 +202,8 @@ usable takes are required. Røst measures each take's distance to its closest
 other take, adds 0.05 to the highest distance and caps the cutoff at 2. The
 embeddings, cutoff and model fingerprints are saved in a private directory at
 `$XDG_DATA_HOME/rost/enrollments/submit.json`, defaulting to
-`~/.local/share/rost/enrollments/submit.json`. If the new file is absent,
-`detect` can still read an existing `enrollments/submit.json` in the current
-directory. Enrollment prompts and progress go to stderr. The final saved
-enrollment report goes to stdout.
+`~/.local/share/rost/enrollments/submit.json`. Enrollment prompts and
+progress go to stderr. The final saved enrollment report goes to stdout.
 
 **Test detection** in real time:
 

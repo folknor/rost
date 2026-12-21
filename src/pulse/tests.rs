@@ -383,7 +383,11 @@ fn the_socket_is_looked_for_in_order() -> Result<()> {
         ])?,
         ["/x", "/y"]
     );
-    assert!(paths(&[("PULSE_SERVER", "tcp:host")]).is_err());
+    let error = paths(&[("PULSE_SERVER", "tcp:private.example")])
+        .expect_err("TCP-only configuration is unsupported");
+    let message = error.to_string();
+    assert!(message.contains("PULSE_SERVER"));
+    assert!(!message.contains("private.example"));
     Ok(())
 }
 

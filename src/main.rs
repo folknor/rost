@@ -162,7 +162,10 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     if matches!(cli.command, Some(Command::Devices)) {
-        return audio::list_devices();
+        for device in audio::list_devices()? {
+            report::line(format_args!("{device}"));
+        }
+        return Ok(());
     }
     let contents = read_config()?;
 
@@ -386,7 +389,7 @@ fn run_probe_dictation(path: &std::path::Path, config: &DictationProbeConfig) ->
     let mut probe = pipeline::probe(&transcriber);
     let mut report = |event: Event, at: f32| {
         match &event {
-            Event::Started => report::line(format_args!("t={at:7.2}s wake word")),
+            Event::Started { .. } => report::line(format_args!("t={at:7.2}s wake word")),
             Event::Piece(piece) => {
                 let how = if piece.forced {
                     "without a pause"
@@ -469,7 +472,7 @@ fn run_main_loop(
         |audio_stream, received| match received {
             Ok(chunk) => listener.process(&chunk, |event| session.handle(event)),
             Err(e) => {
-                warn!(error = %format_args!("{e:#}"), "Audio interrupted. Opening the microphone again");
+                warn!(microphone = ?audio_stream.device_name(), error = %format_args!("{e:#}"), "Audio interrupted. Opening the microphone again");
                 if let Some(event) = listener.audio_lost("the audio was interrupted") {
                     session.handle(event);
                 }
@@ -507,7 +510,7 @@ fn reopen_until_shutdown(
     mut reopen: impl FnMut() -> Result<()>,
     mut wait: impl FnMut(),
 ) {
-    let mut last_reason = String::new();
+    let mut last_cause = None;
     while !shutdown.load(Ordering::SeqCst) {
         match reopen() {
             Ok(()) => {
@@ -515,17 +518,43 @@ fn reopen_until_shutdown(
                 return;
             }
             Err(e) => {
-                let reason = format!("{e:#}");
-                if reason == last_reason {
-                    debug!("Cannot open the microphone yet: {reason}");
+                let cause = reopen_cause(&e);
+                if cause.is_some() && cause == last_cause {
+                    debug!("Cannot open the microphone yet: {e:#}");
                 } else {
-                    warn!("Cannot open the microphone yet: {reason}");
-                    last_reason = reason;
+                    warn!("Cannot open the microphone yet: {e:#}");
                 }
+                last_cause = cause;
             }
         }
         wait();
     }
+}
+
+#[derive(PartialEq, Eq)]
+enum ReopenCause {
+    DeviceNotFound,
+    ServerRefused(u32),
+    Io(std::io::ErrorKind),
+}
+
+fn reopen_cause(error: &anyhow::Error) -> Option<ReopenCause> {
+    for cause in error.chain() {
+        if matches!(
+            cause.downcast_ref::<audio::AudioError>(),
+            Some(audio::AudioError::NotFound { .. })
+        ) {
+            return Some(ReopenCause::DeviceNotFound);
+        }
+        if let Some(refusal) = cause.downcast_ref::<pulse::ServerRefused>() {
+            return Some(ReopenCause::ServerRefused(refusal.code));
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            return Some(ReopenCause::Io(io.kind()));
+        }
+    }
+    // Message-only errors provide no stable class for deduplication.
+    None
 }
 
 /// Acts on what the listener hears.
@@ -537,7 +566,7 @@ struct Session {
 impl Session {
     /// Returns `false` if the dictation had to be given up.
     fn handle(&mut self, event: Event) -> bool {
-        let started = matches!(event, Event::Started);
+        let started = matches!(event, Event::Started { .. });
         let accepted = self.pipeline.handle(event);
         if started && let Some(sound) = &mut self.wake_sound {
             sound.play();

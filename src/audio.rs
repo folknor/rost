@@ -106,19 +106,19 @@ const CHUNK_SAMPLES: usize = 512;
 /// How many chunks (8s) can wait for the pipeline.
 const CHANNEL_CHUNKS: usize = 256;
 
-/// Log every microphone and speaker, to choose `input_device` and
-/// `output_device` from.
-pub fn list_devices() -> Result<()> {
+/// List microphones and speakers for choosing input and output devices.
+pub fn list_devices() -> Result<Vec<String>> {
     let mut connection = Connection::open()?;
+    let mut listing = Vec::new();
     for device in connection.devices(Direction::Capture)? {
         if !device.monitor {
-            info!("Microphone: {device}");
+            listing.push(format!("Microphone: {device}"));
         }
     }
     for device in connection.devices(Direction::Playback)? {
-        info!("Speaker: {device}");
+        listing.push(format!("Speaker: {device}"));
     }
-    Ok(())
+    Ok(listing)
 }
 
 /// The internal name of the device that the configuration asks for, or `None`
@@ -186,6 +186,10 @@ impl<'a> AudioStream<'a> {
         };
         stream.reopen()?;
         Ok(stream)
+    }
+
+    pub fn device_name(&self) -> Option<&str> {
+        self.device.as_deref()
     }
 
     pub fn enable_dump(&mut self, path: &Path) {
@@ -417,8 +421,12 @@ impl WavDump {
     }
 
     fn create(path: &Path) -> std::io::Result<Self> {
-        let mut file = File::create(path)?;
-        file.write_all(&wav_header(0, SAMPLE_RATE))?;
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty());
+        let mut private = tempfile::NamedTempFile::new_in(parent.unwrap_or(Path::new(".")))?;
+        private.write_all(&wav_header(0, SAMPLE_RATE))?;
+        let file = private.persist(path)?;
         Ok(Self {
             writer: Some(BufWriter::new(file)),
             samples_written: 0,

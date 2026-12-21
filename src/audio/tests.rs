@@ -141,6 +141,9 @@ fn dropping_a_silent_capture_does_not_hang() -> Result<()> {
 fn the_dump_is_a_wav_file_of_what_was_heard() -> Result<()> {
     let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
     let path = folder.path().join("dump.wav");
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    std::fs::write(&path, b"old dump")?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
     let config = config()?;
     let (mut stream, mut server) = stream(&config)?;
     stream.enable_dump(&path);
@@ -150,6 +153,7 @@ fn the_dump_is_a_wav_file_of_what_was_heard() -> Result<()> {
     assert_eq!(rest(&mut stream).0.len(), CHUNK_SAMPLES + 10);
     stream.stop();
 
+    assert_eq!(std::fs::metadata(&path)?.mode() & 0o777, 0o600);
     let file = std::fs::read(&path)?;
     let samples = CHUNK_SAMPLES + 10;
     assert_eq!(file.len(), 44 + 2 * samples);
@@ -208,7 +212,9 @@ fn a_real_server_is_heard() -> Result<()> {
     if let Some(input) = env("ROST_TEST_INPUT") {
         config.input_device = input.into();
     }
-    list_devices()?;
+    for device in list_devices()? {
+        eprintln!("{device}");
+    }
     let seconds = env("ROST_TEST_SECONDS").map_or(Ok(3), |s| s.parse())?;
     let started = Instant::now();
     let mut stream = AudioStream::start(&config)?;

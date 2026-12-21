@@ -622,7 +622,7 @@ fn socket_paths(
             .collect();
         ensure!(
             !paths.is_empty(),
-            "PULSE_SERVER is {servers:?}, but contains no Unix socket for this machine (unix:/path)"
+            "PULSE_SERVER contains no Unix socket for this machine (unix:/path)"
         );
         return Ok(paths);
     }

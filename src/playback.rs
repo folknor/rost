@@ -191,12 +191,14 @@ impl AudioPlayer {
                 if let Err(e) = result
                     && !stop.stopping
                 {
-                    warn!("Could not play the sound: {e:#}");
+                    warn!(sink = sink.as_deref().unwrap_or("server default"), error = %format_args!("{e:#}"), "Could not play the sound");
                 }
             });
         match spawned {
             Ok(thread) => self.thread = Some(thread),
-            Err(e) => warn!("Could not start playing the sound: {e}"),
+            Err(e) => {
+                warn!(sink = self.sink.as_deref().unwrap_or("server default"), error = %e, "Could not start playing the sound");
+            }
         }
     }
 }

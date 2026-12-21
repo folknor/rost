@@ -15,10 +15,10 @@
 
 Filed from the hygiene hunt. This file covers `crates/rost-whisper`: the engine, decoding, the pool and the kernels. The other areas are in `notes/hygiene-app.md`, `notes/hygiene-whisper.md`, `notes/hygiene-vad-live.md` and `notes/hygiene-bench.md`, and the defects in `notes/bugs.md`. Each entry names the scope reports it came from, in parentheses. Unverified: hunters read the code and did not run it.
 
-## WSP-003 - Report the loaded Silero model in the app
+## WSP-003 - Expose the recognized Silero model identity from rost-vad
 
-Expose the recognized Silero model version or fingerprint on successful load
-in `rost-vad` and include it in the app's VAD startup log.
+Expose the recognized Silero model version or network fingerprint on successful
+load in `rost-vad`.
 
 ## WSP-005 - The AVX kernel tested on the dev host is not the AVX kernel that ships, and other arches do not build
 
