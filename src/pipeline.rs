@@ -1,8 +1,12 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use anyhow::Context;
 use crossbeam_channel::{Receiver, Sender};
 use rost_whisper::{Cancel, Error};
 use tracing::{debug, error, info};
 
+use crate::listener::Event;
 use crate::stt::Transcriber;
 use crate::ydotool;
 
@@ -14,79 +18,184 @@ const QUEUE_LEN: usize = 64;
 /// gap is visible in the text.
 const GAP_MARK: &str = "[...]";
 
-/// Part of a dictation, to be transcribed.
-pub struct Job {
-    /// From `interrupt`. Once another interrupt has come, the job is stale.
-    pub dictation: u64,
-    /// May be empty if it is the last.
-    pub audio: Vec<f32>,
-    /// The dictation is complete and its text should be typed.
-    pub last: bool,
+/// Only a last job authorizes typing. An abandoned dictation never sends one.
+/// Its flag lets the worker stop early even while transcribing a previous piece.
+struct Job {
+    abandoned: Arc<AtomicBool>,
+    audio: Vec<f32>,
+    last: bool,
 }
 
-/// The worker thread, which transcribes each piece of a dictation as it
-/// arrives and types all the text via ydotool after the last one.
+/// The listener sends one dictation at a time. Only the one still being
+/// recorded can be taken back. Finished ones stay in FIFO order.
 pub struct Pipeline {
     jobs: Sender<Job>,
+    recording: Option<Arc<AtomicBool>>,
 }
 
 impl Pipeline {
-    pub fn new(transcriber: Transcriber) -> anyhow::Result<Self> {
-        let (jobs, job_rx) = crossbeam_channel::bounded(QUEUE_LEN);
-        std::thread::Builder::new()
-            .name("pipeline-worker".into())
-            .spawn(move || worker_loop(&job_rx, &transcriber))
-            .context("Failed to spawn pipeline worker thread")?;
-        Ok(Self { jobs })
+    fn channel() -> (Self, Receiver<Job>) {
+        let (jobs, receiver) = crossbeam_channel::bounded(QUEUE_LEN);
+        (
+            Self {
+                jobs,
+                recording: None,
+            },
+            receiver,
+        )
     }
 
-    /// Queue a job without blocking. Returns `false` if the queue is full or the
-    /// worker gone. The caller must then give up the whole dictation.
-    pub fn try_send(&self, job: Job) -> bool {
-        self.jobs.try_send(job).is_ok()
+    pub fn new(transcriber: Transcriber, shutdown: Arc<AtomicBool>) -> anyhow::Result<Self> {
+        let (pipeline, jobs) = Self::channel();
+        std::thread::Builder::new()
+            .name("pipeline-worker".into())
+            .spawn(move || {
+                jobs.iter().for_each(worker(
+                    shutdown,
+                    |audio, cancel| transcribe(audio, &transcriber, cancel),
+                    |text| {
+                        if let Err(e) = ydotool::type_text(text) {
+                            error!("Failed to type the dictation: {e:#}");
+                        }
+                    },
+                ));
+            })
+            .context("Failed to spawn pipeline worker thread")?;
+        Ok(pipeline)
+    }
+
+    /// A false return tells the listener to drop the recording immediately.
+    pub fn handle(&mut self, event: Event) -> bool {
+        match event {
+            Event::Started => {
+                self.abandon();
+                self.recording = Some(Arc::new(AtomicBool::new(false)));
+                true
+            }
+            Event::Abandoned { .. } => {
+                self.abandon();
+                true
+            }
+            Event::Piece(piece) => self.send(piece.audio, false),
+            // Even a quiet tail must release the text of earlier pieces.
+            Event::Finished { audio, .. } => self.send(audio, true),
+        }
+    }
+
+    fn abandon(&mut self) {
+        if let Some(flag) = self.recording.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn send(&mut self, audio: Vec<f32>, last: bool) -> bool {
+        let Some(flag) = &self.recording else {
+            error!("Received dictation audio without a wake word");
+            return false;
+        };
+        let job = Job {
+            abandoned: Arc::clone(flag),
+            audio,
+            last,
+        };
+        if self.jobs.try_send(job).is_err() {
+            self.abandon();
+            error!("The transcription worker is stuck or gone. This dictation is lost");
+            return false;
+        }
+        if last {
+            self.recording = None;
+        }
+        true
     }
 }
 
-fn worker_loop(jobs: &Receiver<Job>, transcriber: &Transcriber) {
-    let mut dictation = 0;
-    let mut texts = Vec::new();
-    for job in jobs {
-        if job.dictation != dictation {
-            dictation = job.dictation;
-            texts.clear();
-        }
-        if crate::is_interrupted(dictation) {
-            debug!("Skipping audio of an interrupted dictation");
-            continue;
-        }
+/// Replay each event to completion before reading more audio. This keeps
+/// diagnostics in order and avoids manufacturing a backlog at file speed.
+pub fn probe(transcriber: &Transcriber) -> impl FnMut(Event) -> bool {
+    let (mut pipeline, jobs) = Pipeline::channel();
+    let mut process = worker(
+        Arc::new(AtomicBool::new(false)),
+        |audio, cancel| {
+            let text = transcribe(audio, transcriber, cancel);
+            println!("           {:.2}s: {text:?}", audio.len() as f32 / 16_000.0);
+            text
+        },
+        |text| println!("           typed: {text:?}"),
+    );
+    move |event| {
+        let accepted = pipeline.handle(event);
+        jobs.try_iter().for_each(&mut process);
+        accepted
+    }
+}
+
+/// A strong reference keeps the token unique for as long as we have its text.
+struct Pending {
+    token: Arc<AtomicBool>,
+    texts: Vec<Option<String>>,
+}
+
+impl Pending {
+    fn record(previous: Option<Self>, job: &Job, text: Option<String>) -> Self {
+        let mut pending = previous
+            .filter(|p| Arc::ptr_eq(&p.token, &job.abandoned))
+            .unwrap_or_else(|| Self {
+                token: Arc::clone(&job.abandoned),
+                texts: Vec::new(),
+            });
         if !job.audio.is_empty() {
-            let interrupted = || crate::is_interrupted(dictation);
-            let text = transcribe(&job.audio, transcriber, Cancel::when(&interrupted));
-            // Asked again, since the interrupt can come too late to stop it.
+            pending.texts.push(text);
+        }
+        pending
+    }
+}
+
+fn worker(
+    shutdown: Arc<AtomicBool>,
+    mut recognize: impl FnMut(&[f32], Cancel<'_>) -> Option<String>,
+    mut type_text: impl FnMut(&str),
+) -> impl FnMut(Job) {
+    let mut pending = None;
+    move |job| {
+        let interrupted =
+            || shutdown.load(Ordering::SeqCst) || job.abandoned.load(Ordering::SeqCst);
+        if interrupted() {
+            debug!("Skipping audio of an interrupted dictation");
+            return;
+        }
+        let text = if job.audio.is_empty() {
+            None
+        } else {
+            let text = recognize(&job.audio, Cancel::when(&interrupted));
+            // The request may have come too late for whisper to notice.
             if interrupted() {
                 debug!("Interrupted while transcribing");
-                continue;
+                return;
             }
-            texts.push(text);
-        }
+            text
+        };
+        let current = Pending::record(pending.take(), &job, text);
         if !job.last {
-            continue;
+            pending = Some(current);
+            return;
         }
 
-        let text = join(&texts);
+        let text = join(&current.texts);
         if text.is_empty() {
             info!("Transcription was empty, ignoring");
-        } else if crate::is_interrupted(dictation) {
-            // The last chance to take the text back.
+        } else if interrupted() {
+            // The last chance to take the text back. Once dispatched,
+            // ydotool may continue typing even after røst exits.
             debug!("Interrupted before typing");
-        } else if let Err(e) = ydotool::type_text(&text) {
-            error!("Failed to type the dictation: {e:#}");
+        } else {
+            type_text(&text);
         }
     }
 }
 
 /// `None` if whisper failed or `cancel` stopped it.
-pub fn transcribe(audio: &[f32], transcriber: &Transcriber, cancel: Cancel<'_>) -> Option<String> {
+fn transcribe(audio: &[f32], transcriber: &Transcriber, cancel: Cancel<'_>) -> Option<String> {
     let duration = audio.len() as f32 / 16000.0;
     info!("Transcribing {duration:.1}s");
     match transcriber.transcribe(audio, cancel) {
@@ -104,7 +213,7 @@ pub fn transcribe(audio: &[f32], transcriber: &Transcriber, cancel: Cancel<'_>) 
 
 /// Join the texts of a dictation's pieces, marking those that failed. If none
 /// succeeded there is nothing to type.
-pub fn join(texts: &[Option<String>]) -> String {
+fn join(texts: &[Option<String>]) -> String {
     if texts.iter().flatten().all(String::is_empty) {
         return String::new();
     }
@@ -119,6 +228,164 @@ pub fn join(texts: &[Option<String>]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dictation::Piece;
+
+    fn piece(samples: usize) -> Event {
+        Event::Piece(Piece {
+            audio: vec![0.0; samples],
+            forced: false,
+        })
+    }
+
+    fn finish(samples: usize) -> Event {
+        Event::Finished {
+            reason: "silence",
+            audio: vec![0.0; samples],
+        }
+    }
+
+    fn recognize(audio: &[f32], cancel: Cancel<'_>) -> Option<String> {
+        cancel.check().expect("still wanted");
+        match audio.len() {
+            1 => Some("En.".into()),
+            2 => Some("To.".into()),
+            3 => None,
+            _ => panic!("unexpected audio"),
+        }
+    }
+
+    #[test]
+    fn waking_during_transcription_preserves_both_dictations_in_order() {
+        let (mut pipeline, jobs) = Pipeline::channel();
+        assert!(pipeline.handle(Event::Started));
+        assert!(pipeline.handle(finish(1)));
+        let mut typed = Vec::new();
+        jobs.try_iter().for_each(worker(
+            Arc::default(),
+            |audio, cancel| {
+                if audio.len() == 1 {
+                    assert!(pipeline.handle(Event::Started));
+                    assert!(pipeline.handle(finish(2)));
+                }
+                recognize(audio, cancel)
+            },
+            |text| typed.push(text.to_owned()),
+        ));
+        assert_eq!(typed, ["En.", "To."]);
+    }
+
+    #[test]
+    fn a_quiet_tail_flushes_only_its_own_text_and_gaps() {
+        let (mut pipeline, jobs) = Pipeline::channel();
+        let mut typed = Vec::new();
+        let mut process = worker(Arc::default(), recognize, |text| {
+            typed.push(text.to_owned());
+        });
+        for event in [
+            Event::Started,
+            piece(1),
+            piece(3),
+            Event::Abandoned {
+                reason: "cancel word",
+            },
+            Event::Started,
+            piece(2),
+            piece(3),
+            piece(1),
+            finish(0),
+            Event::Started,
+            finish(0),
+            Event::Started,
+            finish(3),
+        ] {
+            assert!(pipeline.handle(event));
+            jobs.try_iter().for_each(&mut process);
+        }
+        drop(process);
+        assert_eq!(typed, ["To. [...] En."]);
+    }
+
+    #[test]
+    fn losing_the_last_job_cancels_only_its_recording() {
+        let (mut pipeline, jobs) = Pipeline::channel();
+        assert!(pipeline.handle(Event::Started));
+        assert!(pipeline.handle(finish(1)));
+        assert!(pipeline.handle(Event::Started));
+        for _ in 1..QUEUE_LEN {
+            assert!(pipeline.handle(piece(4)));
+        }
+        assert!(!pipeline.handle(finish(0)));
+        assert!(pipeline.recording.is_none());
+
+        let mut typed = Vec::new();
+        let mut process = worker(Arc::default(), recognize, |text| {
+            typed.push(text.to_owned());
+        });
+        jobs.try_iter().for_each(&mut process);
+        assert!(pipeline.handle(Event::Started));
+        assert!(pipeline.handle(finish(2)));
+        jobs.try_iter().for_each(process);
+        assert_eq!(typed, ["En.", "To."]);
+    }
+
+    #[test]
+    fn abandoning_interrupts_whisper_and_skips_queued_pieces() {
+        let (mut pipeline, jobs) = Pipeline::channel();
+        assert!(pipeline.handle(Event::Started));
+        assert!(pipeline.handle(piece(1)));
+        assert!(pipeline.handle(piece(2)));
+        let mut calls = 0;
+        jobs.try_iter().for_each(worker(
+            Arc::default(),
+            |_, cancel| {
+                calls += 1;
+                assert!(pipeline.handle(Event::Abandoned {
+                    reason: "cancel word"
+                }));
+                assert!(matches!(cancel.check(), Err(Error::Cancelled)));
+                None
+            },
+            |_| panic!("abandoned"),
+        ));
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn shutdown_stops_late_success_and_queued_dictations() {
+        let (mut pipeline, jobs) = Pipeline::channel();
+        for event in [Event::Started, finish(1), Event::Started, finish(2)] {
+            assert!(pipeline.handle(event));
+        }
+        let shutdown = Arc::new(AtomicBool::new(false));
+        jobs.try_iter().for_each(worker(
+            Arc::clone(&shutdown),
+            |audio, cancel| {
+                let text = recognize(audio, cancel);
+                assert!(!shutdown.swap(true, Ordering::SeqCst));
+                assert!(matches!(cancel.check(), Err(Error::Cancelled)));
+                text
+            },
+            |_| panic!("shutting down"),
+        ));
+        assert!(shutdown.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn only_an_open_recording_can_send_audio() {
+        let (mut pipeline, jobs) = Pipeline::channel();
+        assert!(!pipeline.handle(piece(1)));
+        assert!(pipeline.handle(Event::Started));
+        assert!(pipeline.handle(piece(4)));
+        assert!(pipeline.handle(Event::Started));
+        assert!(pipeline.handle(finish(2)));
+        assert!(!pipeline.handle(finish(1)));
+        let mut typed = Vec::new();
+        jobs.try_iter()
+            .for_each(worker(Arc::default(), recognize, |text| {
+                typed.push(text.to_owned());
+            }));
+        assert_eq!(typed, ["To."]);
+    }
 
     #[test]
     fn join_marks_failed_pieces_between_text() {

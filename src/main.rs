@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand};
 use rost_whisper::Cancel;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::Thread;
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
@@ -78,22 +78,6 @@ enum Command {
         #[arg(short, long)]
         verbose: bool,
     },
-}
-
-/// Global interrupt counter - all pipeline stages check this for cancellation.
-/// Incrementing it signals all stages to abort their current work.
-/// Its value is also the id of the current dictation.
-static INTERRUPT: AtomicU64 = AtomicU64::new(0);
-
-/// Bump the interrupt counter, causing all stages to notice and abort.
-/// Returns the new value.
-fn interrupt() -> u64 {
-    INTERRUPT.fetch_add(1, Ordering::SeqCst) + 1
-}
-
-/// Check if our expected interrupt value is still current.
-fn is_interrupted(expected: u64) -> bool {
-    INTERRUPT.load(Ordering::SeqCst) != expected
 }
 
 fn main() -> Result<()> {
@@ -173,13 +157,14 @@ fn main() -> Result<()> {
         .transpose()
         .context("Failed to prepare the wake sound")?;
 
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let transcriber = stt::Transcriber::new(&config.stt).context("Failed to initialize STT")?;
     let mut session = Session {
-        pipeline: init_pipeline(&config)?,
+        pipeline: pipeline::Pipeline::new(transcriber, Arc::clone(&shutdown))
+            .context("Failed to create pipeline")?,
         wake_sound,
-        dictation: 0,
     };
 
-    let shutdown = Arc::new(AtomicBool::new(false));
     set_ctrlc_handler(Arc::clone(&shutdown), std::thread::current())?;
 
     info!("Listening for wake word...");
@@ -295,16 +280,9 @@ fn run_probe_dictation(path: &std::path::Path, config: &Config) -> Result<()> {
     let mut listener = Listener::new(config)?;
     let transcriber = stt::Transcriber::new(&config.stt)?;
 
-    let mut texts = Vec::new();
+    let mut probe = pipeline::probe(&transcriber);
     let mut report = |event: Event, at: f32| {
-        let mut transcribe = |audio: &[f32]| {
-            if !audio.is_empty() {
-                let text = pipeline::transcribe(audio, &transcriber, Cancel::never());
-                println!("           {:.2}s: {text:?}", audio.len() as f32 / 16_000.0);
-                texts.push(text);
-            }
-        };
-        match event {
+        match &event {
             Event::Started => println!("t={at:7.2}s wake word"),
             Event::Piece(piece) => {
                 let how = if piece.forced {
@@ -313,28 +291,21 @@ fn run_probe_dictation(path: &std::path::Path, config: &Config) -> Result<()> {
                     "in a pause"
                 };
                 println!("t={at:7.2}s cut {how}");
-                transcribe(&piece.audio);
             }
-            Event::Finished { reason, audio } => {
+            Event::Finished { reason, .. } => {
                 println!("t={at:7.2}s finished: {reason}");
-                transcribe(&audio);
-                println!("           typed: {:?}", pipeline::join(&texts));
-                texts.clear();
             }
             Event::Abandoned { reason } => {
                 println!("t={at:7.2}s abandoned: {reason}");
-                texts.clear();
             }
         }
+        probe(event)
     };
 
     let mut fed = 0usize;
     for chunk in samples.chunks(160) {
         fed += chunk.len();
-        listener.process(chunk, |event| {
-            report(event, fed as f32 / 16_000.0);
-            true
-        });
+        listener.process(chunk, |event| report(event, fed as f32 / 16_000.0));
     }
     if let Some(event) = listener.audio_lost("the file ended") {
         report(event, fed as f32 / 16_000.0);
@@ -416,12 +387,6 @@ fn load_config() -> Result<Config> {
     toml::from_str::<Config>(&contents).context("Failed to parse config.toml")
 }
 
-fn init_pipeline(config: &Config) -> Result<pipeline::Pipeline> {
-    let transcriber = stt::Transcriber::new(&config.stt).context("Failed to initialize STT")?;
-
-    pipeline::Pipeline::new(transcriber).context("Failed to create pipeline")
-}
-
 /// The first Ctrl+C asks the main loop to stop, waking it if it is parked. The
 /// second exits at once, for when the sound system hangs in a call.
 fn set_ctrlc_handler(shutdown: Arc<AtomicBool>, main_thread: Thread) -> Result<()> {
@@ -429,8 +394,6 @@ fn set_ctrlc_handler(shutdown: Arc<AtomicBool>, main_thread: Thread) -> Result<(
         if shutdown.swap(true, Ordering::SeqCst) {
             std::process::exit(130);
         }
-        // The worker runs until the process ends, and should not type meanwhile.
-        interrupt();
         main_thread.unpark();
     })
     .context("Failed to set Ctrl+C handler")
@@ -489,53 +452,31 @@ fn reopen(audio_stream: &audio::AudioStream, shutdown: &AtomicBool) {
 struct Session {
     pipeline: pipeline::Pipeline,
     wake_sound: Option<playback::AudioPlayer>,
-    /// Id of the current dictation.
-    dictation: u64,
 }
 
 impl Session {
     /// Returns `false` if the dictation had to be given up.
     fn handle(&mut self, event: Event) -> bool {
-        match event {
+        match &event {
             Event::Started => {
                 info!("Wake word detected! Listening...");
-                self.dictation = interrupt();
                 if let Some(sound) = &mut self.wake_sound {
                     sound.play();
                 }
-                true
             }
-            Event::Piece(piece) => {
-                if piece.forced {
-                    warn!("No pause to cut the dictation in, so a word may be damaged");
-                }
-                self.send(piece.audio, false)
+            Event::Piece(piece) if piece.forced => {
+                warn!("No pause to cut the dictation in, so a word may be damaged");
             }
-            Event::Finished { reason, audio } => {
+            Event::Piece(_) => {}
+            Event::Finished { reason, .. } => {
                 info!("Dictation finished: {reason}");
-                let sent = self.send(audio, true);
                 info!("Listening for wake word...");
-                sent
             }
             Event::Abandoned { reason } => {
                 info!("Dictation abandoned: {reason}");
-                interrupt();
                 info!("Listening for wake word...");
-                true
             }
         }
-    }
-
-    fn send(&self, audio: Vec<f32>, last: bool) -> bool {
-        let sent = self.pipeline.try_send(pipeline::Job {
-            dictation: self.dictation,
-            audio,
-            last,
-        });
-        if !sent {
-            error!("The transcription worker is stuck or gone. This dictation is lost");
-            interrupt();
-        }
-        sent
+        self.pipeline.handle(event)
     }
 }

@@ -85,7 +85,7 @@ Runtime requires a PulseAudio server or PipeWire with `pipewire-pulse` (`src/pul
 ## Key Concepts
 
 - **Pipeline stages** connected by bounded crossbeam channels - never block the audio thread
-- **`AtomicU64` interrupt counter** for cancellation - all stages check expected value
+- **Cancellation** - each recording shares its own abandonment flag with its jobs. A new wake leaves finished dictations queued in order. Ctrl+C sets a separate shutdown flag shared by the main loop and worker.
 - **nb-whisper** normalizes Norwegian dialects to written standard (Bokmål)
 - **Models**: nb-whisper GGML on HuggingFace, openWakeWord ONNX, Silero VAD ONNX. `rost-vad` runs Silero itself and accepts only files whose network it knows (`KNOWN` in `crates/rost-vad/src/file.rs`)
 - **Submit/cancel words** (optional): openWakeWord detectors that end listening early or discard speech
