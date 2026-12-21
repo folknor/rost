@@ -285,14 +285,14 @@ fn record(
     let mut partial: Vec<f32> = Vec::new();
     loop {
         let chunk = recv()?;
-        total_samples += chunk.len();
-        embeddings.extend(embed(&chunk)?);
-
         partial.extend_from_slice(&chunk);
         let (frames, rest) = partial.as_chunks::<FRAME_SAMPLES>();
         let consumed = partial.len() - rest.len();
         for frame in frames {
-            match endpointer.push(Some(speech_probability(frame)?)) {
+            let end = endpointer.push(Some(speech_probability(frame)?));
+            embeddings.extend(embed(frame)?);
+            total_samples += frame.len();
+            match end {
                 None => {}
                 Some(End::Silence | End::Limit) if endpointer.qualified() => {
                     return Ok(Some((embeddings, total_samples as f32 / 16000.0)));
@@ -431,6 +431,41 @@ mod tests {
         let parsed = EnrollmentData::parse(&serde_json::to_string(&data)?)?;
         assert_eq!(parsed.name, "submit");
         assert_eq!(parsed.models, MODELS);
+    #[test]
+    fn recording_stops_at_the_same_frame_across_receive_boundaries() -> Result<()> {
+        let mut config = VadConfig::for_enrollment("");
+        config.min_speech_duration_ms = 32;
+        config.silence_duration_ms = 32;
+        let samples = [
+            vec![1.0; FRAME_SAMPLES],
+            vec![0.0; FRAME_SAMPLES],
+            vec![2.0; FRAME_SAMPLES],
+        ]
+        .concat();
+        for chunk_size in [FRAME_SAMPLES / 2 + 1, FRAME_SAMPLES, samples.len()] {
+            let mut chunks = samples.chunks(chunk_size);
+            let mut embedded = Vec::new();
+            let (_, duration) = record(
+                || {
+                    Ok(chunks
+                        .next()
+                        .context("Recording ran past its endpoint")?
+                        .to_vec())
+                },
+                |frame| {
+                    embedded.extend_from_slice(frame);
+                    Ok(Vec::new())
+                },
+                |frame| Ok(frame[0]),
+                &config,
+            )?
+            .context("Expected a qualified recording")?;
+            assert_eq!(embedded, samples[..2 * FRAME_SAMPLES]);
+            assert!((duration - 0.064).abs() < f32::EPSILON);
+        }
+        Ok(())
+    }
+
         assert_eq!(parsed.threshold, data.threshold);
         assert!((parsed.threshold - 0.05).abs() < 1e-6);
         assert_eq!(parsed.to_arrays(), samples);
