@@ -6,6 +6,7 @@
 //! main loop. The text shown while speaking comes from `roest::live`, read from
 //! the listener's own recording, with its jobs run on a worker thread.
 
+use std::collections::VecDeque;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
@@ -68,6 +69,8 @@ struct Text {
     busy: bool,
     jobs: Sender<Job>,
     done: Receiver<Done>,
+    /// When each dictation still finishing ended, by id.
+    ended: VecDeque<(u64, Instant)>,
 }
 
 /// The transcription thread is gone, so no more text can come.
@@ -108,12 +111,37 @@ impl Text {
         Ok(())
     }
 
-    /// Wait for the final text of the dictation that ended first.
-    fn finish(&mut self) -> Result<String> {
+    /// Print the final text of every dictation whose text is all there, in
+    /// the order they ended. A live line on screen is left above it and drawn
+    /// again below.
+    fn print_finished(&mut self, display: &mut Option<Display>) {
+        while let Some(finished) = self.live.pop_finished() {
+            let typed = finished.live.snapshot().committed_with(GAP_MARK);
+            let wait = self
+                .ended
+                .iter()
+                .position(|&(id, _)| id == finished.dictation_id)
+                .and_then(|at| self.ended.remove(at))
+                .map_or(0.0, |(_, when)| when.elapsed().as_secs_f32());
+            if let Some(d) = display {
+                d.release();
+                d.redraw();
+            }
+            say(format_args!(
+                "{YELLOW}{BELL}ding{RESET} {DIM}(final in {wait:.2}s){RESET} dictation {}\n{ENTER}  {typed}\n",
+                finished.dictation_id
+            ));
+        }
+    }
+
+    /// Run jobs until every dictation that is over has its final text printed.
+    /// For when no more audio comes.
+    fn drain(&mut self, display: &mut Option<Display>) -> Result<()> {
         loop {
             self.schedule()?;
-            if let Some(finished) = self.live.pop_finished() {
-                return Ok(finished.live.snapshot().committed_with(GAP_MARK));
+            self.print_finished(display);
+            if self.live.finished().next().is_none() {
+                return Ok(());
             }
             anyhow::ensure!(self.busy, "the final text has nothing left to run");
             self.collect(true)?;
@@ -202,6 +230,11 @@ impl Display {
         self.rows = 0;
     }
 
+    /// Draw the text again at the next show, even if it has not changed.
+    fn redraw(&mut self) {
+        self.shown = Snapshot::default();
+    }
+
     /// Leave the live text on screen and move below it, before other output.
     fn release(&mut self) {
         if self.rows > 0 {
@@ -256,6 +289,7 @@ pub fn run(config: &Config) -> Result<()> {
         busy: false,
         jobs: job_tx,
         done: done_rx,
+        ended: VecDeque::new(),
     };
     if let Err(e) = listen(&mut audio_stream, &shutdown, &mut text) {
         say(format_args!("{RED}{e:#}{RESET}"));
@@ -288,9 +322,10 @@ fn listen(
                 say(format_args!("{RED}audio error: {e:#}{RESET}"));
                 // End the dictation with what was said, as any other end.
                 if let Some(event) = text.live.audio_lost("the audio stopped") {
-                    handle(&event, &mut display, text)?;
+                    handle(&event, &mut display, text);
                 }
-                return Ok(());
+                // No more audio comes, so wait for the finals still out.
+                return text.drain(&mut display);
             }
         };
         text.live.process(chunk.as_slice(), |event| {
@@ -298,20 +333,22 @@ fn listen(
             true
         });
         for event in events.drain(..) {
-            handle(&event, &mut display, text)?;
+            handle(&event, &mut display, text);
         }
-        if let Some(d) = &mut display {
-            text.collect(false)?;
-            text.schedule()?;
-            if let Some(now) = text.live.snapshot() {
-                d.show(now);
-            }
+        // Finals of earlier dictations come in while listening goes on.
+        text.collect(false)?;
+        text.schedule()?;
+        text.print_finished(&mut display);
+        if let Some(d) = &mut display
+            && let Some(now) = text.live.snapshot()
+        {
+            d.show(now);
         }
     }
     Ok(())
 }
 
-fn handle(event: &ListenerEvent, display: &mut Option<Display>, text: &mut Text) -> Result<()> {
+fn handle(event: &ListenerEvent, display: &mut Option<Display>, text: &mut Text) {
     match *event {
         ListenerEvent::Started { dictation_id } => {
             say(format_args!(
@@ -330,45 +367,38 @@ fn handle(event: &ListenerEvent, display: &mut Option<Display>, text: &mut Text)
             }
             say(format_args!("{DIM}  (listener cut {how}){RESET}"));
         }
-        ListenerEvent::Finished { reason, .. } => {
+        ListenerEvent::Finished {
+            dictation_id,
+            reason,
+        } => {
             if let Some(d) = display.take() {
-                end(d, Ok(reason), text)?;
+                text.ended.push_back((dictation_id, Instant::now()));
+                end(d, Ok((dictation_id, reason)));
             }
         }
         ListenerEvent::Abandoned { reason } => {
             if let Some(d) = display.take() {
-                end(d, Err(reason), text)?;
+                end(d, Err(reason));
             }
         }
     }
-    Ok(())
 }
 
-/// Ring, wait for the final text and "press enter", or say why nothing is typed.
-fn end(mut d: Display, ended: Result<&'static str, &'static str>, text: &mut Text) -> Result<()> {
+/// Ring, or say why nothing is typed. The final text and its "enter" come
+/// later, when the text is all there, and listening goes on meanwhile.
+fn end(mut d: Display, ended: Result<(u64, &'static str), &'static str>) {
     d.release();
     match ended {
-        Ok(reason) => {
+        Ok((dictation_id, reason)) => {
             let took = d.started.elapsed().as_secs_f32();
             say(format_args!(
-                "{YELLOW}{STOP} stopped after {took:.1}s: {reason} {BELL}ding{RESET}"
-            ));
-            let final_wait = Instant::now();
-            let typed = text.finish()?;
-            // A cancelled preview may still be out. Take it back so the
-            // next dictation starts with an idle worker.
-            text.collect(true)?;
-            let wait = final_wait.elapsed().as_secs_f32();
-            say(format_args!(
-                "{YELLOW}{BELL}ding{RESET} {DIM}(final in {wait:.2}s){RESET}\n{ENTER}  {typed}\n"
+                "{YELLOW}{STOP} dictation {dictation_id} stopped after {took:.1}s: {reason} {BELL}ding{RESET}"
             ));
         }
         Err(reason) => {
-            // Let an outstanding job come back before the next dictation.
-            text.collect(true)?;
+            // A job of it still out comes back to no text and is dropped.
             say(format_args!("{RED}{CROSS} abandoned: {reason}{RESET}"));
         }
     }
     say(format_args!("{DIM}{OFF} waiting for the wake word{RESET}"));
-    Ok(())
 }
