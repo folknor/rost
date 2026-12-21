@@ -338,18 +338,19 @@ impl Connection {
         Ok(None)
     }
 
-    /// Play little endian mono f32 audio, and return when they have been heard. `None` is the
+    /// Play mono f32 samples and return when they have been heard. `None` is the
     /// server's default speaker.
     /// The routed sink is set once the server identifies it, even if playback later fails.
     pub fn play(
         &mut self,
         sink: Option<&str>,
-        audio: &[u8],
+        samples: &[f32],
         rate: u32,
         routed_sink: &mut Option<String>,
     ) -> Result<()> {
         *routed_sink = None;
-        let length = u32::try_from(audio.len()).context("The sound is too long")?;
+        let length =
+            u32::try_from(std::mem::size_of_val(samples)).context("The sound is too long")?;
         let reply = self.request(command::CREATE_PLAYBACK_STREAM, |w| {
             w.mono_float(rate)
                 .u32(UNSET)
@@ -380,7 +381,11 @@ impl Connection {
         values.expect_mono_float(rate)?;
         values.index()?; // sink index
         *routed_sink = values.string()?;
-        let mut rest = audio;
+        let audio: Vec<u8> = samples
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect();
+        let mut rest = audio.as_slice();
         let mut drain = None;
         loop {
             let (now, later) = rest.split_at(allowed.min(rest.len()));

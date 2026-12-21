@@ -381,8 +381,7 @@ fn playing_sends_only_what_is_asked_for_and_waits_for_the_end() -> Result<()> {
         }
     })?;
     let samples = [0.1f32, 0.2, 0.3, 0.4, 0.5];
-    let audio: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-    connection.play(None, &audio, 44_100, &mut None)?;
+    connection.play(None, &samples, 44_100, &mut None)?;
     let (mut heard, sizes) = finish(server)?;
     assert_eq!(sizes, [8, 8, 4]);
     assert_eq!(take_samples(&mut heard, 5), samples);
