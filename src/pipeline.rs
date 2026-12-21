@@ -21,6 +21,7 @@ const GAP_MARK: &str = "[...]";
 /// Only a last job authorizes typing. An abandoned dictation never sends one.
 /// Its flag lets the worker stop early even while transcribing a previous piece.
 struct Job {
+    dictation_id: u64,
     abandoned: Arc<AtomicBool>,
     audio: Vec<f32>,
     last: bool,
@@ -31,6 +32,7 @@ struct Job {
 pub struct Pipeline {
     jobs: Sender<Job>,
     recording: Option<Arc<AtomicBool>>,
+    dictation_id: u64,
 }
 
 impl Pipeline {
@@ -40,6 +42,7 @@ impl Pipeline {
             Self {
                 jobs,
                 recording: None,
+                dictation_id: 0,
             },
             receiver,
         )
@@ -56,7 +59,7 @@ impl Pipeline {
                     |audio, cancel| transcribe(audio, &transcriber, cancel),
                     |text| {
                         if let Err(e) = ydotool::type_text(text, &mut reaper) {
-                            error!("Failed to type the dictation: {e:#}");
+                            error!(error = %format_args!("{e:#}"), "Failed to type the dictation");
                         }
                     },
                 ));
@@ -70,16 +73,34 @@ impl Pipeline {
         match event {
             Event::Started => {
                 self.abandon();
+                self.dictation_id += 1;
+                info!(
+                    dictation_id = self.dictation_id,
+                    "Wake word detected! Listening..."
+                );
                 self.recording = Some(Arc::new(AtomicBool::new(false)));
                 true
             }
-            Event::Abandoned { .. } => {
+            Event::Abandoned { reason } => {
+                info!(
+                    dictation_id = self.dictation_id,
+                    reason, "Dictation abandoned"
+                );
                 self.abandon();
+                info!("Listening for wake word...");
                 true
             }
             Event::Piece(piece) => self.send(piece.audio, false),
             // Even a quiet tail must release the text of earlier pieces.
-            Event::Finished { audio, .. } => self.send(audio, true),
+            Event::Finished { audio, reason } => {
+                info!(
+                    dictation_id = self.dictation_id,
+                    reason, "Dictation finished"
+                );
+                let sent = self.send(audio, true);
+                info!("Listening for wake word...");
+                sent
+            }
         }
     }
 
@@ -95,18 +116,25 @@ impl Pipeline {
             return false;
         };
         let job = Job {
+            dictation_id: self.dictation_id,
             abandoned: Arc::clone(flag),
             audio,
             last,
         };
         if self.jobs.try_send(job).is_err() {
             self.abandon();
-            error!("The transcription worker is stuck or gone. This dictation is lost");
+            error!(
+                dictation_id = self.dictation_id,
+                "The transcription worker is stuck or gone. This dictation is lost"
+            );
             return false;
         }
         if last {
             self.recording = None;
-            info!("Dictation queued for typing");
+            info!(
+                dictation_id = self.dictation_id,
+                "Dictation queued for typing"
+            );
         }
         true
     }
@@ -163,6 +191,8 @@ fn worker(
 ) -> impl FnMut(Job) {
     let mut pending = None;
     move |job| {
+        let span = tracing::info_span!("dictation", dictation_id = job.dictation_id);
+        let _entered = span.enter();
         let interrupted =
             || shutdown.load(Ordering::SeqCst) || job.abandoned.load(Ordering::SeqCst);
         if interrupted() {
@@ -202,6 +232,7 @@ fn worker(
 /// `None` if whisper failed or `cancel` stopped it.
 fn transcribe(audio: &[f32], transcriber: &Transcriber, cancel: Cancel<'_>) -> Option<String> {
     let duration = audio.len() as f32 / 16000.0;
+    // Measure transcription latency separately from sample-based detector diagnostics.
     let started = std::time::Instant::now();
     match transcriber.transcribe(audio, cancel) {
         Ok(text) => {
@@ -210,7 +241,7 @@ fn transcribe(audio: &[f32], transcriber: &Transcriber, cancel: Cancel<'_>) -> O
         }
         Err(Error::Cancelled) => None,
         Err(e) => {
-            error!("STT failed: {e}");
+            error!(error = %format_args!("{e:#}"), "STT failed");
             None
         }
     }

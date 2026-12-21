@@ -37,6 +37,7 @@ pub struct WakeWords {
     cancel: Option<WakeWordDetector>,
     diag_window: crate::DiagWindow,
     diag_peak: f32,
+    front_end_failed: bool,
 }
 
 impl WakeWords {
@@ -53,6 +54,7 @@ impl WakeWords {
             cancel: load(cancel)?,
             diag_window: crate::DiagWindow::default(),
             diag_peak: 0.0,
+            front_end_failed: false,
         })
     }
 
@@ -62,11 +64,13 @@ impl WakeWords {
         self.extractor.reset();
         self.diag_window = crate::DiagWindow::default();
         self.diag_peak = 0.0;
+        self.front_end_failed = false;
         for detector in std::iter::once(&mut self.wake)
             .chain(self.submit.as_mut())
             .chain(self.cancel.as_mut())
         {
             detector.clear_diagnostics();
+            detector.failed = false;
         }
         self.reset_classifiers();
     }
@@ -93,9 +97,14 @@ impl WakeWords {
         mut observe: impl FnMut(&'static str, Score),
     ) -> Heard {
         let embeddings = match self.extractor.process(audio) {
-            Ok(embeddings) => embeddings,
+            Ok(embeddings) => {
+                self.front_end_failed = false;
+                embeddings
+            }
             Err(e) => {
-                warn!("Wake word front end error: {e}");
+                if !std::mem::replace(&mut self.front_end_failed, true) {
+                    warn!(error = %format_args!("{e:#}"), "Wake word front end error");
+                }
                 self.reset_classifiers();
                 Vec::new()
             }
@@ -156,6 +165,7 @@ struct WakeWordDetector {
     /// Diagnostics: rolling stats since last info log.
     diag_max_conf: f32,
     diag_classifications: u32,
+    failed: bool,
 }
 
 // OpenWakeWord sidecars can also contain metadata unrelated to the cutoff.
@@ -223,6 +233,7 @@ impl WakeWordDetector {
             edge: RisingEdge::default(),
             diag_max_conf: 0.0,
             diag_classifications: 0,
+            failed: false,
         })
     }
 
@@ -239,6 +250,7 @@ impl WakeWordDetector {
         for emb in embeddings {
             match self.score(emb) {
                 Ok(Some(score)) => {
+                    self.failed = false;
                     observe(score);
                     self.diag_classifications += 1;
                     self.diag_max_conf = self.diag_max_conf.max(score.confidence);
@@ -255,7 +267,9 @@ impl WakeWordDetector {
                 Ok(None) => {}
                 Err(e) => {
                     // The other classifiers still have valid embeddings.
-                    warn!("Classifier error in {}: {e}", self.model);
+                    if !std::mem::replace(&mut self.failed, true) {
+                        warn!(role, model = %self.model, error = %format_args!("{e:#}"), "Classifier error");
+                    }
                     self.reset();
                 }
             }

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::Thread;
 use std::time::Duration;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 mod audio;
 mod config;
@@ -469,7 +469,7 @@ fn run_main_loop(
         |audio_stream, received| match received {
             Ok(chunk) => listener.process(&chunk, |event| session.handle(event)),
             Err(e) => {
-                error!("Audio interrupted: {e}. Opening the microphone again");
+                warn!(error = %format_args!("{e:#}"), "Audio interrupted. Opening the microphone again");
                 if let Some(event) = listener.audio_lost("the audio was interrupted") {
                     session.handle(event);
                 }
@@ -537,27 +537,12 @@ struct Session {
 impl Session {
     /// Returns `false` if the dictation had to be given up.
     fn handle(&mut self, event: Event) -> bool {
-        match &event {
-            Event::Started => {
-                info!("Wake word detected! Listening...");
-                if let Some(sound) = &mut self.wake_sound {
-                    sound.play();
-                }
-            }
-            Event::Piece(piece) if piece.forced => {
-                warn!("No pause to cut the dictation in, so a word may be damaged");
-            }
-            Event::Piece(_) => {}
-            Event::Finished { reason, .. } => {
-                info!("Dictation finished: {reason}");
-                info!("Listening for wake word...");
-            }
-            Event::Abandoned { reason } => {
-                info!("Dictation abandoned: {reason}");
-                info!("Listening for wake word...");
-            }
+        let started = matches!(event, Event::Started);
+        let accepted = self.pipeline.handle(event);
+        if started && let Some(sound) = &mut self.wake_sound {
+            sound.play();
         }
-        self.pipeline.handle(event)
+        accepted
     }
 }
 

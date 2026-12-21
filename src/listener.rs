@@ -32,6 +32,7 @@ pub struct Listener<'a> {
     config: &'a VadConfig,
     wake_words: WakeWords,
     vad: SileroVad,
+    vad_failures: usize,
     /// Audio waiting to become a whole frame.
     partial: Vec<f32>,
     dictation: Option<Dictation>,
@@ -49,6 +50,7 @@ impl<'a> Listener<'a> {
             wake_words: WakeWords::new(wake, submit, cancel)
                 .context("Failed to initialize wake, submit and cancel word detection")?,
             vad: SileroVad::new(config).context("Failed to initialize Silero VAD")?,
+            vad_failures: 0,
             partial: Vec::new(),
             dictation: None,
         })
@@ -101,6 +103,7 @@ impl<'a> Listener<'a> {
                 return None;
             }
             self.vad.reset();
+            self.vad_failures = 0;
             self.dictation = Some(Dictation::new(self.config));
             return Some(Event::Started);
         };
@@ -108,11 +111,20 @@ impl<'a> Listener<'a> {
         let probability = match self.vad.process(frame) {
             Ok(p) => Some(p),
             Err(e) => {
-                warn!("VAD error: {e}");
+                self.vad_failures += 1;
+                if self.vad_failures == 1 {
+                    warn!(error = %format_args!("{e:#}"), "VAD frame failed");
+                }
                 None
             }
         };
         let end = dictation.push(frame, probability);
+        if matches!(end, Some(End::Fault)) {
+            warn!(
+                failed_frames = self.vad_failures,
+                "VAD fault ended recording"
+            );
+        }
 
         if heard.cancel {
             return Some(Event::Abandoned {
@@ -141,6 +153,9 @@ impl<'a> Listener<'a> {
                 }
                 None => {
                     let piece = dictation.cut();
+                    if piece.as_ref().is_some_and(|piece| piece.forced) {
+                        warn!("No pause to cut the dictation in, so a word may be damaged");
+                    }
                     self.dictation = Some(dictation);
                     return piece.map(Event::Piece);
                 }

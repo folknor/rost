@@ -35,7 +35,7 @@ pub struct EmbeddingExtractor {
 
 impl EmbeddingExtractor {
     pub fn new(models_dir: &Path) -> Result<Self> {
-        info!("Loading embedding models from {:?}", models_dir);
+        info!(path = %models_dir.display(), "Loading embedding models");
         let load = |name: &str| {
             let path = models_dir.join(name);
             std::fs::read(&path).with_context(|| format!("Cannot read {}", path.display()))

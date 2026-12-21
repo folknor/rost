@@ -90,7 +90,12 @@ pub fn synthetic_probe(silero: &Silero) -> Result<()> {
     for (label, frame) in [("silence", &silence), ("sine440", &sine), ("noise", &noise)] {
         let probabilities = silero.probabilities(&frame.repeat(30))?;
         let last = probabilities.last().copied().unwrap_or_default();
-        info!("synthetic {label}: prob after 30 frames = {last:.4}");
+        info!(
+            label,
+            probability = last,
+            frames = 30,
+            "Synthetic VAD probe"
+        );
     }
     Ok(())
 }
