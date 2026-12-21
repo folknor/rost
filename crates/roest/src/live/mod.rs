@@ -5,12 +5,15 @@
 //! holding `Live`, and hands back with [`Live::apply`]. [`Live::snapshot`] gives the text so far in
 //! two parts: words that will not change any more, and words that still may.
 //! Callers with their own detector can use [`Boundary`] for just the audio pieces.
+//! [`LiveListener`] gives the same text for each dictation of a [`crate::listen::Listener`],
+//! read from the listener's own recording.
 //!
 //! What the final text is:
 //!
-//! - Once a piece reaches [`PIECE_FRAMES`], the next whole frame triggers a cut at the
-//!   longest pause leaving at least [`MIN_PIECE_FRAMES`] before it, or after the frame
-//!   least like speech.
+//! - Once a piece reaches [`PIECE_FRAMES`], it is cut at the longest pause leaving at least
+//!   [`MIN_PIECE_FRAMES`] before it, or after the frame least like speech. `Live` cuts when
+//!   the next whole frame arrives. `LiveListener` cuts where the listener does, on the frame
+//!   that filled the piece once nothing about that frame ends the dictation.
 //!   That is the rule røst types by. Pieces do not overlap and are transcribed on their own, with no
 //!   text from another piece, and their texts are joined.
 //! - A recording of up to [`PIECE_FRAMES`] whole frames needs at most one final call.
@@ -18,6 +21,7 @@
 //!   the audio sent to it.
 //! - A piece is left out if every whole frame of it is clearly quiet. A frame the detector failed on
 //!   is not quiet. Less than a frame at the very end goes with the last piece.
+//! - A piece whose final failed leaves a gap, which [`Snapshot::gaps`] locates.
 //!
 //! What is shown while someone speaks:
 //!
@@ -31,8 +35,10 @@
 //!
 //! Prepare final options once with [`Engine::prepare_options`] and previews with
 //! [`Job::prepare_preview`]. Pass both to [`Job::run`]. Use the same engine and options
-//! for all final jobs. Only previews may use a smaller model. Pushing audio or ending can cancel a job. Pass interrupted jobs back with
-//! [`Live::abandon`]. A completed preview never counts as final.
+//! for all final jobs. Only previews may use a smaller model. Pushing audio or ending can cancel a job.
+//! Hand each job back once: with its result, with [`Live::fail_final`] if it failed for good, or
+//! with [`Live::retry`] if it was interrupted and may run again. A completed preview never counts
+//! as final. A final run before its piece is cut counts only once the cut matches it.
 //!
 //! Text is passed on as the model wrote it, repetitions and all.
 
@@ -42,19 +48,22 @@ use crate::vad::{FRAME_SAMPLES, FrameBuffer, SAMPLE_RATE, Stream, Threshold};
 use roest_whisper::{Cancel, Engine, PreparedOptions, Result, Transcript};
 
 mod job;
+#[cfg(feature = "listen")]
+mod listener;
 pub mod policy;
 mod preview;
 #[cfg(test)]
 mod tests;
+mod text;
 
-use crate::segmentation::Sealed;
 pub use crate::segmentation::{AudioPiece, Boundary, MIN_PIECE_FRAMES, PIECE_FRAMES};
 
 const _: () = assert!(SAMPLE_RATE == roest_whisper::SAMPLE_RATE);
 const _: () = assert!(PIECE_FRAMES * FRAME_SAMPLES == policy::LONGEST_CLIP);
 pub use job::Job;
-use job::Pending;
-use preview::Preview;
+#[cfg(feature = "listen")]
+pub use listener::{Finished, ListenerEvent, LiveListener};
+use text::TextState;
 
 /// A detector or scheduling decision, with offsets in samples from recording start.
 #[derive(Debug)]
@@ -71,35 +80,7 @@ pub struct Live {
     boundary: Boundary,
     /// Samples waiting for a complete detector frame.
     partial: FrameBuffer,
-    inputs: job::Inputs,
-    pieces: Vec<Piece>,
-    preview: Preview,
-    /// Leave the last visible text on screen while replacing it at a cut.
-    held: Option<(Range<usize>, String)>,
-    /// A possible upcoming cut or submit boundary, never published on a guess.
-    candidate: Option<Piece>,
-    submit: bool,
-    observer: Option<fn(Event)>,
-}
-
-struct Piece {
-    range: Range<usize>,
-    text: Option<String>,
-    pending: Option<Pending>,
-}
-
-impl Piece {
-    fn new(range: Range<usize>) -> Self {
-        Self {
-            range,
-            text: None,
-            pending: None,
-        }
-    }
-
-    fn matches(&self, job: &Job) -> bool {
-        self.pending.as_ref().is_some_and(|p| p.matches(job))
-    }
+    text: TextState,
 }
 
 /// The text so far.
@@ -109,6 +90,9 @@ pub struct Snapshot {
     pub committed: String,
     /// The sample range of the newest piece contributing committed text.
     pub committed_range: Option<Range<usize>>,
+    /// Where in `committed` each piece whose final failed belongs, as byte
+    /// offsets in order. Consecutive failures repeat an offset.
+    pub gaps: Vec<usize>,
     /// Text that may still change. It follows `committed`.
     pub tentative: String,
     /// The samples, from the start of the recording, that `tentative` was transcribed from.
@@ -117,6 +101,39 @@ pub struct Snapshot {
     pub received: usize,
     /// The recording has ended and every piece has its text, so `committed` is the final text.
     pub done: bool,
+}
+
+impl Snapshot {
+    /// `committed` with `mark` in each gap, joined like the texts of pieces.
+    /// Never panics: offsets out of order, past the end or inside a character
+    /// are moved to the nearest place that is not.
+    pub fn committed_with(&self, mark: &str) -> String {
+        let mut with = String::new();
+        let mut from = 0;
+        for &at in &self.gaps {
+            // Past the end goes to the end, before the last gap to that gap,
+            // and inside a character to its start. `from` is a boundary.
+            let mut at = at.clamp(from, self.committed.len());
+            while !self.committed.is_char_boundary(at) {
+                at -= 1;
+            }
+            join(&mut with, after(&self.committed[from..at], from));
+            join(&mut with, mark);
+            from = at;
+        }
+        join(&mut with, after(&self.committed[from..], from));
+        with
+    }
+}
+
+/// The committed text from offset `from` on, without the space that joined
+/// it to the text before.
+fn after(part: &str, from: usize) -> &str {
+    if from > 0 {
+        part.strip_prefix(' ').unwrap_or(part)
+    } else {
+        part
+    }
 }
 
 impl Live {
@@ -128,57 +145,34 @@ impl Live {
             detector,
             boundary: Boundary::new(threshold),
             partial: FrameBuffer::default(),
-            inputs: job::Inputs::default(),
-            pieces: Vec::new(),
-            preview: Preview::default(),
-            held: None,
-            candidate: None,
-            submit: false,
-            observer: None,
+            text: TextState::new(false),
+        }
+    }
+
+    /// A recording that the listener has ended, with its text so far.
+    #[cfg(feature = "listen")]
+    fn ended(boundary: Boundary, text: TextState) -> Self {
+        debug_assert!(boundary.ended());
+        Self {
+            detector: None,
+            boundary,
+            partial: FrameBuffer::default(),
+            text,
         }
     }
 
     /// Report detector and scheduling decisions synchronously to the caller.
     #[must_use]
     pub fn with_observer(mut self, observer: fn(Event)) -> Self {
-        self.observer = Some(observer);
+        self.text.observer = Some(observer);
         self
-    }
-
-    fn cancel_preview(&mut self) {
-        if let Some(pending) = self.preview.pending.take()
-            && let Some(observer) = self.observer
-        {
-            let range = pending.1.clone();
-            drop(pending);
-            observer(Event::JobCancelled {
-                range,
-                preview: true,
-            });
-        }
-    }
-
-    fn discard_candidate(&self, candidate: Option<Piece>) {
-        if let Some(Piece {
-            pending: Some(pending),
-            range,
-            ..
-        }) = candidate
-            && let Some(observer) = self.observer
-        {
-            drop(pending);
-            observer(Event::JobCancelled {
-                range,
-                preview: false,
-            });
-        }
     }
 
     /// Prepare for a possible [`Self::end_before_submit`] after a clear pause.
     /// Leave this off if the caller has no submit word.
     #[must_use]
     pub fn with_submit_word(mut self) -> Self {
-        self.submit = true;
+        self.text.with_submit_word();
         self
     }
 
@@ -200,7 +194,7 @@ impl Live {
         let probability = match self.detector.as_mut().map(|d| d.push(frame)) {
             Some(Ok(probability)) => Some(probability),
             Some(Err(error)) => {
-                if let Some(observer) = self.observer {
+                if let Some(observer) = self.text.observer {
                     observer(Event::DetectorFailed {
                         at: self.boundary.audio().len(),
                         error,
@@ -213,81 +207,14 @@ impl Live {
         self.judged(frame, probability);
     }
 
-    // A forced boundary can split a word. The final contract calls for
-    // independent non-overlapping pieces even when a whole long decode
-    // would choose other words. On npsc-long at beam 5, small had 16
-    // word errors either way and medium had 15 whole, 17 in pieces.
-    // One clip cannot justify changing the cut or stitching the texts.
+    /// Standalone, a full piece is cut when the next frame arrives, before
+    /// that frame is added.
     fn judged(&mut self, frame: &[f32; FRAME_SAMPLES], probability: Option<f32>) {
         if let Some(piece) = self.boundary.cut() {
-            if let Some(observer) = self.observer {
-                observer(Event::Cut {
-                    range: piece.range.clone(),
-                    forced: piece.forced,
-                });
-            }
-            self.held = self
-                .preview
-                .shown(piece.range.start)
-                .filter(|(r, _)| r.end > piece.range.end);
-            self.cancel_preview();
-            self.preview = Preview::default();
-            self.seal(piece);
+            self.text.cut(piece);
         }
         self.boundary.push_frame(frame, probability);
-        self.prepare();
-    }
-
-    /// Only an already known sample can be a candidate end. Ordinary silence
-    /// adds real samples right up to end(), so trimming or predicting a silent
-    /// tail would change the transcription. Near the piece limit, get a head start on the
-    /// likely cut. A longer pause can still move it.
-    fn prepare(&mut self) {
-        let frames = self.boundary.probabilities();
-        let open = self.boundary.open();
-        let submit = if self.submit {
-            self.boundary.last_word_start()
-        } else {
-            None
-        };
-        let at = submit.or_else(|| {
-            if frames.len() < PIECE_FRAMES - 2 * SAMPLE_RATE / FRAME_SAMPLES {
-                return None;
-            }
-            let cut = self.boundary.proposed_cut();
-            // The midpoint of a pause still growing would change every
-            // other frame. Wait until it has ended or the piece is full.
-            (frames.len() == PIECE_FRAMES
-                || frames[cut.at..].iter().any(|&p| !self.boundary.is_quiet(p)))
-            .then_some(cut.at)
-        });
-        let range = at
-            .filter(|&at| frames[..at].iter().any(|&p| !self.boundary.is_quiet(p)))
-            .map(|at| open..open + at * FRAME_SAMPLES);
-        if self.candidate.as_ref().map(|p| &p.range) != range.as_ref() {
-            let old = std::mem::replace(&mut self.candidate, range.map(Piece::new));
-            self.discard_candidate(old);
-            if self.candidate.is_some() {
-                self.cancel_preview();
-            }
-        }
-    }
-
-    fn seal(&mut self, Sealed { range, quiet, .. }: Sealed) {
-        let candidate = self.candidate.take();
-        if quiet {
-            self.discard_candidate(candidate);
-            if !range.is_empty()
-                && let Some(observer) = self.observer
-            {
-                observer(Event::QuietDiscarded { range });
-            }
-        } else if candidate.as_ref().is_some_and(|piece| piece.range == range) {
-            self.pieces.extend(candidate);
-        } else {
-            self.discard_candidate(candidate);
-            self.pieces.push(Piece::new(range));
-        }
+        self.text.prepare(&self.boundary);
     }
 
     /// Finish with all the samples received, including trailing silence.
@@ -297,14 +224,7 @@ impl Live {
         }
         let piece = self.boundary.finish(self.partial.tail());
         self.partial.clear();
-        if !piece.quiet
-            && let Some(shown) = self.preview.shown(piece.range.start)
-        {
-            self.held = Some(shown);
-        }
-        self.cancel_preview();
-        self.preview = Preview::default();
-        self.seal(piece);
+        self.text.end(piece);
     }
 
     /// End after a submit detection. Remove only a short last word clearly
@@ -317,9 +237,7 @@ impl Live {
         let removed = self.boundary.remove_last_word();
         if removed {
             self.partial.clear();
-            self.cancel_preview();
-            self.preview = Preview::default();
-            self.held = None;
+            self.text.word_removed();
         }
         self.end();
         removed
@@ -327,102 +245,52 @@ impl Live {
 
     /// Cut pieces and possible finals take priority over a fresh preview.
     pub fn job(&mut self) -> Option<Job> {
-        for piece in self.pieces.iter_mut().chain(&mut self.candidate) {
-            if piece.text.is_none() && piece.pending.is_none() {
-                return Some(Job::request(
-                    &mut piece.pending,
-                    &mut self.inputs.piece,
-                    self.boundary.audio(),
-                    piece.range.clone(),
-                    false,
-                ));
-            }
-        }
-        if self.boundary.ended() {
-            return None;
-        }
-        self.preview.job(&mut self.inputs, &self.boundary)
+        self.text.job(&self.boundary)
     }
 
     /// Accept only a result for the request still outstanding. A worker may
     /// finish just before a cancellation and deliver its answer afterwards.
     pub fn apply(&mut self, job: &Job, transcript: &Transcript) {
-        if job.is_preview() {
-            self.preview.apply(job, transcript);
-        } else if let Some(piece) = self
-            .pieces
-            .iter_mut()
-            .chain(&mut self.candidate)
-            .find(|piece| piece.matches(job))
-        {
-            piece.text = Some(transcript.text());
-            piece.pending = None;
-        }
+        self.text.apply(job, transcript);
     }
 
-    /// Give up a failed or interrupted job. Retry it only if still needed.
+    /// The final text of a piece, as the caller decided it from the job's
+    /// result. Ignored for a request no longer outstanding. Given a preview,
+    /// it releases the request as [`Self::abandon`] does, since a preview has
+    /// no final text.
+    pub fn apply_final(&mut self, job: &Job, text: String) {
+        self.text.apply_final(job, text);
+    }
+
+    /// A final failed for good. Its piece gets no text, which leaves a gap in
+    /// [`Snapshot::gaps`]. A final run before its piece was cut never fails
+    /// the piece: it is run again once the piece is cut, whether the cut
+    /// came before the failure or after it. For a preview, the same as
+    /// [`Self::abandon`].
+    pub fn fail_final(&mut self, job: &Job) {
+        self.text.fail_final(job);
+    }
+
+    /// Give up an interrupted job. It is handed out again if still needed. The
+    /// final of a cut piece retried too often fails as with
+    /// [`Self::fail_final`]. Retrying a final run before its cut does not count.
+    pub fn retry(&mut self, job: &Job) {
+        self.text.retry(job);
+    }
+
+    /// Give up a job, which is handed out again if still needed, with no
+    /// limit. Unlike [`Self::retry`], it never fails a piece.
     pub fn abandon(&mut self, job: &Job) {
-        if self
-            .preview
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.matches(job))
-        {
-            self.preview.pending = None;
-        } else if let Some(piece) = self
-            .pieces
-            .iter_mut()
-            .chain(&mut self.candidate)
-            .find(|piece| piece.matches(job))
-        {
-            piece.pending = None;
-        }
+        self.text.release(job);
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        let mut committed = String::new();
-        let mut committed_range = None;
-        let mut pending = None;
-        for piece in &self.pieces {
-            // Publish a cut that would take words off the screen together
-            // with its replacement preview. Keep what was already visible
-            // meanwhile, never accepting another result across the cut.
-            if !self.boundary.ended()
-                && self.held.as_ref().is_some_and(|(r, _)| {
-                    r.start == piece.range.start && self.preview.missing(r.end, &self.boundary)
-                })
-            {
-                pending = Some(piece.range.start);
-                break;
-            }
-            let Some(text) = &piece.text else {
-                pending = Some(piece.range.start);
-                break;
-            };
-            if !text.is_empty() {
-                join(&mut committed, text);
-                committed_range = Some(piece.range.clone());
-            }
-        }
-        let shown = match pending {
-            Some(start) => self.held.clone().filter(|(range, _)| range.start == start),
-            None => self.preview.shown(self.boundary.open()),
-        };
-        let (tentative_range, tentative) = match shown {
-            Some((range, text)) => (Some(range), text),
-            None => (None, String::new()),
-        };
-        Snapshot {
-            committed,
-            committed_range,
-            tentative,
-            tentative_range,
-            received: self.boundary.audio().len() + self.partial.tail().len(),
-            done: self.boundary.ended() && pending.is_none(),
-        }
+        let received = self.boundary.audio().len() + self.partial.tail().len();
+        self.text.snapshot(&self.boundary, received)
     }
 
-    /// The final text, once [`Snapshot::done`].
+    /// The final text, once [`Snapshot::done`]. Pieces whose final failed
+    /// are left out; [`Snapshot::committed_with`] marks them.
     pub fn text(&self) -> Option<String> {
         let snapshot = self.snapshot();
         snapshot.done.then_some(snapshot.committed)
@@ -430,7 +298,7 @@ impl Live {
 
     /// The pieces cut off so far, in samples.
     pub fn pieces(&self) -> impl Iterator<Item = Range<usize>> + '_ {
-        self.pieces.iter().map(|p| p.range.clone())
+        self.text.pieces()
     }
 }
 

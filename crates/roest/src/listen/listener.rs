@@ -1,5 +1,5 @@
-use crate::listen::{Observation, WakeWords};
-use crate::segmentation::{AudioPiece, Recording};
+use crate::listen::{Heard, Observation, Role, WakeWords};
+use crate::segmentation::{AudioPiece, Boundary, Recording, Sealed};
 use crate::vad::{End, EndpointOptions, FRAME_SAMPLES, FrameBuffer, Stream};
 
 /// What happened in the audio.
@@ -17,7 +17,59 @@ pub enum Event {
     Abandoned { reason: &'static str },
 }
 
+/// A second reader of each recording, inside the crate. It sees the same
+/// frames, scores and cuts as the listener, at the moment the listener makes
+/// them. This module does not know what reads it.
+pub(crate) trait RecordingHook {
+    /// Keep the audio of cut pieces in the recording, so that its ranges
+    /// count from the start of the recording.
+    const RETAIN: bool;
+
+    /// The recording goes on after a frame. `cut` is the piece cut on it.
+    fn continued(&mut self, _boundary: &Boundary, _cut: Option<Sealed>) {}
+
+    /// The recording is over and keeps what was said: `rest` is the last
+    /// piece. `word_removed` says whether a submit word was taken off first.
+    fn finished(&mut self, _boundary: Boundary, _rest: Sealed, _word_removed: bool) {}
+
+    /// Hand on an event. `false` drops the recording.
+    fn event(&mut self, event: Event) -> bool;
+}
+
+/// The listener's own caller, with no second reader.
+struct Plain<F>(F);
+
+impl<F: FnMut(Event) -> bool> RecordingHook for Plain<F> {
+    const RETAIN: bool = false;
+
+    fn event(&mut self, event: Event) -> bool {
+        (self.0)(event)
+    }
+}
+
 type Observer = Box<dyn FnMut(u64, Observation<'_>) + Send>;
+
+/// Gives each frame its words and its speech probability, `None` for a
+/// failed frame.
+#[cfg(all(test, feature = "live"))]
+pub(crate) type Script = Box<dyn FnMut(&[f32; FRAME_SAMPLES]) -> (Heard, Option<f32>) + Send>;
+
+/// What hears the words and the speech. Outside tests there is one kind.
+// One per listener, so the size of the scripted kind does not matter.
+#[cfg_attr(all(test, feature = "live"), allow(clippy::large_enum_variant))]
+enum Ears {
+    Models {
+        wake_words: WakeWords,
+        vad: Stream,
+    },
+    /// Scores from a test, in place of the models.
+    #[cfg(all(test, feature = "live"))]
+    Scripted {
+        script: Script,
+        /// The probability the script gave the current frame.
+        next: Option<f32>,
+    },
+}
 
 /// Turns microphone audio into dictations: wake word, recording, end.
 ///
@@ -27,8 +79,7 @@ type Observer = Box<dyn FnMut(u64, Observation<'_>) + Send>;
 /// with several, cancel wins over submit.
 pub struct Listener {
     endpoint: EndpointOptions,
-    wake_words: WakeWords,
-    vad: Stream,
+    ears: Ears,
     dictation_id: u64,
     /// Audio waiting to become a whole frame.
     partial: FrameBuffer,
@@ -42,10 +93,20 @@ impl Listener {
     /// `endpoint` decides when a dictation is over, and its threshold where it
     /// can be cut. The VAD starts afresh at each wake word.
     pub fn new(wake_words: WakeWords, vad: Stream, endpoint: EndpointOptions) -> Self {
+        Self::with_ears(Ears::Models { wake_words, vad }, endpoint)
+    }
+
+    /// A listener whose words and scores come from `script`, which hears
+    /// a submit word.
+    #[cfg(all(test, feature = "live"))]
+    pub(crate) fn scripted(script: Script, endpoint: EndpointOptions) -> Self {
+        Self::with_ears(Ears::Scripted { script, next: None }, endpoint)
+    }
+
+    fn with_ears(ears: Ears, endpoint: EndpointOptions) -> Self {
         Self {
             endpoint,
-            wake_words,
-            vad,
+            ears,
             dictation_id: 0,
             partial: FrameBuffer::default(),
             position: 0,
@@ -69,14 +130,18 @@ impl Listener {
     ///
     /// Events go to `handle` before any later audio is looked at. If it returns
     /// `false`, the current dictation is dropped.
-    pub fn process(&mut self, mut audio: &[f32], mut handle: impl FnMut(Event) -> bool) {
+    pub fn process(&mut self, audio: &[f32], handle: impl FnMut(Event) -> bool) {
+        self.process_with(audio, &mut Plain(handle));
+    }
+
+    pub(crate) fn process_with<H: RecordingHook>(&mut self, mut audio: &[f32], hook: &mut H) {
         let start = self.position;
         let len = audio.len();
         let mut partial = std::mem::take(&mut self.partial);
         while let Some(frame) = partial.next(&mut audio) {
             let at = start + (len - audio.len()) as u64;
-            if let Some(event) = self.frame(frame, at)
-                && !handle(event)
+            if let Some(event) = self.frame(frame, at, hook)
+                && !hook.event(event)
             {
                 self.dictation = None;
             }
@@ -88,20 +153,45 @@ impl Listener {
     /// The audio stopped, and whatever comes next does not follow it. Ends the
     /// dictation, keeping what was said.
     pub fn audio_lost(&mut self, reason: &'static str) -> Option<Event> {
-        self.wake_words.reset();
-        // Report it now, at the loss, rather than with the next audio.
-        self.wake_words.reset_reported();
+        self.audio_lost_with(reason, &mut Plain(|_: Event| true))
+    }
+
+    /// The event is returned rather than handed to `hook`.
+    pub(crate) fn audio_lost_with<H: RecordingHook>(
+        &mut self,
+        reason: &'static str,
+        hook: &mut H,
+    ) -> Option<Event> {
+        #[cfg_attr(not(all(test, feature = "live")), allow(irrefutable_let_patterns))]
+        if let Ears::Models { wake_words, .. } = &mut self.ears {
+            wake_words.reset();
+            // Report it now, at the loss, rather than with the next audio.
+            wake_words.reset_reported();
+        }
         self.observe(self.position, Observation::Reset);
         let tail = std::mem::take(&mut self.partial);
-        let dictation = self.dictation.take()?;
-        Some(if dictation.has_speech() {
-            Event::Finished {
-                reason,
-                audio: dictation.finish(tail.tail()),
-            }
-        } else {
-            Event::Abandoned { reason }
-        })
+        Some(lose(self.dictation.take()?, tail.tail(), reason, hook))
+    }
+
+    /// The recording going on, if any.
+    #[cfg_attr(not(feature = "live"), allow(dead_code))]
+    pub(crate) fn recording(&self) -> Option<&Boundary> {
+        self.dictation.as_ref().map(Recording::boundary)
+    }
+
+    /// Samples received that do not make a whole frame yet.
+    #[cfg_attr(not(feature = "live"), allow(dead_code))]
+    pub(crate) fn waiting_samples(&self) -> usize {
+        self.partial.tail().len()
+    }
+
+    #[cfg_attr(not(feature = "live"), allow(dead_code))]
+    pub(crate) fn has_submit_word(&self) -> bool {
+        match &self.ears {
+            Ears::Models { wake_words, .. } => wake_words.word(Role::Submit).is_some(),
+            #[cfg(all(test, feature = "live"))]
+            Ears::Scripted { .. } => true,
+        }
     }
 
     fn observe(&mut self, at: u64, observation: Observation<'_>) {
@@ -110,24 +200,40 @@ impl Listener {
         }
     }
 
-    fn frame(&mut self, frame: &[f32; FRAME_SAMPLES], at: u64) -> Option<Event> {
+    fn frame<H: RecordingHook>(
+        &mut self,
+        frame: &[f32; FRAME_SAMPLES],
+        at: u64,
+        hook: &mut H,
+    ) -> Option<Event> {
         // In every state, so that no word starts from an empty window.
         let observer = &mut self.observer;
-        let heard =
-            self.wake_words
-                .hear(frame, at, &mut |at: u64, observation: Observation<'_>| {
+        let heard = match &mut self.ears {
+            Ears::Models { wake_words, .. } => {
+                wake_words.hear(frame, at, &mut |at: u64, observation: Observation<'_>| {
                     if let Some(observer) = observer {
                         observer(at, observation);
                     }
-                });
+                })
+            }
+            #[cfg(all(test, feature = "live"))]
+            Ears::Scripted { script, next } => {
+                let (heard, probability) = script(frame);
+                *next = probability;
+                heard
+            }
+        };
 
         // The wake word itself does nothing during a dictation: one false
         // alarm would otherwise cost everything said so far.
-        let Some(mut dictation) = self.dictation.take() else {
+        let Some(dictation) = self.dictation.take() else {
             if !heard.wake {
                 return None;
             }
-            self.vad.reset();
+            #[cfg_attr(not(all(test, feature = "live")), allow(irrefutable_let_patterns))]
+            if let Ears::Models { vad, .. } = &mut self.ears {
+                vad.reset();
+            }
             self.dictation = Some(Recording::new(
                 self.endpoint.threshold,
                 Some(&self.endpoint),
@@ -144,59 +250,133 @@ impl Listener {
             });
         };
 
-        let probability = match self.vad.push(frame) {
-            Ok(probability) => {
-                self.observe(at, Observation::Vad { probability });
-                Some(probability)
-            }
-            Err(error) => {
-                self.observe(at, Observation::VadFailed(&error));
-                None
-            }
-        };
-        let end = dictation.push(frame, probability);
-        if matches!(end, Some(End::Fault)) {
-            self.observe(at, Observation::VadFault);
-        }
-
-        if heard.cancel {
-            return Some(Event::Abandoned {
-                reason: "cancel word",
-            });
-        }
-        let reason = if heard.submit {
-            if !dictation.remove_last_word() {
-                self.observe(at, Observation::SubmitWithoutPause);
-            }
-            "submit word"
-        } else {
-            match end {
-                Some(End::Silence) => "silence",
-                Some(End::Limit) => "it reached the maximum length",
-                Some(End::Fault) if dictation.has_speech() => "the VAD keeps failing",
-                Some(End::Fault) => {
-                    return Some(Event::Abandoned {
-                        reason: "the VAD keeps failing",
-                    });
-                }
-                Some(End::NoSpeech) => {
-                    return Some(Event::Abandoned {
-                        reason: "no speech",
-                    });
-                }
-                None => {
-                    let piece = dictation.take_piece();
-                    if piece.as_ref().is_some_and(|piece| piece.forced) {
-                        self.observe(at, Observation::ForcedCut);
+        let observer = &mut self.observer;
+        let probability = match &mut self.ears {
+            Ears::Models { vad, .. } => match vad.push(frame) {
+                Ok(probability) => {
+                    if let Some(observer) = observer {
+                        observer(at, Observation::Vad { probability });
                     }
-                    self.dictation = Some(dictation);
-                    return piece.map(Event::Piece);
+                    Some(probability)
                 }
+                Err(error) => {
+                    if let Some(observer) = observer {
+                        observer(at, Observation::VadFailed(&error));
+                    }
+                    None
+                }
+            },
+            #[cfg(all(test, feature = "live"))]
+            Ears::Scripted { next, .. } => *next,
+        };
+        let mut observe = |observation: Observation<'_>| {
+            if let Some(observer) = observer {
+                observer(at, observation);
             }
         };
-        Some(Event::Finished {
-            reason,
-            audio: dictation.finish(&[]),
-        })
+        let (dictation, event) = record(dictation, frame, probability, heard, hook, &mut observe);
+        self.dictation = dictation;
+        event
     }
+}
+
+/// One frame of a recording, scored and with the words heard in it. Returns
+/// the recording if it goes on. A full piece is cut here, on the frame that
+/// filled it, once nothing about the frame ends the recording.
+pub(crate) fn record<H: RecordingHook>(
+    mut dictation: Recording,
+    frame: &[f32; FRAME_SAMPLES],
+    probability: Option<f32>,
+    heard: Heard,
+    hook: &mut H,
+    observe: &mut dyn FnMut(Observation<'_>),
+) -> (Option<Recording>, Option<Event>) {
+    let end = dictation.push(frame, probability);
+    if matches!(end, Some(End::Fault)) {
+        observe(Observation::VadFault);
+    }
+
+    if heard.cancel {
+        let reason = "cancel word";
+        return (None, Some(Event::Abandoned { reason }));
+    }
+    let mut word_removed = false;
+    let reason = if heard.submit {
+        word_removed = dictation.remove_last_word();
+        if !word_removed {
+            observe(Observation::SubmitWithoutPause);
+        }
+        "submit word"
+    } else {
+        match end {
+            Some(End::Silence) => "silence",
+            Some(End::Limit) => "it reached the maximum length",
+            Some(End::Fault) if dictation.has_speech() => "the VAD keeps failing",
+            Some(End::Fault) => {
+                let reason = "the VAD keeps failing";
+                return (None, Some(Event::Abandoned { reason }));
+            }
+            Some(End::NoSpeech) => {
+                let reason = "no speech";
+                return (None, Some(Event::Abandoned { reason }));
+            }
+            None => {
+                let piece = if H::RETAIN {
+                    let cut = dictation.cut();
+                    let audio = dictation.boundary().audio();
+                    let piece = cut.as_ref().filter(|cut| !cut.quiet).map(|cut| AudioPiece {
+                        audio: audio[cut.range.clone()].to_vec(),
+                        forced: cut.forced,
+                    });
+                    hook.continued(dictation.boundary(), cut);
+                    piece
+                } else {
+                    dictation.take_piece()
+                };
+                if piece.as_ref().is_some_and(|piece| piece.forced) {
+                    observe(Observation::ForcedCut);
+                }
+                return (Some(dictation), piece.map(Event::Piece));
+            }
+        }
+    };
+    let audio = finish(dictation, &[], word_removed, hook);
+    (None, Some(Event::Finished { reason, audio }))
+}
+
+/// The audio stopped in the middle of a recording. `tail` is less than a frame.
+pub(crate) fn lose<H: RecordingHook>(
+    dictation: Recording,
+    tail: &[f32],
+    reason: &'static str,
+    hook: &mut H,
+) -> Event {
+    if dictation.has_speech() {
+        Event::Finished {
+            reason,
+            audio: finish(dictation, tail, false, hook),
+        }
+    } else {
+        Event::Abandoned { reason }
+    }
+}
+
+fn finish<H: RecordingHook>(
+    dictation: Recording,
+    tail: &[f32],
+    word_removed: bool,
+    hook: &mut H,
+) -> Vec<f32> {
+    if !H::RETAIN {
+        return dictation.finish(tail);
+    }
+    let mut boundary = dictation.into_boundary();
+    let rest = boundary.finish(tail);
+    let audio = if rest.quiet {
+        Vec::new()
+    } else {
+        boundary.audio()[rest.range.clone()].to_vec()
+    };
+    hook.finished(boundary, rest, word_removed);
+    audio
 }

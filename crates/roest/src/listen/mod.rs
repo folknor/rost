@@ -12,6 +12,10 @@ mod words;
 
 pub use crate::wake::Error;
 pub use embedding::{EMBEDDING_DIM, Embedding, EmbeddingExtractor, ModelIdentity};
+#[cfg(feature = "live")]
+pub(crate) use listener::RecordingHook;
 pub use listener::{Event, Listener};
+#[cfg(all(feature = "live", test))]
+pub(crate) use listener::{Script, lose, record};
 pub use observation::{Observation, Role};
 pub use words::{Heard, Score, WakeWords, Word};

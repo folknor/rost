@@ -2,8 +2,10 @@
 //!
 //! [`Boundary`] cuts whole detector frames. Sample ranges index the audio still
 //! in the buffer. [`Recording`] adds the end of a recording. Neither seals a
-//! piece on its own: each entry point decides when, since the listener and the
-//! live text cut a full piece at different moments.
+//! piece on its own: each entry point decides when. The listener cuts a full
+//! piece on the frame that filled it, and live text read from the listener's
+//! recording follows those cuts. Standalone live text cuts when the next frame
+//! arrives.
 
 use std::ops::Range;
 
@@ -277,6 +279,20 @@ impl Recording {
     /// than a frame, after it, or nothing if every whole frame is quiet.
     pub fn finish(self, tail: &[f32]) -> Vec<f32> {
         self.boundary.into_audio(tail)
+    }
+
+    /// Cut a full piece and keep its samples, so that ranges stay indices
+    /// from the start of the recording.
+    pub(crate) fn cut(&mut self) -> Option<Sealed> {
+        self.boundary.cut()
+    }
+
+    pub(crate) fn boundary(&self) -> &Boundary {
+        &self.boundary
+    }
+
+    pub(crate) fn into_boundary(self) -> Boundary {
+        self.boundary
     }
 
     #[cfg(test)]

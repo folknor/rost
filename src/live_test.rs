@@ -3,8 +3,8 @@
 //! in while you speak, and the end of the dictation rings and "submits".
 //!
 //! The listener decides when a dictation starts and ends, exactly as in the
-//! main loop. The text shown while speaking comes from `roest::live`, fed the same
-//! frames, with its jobs run on a worker thread.
+//! main loop. The text shown while speaking comes from `roest::live`, read from
+//! the listener's own recording, with its jobs run on a worker thread.
 
 use std::io::Write;
 use std::path::Path;
@@ -13,13 +13,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use crossbeam_channel::{Receiver, Sender};
-use roest::live::{Job, Live, Snapshot};
-use roest::vad::{FRAME_SAMPLES, FrameBuffer};
+use crossbeam_channel::{Receiver, Sender, TryRecvError};
+use roest::live::{Job, ListenerEvent, LiveListener, Snapshot};
 use roest_whisper::{Cancel, Engine, EngineOptions, PreparedOptions, PreparedPreview, Transcript};
 
 use crate::config::Config;
-use crate::listener::Event;
 
 const GREEN: &str = "\x1b[1;32m";
 const DIM: &str = "\x1b[2m";
@@ -32,6 +30,8 @@ const OFF: &str = "\u{25cb}";
 const STOP: &str = "\u{25a0}";
 const CROSS: &str = "\u{2715}";
 const ENTER: &str = "\u{23ce}";
+/// Where a piece failed to transcribe, as røst types it.
+const GAP_MARK: &str = "[...]";
 
 #[allow(clippy::print_stdout)]
 fn say(message: std::fmt::Arguments<'_>) {
@@ -62,10 +62,67 @@ fn worker(decoders: &Decoders, jobs: &Receiver<Job>, done: &Sender<Done>) {
     }
 }
 
-/// One dictation's live text, and the one job it may have out at a time.
-struct Dictation {
-    live: Live,
+/// The live text of every dictation, and the one job out at a time.
+struct Text {
+    live: LiveListener,
     busy: bool,
+    jobs: Sender<Job>,
+    done: Receiver<Done>,
+}
+
+/// The transcription thread is gone, so no more text can come.
+const WORKER_GONE: &str = "the transcription thread stopped";
+
+impl Text {
+    fn collect(&mut self, block: bool) -> Result<()> {
+        loop {
+            let (job, result) = if block && self.busy {
+                self.done.recv().context(WORKER_GONE)?
+            } else {
+                match self.done.try_recv() {
+                    Ok(done) => done,
+                    Err(TryRecvError::Empty) => return Ok(()),
+                    Err(TryRecvError::Disconnected) => anyhow::bail!(WORKER_GONE),
+                }
+            };
+            self.busy = false;
+            match result {
+                Ok(transcript) => self.live.apply(&job, &transcript),
+                Err(_) if job.is_preview() => self.live.retry(&job),
+                Err(_) => self.live.fail_final(&job),
+            }
+            if block {
+                return Ok(());
+            }
+        }
+    }
+
+    fn schedule(&mut self) -> Result<()> {
+        if self.busy {
+            return Ok(());
+        }
+        if let Some(job) = self.live.job() {
+            self.jobs.send(job).ok().context(WORKER_GONE)?;
+            self.busy = true;
+        }
+        Ok(())
+    }
+
+    /// Wait for the final text of the dictation that ended first.
+    fn finish(&mut self) -> Result<String> {
+        loop {
+            self.schedule()?;
+            if let Some(finished) = self.live.pop_finished() {
+                return Ok(finished.live.snapshot().committed_with(GAP_MARK));
+            }
+            anyhow::ensure!(self.busy, "the final text has nothing left to run");
+            self.collect(true)?;
+        }
+    }
+}
+
+/// What is on screen of the dictation going on.
+struct Display {
     shown: Snapshot,
     started: Instant,
     /// Terminal rows the live text takes up, 0 when it is not being drawn.
@@ -89,58 +146,19 @@ fn terminal_width() -> usize {
     }
 }
 
-impl Dictation {
-    fn new(silero: &roest::vad::Silero, config: &Config) -> Self {
-        let mut live = Live::new(Some(silero.stream()), config.vad.speech_threshold);
-        if config.submit_word.is_some() {
-            live = live.with_submit_word();
-        }
+impl Display {
+    fn new() -> Self {
         Self {
-            live,
-            busy: false,
             shown: Snapshot::default(),
             started: Instant::now(),
             rows: 0,
         }
     }
 
-    fn collect(&mut self, done: &Receiver<Done>, block: bool) {
-        loop {
-            let received = if block && self.busy {
-                done.recv().ok()
-            } else {
-                done.try_recv().ok()
-            };
-            let Some((job, result)) = received else {
-                return;
-            };
-            self.busy = false;
-            match result {
-                Ok(transcript) => self.live.apply(&job, &transcript),
-                Err(_) => self.live.abandon(&job),
-            }
-            if block {
-                return;
-            }
-        }
-    }
-
-    fn schedule(&mut self, jobs: &Sender<Job>) {
-        if self.busy {
-            return;
-        }
-        if let Some(job) = self.live.job()
-            && jobs.send(job).is_ok()
-        {
-            self.busy = true;
-        }
-    }
-
     /// Redraw the text so far in place of the last drawing, which may have
     /// wrapped over several terminal rows.
     #[allow(clippy::print_stdout)]
-    fn show(&mut self) {
-        let now = self.live.snapshot();
+    fn show(&mut self, now: Snapshot) {
         if now.committed == self.shown.committed && now.tentative == self.shown.tentative {
             return;
         }
@@ -191,38 +209,17 @@ impl Dictation {
             self.rows = 0;
         }
     }
-
-    /// Wait for the final text of everything said.
-    fn finish(mut self, done: &Receiver<Done>, jobs: &Sender<Job>) -> String {
-        loop {
-            self.schedule(jobs);
-            if let Some(text) = self.live.text() {
-                // A cancelled preview may still be out. Take it back so the
-                // next dictation starts with an idle worker.
-                self.collect(done, true);
-                self.release();
-                return text;
-            }
-            if !self.busy {
-                // Nothing to run and not done should not happen, but never hang.
-                return self.live.snapshot().committed;
-            }
-            self.collect(done, true);
-            self.show();
-        }
-    }
 }
 
 pub fn run(config: &Config) -> Result<()> {
     let mut audio_stream =
         crate::audio::AudioStream::start(&config.audio).context("Failed to start audio capture")?;
-    let mut listener = crate::listener::new(
+    let listener = crate::listener::new(
         &config.vad,
         &config.wake_word,
         config.submit_word.as_ref(),
         config.cancel_word.as_ref(),
     )?;
-    let silero = crate::vad::load(&config.vad)?;
 
     let options = crate::stt::options(&config.stt)?;
     let engine = Engine::load(Path::new(&config.stt.model_path), &EngineOptions::default())
@@ -254,61 +251,18 @@ pub fn run(config: &Config) -> Result<()> {
         "{DIM}{OFF} waiting for the wake word ({}). Ctrl+C to quit.{RESET}",
         config.wake_word.model
     ));
-    let mut partial = FrameBuffer::default();
-    let mut dictation: Option<Dictation> = None;
-    while !shutdown.load(Ordering::SeqCst) {
-        let chunk = match audio_stream.recv() {
-            Ok(chunk) => chunk,
-            Err(e) => {
-                say(format_args!("{RED}audio error: {e:#}{RESET}"));
-                break;
-            }
-        };
-        let mut audio = chunk.as_slice();
-        while let Some(frame) = partial.next(&mut audio) {
-            let frame: &[f32; FRAME_SAMPLES] = frame;
-            if let Some(d) = &mut dictation {
-                d.live.push(frame);
-            }
-            let mut ended = None;
-            listener.process(frame, |event| {
-                match event {
-                    Event::Started { dictation_id } => {
-                        say(format_args!(
-                            "{GREEN}{ON} REC{RESET}  dictation {dictation_id}, speak now"
-                        ));
-                        dictation = Some(Dictation::new(&silero, config));
-                    }
-                    Event::Piece(piece) => {
-                        let how = if piece.forced {
-                            "without a pause"
-                        } else {
-                            "in a pause"
-                        };
-                        if let Some(d) = &mut dictation {
-                            d.release();
-                        }
-                        say(format_args!("{DIM}  (listener cut {how}){RESET}"));
-                    }
-                    Event::Finished { reason, .. } => ended = Some(Ok(reason)),
-                    Event::Abandoned { reason } => ended = Some(Err(reason)),
-                }
-                true
-            });
-            if let Some(ended) = ended
-                && let Some(d) = dictation.take()
-            {
-                end(d, ended, &done_rx, &job_tx);
-            }
-        }
-        if let Some(d) = &mut dictation {
-            d.collect(&done_rx, false);
-            d.schedule(&job_tx);
-            d.show();
-        }
+    let mut text = Text {
+        live: LiveListener::new(listener),
+        busy: false,
+        jobs: job_tx,
+        done: done_rx,
+    };
+    if let Err(e) = listen(&mut audio_stream, &shutdown, &mut text) {
+        say(format_args!("{RED}{e:#}{RESET}"));
     }
-    drop(job_tx);
-    drop(done_rx);
+    let Text { jobs, done, .. } = text;
+    drop(jobs);
+    drop(done);
     if worker.join().is_err() {
         say(format_args!(
             "{RED}the transcription thread panicked{RESET}"
@@ -318,13 +272,80 @@ pub fn run(config: &Config) -> Result<()> {
     Ok(())
 }
 
+/// Show what the microphone hears until Ctrl+C. An error means the text
+/// cannot go on.
+fn listen(
+    audio_stream: &mut crate::audio::AudioStream,
+    shutdown: &AtomicBool,
+    text: &mut Text,
+) -> Result<()> {
+    let mut display: Option<Display> = None;
+    let mut events = Vec::new();
+    while !shutdown.load(Ordering::SeqCst) {
+        let chunk = match audio_stream.recv() {
+            Ok(chunk) => chunk,
+            Err(e) => {
+                say(format_args!("{RED}audio error: {e:#}{RESET}"));
+                // End the dictation with what was said, as any other end.
+                if let Some(event) = text.live.audio_lost("the audio stopped") {
+                    handle(&event, &mut display, text)?;
+                }
+                return Ok(());
+            }
+        };
+        text.live.process(chunk.as_slice(), |event| {
+            events.push(event);
+            true
+        });
+        for event in events.drain(..) {
+            handle(&event, &mut display, text)?;
+        }
+        if let Some(d) = &mut display {
+            text.collect(false)?;
+            text.schedule()?;
+            if let Some(now) = text.live.snapshot() {
+                d.show(now);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle(event: &ListenerEvent, display: &mut Option<Display>, text: &mut Text) -> Result<()> {
+    match *event {
+        ListenerEvent::Started { dictation_id } => {
+            say(format_args!(
+                "{GREEN}{ON} REC{RESET}  dictation {dictation_id}, speak now"
+            ));
+            *display = Some(Display::new());
+        }
+        ListenerEvent::Piece { forced, .. } => {
+            let how = if forced {
+                "without a pause"
+            } else {
+                "in a pause"
+            };
+            if let Some(d) = display {
+                d.release();
+            }
+            say(format_args!("{DIM}  (listener cut {how}){RESET}"));
+        }
+        ListenerEvent::Finished { reason, .. } => {
+            if let Some(d) = display.take() {
+                end(d, Ok(reason), text)?;
+            }
+        }
+        ListenerEvent::Abandoned { reason } => {
+            if let Some(d) = display.take() {
+                end(d, Err(reason), text)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Ring, wait for the final text and "press enter", or say why nothing is typed.
-fn end(
-    mut d: Dictation,
-    ended: Result<&'static str, &'static str>,
-    done: &Receiver<Done>,
-    jobs: &Sender<Job>,
-) {
+fn end(mut d: Display, ended: Result<&'static str, &'static str>, text: &mut Text) -> Result<()> {
     d.release();
     match ended {
         Ok(reason) => {
@@ -332,23 +353,22 @@ fn end(
             say(format_args!(
                 "{YELLOW}{STOP} stopped after {took:.1}s: {reason} {BELL}ding{RESET}"
             ));
-            if reason == "submit word" {
-                d.live.end_before_submit();
-            } else {
-                d.live.end();
-            }
             let final_wait = Instant::now();
-            let text = d.finish(done, jobs);
+            let typed = text.finish()?;
+            // A cancelled preview may still be out. Take it back so the
+            // next dictation starts with an idle worker.
+            text.collect(true)?;
             let wait = final_wait.elapsed().as_secs_f32();
             say(format_args!(
-                "{YELLOW}{BELL}ding{RESET} {DIM}(final in {wait:.2}s){RESET}\n{ENTER}  {text}\n"
+                "{YELLOW}{BELL}ding{RESET} {DIM}(final in {wait:.2}s){RESET}\n{ENTER}  {typed}\n"
             ));
         }
         Err(reason) => {
             // Let an outstanding job come back before the next dictation.
-            d.collect(done, true);
+            text.collect(true)?;
             say(format_args!("{RED}{CROSS} abandoned: {reason}{RESET}"));
         }
     }
     say(format_args!("{DIM}{OFF} waiting for the wake word{RESET}"));
+    Ok(())
 }
