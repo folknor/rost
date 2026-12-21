@@ -5,10 +5,9 @@
 //! Between jobs workers spin briefly and then sleep without a timeout.
 
 mod region;
+mod task;
 use region::Region;
-use std::any::Any;
-use std::cell::{Cell, UnsafeCell};
-use std::collections::BTreeSet;
+use std::cell::Cell;
 use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -16,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use task::{PanicSlot, Published, enter_task};
 
 use crate::error::{Error, Result};
 
@@ -30,13 +30,6 @@ const SPIN_HARD: Duration = Duration::from_micros(50);
 // wake latency and idle CPU use before exposing independent caller controls.
 
 type Task<'a> = dyn Fn(usize) + Sync + 'a;
-
-/// A parallel loop. Valid only while the pool's word says it is open or workers are inside.
-#[derive(Clone, Copy)]
-struct Job {
-    task: *const Task<'static>,
-    count: usize,
-}
 
 /// The state of the current loop in one word, so that joining it and finding it open is one step:
 /// the loop's number in the upper half, then a bit that is set while workers may join, then how many
@@ -75,11 +68,11 @@ impl Word {
 
 struct Shared {
     word: AtomicU64,
-    job: UnsafeCell<Job>,
+    job: Published,
     /// The next index of the loop to hand out.
     next: AtomicUsize,
     /// What the first task to panic panicked with.
-    panic: Mutex<Option<Box<dyn Any + Send>>>,
+    panic: PanicSlot,
     /// For the caller, to wait until the workers inside have left. Parking it instead would swallow
     /// wakeups that the program around it sends to its thread.
     leave: Mutex<()>,
@@ -89,13 +82,6 @@ struct Shared {
     sleep: Mutex<()>,
     wake: Condvar,
 }
-
-// SAFETY: `job` is the only field that is not already safe to share. It is written only while the
-// word is closed with nobody inside, by the one caller that holds `Pool::turn`, and read only by a
-// worker that has joined, which needs the word to be open. The task it points to is `Sync`.
-unsafe impl Sync for Shared {}
-// SAFETY: as above. The pointer in `job` is not tied to a thread.
-unsafe impl Send for Shared {}
 
 thread_local! {
     /// Set while this thread runs tasks, of any pool.
@@ -113,8 +99,8 @@ impl Shared {
     }
 
     /// Runs tasks until none are left. A panic is kept for the caller and ends the loop early.
-    fn work(&self, task: &Task<'_>, count: usize) {
-        IN_TASK.set(true);
+    fn work(&self, count: usize, task: &Task<'_>) {
+        let _task = enter_task();
         let result = catch_unwind(AssertUnwindSafe(|| {
             loop {
                 let index = self.next.fetch_add(1, Ordering::Relaxed);
@@ -124,16 +110,9 @@ impl Shared {
                 task(index);
             }
         }));
-        IN_TASK.set(false);
         if let Err(payload) = result {
             self.next.store(count, Ordering::Relaxed);
-            let mut first = lock(&self.panic);
-            if first.is_none() {
-                *first = Some(payload);
-            } else {
-                // Dropping it could panic again, past the code that has to run when a loop ends.
-                std::mem::forget(payload);
-            }
+            self.panic.record(payload);
         }
     }
 
@@ -147,10 +126,9 @@ impl Shared {
         if joined.is_err() {
             return false;
         }
-        // SAFETY: this thread is counted as inside, so the caller neither returns nor writes `job`.
-        let Job { task, count } = unsafe { *self.job.get() };
-        // SAFETY: as above, so what the task borrows is still alive.
-        self.work(unsafe { &*task }, count);
+        // SAFETY: the acquire above joined the loop. `close` waits until
+        // we leave below before the caller can end the publication.
+        unsafe { self.job.with_job(|count, task| self.work(count, task)) };
         let before = Word(self.word.fetch_sub(1, Ordering::AcqRel));
         if !before.is_open() && before.inside() == 1 {
             // The caller may be waiting for exactly this. If it has not seen it yet, it holds this
@@ -200,6 +178,21 @@ impl Shared {
         self.sleepers.fetch_sub(1, Ordering::Relaxed);
     }
 
+    /// Admit workers only once the job and its first index are visible.
+    fn open(&self, region: bool) {
+        self.next.store(0, Ordering::Relaxed);
+        let open = self.word(Ordering::Acquire).next_open();
+        self.word.store(
+            open.0 | if region { Word::REGION } else { 0 },
+            Ordering::SeqCst,
+        );
+        if self.sleepers.load(Ordering::SeqCst) > 0 {
+            // A sleeper that has not seen the open loop holds this lock until it waits.
+            drop(lock(&self.sleep));
+            self.wake.notify_all();
+        }
+    }
+
     /// Lets no more workers into the loop, and waits for those inside to leave.
     fn close(&self) {
         self.word.fetch_and(!Word::OPEN, Ordering::Relaxed);
@@ -235,12 +228,9 @@ impl Pool {
     pub fn new(threads: NonZeroUsize) -> Result<Self> {
         let shared = Arc::new(Shared {
             word: AtomicU64::new(0),
-            job: UnsafeCell::new(Job {
-                task: &|_| {},
-                count: 0,
-            }),
+            job: Published::default(),
             next: AtomicUsize::new(0),
-            panic: Mutex::new(None),
+            panic: PanicSlot::default(),
             leave: Mutex::new(()),
             left: Condvar::new(),
             shutdown: AtomicBool::new(false),
@@ -289,7 +279,7 @@ impl Pool {
             self.region.phase(count, task);
             return;
         }
-        self.dispatch(count, task, false, || self.shared.work(task, count));
+        self.dispatch(count, task, false, || self.shared.work(count, task));
     }
 
     fn dispatch<R>(
@@ -304,37 +294,19 @@ impl Pool {
             self.region.reset();
         }
         let shared = &*self.shared;
-        // SAFETY: only the lifetime changes. `close` below returns once no worker is inside and
-        // none can join, so the task is not used after this function, which cannot unwind before
-        // that: both the caller and worker tasks run under catch_unwind.
-        let task_forever =
-            unsafe { std::mem::transmute::<*const Task<'_>, *const Task<'static>>(task) };
-        // SAFETY: the last loop was closed with nobody inside, and `turn` keeps other callers out,
-        // so nobody else looks at `job`.
-        unsafe {
-            *shared.job.get() = Job {
-                task: task_forever,
-                count,
-            };
-        }
-        shared.next.store(0, Ordering::Relaxed);
-        let open = shared.word(Ordering::Acquire).next_open();
-        shared.word.store(
-            open.0 | if region { Word::REGION } else { 0 },
-            Ordering::SeqCst,
+        let result = shared.job.publish(
+            count,
+            task,
+            || {
+                shared.open(region);
+                caller()
+            },
+            || {
+                shared.close();
+                shared.panic.take()
+            },
         );
-        if shared.sleepers.load(Ordering::SeqCst) > 0 {
-            // A sleeper that has not seen the open loop holds this lock until it waits.
-            drop(lock(&shared.sleep));
-            shared.wake.notify_all();
-        }
-        let result = catch_unwind(AssertUnwindSafe(caller));
-        shared.close();
-        let panic = lock(&shared.panic).take();
         drop(turn);
-        if let Some(payload) = panic {
-            resume_unwind(payload);
-        }
         result.unwrap_or_else(|panic| resume_unwind(panic))
     }
 
@@ -451,39 +423,6 @@ impl Drop for Pool {
             drop(worker.join());
         }
     }
-}
-
-/// The physical cores this process may use, or the logical ones where that cannot be found out.
-pub fn physical_cores() -> NonZeroUsize {
-    let logical = thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
-    // A CPU quota can allow less than the affinity mask does, hence the minimum.
-    linux_cores().map_or(logical, |cores| cores.min(logical))
-}
-
-/// The cores behind the CPUs in this process's affinity mask, from procfs and sysfs. Adapted from
-/// oxinfer, see `THIRD-PARTY-NOTICES.md`.
-fn linux_cores() -> Option<NonZeroUsize> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let allowed = status
-        .lines()
-        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))?;
-    let mut cores = BTreeSet::new();
-    for cpu in cpu_list(allowed)? {
-        // CPUs on the same core list the same siblings.
-        let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
-        cores.insert(std::fs::read_to_string(path).ok()?);
-    }
-    NonZeroUsize::new(cores.len())
-}
-
-/// Parses the kernel's list format, such as `0-3,8`.
-fn cpu_list(list: &str) -> Option<Vec<usize>> {
-    let mut cpus = Vec::new();
-    for part in list.trim().split(',') {
-        let (first, last) = part.split_once('-').unwrap_or((part, part));
-        cpus.extend(first.parse::<usize>().ok()?..=last.parse().ok()?);
-    }
-    Some(cpus)
 }
 
 #[cfg(test)]
@@ -649,13 +588,5 @@ mod tests {
                 assert_eq!(value, (at / 10, at % 10, 1));
             }
         }
-    }
-
-    #[test]
-    fn cpu_lists_parse() {
-        assert_eq!(cpu_list(" 0-2,5\n"), Some(vec![0, 1, 2, 5]));
-        assert_eq!(cpu_list("x"), None);
-        let all = thread::available_parallelism().expect("a CPU count");
-        assert!(physical_cores() <= all);
     }
 }

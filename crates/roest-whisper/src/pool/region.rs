@@ -17,15 +17,10 @@ const FAILED: usize = 4;
 
 pub(super) struct Region {
     start: Signal,
-    job: UnsafeCell<Job>,
+    job: Published,
     done: Vec<Signal>,
-    panic: Mutex<Option<Box<dyn Any + Send>>>,
+    panic: PanicSlot,
 }
-
-// SAFETY: only the owner publishes a Sync task, between barriers. See phase.
-unsafe impl Sync for Region {}
-// SAFETY: moving an unused pool moves no live tasks.
-unsafe impl Send for Region {}
 
 impl Pool {
     pub(crate) fn in_region(&self) -> bool {
@@ -37,7 +32,7 @@ impl Pool {
             return body();
         }
         let region = &self.region;
-        self.dispatch(self.workers.len(), &|i| region.worker(i), true, || {
+        self.dispatch(region.done.len(), &|i| region.worker(i), true, || {
             OWNER.set(self);
             let result = catch_unwind(AssertUnwindSafe(body));
             OWNER.set(std::ptr::null());
@@ -51,12 +46,9 @@ impl Region {
     pub(super) fn new(workers: usize) -> Self {
         Self {
             start: Signal(AtomicUsize::new(0)),
-            job: UnsafeCell::new(Job {
-                task: &|_| {},
-                count: 0,
-            }),
+            job: Published::default(),
             done: (0..workers).map(|_| Signal(AtomicUsize::new(0))).collect(),
-            panic: Mutex::new(None),
+            panic: PanicSlot::default(),
         }
     }
 
@@ -81,20 +73,15 @@ impl Region {
             if sense == STOP {
                 return;
             }
-            // SAFETY: acquiring start sees the job and its borrows. The
-            // owner cannot change or release either until we signal done.
-            let Job { task, count } = unsafe { *self.job.get() };
-            // SAFETY: as above. No reference survives the release below.
-            let task = unsafe { &*task };
-            let result = catch_unwind(AssertUnwindSafe(|| self.range(id, count, task)));
+            // Already inside the outer dispatch's task.
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                // SAFETY: we acquired start above and the owner waits
+                // for our release to done before the phase can end.
+                unsafe { self.job.with_job(|count, task| self.range(id, count, task)) };
+            }));
             let mut signal = sense;
             if let Err(payload) = result {
-                let mut panic = lock(&self.panic);
-                if panic.is_none() {
-                    *panic = Some(payload);
-                } else {
-                    std::mem::forget(payload);
-                }
+                self.panic.record(payload);
                 signal |= FAILED;
             }
             self.done[id].0.store(signal, Ordering::Release);
@@ -103,43 +90,27 @@ impl Region {
     }
 
     pub(super) fn phase(&self, count: usize, task: &Task<'_>) {
+        let _task = enter_task();
         if count <= 1 {
-            IN_TASK.set(true);
-            let result = catch_unwind(AssertUnwindSafe(|| (0..count).for_each(task)));
-            IN_TASK.set(false);
-            return result.unwrap_or_else(|panic| resume_unwind(panic));
+            return (0..count).for_each(task);
         }
         let last = self.start.0.load(Ordering::Relaxed);
-        // SAFETY: only the owner gets here, nested tasks run inline. All
-        // workers acknowledged the previous phase. Publish this borrowed
-        // task only until every worker has acknowledged this one, even
-        // when either the caller or a worker panics.
-        unsafe {
-            *self.job.get() = Job {
-                task: std::mem::transmute::<*const Task<'_>, *const Task<'static>>(task),
-                count,
-            };
-        }
-        IN_TASK.set(true);
-        self.start.0.store(last ^ 1, Ordering::Release);
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            self.range(self.done.len(), count, task);
-        }));
-        let mut failed = false;
-        for line in &self.done {
-            failed |= changed(line, last) & FAILED != 0;
-        }
-        IN_TASK.set(false);
-        if failed {
-            let panic = lock(&self.panic).take().expect("a failed worker");
-            if result.is_ok() {
-                resume_unwind(panic);
-            }
-            std::mem::forget(panic);
-        }
-        if let Err(panic) = result {
-            resume_unwind(panic);
-        }
+        let result = self.job.publish(
+            count,
+            task,
+            || {
+                self.start.0.store(last ^ 1, Ordering::Release);
+                self.range(self.done.len(), count, task);
+            },
+            || {
+                let mut failed = false;
+                for line in &self.done {
+                    failed |= changed(line, last) & FAILED != 0;
+                }
+                failed.then(|| self.panic.take().expect("a failed worker"))
+            },
+        );
+        result.unwrap_or_else(|panic| resume_unwind(panic));
     }
 }
 
@@ -187,6 +158,25 @@ mod tests {
                     }
                 });
             }
+        });
+    }
+
+    #[test]
+    fn a_failed_phase_can_be_followed_by_another_borrow_in_the_same_region() {
+        let pool = Pool::new(NonZeroUsize::new(3).expect("three")).expect("pool");
+        pool.region(|| {
+            let mut data = [0; 3];
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                pool.for_each_chunk(&mut data, 1, &|i, chunk| {
+                    chunk[0] = i;
+                    std::panic::panic_any(i);
+                });
+            }));
+            let panic = result.expect_err("every thread panicked");
+            assert_eq!(panic.downcast_ref::<usize>(), Some(&2));
+            assert!(!IN_TASK.get());
+            pool.for_each_chunk(&mut data, 1, &|_, chunk| chunk[0] += 1);
+            assert_eq!(data, [1, 2, 3]);
         });
     }
 

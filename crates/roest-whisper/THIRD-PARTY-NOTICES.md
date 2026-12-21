@@ -18,7 +18,7 @@ https://github.com/KarpelesLab/oxinfer
     Copyright (c) 2026 Karpelès Lab Inc.
 
 - Counting the physical cores a process may use, and one thread per core as the default:
-  `linux_cores`, `cpu_list` and `physical_cores` in `src/pool.rs`, and the explanation at
+  `linux_cores`, `cpu_list` and `physical_cores` in `src/cpu.rs`, and the explanation at
   `EngineOptions::threads` in `src/engine.rs`. Adapted from `src/pool.rs`.
 - Picking the highest scores: `likeliest` in `src/decoding/search.rs`, adapted from `top_k` in
   `src/whisper/decode.rs`. Its test uses the same scores.

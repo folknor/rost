@@ -30,6 +30,7 @@ struct Readme;
 
 pub mod beams;
 pub mod cancel;
+pub mod cpu;
 pub mod decoder;
 pub mod decoding;
 pub mod encoder;

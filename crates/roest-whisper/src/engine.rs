@@ -3,17 +3,17 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::cancel::Cancel;
+use crate::cpu::{Isa, Level, physical_cores};
 use crate::decoder::{self, Decoder};
 use crate::decoding::{self, DecodedWindow, Prepared, Prompt, TOO_SHORT, Window};
 use crate::encoder::{EncoderState, encode};
 use crate::error::{OptionError, Result};
 use crate::frame_time;
-use crate::kernels::{Compute, Format, Isa, Level};
+use crate::kernels::{Compute, Format};
 use crate::loader::{self, WeightFormat};
 use crate::mel::{Mel, Spectrogram, log_mel};
 use crate::model::Model;
 use crate::options::{AudioContext, FALLBACK_BATCH_CAP, TranscribeOptions};
-use crate::pool::physical_cores;
 use crate::transcript::Transcript;
 
 mod recovery;
@@ -26,8 +26,9 @@ pub struct EngineOptions {
     /// Defaults to the best supported level. Loading fails if the CPU lacks
     /// the requested instructions. This does not change the compiler target.
     pub isa: Option<Level>,
-    /// Threads that compute, the calling one included. By default one per physical core: a second
-    /// thread on a core adds nothing to kernels that keep its arithmetic units busy.
+    /// Threads that compute, the calling one included. By default one per physical core when known,
+    /// otherwise one per logical CPU. A second thread on a core adds nothing to kernels that
+    /// keep its arithmetic units busy.
     pub threads: Option<NonZeroUsize>,
     /// Defaults to the stored format on every CPU. Expanding q5_0 also skips
     /// activation quantization and can change the text. Explicit formats are exercised by rost-bench.
