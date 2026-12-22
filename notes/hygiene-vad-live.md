@@ -59,12 +59,11 @@ Cut placement is chosen at three sites that share `cut_point` but pick
 gives a wrong answer silently: a rate checked at `Dictation::start`, or a 16 kHz
 mono buffer type (CON-001). (live 4.4, 5.1, 7.2, 11; live T2, D2, S4)
 
-## VL-362 - After a gap a `Source::Whole` driver takes audio and makes nothing of it
+## VL-400 - `Update::Ended` promises final text even if the caller cancels
 
-Once a driver started with `Source::Whole` has got its first sample,
-`Dictation::lost`, or a `push` refused for lack of room, ends its only dictation.
-The caller gets `Ended`, but the driver goes on accepting audio without a word,
-and still needs `end_of_input`. The rustdoc of `Listener`
-says so for `open_ended`, but `Source::Whole` and `Dictation::lost` in
-`crates/roest/src/live/dictation.rs`, which is what a caller sees, do not. Say it
-there. `Dictation::feed` waits for room, so files are not affected. (lateral)
+In `crates/roest/src/live/dictation.rs`, the rustdoc of `Update::Ended` says
+"Its final text follows." While the final is pending, `Dictation::cancel` can
+still withdraw it. `LiveListener::cancel` in `live/listener.rs` removes the
+dictation from the finished queue and the owner sends `Abandoned`. Say on
+`Ended` that the recording has stopped and either `Done` or `Abandoned` will
+follow, so consumers know when to stop waiting. (lateral)

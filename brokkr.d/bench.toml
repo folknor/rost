@@ -9,7 +9,9 @@
 # A bench, recording or kernel keeps its name only as long as its work stays the same, since stored
 # runs are compared by name. Work that changes gets a new name, or the bench a new version with a
 # changelog entry. Brokkr's comparison shows version changes as annotations, so compare walls
-# only within the same version.
+# only within the same version. With --commit, every build uses the working tree's bench
+# versions. Check the build commits too. Before 2569791 the same WAV file gave slightly
+# louder samples, enough to change the text digest even when the file digest matches.
 # With --commit, the current scripts require the selected harness to emit the current
 # report schema, and the kernel script also takes the one before it. The schemas come from
 # rost-bench schema, which regenerates bench_lib/report_schema.lua. Report schemas are
@@ -72,10 +74,11 @@ vad = { from = "data.vad", default_only = true, help = "the speech detector" }
 # threads_requested records the CLI setting. threads_used records the rost engine count.
 # whisper.cpp does not expose the actual count.
 # The harness verifies the counts repeat. `windows` excludes recovery, `overlap_frames`
-# counts real 10 ms frames encoded again in later windows, and `recovery_halves`
-# counts halves actually tried, even if discarded. `recovery_failures` counts pairs
-# abandoned after a decode error. `fallbacks` counts searches
-# started at fallback temperatures, including speculative ones. `computed_frames`
+# counts real 10 ms frames encoded again in later windows. `recovery_halves` counts
+# both halves of each decoded pair, even if its text was discarded. `fallbacks`
+# counts searches started at fallback temperatures, including speculative ones.
+# A pair abandoned after a decode error adds one to `recovery_failures` and
+# contributes nothing to `recovery_halves` or `fallbacks`. `computed_frames`
 # and `reused_frames` count mel transforms and unscaled frames reused respectively.
 # These fields are absent for whisper.cpp.
 #
@@ -120,13 +123,14 @@ vad = { from = "data.vad", default_only = true, help = "the speech detector" }
 uses = ["speech", "window"]
 script_file = "transcribe.lua"
 description = "Load a speech-to-text model and transcribe a recording many times"
-version = 6
+version = 7
 changelog = [
   { version = 2, note = "Committed made-up speech instead of dump.wav, passes per recording, and the context, margin, prompt and encoder weights as params" },
   { version = 3, note = "More passes for recordings that ran below 30 seconds on bygg" },
   { version = 4, note = "Actual rost thread count and whisper.cpp parameter setup outside pass timing" },
   { version = 5, note = "Prepare rost options and tokenize prompts once outside pass timing" },
   { version = 6, note = "Separate the audio cache format from the engine and explicitly configure whisper.cpp decoding" },
+  { version = 7, note = "Since 2569791, WAV samples are divided by 32768. Earlier builds use 32767 for the same file, even under --commit, which can change the text digest." },
 ]
 target = "rost-bench"
 profile = "release"
@@ -149,8 +153,11 @@ params.prompt = { from = "data.prompts", default = "none", help = "text the mode
 uses = ["speech", "window"]
 script_file = "encode.lua"
 description = "Load a speech-to-text model and make it ready for the first token of a recording many times"
-version = 2
-changelog = [{ version = 2, note = "More passes for recordings that ran below 30 seconds on bygg" }]
+version = 3
+changelog = [
+  { version = 2, note = "More passes for recordings that ran below 30 seconds on bygg" },
+  { version = 3, note = "Since 2569791, WAV samples are divided by 32768. Earlier builds use 32767 for the same file, even under --commit, so the encoder input differs." },
+]
 target = "rost-bench"
 profile = "release"
 params.context = { choices = ["fit", "full"], default = "fit", help = "fit: what the audio covers plus the margin; full: 30 s" }
@@ -185,10 +192,11 @@ params.context = { choices = ["fit", "full"], default = "fit", help = "fit: what
 uses = ["speech", "replay"]
 script_file = "live.lua"
 description = "Replay a recording through the dictation driver many times"
-version = 3
+version = 4
 changelog = [
   { version = 2, note = "Shared screen observation and nullable timings" },
   { version = 3, note = "Runs on the dictation driver røst runs, always on its own audio clock: cleaned final text, the product's job order and cancellation. The unclocked replay and live-clock are gone" },
+  { version = 4, note = "Since 2569791, WAV samples are divided by 32768. Earlier builds use 32767 for the same file, even under --commit, which can change the text digest." },
 ]
 target = "rost-bench"
 profile = "release"

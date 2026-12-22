@@ -84,8 +84,13 @@ impl Decoders {
 pub enum Source {
     /// A listener: wake word, recording, end.
     Listener(Listener),
-    /// The whole input is one dictation, cut into pieces as a dictation is,
-    /// and ended by [`Dictation::end_of_input`]. For a file.
+    /// One dictation from the first sample to [`Dictation::end_of_input`],
+    /// cut into pieces as usual. For a file, use [`Dictation::feed`], which
+    /// waits for room.
+    ///
+    /// After the first sample, [`Dictation::lost`] or a refused [`Dictation::push`]
+    /// ends the recording early with [`Update::Ended`]. The driver still accepts
+    /// audio but ignores it. Call [`Dictation::end_of_input`] to let it stop.
     Whole { vad: Stream, threshold: Threshold },
 }
 
@@ -306,7 +311,8 @@ impl Dictation {
 
     /// Audio as it arrives, 16 kHz mono. Never blocks. If too much audio is
     /// waiting, it is refused, and the dictation going on ends as if the
-    /// audio had been interrupted there.
+    /// audio had been interrupted there. With [`Source::Whole`], this ends
+    /// the only dictation if it has started.
     pub fn push(&mut self, audio: &[f32]) -> std::result::Result<(), Overflow> {
         if audio.is_empty() {
             return Ok(());
@@ -356,6 +362,9 @@ impl Dictation {
     }
 
     /// The audio stopped, and what comes next does not follow it.
+    /// With [`Source::Whole`], a gap before the first sample has no effect.
+    /// Once the dictation starts, a gap ends it and the driver accepts but
+    /// ignores later audio. You still need to call [`Self::end_of_input`].
     pub fn lost(&mut self) {
         self.gap_sent = false;
         self.send(Message::Lost(Lost::Interrupted));
