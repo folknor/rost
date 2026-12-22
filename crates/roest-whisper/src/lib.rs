@@ -77,7 +77,8 @@ const FRAMES_PER_POSITION: usize = 2;
 /// The full audio window of every supported model: 30 s.
 pub const WINDOW_POSITIONS: Positions = Positions::covering(Frames::from_secs(30));
 
-/// Plausibility ceiling for alphanumeric characters per second of speech.
-pub const MAX_LETTERS_PER_SECOND: usize = 20;
+/// Plausibility ceiling for alphanumeric characters per second of speech, for
+/// [`transcript::fits_speech_rate`].
+const MAX_LETTERS_PER_SECOND: usize = 20;
 
 const FRAMES_PER_SECOND: usize = SAMPLE_RATE / SAMPLES_PER_FRAME;

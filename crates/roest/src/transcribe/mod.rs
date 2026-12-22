@@ -7,5 +7,6 @@ pub mod policy;
 mod text;
 
 pub use filter::{Cleaner, Note, preview_text};
+#[cfg(feature = "live")]
 pub(crate) use text::join;
 pub use text::{FinalText, PieceText};

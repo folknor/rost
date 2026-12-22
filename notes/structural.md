@@ -69,15 +69,13 @@ wrong for `playback/clip.rs`'s stereo use. (live T11, T12, lateral)
 
 ## The bench
 
-### STR-062 - The bench should drive the product's types, not rebuild them
+### STR-062 - `bench.toml` repeats what the bench binary knows
 
-The bench still assembles text separately from the product (CON-034). The live replay and `score --live` now run the product's `Dictation`.
-Rule worth adopting: the bench may choose inputs, clocks and outputs, but every
-transformation of audio to text goes through a library entry point røst itself
-calls. The report manifest is generated from the binary, but the limits, choices
-and kernel names in `bench.toml` are copies that tests in `cli.rs` and
-`kernel.rs` compare with the binary's (CON-035). Once brokkr can ask the binary
-for them, those copies go. (bench 4.3, 4.5)
+The limits, choices and kernel names in `bench.toml` are copies. Tests in
+`cli.rs` and `kernel.rs` compare the beam bounds, the policy defaults and the
+kernel and instruction set names with the binary's; the other choices are not
+compared. Once brokkr can ask the binary for them, the copies go. CON-035 has
+the beam bounds, which wait on brokkr#283. (bench 4.3, 4.5)
 
 ### STR-063 - The bench's primitives
 

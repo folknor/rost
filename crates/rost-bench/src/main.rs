@@ -3,6 +3,9 @@
 //! Each timed benchmark does a fixed amount of work and prints one JSON object of measurements on stdout,
 //! which the bench's script stores. A recording is someone's speech, so its text must not end up
 //! there, nor on stderr, which brokkr keeps as well: only a digest of it is printed.
+//!
+//! The benches choose inputs, clocks and outputs. How audio becomes text is never written again here:
+//! it goes through what røst itself uses, down to how the segments of whisper.cpp are joined.
 
 mod cli;
 mod corpus;

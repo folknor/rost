@@ -6,8 +6,8 @@ use std::ops::Range;
 
 use crate::decoding::{DecodedWindow, Window};
 use crate::error::{Error, Result};
-use crate::transcript::WindowSegment;
-use crate::{FRAMES_PER_SECOND, Frames, MAX_LETTERS_PER_SECOND, Recovery, SAMPLES_PER_FRAME};
+use crate::transcript::{WindowSegment, fits_speech_rate, join, letters};
+use crate::{FRAMES_PER_SECOND, Frames, Recovery, SAMPLES_PER_FRAME};
 
 #[cfg(test)]
 mod tests;
@@ -147,24 +147,24 @@ fn credible(piece: &DecodedWindow, frames: Frames) -> bool {
     let Some(last) = piece.segments.last() else {
         return false;
     };
-    let letters = piece
-        .segments
-        .iter()
-        .flat_map(|s| s.text.chars())
-        .filter(|c| c.is_alphanumeric())
-        .count();
+    let text = text(&piece.segments);
     piece.advance == frames
         && last.end <= frames
         && frames - last.end < GAP
         && last.avg_logprob >= MIN_LOGPROB
-        && letters > 0
-        && letters * FRAMES_PER_SECOND <= frames.get() * MAX_LETTERS_PER_SECOND
+        && letters(&text) > 0
+        && fits_speech_rate(&text, frames.samples())
 }
 
+fn text(segments: &[WindowSegment]) -> String {
+    join(segments.iter().map(|s| s.text.as_str()))
+}
+
+/// The words of the text the caller would get. A word can go on in the next segment, so they
+/// cannot be counted segment by segment.
 fn words(segments: &[WindowSegment]) -> Vec<String> {
-    segments
-        .iter()
-        .flat_map(|s| s.text.split(|c: char| !c.is_alphanumeric()))
+    text(segments)
+        .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .map(str::to_lowercase)
         .collect()

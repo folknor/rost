@@ -8,9 +8,16 @@ Whisper can discard a window based on its silence and text confidence scores.
 Decoder non-speech suppression masks specific tokens. `roest::transcribe::Cleaner`
 examines each complete rendered segment as well. It drops known hallucination phrases
 using ASCII case-insensitive matching and drops fully bracketed or
-parenthesized segments shorter than 30 bytes. It joins the surviving segments,
-may retry implausibly fast text with full audio context, and removes consecutive
-word loops before returning the piece.
+parenthesized segments shorter than 30 bytes. It joins the surviving segments with
+`roest_whisper::transcript::join`, may retry implausibly fast text with full audio
+context, and removes consecutive word loops before returning the piece.
+
+That join is the one rule for turning segments into text. The engine's
+`Transcript::text`, the check of a recovered window and the whisper.cpp comparison in
+the benchmarks use it too. It keeps the spacing the model wrote and only trims the two
+ends of the whole, so that a word split over two segments stays one word. The filter
+never adds or removes a space between segments: where it leaves nothing out, a piece
+has the engine's own text until loops are removed.
 
 A dictation's final text comes as `roest::transcribe::FinalText`, the text of each
 piece or its failure. `FinalText::render` joins the texts with one space,

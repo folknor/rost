@@ -26,5 +26,6 @@ for any two disjoint copies of an eight-word passage before accepting a
 replacement. The app's final text filter collapses consecutive runs of three
 or more identical groups of three to ten whitespace-delimited words. Those
 checks operate at different stages and count different units. The app and
-recovery share `MAX_LETTERS_PER_SECOND` for the ceiling of 20 alphanumeric
-characters per second of audio.
+recovery share `transcript::fits_speech_rate`, with a ceiling of 20
+alphanumeric characters per second of audio (`MAX_LETTERS_PER_SECOND` in
+`lib.rs`).

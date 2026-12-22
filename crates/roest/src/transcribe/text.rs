@@ -34,7 +34,9 @@ impl FinalText {
     }
 }
 
-/// Join nonempty segments or pieces with one space.
+/// Join nonempty pieces with one space. Each was decoded and trimmed on its own, so none has a
+/// space of the model's left at its ends. Segments of one transcript do, and are joined by
+/// [`roest_whisper::transcript::join`].
 pub(crate) fn join(text: &mut String, more: &str) {
     if more.is_empty() {
         return;

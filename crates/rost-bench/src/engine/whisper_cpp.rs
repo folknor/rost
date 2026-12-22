@@ -3,7 +3,9 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use roest_whisper::options::Thresholds;
-use roest_whisper::{AudioContext, BeamWidth, Timing, TranscribeOptions, WINDOW_POSITIONS};
+use roest_whisper::{
+    AudioContext, BeamWidth, Timing, TranscribeOptions, WINDOW_POSITIONS, transcript,
+};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
 use super::{Outcome, Run};
@@ -41,15 +43,18 @@ pub fn transcribe(args: &Run<'_>, samples: &[f32], options: &TranscribeOptions) 
         state
             .full(params.clone(), samples)
             .with_context(|| format!("pass {pass}: whisper.cpp transcription failed"))?;
-        let mut text = String::new();
-        for i in 0..state.full_n_segments() {
-            let segment = state.get_segment(i).context("a segment is missing")?;
-            text.push_str(&segment.to_str_lossy()?);
-        }
+        let segments = (0..state.full_n_segments())
+            .map(|i| state.get_segment(i).context("a segment is missing"))
+            .collect::<Result<Vec<_>>>()?;
+        let texts = segments
+            .iter()
+            .map(|segment| Ok(segment.to_str_lossy()?))
+            .collect::<Result<Vec<_>>>()?;
+        // The rule rost's own text follows, so that the digests of the two can be compared.
+        let text = transcript::join(texts);
         outcome.passes.push(start.elapsed());
-        let text = text.trim();
         ensure!(
-            outcome.text.get_or_insert_with(|| text.to_owned()) == text,
+            *outcome.text.get_or_insert_with(|| text.clone()) == text,
             "pass {pass} produced different text than pass 1"
         );
     }

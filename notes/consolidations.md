@@ -32,30 +32,6 @@ can turn a ragged ending into an extra quiet frame that gives padding. `live`
 and `listen` hand the partial tail to `finish` unscored. Both deliberate, two
 answers. (vad lateral)
 
-## CON-032 - Whether text is too long to have been said: two crates, two units
-
-`roest_whisper::engine::recovery::credible` (`letters * FRAMES_PER_SECOND <=
-frames * MAX_LETTERS_PER_SECOND`, letters by `char::is_alphanumeric`) and
-`roest::transcribe::filter::is_impossibly_long` (`letters(text) * SAMPLE_RATE >
-MAX_LETTERS_PER_SECOND * n_samples`, with its own `letters`). They share the
-constant and re-implement the count and comparison, in frames against samples,
-and agree on the boundary today. Owner: one public `is_plausible_speech(text,
-duration)` in roest-whisper. (whisper-model 2.9)
-
-## CON-034 - Three rules for turning segments into text
-
-`Transcript::text` concatenates the segments and trims the result;
-`filter::join_and_filter` trims each segment and joins with `" "`;
-`transcribe.rs::whisper_cpp` reimplements concatenate-and-trim on whisper.cpp
-segments so its digest matches rost's. The cross-engine verdict holds only
-because the third copy matches the first, and the raw benches use the first
-while the product uses the second, so whitespace alone can split raw from clean
-text. `stt.rs`'s warm-up also runs `join_and_filter` only to log, while
-dictations go through `Cleaner`: a small third copy of "how a report becomes
-text". Owner: `roest_whisper::transcript::join(segments)` serving the engine and
-the whisper.cpp adapter, with the filter stating where it differs. (bench 1.8;
-live lateral)
-
 ## CON-035 - Check the benchmark's beam bounds with the selected harness
 
 `brokkr.d/bench.toml` has static beam bounds checked by

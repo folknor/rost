@@ -3,12 +3,13 @@
 //! text than fits in the audio. [`preview_text`] applies the same filters to
 //! a preview, so a hallucination does not show while someone speaks either.
 
+use roest_whisper::transcript::{fits_speech_rate, join, letters};
 use roest_whisper::{
-    Cancel, Engine, Error, MAX_LETTERS_PER_SECOND, PreparedOptions, Result, SAMPLE_RATE, Segment,
-    TranscribeOptions, Transcript, TranscriptionReport, WindowReport, Work,
+    Cancel, Engine, Error, PreparedOptions, Result, Segment, TranscribeOptions, Transcript,
+    TranscriptionReport, WindowReport, Work,
 };
 
-use super::{join, policy};
+use super::policy;
 
 const BRACKETED_SEGMENT_LIMIT_BYTES: usize = 30;
 
@@ -125,14 +126,15 @@ impl Cleaner {
         let first = decode(&self.first)?;
         let mut work = first.work();
         let mut text = filtered(&first, observe);
-        if is_impossibly_long(&text, n_samples) {
+        // Judged without the hallucinations, but before any loop is removed.
+        if !fits_speech_rate(&text, n_samples) {
             // Reserve the extra full decode for this symptom. Changing
             // context can break a loop, but can also lose real speech.
             observe(Note::TooLong);
             match decode(&self.full_context) {
                 Ok(report) => {
                     work += report.work();
-                    text = better_of(text, filtered(&report, observe), n_samples);
+                    text = better_of(text, filtered(&report, observe));
                 }
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
                 Err(e) => observe(Note::RetryFailed(&e)),
@@ -154,7 +156,8 @@ fn filtered(report: &TranscriptionReport, observe: &mut dyn FnMut(Note<'_>)) -> 
     join_and_filter(&report.transcript.segments, observe)
 }
 
-/// Join the segments that are not known hallucinations.
+/// The text of the segments that are not known hallucinations. Those are left out whole and
+/// nothing else changes: the rest keeps the model's spacing, as in [`Transcript::text`].
 ///
 /// `no_speech_prob` is no help here. nb-whisper small and medium put it near
 /// zero for digital silence and room noise too. With a model that does use it,
@@ -162,34 +165,25 @@ fn filtered(report: &TranscriptionReport, observe: &mut dyn FnMut(Note<'_>)) -> 
 /// its text is unlikely as well. `avg_logprob` alone does not separate them
 /// either: that of a real short phrase can be lower than that of made-up text.
 fn join_and_filter(segments: &[Segment], observe: &mut dyn FnMut(Note<'_>)) -> String {
-    let mut text = String::new();
-    for segment in segments {
-        let part = segment.text.trim();
-        if is_hallucination(part) {
-            observe(Note::Hallucination { bytes: part.len() });
-        } else {
-            join(&mut text, part);
+    join(segments.iter().map(|s| s.text.as_str()).filter(|text| {
+        let text = text.trim();
+        let hallucination = is_hallucination(text);
+        if hallucination {
+            observe(Note::Hallucination { bytes: text.len() });
         }
+        !hallucination
+    }))
+}
+
+/// Choose between a text too long for the audio and a second attempt. One that
+/// fits is always shorter. If neither fits, both are probably loops, and the
+/// shorter has less of it.
+fn better_of(first: String, second: String) -> String {
+    if !second.is_empty() && letters(&second) < letters(&first) {
+        second
+    } else {
+        first
     }
-    text
-}
-
-/// Retries are based on length after removing hallucinated segments.
-/// Measure the letters and digits that survived that filter.
-fn is_impossibly_long(text: &str, n_samples: usize) -> bool {
-    letters(text) * SAMPLE_RATE > MAX_LETTERS_PER_SECOND * n_samples
-}
-
-fn letters(text: &str) -> usize {
-    text.chars().filter(|c| c.is_alphanumeric()).count()
-}
-
-/// Choose between an impossibly long text and a second attempt. If that is also
-/// impossible, both are probably loops, and the shorter has less of it.
-fn better_of(first: String, second: String, n_samples: usize) -> String {
-    let better = !second.is_empty()
-        && (!is_impossibly_long(&second, n_samples) || letters(&second) < letters(&first));
-    if better { second } else { first }
 }
 
 /// Check if a text segment matches a known hallucination phrase.
@@ -278,7 +272,7 @@ mod tests {
     }
 
     #[test]
-    fn segments_are_filtered_one_by_one_and_spaced() {
+    fn filtering_leaves_out_whole_segments_and_adds_no_space() {
         let segment = |text: &str| Segment {
             start: Duration::ZERO,
             end: Duration::ZERO,
@@ -286,15 +280,23 @@ mod tests {
             no_speech_prob: 0.9,
             avg_logprob: -0.2,
         };
-        let segments = [" Hei.", " ", " Takk for at du så på.", "Ha det. "].map(segment);
+        let hallucination = " Takk for at du så på.";
+        let segments = [
+            " Hei.",
+            hallucination,
+            " På arbeids",
+            "plassen",
+            " [musikk]",
+            ".",
+        ];
         let mut filtered = Vec::new();
-        let text = join_and_filter(&segments, &mut |note| {
+        let text = join_and_filter(&segments.map(segment), &mut |note| {
             if let Note::Hallucination { bytes } = note {
                 filtered.push(bytes);
             }
         });
-        assert_eq!(text, "Hei. Ha det.");
-        assert_eq!(filtered, ["Takk for at du så på.".len()]);
+        assert_eq!(text, "Hei. På arbeidsplassen.");
+        assert_eq!(filtered, [hallucination.trim().len(), "[musikk]".len()]);
         assert_eq!(join_and_filter(&[], &mut |_| {}), "");
     }
 
@@ -317,27 +319,12 @@ mod tests {
     }
 
     #[test]
-    fn text_that_does_not_fit_in_the_audio_is_impossible() {
-        let looped = "Ble godtatt.ble godtatt.ble godtatt.ble godtatt.";
-        assert!(is_impossibly_long(looped, SAMPLE_RATE));
-        assert!(!is_impossibly_long("Ble godtatt.", SAMPLE_RATE));
-        // Really said twice in 3s.
-        assert!(!is_impossibly_long(
-            "Hei, Jarvis. Hei, Jarvis.",
-            3 * SAMPLE_RATE
-        ));
-        assert!(!is_impossibly_long("", 0));
-    }
-
-    #[test]
     fn a_second_attempt_must_be_an_improvement() {
-        let long = |n: usize| "a".repeat(n);
-        let choose =
-            |first: usize, second: usize| better_of(long(first), long(second), SAMPLE_RATE);
-        assert_eq!(choose(70, 10).len(), 10);
-        assert_eq!(choose(70, 50).len(), 50);
-        assert_eq!(choose(50, 70).len(), 50);
-        assert_eq!(choose(70, 0).len(), 70);
+        let choose = |first: &str, second: &str| better_of(first.into(), second.into());
+        assert_eq!(choose("aaaa", "aaa"), "aaa");
+        assert_eq!(choose("aaa", "aaaa"), "aaa");
+        assert_eq!(choose("aaa", "bbb"), "aaa");
+        assert_eq!(choose("aaa", ""), "aaa");
     }
 
     #[test]

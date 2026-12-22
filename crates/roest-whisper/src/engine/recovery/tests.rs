@@ -149,6 +149,17 @@ fn requires_agreement_and_rejects_a_copied_passage() {
 }
 
 #[test]
+fn a_word_split_over_two_segments_counts_once() {
+    let original = piece(300, " one two").segments;
+    let joined = |second| {
+        let parts = [" one two three four", second].map(|text| piece(600, text).segments);
+        recovers(&original, &parts.concat())
+    };
+    assert_eq!(joined(" five"), Recovery::Accepted);
+    assert_eq!(joined("teen"), Recovery::InsufficientNewWords);
+}
+
+#[test]
 fn extra_words_cannot_pay_for_a_lost_phrase() {
     let original = piece(300, " a b c d e f g").segments;
     let accepts = |text| recovers(&original, &piece(1200, text).segments) == Recovery::Accepted;
