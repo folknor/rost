@@ -140,7 +140,7 @@ fn whole_input_starts_on_the_first_sample_and_keeps_a_partial_frame_once() {
     listening.process(&[], &mut log);
     assert!(log.starts.is_empty());
     listening.process(&[0.2; 5], &mut log);
-    assert_eq!(listening.recording().expect("recording").2, 5);
+    assert!(listening.active().is_some());
     listening.lost(Lost::EndOfInput, &mut log);
     listening.lost(Lost::EndOfInput, &mut log);
     assert_eq!(log.starts, [1]);

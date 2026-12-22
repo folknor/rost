@@ -50,4 +50,16 @@ mod tests {
             Some(ModelError::Damaged(error)) if error.offset.is_some()
         ));
     }
+
+    #[test]
+    fn the_whole_chain_tells_each_cause_once() {
+        let damaged = || fixed(&[0x3a, 1], 0, "test").map(|_| ());
+        let error = damaged().expect_err("truncated file");
+        let cause = error.source().expect("the model error").to_string();
+        assert!(cause.contains("at byte"), "{cause}");
+        let bare = format!("invalid wake word model: {cause}");
+        assert_eq!(format!("{error:#}"), bare);
+        let named = damaged().context("Cannot parse x").expect_err("the same");
+        assert_eq!(format!("{named:#}"), format!("Cannot parse x: {bare}"));
+    }
 }

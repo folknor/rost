@@ -9,7 +9,7 @@ use crate::{
 pub(crate) struct Plan {
     pub audio_context: AudioContext,
     pub recover: bool,
-    pub(super) prompt: Prompt,
+    pub(super) prompt: PromptTokens,
     pub beam: BeamWidth,
     /// Rows shared by the initial beam and subsequent temperature batches.
     pub capacity: usize,
@@ -95,8 +95,9 @@ impl TokenLimit {
     }
 }
 
-/// What the model is given before its first token of text.
-pub(super) struct Prompt {
+/// What the model is given before its first token of text: the caller's
+/// prompt, if any, and the tokens that start a transcript.
+pub(super) struct PromptTokens {
     pub tokens: Vec<u32>,
     /// Where the start of the transcript is in `tokens`, after the caller's text.
     pub start: usize,
@@ -104,12 +105,15 @@ pub(super) struct Prompt {
 
 /// Prefix the transcript with the caller's text as OpenAI does (see
 /// `THIRD-PARTY-NOTICES.md`). Check the language and both prompt limits here.
-pub(super) fn prompt(vocab: &Vocab, options: &TranscribeOptions, limit: usize) -> Result<Prompt> {
+pub(super) fn prompt(
+    vocab: &Vocab,
+    options: &TranscribeOptions,
+    limit: usize,
+) -> Result<PromptTokens> {
     let special = vocab.special();
     let mut prompt = Vec::new();
-    let text = options.prompt.trim();
-    if !text.is_empty() {
-        let tokens = vocab.encode(&format!(" {text}"))?;
+    if let Some(text) = &options.prompt {
+        let tokens = vocab.encode(&format!(" {}", text.as_str()))?;
         let most = (limit / 2).saturating_sub(1);
         if tokens.len() > most {
             return Err(Error::Options(OptionError::PromptLength {
@@ -128,7 +132,7 @@ pub(super) fn prompt(vocab: &Vocab, options: &TranscribeOptions, limit: usize) -
             available: limit,
         }));
     }
-    Ok(Prompt {
+    Ok(PromptTokens {
         tokens: prompt,
         start,
     })

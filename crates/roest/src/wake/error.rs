@@ -5,10 +5,11 @@ use std::fmt;
 
 type Source = Box<dyn std::error::Error + Send + Sync + 'static>;
 
-/// A failure to read or run a model.
+/// A failure to read or run a model. The plain text leaves out the cause,
+/// which is the source. `{e:#}` has both.
 #[derive(Debug)]
 pub struct Error {
-    message: Option<Cow<'static, str>>,
+    message: Cow<'static, str>,
     source: Option<Source>,
 }
 
@@ -17,7 +18,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 impl Error {
     pub(crate) fn msg(message: impl Into<Cow<'static, str>>) -> Self {
         Self {
-            message: Some(message.into()),
+            message: message.into(),
             source: None,
         }
     }
@@ -25,13 +26,7 @@ impl Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Some(message) = &self.message else {
-            return self
-                .source
-                .as_ref()
-                .map_or(Ok(()), |source| fmt::Display::fmt(source, f));
-        };
-        f.write_str(message)?;
+        f.write_str(&self.message)?;
         // Like anyhow's alternate form, so `{e:#}` shows the whole chain.
         if f.alternate() {
             let mut source = self.source.as_deref().map(|s| s as &dyn std::error::Error);
@@ -61,7 +56,7 @@ impl From<crate::onnx::Error> for Error {
 impl From<crate::onnx::recognize::ModelError> for Error {
     fn from(error: crate::onnx::recognize::ModelError) -> Self {
         Self {
-            message: None,
+            message: Cow::Borrowed("invalid wake word model"),
             source: Some(Box::new(error)),
         }
     }
@@ -69,19 +64,13 @@ impl From<crate::onnx::recognize::ModelError> for Error {
 
 impl From<std::io::Error> for Error {
     fn from(error: std::io::Error) -> Self {
-        Self {
-            message: Some(Cow::Owned(error.to_string())),
-            source: None,
-        }
+        Self::msg(error.to_string())
     }
 }
 
 impl From<std::num::TryFromIntError> for Error {
     fn from(error: std::num::TryFromIntError) -> Self {
-        Self {
-            message: Some(Cow::Owned(error.to_string())),
-            source: None,
-        }
+        Self::msg(error.to_string())
     }
 }
 
@@ -98,7 +87,7 @@ impl<T, E: std::error::Error + Send + Sync + 'static> Context<T> for Result<T, E
 
     fn with_context<M: Into<Cow<'static, str>>>(self, message: impl FnOnce() -> M) -> Result<T> {
         self.map_err(|error| Error {
-            message: Some(message().into()),
+            message: message().into(),
             source: Some(Box::new(error)),
         })
     }

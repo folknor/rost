@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use crate::digest::digest;
+use crate::digest::Digest;
 
 /// The version of [`Encode`], [`Transcribe`] and [`Live`].
 pub const SPEECH_SCHEMA: u32 = 2;
@@ -38,7 +38,7 @@ pub struct Kernel {
     pub setup_us: u64,
     pub kernel_us: u64,
     /// A digest of what the last repeat computed, which is the verdict.
-    pub output: String,
+    pub output: Digest,
 }
 
 #[derive(Default, serde::Serialize)]
@@ -98,6 +98,7 @@ pub struct Live {
     pub text: Verdict,
 }
 
+/// The medians are observed times: of an even number, the longer of the two in the middle.
 #[derive(Default, serde::Serialize)]
 pub struct LivePass {
     pub jobs: usize,
@@ -145,7 +146,7 @@ impl From<roest_whisper::transcript::Work> for Work {
 pub enum Verdict {
     #[default]
     Empty,
-    Digest(String),
+    Digest(Digest),
 }
 
 impl Verdict {
@@ -153,17 +154,17 @@ impl Verdict {
         if text.is_empty() {
             Self::Empty
         } else {
-            Self::Digest(digest(text.bytes()))
+            Self::Digest(Digest::of(text.bytes()))
         }
     }
 }
 
 impl serde::Serialize for Verdict {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(match self {
-            Self::Empty => "no text",
-            Self::Digest(hex) => hex,
-        })
+        match self {
+            Self::Empty => serializer.serialize_str("no text"),
+            Self::Digest(digest) => digest.serialize(serializer),
+        }
     }
 }
 
@@ -203,6 +204,15 @@ pub fn schema() -> anyhow::Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::Verdict;
+
+    #[test]
+    fn a_verdict_tells_no_text_from_a_digest() {
+        let json = |text| serde_json::to_string(&Verdict::of(text)).expect("a verdict");
+        assert_eq!(json(""), r#""no text""#);
+        assert_eq!(json("foobar"), r#""85944171f73967e8""#);
+    }
+
     #[test]
     fn lua_manifest_matches_serialized_reports() {
         assert_eq!(

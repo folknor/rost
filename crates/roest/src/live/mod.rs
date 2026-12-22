@@ -46,7 +46,6 @@ mod preview;
 mod tests;
 mod text;
 
-use crate::segmentation::Boundary;
 use crate::transcribe::join;
 
 pub use crate::listen::{DictationId, Dropped, Kept, Lost};
@@ -57,13 +56,7 @@ use job::Job;
 use listener::{ListenerEvent, LiveListener};
 use text::TextState;
 
-/// A recording that has ended, with jobs possibly still in flight.
-struct Live {
-    boundary: Boundary,
-    text: TextState,
-}
-
-/// The text so far.
+/// The text of a dictation while it is spoken. [`Update::Done`] has the final text.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
     /// Text that will not change any more.
@@ -78,10 +71,6 @@ pub struct Snapshot {
     /// Sample span from the first to the last preview window contributing text,
     /// relative to the recording. Windows may skip silence between them.
     pub tentative_range: Option<Range<usize>>,
-    /// Samples received, excluding any submit word removed at the end.
-    pub received: usize,
-    /// The recording has ended and every piece has its text, so `committed` is the final text.
-    pub done: bool,
 }
 
 impl Snapshot {
@@ -114,37 +103,5 @@ fn after(part: &str, from: usize) -> &str {
         part.strip_prefix(' ').unwrap_or(part)
     } else {
         part
-    }
-}
-
-impl Live {
-    /// A recording that the listener has ended, with its text so far.
-    fn ended(boundary: Boundary, text: TextState) -> Self {
-        debug_assert!(boundary.ended());
-        Self { boundary, text }
-    }
-
-    pub fn job(&mut self) -> Option<Job> {
-        self.text.job(&self.boundary)
-    }
-}
-
-#[cfg(test)]
-impl Live {
-    pub fn snapshot(&self) -> Snapshot {
-        let received = self.boundary.audio().len();
-        self.text.snapshot(&self.boundary, received)
-    }
-
-    /// The final text, once [`Snapshot::done`]. Pieces whose final failed
-    /// are left out; [`Snapshot::committed_with`] marks them.
-    pub fn text(&self) -> Option<String> {
-        let snapshot = self.snapshot();
-        snapshot.done.then_some(snapshot.committed)
-    }
-
-    /// The pieces cut off so far, in samples.
-    pub fn pieces(&self) -> impl Iterator<Item = Range<usize>> + '_ {
-        self.text.pieces()
     }
 }

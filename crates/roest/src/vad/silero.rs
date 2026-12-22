@@ -34,7 +34,10 @@ impl Silero {
             path: path.to_owned(),
             source,
         })?;
-        Self::from_bytes(&bytes).map_err(Error::Model)
+        Self::from_bytes(&bytes).map_err(|source| Error::Model {
+            path: path.to_owned(),
+            source,
+        })
     }
 
     /// Loads a supported Silero VAD ONNX model from memory and tries it on silence.
@@ -173,6 +176,23 @@ mod tests {
             }
             Err(err) => panic!("{path:?}: {err}"),
         }
+    }
+
+    #[test]
+    fn a_failed_load_names_the_file_and_leaves_the_cause_to_its_source() {
+        use std::error::Error as _;
+
+        let missing = Silero::load(Path::new("no such file.onnx")).expect_err("no file");
+        assert!(matches!(missing, Error::Io { .. }));
+        assert_eq!(missing.to_string(), "cannot read no such file.onnx");
+        assert!(missing.source().expect("a cause").is::<std::io::Error>());
+
+        // This source file is there, but is no model.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/vad/silero.rs");
+        let other = Silero::load(&path).expect_err("no model");
+        assert!(matches!(other, Error::Model { .. }));
+        assert_eq!(other.to_string(), format!("cannot use {}", path.display()));
+        assert!(other.source().expect("a cause").is::<ModelError>());
     }
 
     /// How far a probability may be from ONNX Runtime's. See `silero_gives_what_onnx_runtime_gave`.

@@ -2,7 +2,7 @@
 //! options. The piece limit and fast previews use the default margin.
 
 use roest_whisper::{
-    AudioContext, BeamWidth, Language, Positions, PreviewOptions, TemperatureLadder,
+    AudioContext, BeamWidth, Language, Positions, PreviewOptions, Prompt, TemperatureLadder,
     TranscribeOptions, WINDOW_POSITIONS,
 };
 
@@ -43,7 +43,7 @@ pub fn fit(margin: Positions) -> AudioContext {
 pub struct Policy {
     pub language: Language,
     pub beam: BeamWidth,
-    pub prompt: String,
+    pub prompt: Option<Prompt>,
     pub audio_context: AudioContext,
     pub fallback: TemperatureLadder,
 }
@@ -53,7 +53,7 @@ impl Default for Policy {
         Self {
             language: LANGUAGE,
             beam: DEFAULT_BEAM,
-            prompt: String::new(),
+            prompt: None,
             audio_context: fit(CONTEXT_MARGIN),
             fallback: TemperatureLadder::default(),
         }
@@ -115,7 +115,7 @@ mod tests {
     #[test]
     fn only_previews_change_the_search() {
         let options = Policy {
-            prompt: "Bergen".into(),
+            prompt: Prompt::new("Bergen"),
             audio_context: AudioContext::Full,
             ..Policy::default()
         }
@@ -131,7 +131,7 @@ mod tests {
         let mut first = Policy {
             language: Language::ENGLISH,
             beam: BeamWidth::GREEDY,
-            prompt: "Oslo".into(),
+            prompt: Prompt::new("Oslo"),
             ..Policy::default()
         }
         .options();

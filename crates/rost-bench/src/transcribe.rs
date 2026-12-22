@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 use roest::transcribe::policy;
-use roest_whisper::{AudioContext, BeamWidth, Positions};
+use roest_whisper::{AudioContext, BeamWidth, ContextLength, Positions, Prompt, TranscribeOptions};
 
 use crate::cli::{Cache, Switch, Weights, Window};
 use crate::engine::{self, Run};
@@ -37,7 +37,7 @@ pub struct Args {
     /// Positions of silence after the audio with `--context fit`
     #[arg(long)]
     margin: Positions,
-    /// Text the model reads before the speech. Only for this crate's engine
+    /// Text the model reads before the speech, empty for none. Only for this crate's engine
     #[arg(long, required_if_eq("engine", "rost"))]
     prompt: Option<String>,
     /// The form of the encoder's weights. Only for this crate's engine
@@ -46,13 +46,15 @@ pub struct Args {
     /// Audio key and value storage. Only for this crate's engine
     #[arg(long, required_if_eq("engine", "rost"))]
     audio_cache: Option<Cache>,
-    /// Print the text and nothing else, for comparing two engines by eye
+    /// Print the text and nothing else, for comparing two engines by eye. This makes one pass,
+    /// whatever --passes says
     #[arg(long)]
     show_text: bool,
 }
 
-/// How many positions a window encodes.
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+/// How many positions a window encodes. A window and a flag for the second call would also have
+/// a spelling for full and then full. Only [`Args::calls`] takes a mode apart.
+#[derive(Clone, Copy, ValueEnum)]
 enum ContextMode {
     /// Fit once to the entire recording, even for later windows.
     Fit,
@@ -62,11 +64,37 @@ enum ContextMode {
     FitThenFull,
 }
 
-impl ContextMode {
-    fn window(self) -> Window {
-        match self {
-            Self::Fit | Self::FitThenFull => Window::Fit,
-            Self::Full => Window::Full,
+/// The calls of the engine that make up one pass.
+struct Calls {
+    /// The context of the first, for every window.
+    length: ContextLength,
+    first: TranscribeOptions,
+    second: Option<TranscribeOptions>,
+}
+
+impl Args {
+    fn calls(&self, prompt: Option<Prompt>, samples: usize) -> Calls {
+        let (window, then_full) = match self.context {
+            ContextMode::Fit => (Window::Fit, false),
+            ContextMode::Full => (Window::Full, false),
+            ContextMode::FitThenFull => (Window::Fit, true),
+        };
+        let length = window.fixed(self.margin, samples);
+        let first = policy::Policy {
+            language: policy::LANGUAGE,
+            beam: self.beam,
+            prompt,
+            fallback: self.fallback.into(),
+            audio_context: AudioContext::Fixed(length),
+        }
+        .options();
+        // Also when the fitted context is already the full one, so that the mode always
+        // means two calls.
+        let second = then_full.then(|| policy::full_context_retry(&first));
+        Calls {
+            length,
+            first,
+            second,
         }
     }
 }
@@ -79,49 +107,47 @@ enum Engine {
 }
 
 pub fn run(args: &Args) -> Result<()> {
-    let (config, prompt) = match args.engine {
+    let run = Run {
+        model: &args.model,
+        threads: args.threads,
+        // One is enough to read the text. That the passes agree is for the benchmark to check.
+        passes: if args.show_text {
+            NonZeroU32::MIN
+        } else {
+            args.passes
+        },
+    };
+    let samples = wav::read(&args.recording)?;
+    let (length, outcome) = match args.engine {
         Engine::WhisperCpp => {
+            // An empty prompt is refused too, as a flag that means nothing here.
             ensure!(
                 args.prompt.is_none()
                     && args.encoder_weights.is_none()
                     && args.audio_cache.is_none(),
                 "whisper.cpp takes no --prompt, --encoder-weights or --audio-cache"
             );
+            let calls = args.calls(None, samples.len());
             ensure!(
-                args.context != ContextMode::FitThenFull,
+                calls.second.is_none(),
                 "whisper.cpp has no retry at the full context here"
             );
-            (None, String::new())
+            let outcome = engine::whisper_cpp::transcribe(&run, &samples, &calls.first)?;
+            (calls.length, outcome)
         }
-        Engine::Rost => (
-            Some(engine::rost::Settings {
+        Engine::Rost => {
+            let settings = engine::rost::Settings {
                 audio_cache: args.audio_cache.context("rost requires --audio-cache")?,
                 encoder_weights: args
                     .encoder_weights
                     .context("rost requires --encoder-weights")?,
-                retry_full: args.context == ContextMode::FitThenFull,
-            }),
-            args.prompt.clone().context("rost requires --prompt")?,
-        ),
-    };
-    let run = Run {
-        model: &args.model,
-        threads: args.threads,
-        passes: args.passes,
-    };
-    let samples = wav::read(&args.recording)?;
-    let length = args.context.window().fixed(args.margin, samples.len());
-    let options = policy::Policy {
-        language: policy::LANGUAGE,
-        beam: args.beam,
-        prompt,
-        fallback: args.fallback.into(),
-        audio_context: AudioContext::Fixed(length),
-    }
-    .options();
-    let outcome = match config {
-        Some(config) => engine::rost::transcribe(&run, &samples, config, options)?,
-        None => engine::whisper_cpp::transcribe(&run, &samples, &options)?,
+            };
+            let prompt = args.prompt.as_deref().context("rost requires --prompt")?;
+            let calls = args.calls(Prompt::new(prompt), samples.len());
+            let outcome =
+                engine::rost::transcribe(&run, &samples, settings, calls.first, calls.second)?;
+            (calls.length, outcome)
+        }
     };
     let text = outcome.text.as_ref().context("no passes")?;
     if args.show_text {

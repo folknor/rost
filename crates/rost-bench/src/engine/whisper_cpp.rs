@@ -83,10 +83,7 @@ fn parameters(options: &TranscribeOptions, threads: i32) -> Result<FullParams<'s
                 entropy,
             },
     } = options;
-    ensure!(
-        prompt.trim().is_empty(),
-        "whisper.cpp comparison requires an empty prompt"
-    );
+    ensure!(prompt.is_none(), "whisper.cpp comparison takes no prompt");
     ensure!(
         timing.max_tokens().is_none(),
         "whisper.cpp has a per-segment token limit"
@@ -161,6 +158,13 @@ mod tests {
     fn comparison_refuses_unsupported_policy_changes() {
         let defaults = TranscribeOptions::new(policy::LANGUAGE);
         for (options, field) in [
+            (
+                TranscribeOptions {
+                    prompt: roest_whisper::Prompt::new("Oslo"),
+                    ..defaults.clone()
+                },
+                "prompt",
+            ),
             (
                 TranscribeOptions {
                     timing: Timing::Timed {

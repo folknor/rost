@@ -58,13 +58,3 @@ Cut placement is chosen at three sites that share `cut_point` but pick
 `Dictation::push` accepts any `&[f32]` with no rate, so audio at the wrong rate
 gives a wrong answer silently: a rate checked at `Dictation::start`, or a 16 kHz
 mono buffer type (CON-001). (live 4.4, 5.1, 7.2, 11; live T2, D2, S4)
-
-## VL-410 - The driver never publishes a snapshot with `done` set
-
-In `crates/roest/src/live/dictation.rs`, `Owner::publish` takes snapshots only
-of the active recording. `Update::Done.shown` reuses the last such snapshot.
-In `live/text.rs`, `TextState::is_done` requires an ended recording, so
-`Snapshot::done` is always false for consumers. Only tests take snapshots of
-finished recordings. Consider removing the public field and letting the tests
-ask the text state directly. Consumers get completion from `Update::Done` or
-`Update::Abandoned`. (lateral)

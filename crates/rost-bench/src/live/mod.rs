@@ -10,13 +10,14 @@
 //! With `--json` it replays one recording `--passes` times and prints one JSON object of
 //! measurements, with a digest of the final text in place of the text, for `brokkr bench live`.
 
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use roest::live::Decoders;
+use roest::transcribe::{FinalText, PieceText};
 use roest::vad::Silero;
 use roest_whisper::{Engine, EngineOptions};
 
@@ -43,7 +44,7 @@ pub struct Args {
     recording: Vec<PathBuf>,
     /// Threads for the engine
     #[arg(long)]
-    threads: NonZeroUsize,
+    threads: NonZeroU16,
     /// How many times faster than real time the audio arrives
     #[arg(long)]
     slowdown: f64,
@@ -109,15 +110,11 @@ pub fn run(args: &Args) -> Result<()> {
     let engine = Engine::load(
         &args.model,
         &EngineOptions {
-            threads: Some(args.threads),
+            threads: Some(NonZeroUsize::from(args.threads)),
             ..EngineOptions::default()
         },
-    )
-    .with_context(|| format!("cannot load {}", args.model.display()))?;
-    let silero = match Silero::load(&args.silero) {
-        Err(error @ roest::vad::Error::Io { .. }) => return Err(error.into()),
-        result => result.with_context(|| format!("cannot load {}", args.silero.display()))?,
-    };
+    )?;
+    let silero = Silero::load(&args.silero)?;
     let compute = engine.compute().to_string();
     let isa = engine.compute().isa();
     let threads = engine.compute().threads();
@@ -194,7 +191,7 @@ fn json_report(
     let report = reports::Live {
         report_schema: reports::SPEECH_SCHEMA,
         build: crate::report::build(isa),
-        threads_requested: args.threads.get(),
+        threads_requested: usize::from(args.threads.get()),
         threads_used: threads,
         slowdown: args.slowdown,
         samples: samples.len(),
@@ -229,6 +226,18 @@ fn report(path: &Path, replay: &Replay) {
     );
 }
 
+/// The text of a dictation without gaps. A failed piece leaves no words, so measuring one that has
+/// it would count the failure as silence.
+pub fn complete_text(text: &FinalText) -> Result<String> {
+    ensure!(
+        !text.pieces.contains(&PieceText::Failed),
+        "a piece failed to transcribe"
+    );
+    Ok(text.render(""))
+}
+
+/// The time in the middle. Of an even number, the longer of the two there, so that it is always
+/// one that was observed.
 fn median(times: &mut [ClockTime]) -> Option<ClockTime> {
     times.sort_by(|a, b| a.seconds().total_cmp(&b.seconds()));
     times.get(times.len() / 2).copied()
@@ -236,4 +245,39 @@ fn median(times: &mut [ClockTime]) -> Option<ClockTime> {
 
 fn max(times: &[ClockTime]) -> Option<ClockTime> {
     times.iter().copied().reduce(ClockTime::max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_median_is_an_observed_time() {
+        let median_of = |samples: &[usize]| {
+            let mut times: Vec<_> = samples.iter().copied().map(ClockTime::of_audio).collect();
+            median(&mut times)
+        };
+        let time = |samples| Some(ClockTime::of_audio(samples));
+        assert_eq!(median_of(&[]), None);
+        assert_eq!(median_of(&[5]), time(5));
+        assert_eq!(median_of(&[7, 3]), time(7));
+        assert_eq!(median_of(&[9, 1, 4, 2]), time(4));
+    }
+
+    #[test]
+    fn a_failed_piece_is_not_silence() {
+        let said = |text: &str| PieceText::Text(text.into());
+        let complete = |pieces| complete_text(&FinalText { pieces }).ok();
+        assert_eq!(complete(vec![]).as_deref(), Some(""));
+        assert_eq!(complete(vec![said("")]).as_deref(), Some(""));
+        assert_eq!(
+            complete(vec![said("Hei"), said("du")]).as_deref(),
+            Some("Hei du")
+        );
+        assert_eq!(
+            complete(vec![said("Hei"), PieceText::Failed, said("du")]),
+            None
+        );
+        assert_eq!(complete(vec![PieceText::Failed]), None);
+    }
 }

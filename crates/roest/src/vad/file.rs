@@ -169,7 +169,11 @@ mod tests {
             .err()
             .expect("damaged file");
         assert!(matches!(error, ModelError::Damaged(_)), "{error}");
-        assert!(std::error::Error::source(&error).is_some());
+        // The text has where it is damaged, and no source repeats it.
+        let text = error.to_string();
+        assert!(text.starts_with("damaged ONNX model: "), "{text}");
+        assert!(text.contains(" at byte 0 (protobuf fields [7])"), "{text}");
+        assert!(std::error::Error::source(&error).is_none());
         assert!(read(&[], &known).is_err());
         assert!(
             read(

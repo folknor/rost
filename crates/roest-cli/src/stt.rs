@@ -3,7 +3,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use roest::live::{Decoders, Dictation, Settings, Source, Update};
 use roest::transcribe::{Note, policy};
-use roest_whisper::{Cancel, Engine, EngineOptions, TranscribeOptions};
+use roest_whisper::{Cancel, Engine, EngineOptions, Prompt, TranscribeOptions};
 use tracing::{debug, info, warn};
 
 use crate::config::SttConfig;
@@ -102,13 +102,13 @@ fn options(config: &SttConfig) -> TranscribeOptions {
 }
 
 /// The text whisper reads before every window: the names and words of
-/// `[stt] vocabulary` as a list, "Horpestad, Pollestad, Vigrestad.". Nothing if
-/// the list is empty, so that whisper then gets no prompt at all.
-fn prompt(vocabulary: &[String]) -> String {
+/// `[stt] vocabulary` as a list, "Horpestad, Pollestad, Vigrestad.". An empty
+/// list is no prompt rather than a lone period.
+fn prompt(vocabulary: &[String]) -> Option<Prompt> {
     if vocabulary.is_empty() {
-        String::new()
+        None
     } else {
-        format!("{}.", vocabulary.join(", "))
+        Prompt::new(&format!("{}.", vocabulary.join(", ")))
     }
 }
 
@@ -122,10 +122,10 @@ mod tests {
 
     #[test]
     fn the_vocabulary_is_a_list_or_nothing() {
-        assert_eq!(parse("vocabulary = []").prompt, "");
+        assert_eq!(parse("vocabulary = []").prompt, None);
         assert_eq!(
             parse("vocabulary = ['Horpestad', ' Undheim ']").prompt,
-            "Horpestad, Undheim."
+            Prompt::new("Horpestad, Undheim.")
         );
     }
 

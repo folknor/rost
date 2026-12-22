@@ -49,9 +49,6 @@ impl Script {
     }
 
     fn push(&mut self, mut samples: &[f32]) {
-        if self.recording.boundary().ended() {
-            return;
-        }
         let mut partial = std::mem::take(&mut self.partial);
         while let Some(frame) = partial.next(&mut samples) {
             self.frame(frame, Score::Failed);
@@ -70,18 +67,14 @@ impl Script {
         else {
             panic!("submit must end the recording");
         };
-        self.finish(word_removed);
+        self.end();
         word_removed
     }
 
     fn end(&mut self) {
-        self.finish(false);
-    }
-
-    fn finish(&mut self, word_removed: bool) {
         let piece = self.recording.seal_rest(self.partial.tail());
         self.partial.clear();
-        self.text.end(piece, word_removed);
+        self.text.end(piece);
     }
 
     fn job(&mut self) -> Option<Job> {
@@ -89,9 +82,7 @@ impl Script {
     }
 
     fn snapshot(&self) -> Snapshot {
-        let boundary = self.recording.boundary();
-        self.text
-            .snapshot(boundary, boundary.audio().len() + self.partial.tail().len())
+        self.text.snapshot(self.recording.boundary())
     }
 
     fn apply(&mut self, job: &Job, transcript: &Transcript) {
@@ -105,9 +96,14 @@ impl Script {
         TextState::complete(std::iter::once(&mut self.text), job.failed());
     }
 
-    fn text(&self) -> Option<String> {
-        let snapshot = self.snapshot();
-        snapshot.done.then_some(snapshot.committed)
+    /// The final text once it is all there, which takes it.
+    fn text(&mut self) -> Option<String> {
+        let done = self.recording.boundary().ended() && self.text.has_all_results();
+        done.then(|| {
+            std::mem::replace(&mut self.text, TextState::new(false))
+                .into_final_text()
+                .render("[?]")
+        })
     }
 }
 
@@ -157,7 +153,6 @@ fn even_an_exact_preview_is_replaced_by_a_full_decode() {
         (snapshot.committed.as_str(), snapshot.tentative.as_str()),
         ("", "0-25")
     );
-    assert!(!snapshot.done);
     // Nothing new, nothing to do.
     assert!(live.job().is_none());
     live.end();
@@ -177,16 +172,9 @@ fn audio_after_the_last_transcription_is_transcribed_at_the_end() {
     live.push_frames(&[QUIET; 3]);
     live.push(&[0.5; 100]);
     live.end();
-    // Shown until the final text comes.
-    assert_eq!(live.snapshot().tentative, "0-20");
     let ran = run_all(&mut live);
     assert_eq!(ran, std::slice::from_ref(&(0..23 * FRAME_SAMPLES + 100)));
-    let snapshot = live.snapshot();
-    assert!(snapshot.done);
-    assert_eq!(
-        (snapshot.committed.as_str(), snapshot.tentative.as_str()),
-        ("0-23", "")
-    );
+    assert_eq!(live.text().as_deref(), Some("0-23"));
 }
 
 #[test]
@@ -200,10 +188,10 @@ fn a_late_preview_cannot_complete_or_requeue_the_same_range() {
     assert_eq!(preview.range(), final_job.range());
     live.apply(&preview, &said(&preview.range()));
     live.fail(&preview);
-    assert!(!live.snapshot().done);
+    assert!(live.text().is_none());
     assert!(live.job().is_none());
     live.apply(&final_job, &said(&final_job.range()));
-    assert!(live.snapshot().done);
+    assert_eq!(live.text().as_deref(), Some("0-20"));
 }
 
 #[test]
@@ -354,16 +342,6 @@ fn an_empty_first_window_does_not_extend_the_next_preview() {
 }
 
 #[test]
-fn audio_callbacks_after_end_are_ignored() {
-    let mut live = live();
-    live.push(&[0.0; 4]);
-    live.end();
-    let before = live.snapshot();
-    live.push(&[0.0; FRAME_SAMPLES]);
-    assert_eq!(live.snapshot(), before);
-}
-
-#[test]
 fn silence_longer_than_a_preview_does_not_hide_new_speech() {
     let mut live = live();
     live.push_frames(&[QUIET; 500]);
@@ -372,8 +350,6 @@ fn silence_longer_than_a_preview_does_not_hide_new_speech() {
     let job = live.job().expect("speech");
     assert_eq!(frames(&job.range()), (490, 510));
     live.apply(&job, &said(&job.range()));
-    assert_eq!(live.snapshot().tentative_range, Some(job.range()));
-    live.end();
     assert_eq!(live.snapshot().tentative_range, Some(job.range()));
 }
 
@@ -428,22 +404,6 @@ fn submit_candidates_are_used_only_at_the_exact_submit_boundary() {
             assert_eq!(live.text().as_deref(), Some("0-72"));
         }
     }
-}
-
-#[test]
-fn finalizing_an_earlier_piece_does_not_erase_the_last_preview() {
-    let mut live = live();
-    live.push_frames(&vec![SPEECH; PIECE_FRAMES + 1]);
-    let first = live.job().expect("cut");
-    let rest = live.job().expect("preview");
-    live.apply(&rest, &said(&rest.range()));
-    live.end();
-    let last = live.job().expect("final tail");
-    live.apply(&first, &said(&first.range()));
-    assert_eq!(live.snapshot().tentative, said(&rest.range()).text());
-    live.apply(&last, &said(&last.range()));
-    assert!(live.snapshot().tentative.is_empty());
-    assert!(live.snapshot().done);
 }
 
 #[test]
@@ -514,7 +474,6 @@ fn audio_pushed_in_any_parts_is_divided_the_same() {
     }
     for mut live in [whole, parts] {
         assert_eq!(live.recording.boundary().audio().len(), 10 * FRAME_SAMPLES);
-        assert_eq!(live.snapshot().received, samples.len());
         live.end();
         assert_eq!(live.job().expect("whole recording").samples(), samples);
     }
@@ -528,7 +487,6 @@ fn a_partial_frame_after_a_cut_extends_the_rest() {
     let cut = live.text.pieces().next().expect("already cut");
     live.end();
     let len = (PIECE_FRAMES + 1) * FRAME_SAMPLES - 1;
-    assert_eq!(live.snapshot().received, len);
     assert_eq!(run_all(&mut live), [cut.clone(), cut.end..len]);
 }
 
@@ -599,7 +557,6 @@ fn a_fast_revision_waits_for_a_whole_word_and_never_becomes_final() {
     assert_eq!(update(&mut live, 8, "ny ny"), ("ny ny".into(), 22));
     assert_eq!(update(&mut live, 1, "x"), ("ny ny".into(), 22));
     live.end();
-    assert_eq!(live.snapshot().tentative, "ny ny");
     assert!(live.text().is_none());
     run_all(&mut live);
     assert_eq!(live.text().as_deref(), Some("0-23"));
@@ -633,14 +590,10 @@ fn previews_of_one_window_share_the_clip_that_remembers_them() {
 #[test]
 fn a_recording_shorter_than_one_frame_has_no_job_without_a_detector() {
     let mut live = live();
-    let samples = [0.25; FRAME_SAMPLES - 1];
-    live.push(&samples);
+    live.push(&[0.25; FRAME_SAMPLES - 1]);
     live.end();
     assert!(live.job().is_none());
-    let snapshot = live.snapshot();
-    assert_eq!(snapshot.received, samples.len());
-    assert!(snapshot.done);
-    assert!(snapshot.committed.is_empty());
+    assert_eq!(live.text().as_deref(), Some(""));
 }
 
 #[test]

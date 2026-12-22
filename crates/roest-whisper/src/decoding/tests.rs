@@ -4,7 +4,7 @@ use std::num::NonZeroUsize;
 use super::plan::prompt;
 use super::*;
 use crate::language::Language;
-use crate::options::{AverageLogProb, PreviewOptions, TemperatureLadder, Timing};
+use crate::options::{AverageLogProb, PreviewOptions, Prompt, TemperatureLadder, Timing};
 use crate::token_model::scoring::Progress;
 use crate::token_model::{Scored, Selection};
 use crate::vocab::SpecialTokens;
@@ -353,14 +353,14 @@ fn the_callers_text_comes_first_and_alone() {
     let bytes = Vocab::new((0..=u8::MAX).map(|b| vec![b]).collect(), special);
     let with = |text: &str, limit| {
         let options = TranscribeOptions {
-            prompt: text.to_owned(),
+            prompt: Prompt::new(text),
             ..options()
         };
         prompt(&bytes, &options, limit)
     };
-    let bare = with("", 448).expect("a prompt");
+    let bare = prompt(&bytes, &options(), 448).expect("a prompt");
     assert_eq!(bare.start, 0);
-    for blank in [" ", "\n\t "] {
+    for blank in ["", " ", "\n\t "] {
         assert_eq!(with(blank, 448).expect("a prompt").tokens, bare.tokens);
     }
     let named = with(" Vigrestad ", 448).expect("a prompt");
@@ -379,9 +379,9 @@ fn the_callers_text_comes_first_and_alone() {
         Err(Error::Options(_))
     ));
     // A vocabulary that cannot encode refuses a prompt, but not the lack of one.
-    assert!(with("", 448).is_ok());
+    assert!(prompt(&vocab(), &options(), 448).is_ok());
     let prompted = TranscribeOptions {
-        prompt: "a".to_owned(),
+        prompt: Prompt::new("a"),
         ..options()
     };
     assert!(prompt(&vocab(), &prompted, 448).is_err());

@@ -8,8 +8,8 @@ use roest::live::{
 };
 use roest::vad::{Silero, Threshold};
 
-use super::Replay;
 use super::screen::observe;
+use super::{Replay, complete_text};
 
 /// Room for the diagnostics of a replay. One that finds none fails the replay.
 const DIAGNOSTICS: usize = 1 << 16;
@@ -133,14 +133,7 @@ pub(super) fn replay(
             Update::Done { text, .. } => {
                 replay.done = clock.now();
                 replay.pieces = text.pieces.len();
-                ensure!(
-                    !text
-                        .pieces
-                        .iter()
-                        .any(|p| matches!(p, roest::transcribe::PieceText::Failed)),
-                    "a piece failed to transcribe"
-                );
-                replay.text = text.render("");
+                replay.text = complete_text(&text)?;
                 finished = true;
             }
             Update::Abandoned { reason, .. } => {

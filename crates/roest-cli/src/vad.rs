@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use roest::vad::{FRAME_SAMPLES, Silero};
 use tracing::info;
 
@@ -50,8 +50,7 @@ impl VadDiag {
 pub fn load(config: &VadConfig) -> Result<Silero> {
     let model_path = &config.model_path;
     info!(path = %model_path.display(), "Loading Silero VAD model");
-    let silero = Silero::load(model_path)
-        .with_context(|| format!("Cannot use {} for VAD", model_path.display()))?;
+    let silero = Silero::load(model_path)?;
     let file_fingerprint = silero.file_fingerprint();
     info!(file_fingerprint = %format_args!("{file_fingerprint:016x}"), "Silero VAD loaded");
     Ok(silero)

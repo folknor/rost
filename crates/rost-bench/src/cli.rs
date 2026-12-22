@@ -78,8 +78,12 @@ pub fn live_options() -> TranscribeOptions {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::collections::BTreeMap;
+
+    use clap::CommandFactory;
     use roest_whisper::SAMPLE_RATE;
+
+    use super::*;
 
     #[test]
     fn fixed_context_counts_only_complete_frames() {
@@ -93,10 +97,69 @@ mod tests {
         assert_eq!(full, ContextLength::FULL);
     }
 
+    fn bench_config() -> toml::Table {
+        toml::from_str(include_str!("../../../brokkr.d/bench.toml")).expect("bench config")
+    }
+
+    /// The parameters of a bench with a fixed list of values.
+    fn offered(config: &toml::Table, bench: &toml::Value) -> BTreeMap<String, Vec<String>> {
+        let sets = bench.get("uses").and_then(toml::Value::as_array);
+        let sets = sets.into_iter().flatten().map(|set| {
+            let name = set.as_str().expect("the name of a set");
+            &config["bench_params"][name]
+        });
+        // A bench's own parameter replaces the one of a set.
+        let params: BTreeMap<_, _> = sets
+            .chain(bench.get("params"))
+            .flat_map(|params| params.as_table().expect("parameters"))
+            .collect();
+        let mut offered = BTreeMap::new();
+        for (name, param) in params {
+            let mut values: Vec<String> = if let Some(choices) = param.get("choices") {
+                let choices = choices.as_array().expect("a list").iter();
+                choices
+                    .map(|choice| choice.as_str().expect("a choice").to_owned())
+                    .collect()
+            } else if param.get("from").and_then(toml::Value::as_str) == Some("data.kernels") {
+                // The key itself is passed on. Of other tables it is what the key stands for.
+                let kernels = config["data"]["kernels"].as_table().expect("kernels");
+                kernels.keys().cloned().collect()
+            } else {
+                continue;
+            };
+            values.sort_unstable();
+            offered.insert(name.clone(), values);
+        }
+        offered
+    }
+
+    /// Brokkr checks values and prints help before it builds anything, and one comparison can run
+    /// the programs of several commits. So bench.toml has lists of its own, which must be ours.
+    #[test]
+    fn bench_toml_offers_exactly_the_values_the_commands_take() {
+        let config = bench_config();
+        let cli = crate::Cli::command();
+        for (name, bench) in config["bench"].as_table().expect("benches") {
+            let command = cli.find_subcommand(name).expect("a command");
+            let taken: BTreeMap<String, Vec<String>> = command
+                .get_arguments()
+                .filter(|arg| arg.get_action().takes_values())
+                .filter_map(|arg| {
+                    let values = arg.get_possible_values();
+                    let mut values: Vec<_> =
+                        values.iter().map(|v| v.get_name().to_owned()).collect();
+                    values.sort_unstable();
+                    let flag = arg.get_long()?.to_owned();
+                    (!values.is_empty()).then_some((flag, values))
+                })
+                .collect();
+            assert_eq!(offered(&config, bench), taken, "{name}");
+        }
+    }
+
     #[test]
     fn benchmark_defaults_follow_the_transcription_policy() {
-        let config: toml::Table =
-            toml::from_str(include_str!("../../../brokkr.d/bench.toml")).expect("bench config");
+        let config = bench_config();
         let window = &config["bench_params"]["window"];
         let beam = &window["beam"];
         // Brokkr validates its static parameters before running the binary.

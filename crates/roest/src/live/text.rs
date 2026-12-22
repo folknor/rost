@@ -47,8 +47,9 @@ impl TextState {
         self.previews = false;
     }
 
-    pub fn is_done(&self, boundary: &Boundary) -> bool {
-        boundary.ended() && self.pieces.iter().all(|piece| piece.result().is_some())
+    /// Of the pieces so far. More can come until the recording ends.
+    pub fn has_all_results(&self) -> bool {
+        self.pieces.iter().all(|piece| piece.result().is_some())
     }
 
     /// Called only after the finished recording has been taken from the queue.
@@ -100,16 +101,10 @@ impl TextState {
         self.pieces.push(piece);
     }
 
-    /// The recording ended with `piece`.
-    pub fn end(&mut self, piece: Sealed, word_removed: bool) {
-        if word_removed {
-            // Nothing shown of the submit word may survive its removal.
-            self.held = None;
-        } else if piece.kind != Seal::Quiet
-            && let Some(shown) = self.preview.shown(piece.range.start)
-        {
-            self.held = Some(shown);
-        }
+    /// The recording ended with `piece`. Nothing is shown from here on but
+    /// the final text. The driver has kept what it showed last.
+    pub fn end(&mut self, piece: Sealed) {
+        self.held = None;
         self.preview = Preview::default();
         self.seal(piece);
     }
@@ -152,8 +147,9 @@ impl TextState {
         }
     }
 
-    /// `received` counts the samples that are not part of a whole frame yet.
-    pub fn snapshot(&self, boundary: &Boundary, received: usize) -> Snapshot {
+    /// What to show while the recording goes on.
+    pub fn snapshot(&self, boundary: &Boundary) -> Snapshot {
+        debug_assert!(!boundary.ended());
         let mut committed = String::new();
         let mut committed_range = None;
         let mut gaps = Vec::new();
@@ -163,7 +159,7 @@ impl TextState {
         let held = self
             .held
             .as_ref()
-            .filter(|held| !boundary.ended() && self.preview.missing(held.range.end, boundary));
+            .filter(|held| self.preview.missing(held.range.end, boundary));
         for piece in &self.pieces {
             // Publish a cut together with its replacement preview.
             if held.is_some_and(|held| held.piece_start == piece.range.start) {
@@ -204,8 +200,6 @@ impl TextState {
             gaps,
             tentative,
             tentative_range,
-            received,
-            done: self.is_done(boundary),
         }
     }
 

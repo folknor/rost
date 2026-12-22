@@ -27,7 +27,8 @@ impl KnownNetwork {
     }
 }
 
-/// A failure to load a native network from ONNX.
+/// A failure to load a native network from ONNX. The text has all that is
+/// known, also of what is damaged in a damaged file, so there is no source.
 #[derive(Debug)]
 pub enum ModelError {
     Damaged(super::Error),
@@ -53,7 +54,7 @@ pub enum ModelError {
 impl fmt::Display for ModelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Damaged(source) => write!(f, "damaged ONNX model: {source}"),
+            Self::Damaged(why) => write!(f, "damaged ONNX model: {why}"),
             Self::UnknownNetwork {
                 network,
                 fingerprint: Fingerprint(fingerprint),
@@ -87,14 +88,7 @@ impl fmt::Display for ModelError {
     }
 }
 
-impl std::error::Error for ModelError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Damaged(source) => Some(source),
-            _ => None,
-        }
-    }
-}
+impl std::error::Error for ModelError {}
 
 pub(crate) struct Recognize<'a> {
     pub network: &'static str,

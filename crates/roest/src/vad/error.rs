@@ -8,15 +8,17 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// The path loader shares this error with whole-clip callers so they can
 /// keep using one result from loading through transcription. Only loading
 /// can return `Io` or `Model`. Individual frames return [`FrameError`].
+///
+/// Those two name the file, so a caller need not. What was wrong with it is
+/// their source, which their text does not repeat.
 #[derive(Debug)]
 pub enum Error {
-    /// Only the path-based Silero loader opens a file.
     Io {
         path: PathBuf,
         source: std::io::Error,
     },
-    /// The model could not be loaded.
-    Model(ModelError),
+    /// The file is not a model that can be used.
+    Model { path: PathBuf, source: ModelError },
     /// An option has a value that cannot work.
     Options(OptionError),
     /// The samples cannot be audio with a full scale of 1.
@@ -55,17 +57,11 @@ impl From<OptionError> for Error {
     }
 }
 
-impl From<ModelError> for Error {
-    fn from(source: ModelError) -> Self {
-        Self::Model(source)
-    }
-}
-
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io { path, source } => write!(f, "cannot read {}: {source}", path.display()),
-            Self::Model(source) => fmt::Display::fmt(source, f),
+            Self::Io { path, .. } => write!(f, "cannot read {}", path.display()),
+            Self::Model { path, .. } => write!(f, "cannot use {}", path.display()),
             Self::Options(what) => write!(f, "invalid option: {what}"),
             Self::Diverged => {
                 f.write_str("the speech detector produced a non-finite result or state")
@@ -81,9 +77,9 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
-            Self::Model(source) => Some(source),
-            Self::Options(source) => Some(source),
-            Self::Audio | Self::Diverged => None,
+            Self::Model { source, .. } => Some(source),
+            // The text already has all of it.
+            Self::Options(_) | Self::Audio | Self::Diverged => None,
         }
     }
 }

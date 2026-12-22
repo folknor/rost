@@ -3,7 +3,7 @@ use std::ops::Range;
 
 use super::job::Reply;
 use crate::listen::{DictationId, Dropped, Kept, Listener, Listening, Lost, RecordingHook};
-use crate::live::{Job, Live, Snapshot, TextState};
+use crate::live::{Job, Snapshot, TextState};
 use crate::segmentation::{Boundary, Sealed};
 use crate::transcribe::FinalText;
 
@@ -28,15 +28,34 @@ pub enum ListenerEvent {
     },
 }
 
-/// A dictation that is over, whose text may still be coming.
+/// A dictation whose recording has ended, and whose text may still be coming.
 pub struct Finished {
     pub dictation_id: DictationId,
-    pub live: Live,
+    boundary: Boundary,
+    text: TextState,
 }
 
 impl Finished {
+    fn new(dictation_id: DictationId, boundary: Boundary, text: TextState) -> Self {
+        debug_assert!(boundary.ended());
+        Self {
+            dictation_id,
+            boundary,
+            text,
+        }
+    }
+
+    fn job(&mut self) -> Option<Job> {
+        self.text.job(&self.boundary)
+    }
+
+    /// No more pieces come, so the text is final once all have theirs.
+    fn is_done(&self) -> bool {
+        self.text.has_all_results()
+    }
+
     pub fn into_final_text(self) -> FinalText {
-        self.live.text.into_final_text()
+        self.text.into_final_text()
     }
 }
 
@@ -106,12 +125,12 @@ impl LiveListener {
     }
 
     pub fn snapshot(&self) -> Option<Snapshot> {
-        let (text, boundary, waiting) = self.listener.recording()?;
-        Some(text.snapshot(boundary, boundary.audio().len() + waiting))
+        let (text, boundary) = self.listener.recording()?;
+        Some(text.snapshot(boundary))
     }
 
     pub fn job(&mut self) -> Option<Job> {
-        if let Some(job) = self.sessions.finished.iter_mut().find_map(|f| f.live.job()) {
+        if let Some(job) = self.sessions.finished.iter_mut().find_map(Finished::job) {
             return Some(job);
         }
         let (text, boundary) = self.listener.recording_mut()?;
@@ -123,7 +142,7 @@ impl LiveListener {
             .sessions
             .finished
             .iter_mut()
-            .map(|f| &mut f.live.text)
+            .map(|f| &mut f.text)
             .chain(self.listener.recording_mut().map(|(text, _)| text));
         TextState::complete(states, reply);
     }
@@ -138,12 +157,7 @@ impl LiveListener {
 
     /// A later dictation waits even if its own text is done.
     pub fn pop_finished(&mut self) -> Option<Finished> {
-        let live = &self.sessions.finished.front()?.live;
-        if live.text.is_done(&live.boundary) {
-            self.sessions.finished.pop_front()
-        } else {
-            None
-        }
+        self.sessions.finished.pop_front_if(|f| f.is_done())
     }
 }
 
@@ -199,12 +213,10 @@ impl<F: FnMut(ListenerEvent) -> bool> RecordingHook for Driver<'_, F> {
         rest: Sealed,
         reason: Kept,
     ) {
-        text.end(rest, matches!(reason, Kept::SubmitWord { removed: true }));
+        text.end(rest);
         if (self.handle)(ListenerEvent::Finished { id, reason }) {
-            self.sessions.finished.push_back(Finished {
-                dictation_id: id,
-                live: Live::ended(boundary, text),
-            });
+            let finished = Finished::new(id, boundary, text);
+            self.sessions.finished.push_back(finished);
         }
     }
 

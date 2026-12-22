@@ -104,11 +104,14 @@ with an FNV-1a `digest`, checked in `score::load_clip`. Owner: one;
 `fasit.json` could name a recording key from `bench.toml`, or drop its digest and
 trust brokkr's. (bench 2.11)
 
-## CON-058 - How a VAD load failure reads is decided in the bench, twice
+## CON-420 - Some errors of the engine tell their cause twice
 
-`score.rs` and `live.rs` both special-case `roest::vad::Error::Io` so its
-context is not doubled, and decide from it whether a missing VAD is fatal, which
-works only because the caller knows which variants are possible. Owner:
-`roest::vad::Error`'s `Display`, or a `Silero::load` whose error already carries
-the path, as roest-whisper's loader does in `Error::Io`. (bench 1.6;
-vad 1.4)
+In `roest-whisper/src/error.rs`, `Error::Io`, `Error::Threads` and
+`Error::ModelFile` have their cause in the text and also return it as the
+source, so whoever prints the whole chain, as anyhow does, prints it twice.
+`ModelError::TensorName` and `ModelError::MelFilters` do the same one level
+down. In `roest`, a cause is in the text or is the source, never both: errors
+that name a file leave the cause to the source, and an error that is only the
+detail of its parent is shown in full and has no source. The engine's
+`Error::Options` already follows that. Changing the others loses the cause
+wherever only `{e}` is printed. (lateral)

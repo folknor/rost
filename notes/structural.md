@@ -66,39 +66,3 @@ rost-bench, and keep the default surface to what `lib.rs` re-exports. `Pool` and
 contract, but a header where they are wrong is accepted silently.
 `MAX_MONO_SAMPLES` also caps `pcm16_header`'s multi-channel total, so the name is
 wrong for `playback/clip.rs`'s stereo use. (live T11, T12, lateral)
-
-## The bench
-
-### STR-062 - `bench.toml` repeats what the bench binary knows
-
-The limits, choices and kernel names in `bench.toml` are copies. Tests in
-`cli.rs` and `kernel.rs` compare the beam bounds, the policy defaults and the
-kernel and instruction set names with the binary's; the other choices are not
-compared. Once brokkr can ask the binary for them, the copies go. CON-035 has
-the beam bounds, which wait on brokkr#283. (bench 4.3, 4.5)
-
-### STR-063 - The bench's primitives
-
-- `digest()` returns `String`, and fasit's `digest: String` is compared by
-  string equality, so uppercase hex or a stray space gives a confusing mismatch:
-  `Digest(u64)` with hex `Display` and a strict `Deserialize`.
-- A prompt is a `String` where empty means none, a convention shared by
-  `TranscribeOptions`, the CLI's vocabulary join, the `whisper_cpp` guard and
-  Lua's `"none"` key: `Option<Prompt>`, non-blank by construction, lets
-  `whisper_cpp` refuse `Some`.
-- `Reference = Vec<Vec<Vec<String>>>` with its meaning in a comment:
-  `Reference(Vec<Group>)`, `Group(Vec<Form>)`, `Form(Vec<Word>)`;
-  `Counts::rank() -> (usize, usize)` is a lexicographic cost, an `Ord` `Cost`.
-- `fasit.json`'s language is a `String` parsed later: deserialize straight into
-  `Language`, as the CLI's config does.
-- The clip file name is a `PathBuf` checked at load to have one `Normal`
-  component: a `FileName` that deserializes only a bare name.
-- `transcribe::ContextMode::{Fit, Full, FitThenFull}` is a `Window` plus a bool
-  that `.window()` loses.
-- Thread counts are `NonZeroU16` in transcribe, encode and kernel and
-  `NonZeroUsize` in live: pick one.
-- `median` returns the upper median for even counts, undocumented in a field
-  called `*_median_us`; `transcribe.rs --show-text` returns before the JSON yet
-  still runs every pass.
-
-(bench 3, 1.6; cli-app 1.5)

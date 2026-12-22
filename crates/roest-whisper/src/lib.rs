@@ -57,7 +57,7 @@ pub use error::{Error, ModelError, OptionError, Result};
 pub use language::Language;
 pub use loader::WeightFormat;
 pub use options::{
-    AudioContext, BeamWidth, PreviewOptions, TemperatureLadder, Thresholds, Timing,
+    AudioContext, BeamWidth, PreviewOptions, Prompt, TemperatureLadder, Thresholds, Timing,
     TranscribeOptions,
 };
 pub use transcript::{

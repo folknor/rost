@@ -2,7 +2,6 @@ use std::num::NonZeroUsize;
 use std::time::Instant;
 
 use anyhow::{Result, ensure};
-use roest::transcribe::policy;
 use roest_whisper::{Cancel, EngineOptions, TranscribeOptions};
 
 use super::{Outcome, Run};
@@ -12,14 +11,17 @@ use crate::cli::{Cache, Weights};
 pub struct Settings {
     pub audio_cache: Cache,
     pub encoder_weights: Weights,
-    pub retry_full: bool,
 }
 
+/// Each pass makes the call with `first`, and then the one with `second` if there is one. Both are
+/// timed whatever the text. Deciding from the first whether to make the second is for
+/// `roest::transcribe::Cleaner`, which this does not run.
 pub fn transcribe(
     args: &Run<'_>,
     samples: &[f32],
     config: Settings,
-    options: TranscribeOptions,
+    first: TranscribeOptions,
+    second: Option<TranscribeOptions>,
 ) -> Result<Outcome> {
     let start = Instant::now();
     let load_options = EngineOptions {
@@ -31,13 +33,10 @@ pub fn transcribe(
     let engine = roest_whisper::Engine::load(args.model, &load_options)?;
     let load = start.elapsed();
 
-    // In fit-then-full, time both calls regardless of the text. Only the app filters the first
-    // result and decides whether it warrants another attempt.
-    let retry = config
-        .retry_full
-        .then(|| engine.prepare_options(policy::full_context_retry(&options)))
+    let first = engine.prepare_options(first)?;
+    let second = second
+        .map(|options| engine.prepare_options(options))
         .transpose()?;
-    let options = engine.prepare_options(options)?;
     let mut outcome = Outcome {
         load,
         passes: Vec::new(),
@@ -48,14 +47,14 @@ pub fn transcribe(
     };
     for pass in 1..=args.passes.get() {
         let start = Instant::now();
-        let first = engine.transcribe(samples, &options, Cancel::never())?;
-        let mut text = first.transcript.text();
-        let mut work = first.work();
-        if let Some(retry) = &retry {
-            let second = engine.transcribe(samples, retry, Cancel::never())?;
+        let report = engine.transcribe(samples, &first, Cancel::never())?;
+        let mut text = report.transcript.text();
+        let mut work = report.work();
+        if let Some(second) = &second {
+            let report = engine.transcribe(samples, second, Cancel::never())?;
             text.push('\n');
-            text.push_str(&second.transcript.text());
-            work += second.work();
+            text.push_str(&report.transcript.text());
+            work += report.work();
         }
         outcome.passes.push(start.elapsed());
         ensure!(

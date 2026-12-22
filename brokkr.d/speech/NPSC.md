@@ -20,4 +20,5 @@ from `fasit.json`. Each clip's `digest` is the 16-digit lowercase hexadecimal
 FNV-1a 64-bit hash of the complete WAV file. Update it when replacing a
 recording. Scoring stops before loading a model if any listed file is missing,
 differs from its digest, or cannot be decoded. Supply `--model` for each model
-to score, and `--live` with a Silero model to score through the live pipeline.
+to score, and `--clean --live` with a Silero model to score through the live
+pipeline. A clip with a piece that fails to transcribe stops the scoring.

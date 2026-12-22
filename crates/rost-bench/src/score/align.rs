@@ -1,3 +1,5 @@
+use std::ops::AddAssign;
+
 use anyhow::{Context, Result, ensure};
 
 use crate::corpus::Clip;
@@ -9,99 +11,133 @@ pub(super) struct Counts {
     pub(super) invented: usize,
 }
 
-impl Counts {
-    fn rank(self) -> (usize, usize) {
-        let gaps = self.missing + self.invented;
-        (self.wrong + gaps, gaps)
-    }
+/// What an alignment is chosen by: the fewest errors, and among those the fewest gaps.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Cost {
+    errors: usize,
+    /// Words with no counterpart on the other side.
+    gaps: usize,
+}
 
-    pub(super) fn add(self, other: Self) -> Self {
-        Self {
-            wrong: self.wrong + other.wrong,
-            missing: self.missing + other.missing,
-            invented: self.invented + other.invented,
+impl Counts {
+    fn cost(self) -> Cost {
+        let gaps = self.missing + self.invented;
+        Cost {
+            errors: self.wrong + gaps,
+            gaps,
         }
     }
 }
 
-fn words(text: &str) -> Vec<String> {
+impl AddAssign for Counts {
+    fn add_assign(&mut self, other: Self) {
+        self.wrong += other.wrong;
+        self.missing += other.missing;
+        self.invented += other.invented;
+    }
+}
+
+/// Lowercase letters and digits, which is all that is compared.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Word(String);
+
+fn words(text: &str) -> Vec<Word> {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
-        .map(str::to_lowercase)
+        .map(|word| Word(word.to_lowercase()))
         .collect()
 }
 
-// A sequence of groups, each with one or more interchangeable word sequences.
-// Locate spans in the original text before punctuation can change their boundaries.
-pub(super) type Reference = Vec<Vec<Vec<String>>>;
-
-pub(super) fn reference(clip: &Clip) -> Result<Reference> {
-    let mut spans = Vec::new();
-    for accept in &clip.accept {
-        ensure!(!accept.span.is_empty(), "empty accept span");
-        let mut matches = clip
-            .text
-            .match_indices(&accept.span)
-            .filter(|&(start, span)| {
-                let end = start + span.len();
-                !clip.text[..start].ends_with(char::is_alphanumeric)
-                    && !clip.text[end..].starts_with(char::is_alphanumeric)
-            });
-        let (start, span) = matches.next().context("accept span is absent")?;
-        ensure!(
-            matches.next().is_none(),
-            "accept span occurs more than once"
-        );
-        spans.push((start, start + span.len(), accept));
-    }
-    spans.sort_unstable_by_key(|&(start, _, _)| start);
-    let mut groups = Vec::new();
-    let mut previous = 0;
-    for (start, end, accept) in spans {
-        ensure!(start >= previous, "accept spans overlap");
-        groups.push(vec![words(&clip.text[previous..start])]);
-        groups.push(
-            std::iter::once(accept.span.as_str())
-                .chain(accept.forms.iter().map(String::as_str))
-                .map(words)
-                .collect(),
-        );
-        previous = end;
-    }
-    groups.push(vec![words(&clip.text[previous..])]);
-    Ok(groups)
+/// A part of the answer, as written and in the other forms that are as right. Any of them can be
+/// empty.
+struct Group {
+    written: Vec<Word>,
+    accepted: Vec<Vec<Word>>,
 }
 
-pub(super) fn compare(reference: &Reference, transcript: &str, ignore: &[String]) -> Counts {
-    let ignored: Vec<_> = ignore.iter().flat_map(|word| words(word)).collect();
-    let mut heard = words(transcript);
-    heard.retain(|word| !ignored.contains(word));
-    let mut row: Vec<_> = (0..=heard.len())
-        .map(|invented| Counts {
-            invented,
-            ..Counts::default()
-        })
-        .collect();
+/// The right answer for a clip.
+pub(super) struct Reference {
+    /// In order, and together all of the text.
+    groups: Vec<Group>,
+    /// Words that do not count when they are heard.
+    ignored: Vec<Word>,
+}
 
-    // Run word-level edit distance along each branch from the same prefix row.
-    // The cheapest alignment for each transcript prefix can continue at the join.
-    for group in reference {
-        let mut branches = group.iter().map(|form| align(row.clone(), form, &heard));
-        if let Some(mut best) = branches.next() {
-            for branch in branches {
-                for (best, candidate) in best.iter_mut().zip(branch) {
-                    if candidate.rank() < best.rank() {
+impl Reference {
+    /// Locates the accepted spans in the original text, before punctuation can change their
+    /// boundaries.
+    pub(super) fn new(clip: &Clip) -> Result<Self> {
+        let mut spans = Vec::new();
+        for accept in &clip.accept {
+            let mut starts = occurrences(&clip.text, &accept.span);
+            let start = starts.next().context("accept span is absent")?;
+            ensure!(starts.next().is_none(), "accept span occurs more than once");
+            spans.push((start..start + accept.span.len(), accept));
+        }
+        spans.sort_unstable_by_key(|(range, _)| range.start);
+        let plain = |text| Group {
+            written: words(text),
+            accepted: Vec::new(),
+        };
+        let mut groups = Vec::new();
+        let mut previous = 0;
+        for (range, accept) in spans {
+            ensure!(range.start >= previous, "accept spans overlap");
+            groups.push(plain(&clip.text[previous..range.start]));
+            groups.push(Group {
+                written: words(&accept.span),
+                accepted: accept.forms.iter().map(|form| words(form)).collect(),
+            });
+            previous = range.end;
+        }
+        groups.push(plain(&clip.text[previous..]));
+        Ok(Self {
+            groups,
+            ignored: clip.ignore.iter().flat_map(|word| words(word)).collect(),
+        })
+    }
+
+    pub(super) fn score(&self, transcript: &str) -> Counts {
+        let mut heard = words(transcript);
+        heard.retain(|word| !self.ignored.contains(word));
+        let mut row: Vec<_> = (0..=heard.len())
+            .map(|invented| Counts {
+                invented,
+                ..Counts::default()
+            })
+            .collect();
+
+        // Run word-level edit distance along each form from the same prefix row.
+        // The cheapest alignment for each transcript prefix can continue at the join.
+        // Of equally cheap ones the earlier form stands, and the written one is first.
+        for group in &self.groups {
+            let mut best = align(row.clone(), &group.written, &heard);
+            for form in &group.accepted {
+                for (best, candidate) in best.iter_mut().zip(align(row.clone(), form, &heard)) {
+                    if candidate.cost() < best.cost() {
                         *best = candidate;
                     }
                 }
             }
             row = best;
         }
+        row[heard.len()]
     }
-    row[heard.len()]
 }
 
-fn align(mut row: Vec<Counts>, form: &[String], heard: &[String]) -> Vec<Counts> {
+/// Where `span` is in `text` as whole words, also where one occurrence overlaps another. An empty
+/// span is nowhere.
+fn occurrences(text: &str, span: &str) -> impl Iterator<Item = usize> {
+    text.char_indices().map(|(at, _)| at).filter(move |&at| {
+        !span.is_empty()
+            && !text[..at].ends_with(char::is_alphanumeric)
+            && text[at..]
+                .strip_prefix(span)
+                .is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
+    })
+}
+
+fn align(mut row: Vec<Counts>, form: &[Word], heard: &[Word]) -> Vec<Counts> {
     for word in form {
         let mut diagonal = row[0];
         row[0].missing += 1;
@@ -121,9 +157,10 @@ fn align(mut row: Vec<Counts>, form: &[String], heard: &[String]) -> Vec<Counts>
                 ..left
             };
             diagonal = *above;
+            // Of equally cheap edits the first stands.
             *above = [replace, delete, insert]
                 .into_iter()
-                .min_by_key(|counts| counts.rank())
+                .min_by_key(|counts| counts.cost())
                 .expect("three edit options");
         }
     }
@@ -134,40 +171,43 @@ fn align(mut row: Vec<Counts>, form: &[String], heard: &[String]) -> Vec<Counts>
 mod tests {
     use super::*;
 
-    fn score(json: &str, transcript: &str) -> Counts {
-        let clip: Clip = serde_json::from_str(json).expect("valid synthetic clip");
-        compare(
-            &reference(&clip).expect("valid spans"),
-            transcript,
-            &clip.ignore,
-        )
+    fn clip(answer: &str) -> Clip {
+        let json = format!(r#"{{"file":"synthetic.wav","digest":"0000000000000000",{answer}}}"#);
+        serde_json::from_str(&json).expect("valid synthetic clip")
+    }
+
+    fn score(answer: &str, transcript: &str) -> Counts {
+        Reference::new(&clip(answer))
+            .expect("valid spans")
+            .score(transcript)
     }
 
     #[test]
     fn accepted_spans_combine_and_keep_the_original() {
-        let clip = r#"{
-            "file":"synthetic.wav","digest":"unused",
+        let answer = r#"
             "text": "Brygga åpner klokka ni. Prisen er tre komma sju.",
             "accept": [
                 {"span": "tre komma sju", "forms": ["3,7"]},
                 {"span": "klokka ni", "forms": ["9.00", "ni"]}
             ],
             "ignore": ["eh"]
-        }"#;
+        "#;
         for transcript in [
             "Eh, brygga åpner 9.00\nprisen er 3,7",
             "BRYGGA ÅPNER\u{a0}ni prisen er tre komma sju.",
             "brygga åpner klokka ni prisen er 3,7",
         ] {
-            assert_eq!(score(clip, transcript), Counts::default());
+            assert_eq!(score(answer, transcript), Counts::default());
         }
     }
 
     #[test]
     fn separates_the_three_edits() {
-        let clip = r#"{"file":"synthetic.wav","digest":"unused","text":"a b c d e f","accept":[],"ignore":[]}"#;
         assert_eq!(
-            score(clip, "a x c e f z"),
+            score(
+                r#""text":"a b c d e f","accept":[],"ignore":[]"#,
+                "a x c e f z"
+            ),
             Counts {
                 wrong: 1,
                 missing: 1,
@@ -178,14 +218,43 @@ mod tests {
 
     #[test]
     fn silence_counts_all_words_after_ignores_as_inventions() {
-        let clip =
-            r#"{"file":"synthetic.wav","digest":"unused","text":"","accept":[],"ignore":["eh"]}"#;
         assert_eq!(
-            score(clip, "EH! noe nytt"),
+            score(r#""text":"","accept":[],"ignore":["eh"]"#, "EH! noe nytt"),
             Counts {
                 invented: 2,
                 ..Counts::default()
             }
         );
+    }
+
+    #[test]
+    fn the_written_form_stands_when_another_costs_the_same() {
+        let answer = r#""text":"a b","accept":[{"span":"a b","forms":["a b c d"]}],"ignore":[]"#;
+        assert_eq!(
+            score(answer, "a b c"),
+            Counts {
+                invented: 1,
+                ..Counts::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_span_must_be_in_the_text_once_as_whole_words() {
+        let fails = |text: &str, span: &str| {
+            let answer =
+                format!(r#""text":"{text}","accept":[{{"span":"{span}","forms":[]}}],"ignore":[]"#);
+            Reference::new(&clip(&answer))
+                .err()
+                .map(|why| why.to_string())
+        };
+        assert_eq!(fails("ja vi", "ja"), None);
+        assert_eq!(fails("jada ja", "ja"), None);
+        let absent = Some("accept span is absent".to_owned());
+        assert_eq!(fails("jada", "ja"), absent);
+        assert_eq!(fails("ja", ""), absent);
+        let twice = Some("accept span occurs more than once".to_owned());
+        assert_eq!(fails("ja nei ja", "ja"), twice);
+        assert_eq!(fails("ja ja ja", "ja ja"), twice);
     }
 }

@@ -40,6 +40,11 @@ fn frames(range: &Range<usize>) -> String {
     )
 }
 
+/// The final text, with failed pieces marked.
+fn final_text(finished: Finished) -> String {
+    finished.into_final_text().render("[?]")
+}
+
 /// Exercise the production frame assembly, state transitions and text together.
 struct Script {
     live: LiveListener,
@@ -156,7 +161,7 @@ fn live_ranges(probabilities: &[Score], ending: &Ending) -> (Vec<Range<usize>>, 
     script.run_all();
     let finished = script.live.pop_finished().expect("all text there");
     assert_eq!(finished.dictation_id.get(), 1);
-    let pieces = finished.live.pieces().collect();
+    let pieces = finished.text.pieces().collect();
     (pieces, script)
 }
 
@@ -223,8 +228,8 @@ fn a_refused_piece_drops_the_dictation_before_the_next_frame() {
     script.refuse_pieces = false;
     script.wake();
     script.feed(&[SPEECH; 20]);
-    let snapshot = script.live.snapshot().expect("a new dictation");
-    assert_eq!(snapshot.received, 20 * FRAME_SAMPLES);
+    let preview = script.live.job().expect("a new dictation");
+    assert_eq!(frames(&preview.range()), "0-20");
     assert!(script.live.finished().next().is_none());
 }
 
@@ -260,7 +265,7 @@ fn an_outstanding_final_survives_the_end_and_a_new_wake() {
     script.live.complete(first.answer("one".into()));
     let finished = script.live.pop_finished().expect("the first is done");
     assert_eq!(finished.dictation_id.get(), 1);
-    assert_eq!(finished.live.text().as_deref(), Some("one"));
+    assert_eq!(final_text(finished), "one");
     assert!(!second.cancelled());
     assert!(script.live.snapshot().is_some());
 }
@@ -377,9 +382,7 @@ fn a_failed_speculative_final_is_asked_again_whenever_it_fails() {
         script.lost(0);
         script.run_all();
         let finished = script.live.pop_finished().expect("done");
-        let snapshot = finished.live.snapshot();
-        assert!(snapshot.gaps.is_empty());
-        assert_eq!(snapshot.committed, format!("0-410 410-{PIECE_FRAMES}"));
+        assert_eq!(final_text(finished), format!("0-410 410-{PIECE_FRAMES}"));
     }
 }
 
@@ -421,11 +424,36 @@ fn a_failed_final_leaves_a_gap_and_completes_the_text() {
         .live
         .pop_finished()
         .expect("done despite the failure");
-    let snapshot = finished.live.snapshot();
-    assert!(snapshot.done);
-    assert_eq!(snapshot.gaps, [0]);
-    assert_eq!(snapshot.committed_with("[?]"), "[?] b");
-    assert_eq!(finished.live.text().as_deref(), Some("b"));
+    assert_eq!(final_text(finished), "[?] b");
+}
+
+#[test]
+fn a_failed_piece_is_a_gap_in_the_live_text_where_the_final_text_has_it() {
+    let mut script = Script::new();
+    script.wake();
+    for (cuts, said) in [None, Some("a"), None, None].into_iter().enumerate() {
+        for _ in 0..PIECE_FRAMES {
+            if script.piece_events().len() == cuts {
+                script.feed(&[SPEECH]);
+            }
+        }
+        assert_eq!(script.piece_events().len(), cuts + 1);
+        let piece = script.live.job().expect("the cut piece");
+        assert!(!piece.is_preview());
+        let reply = said.map_or_else(|| piece.failed(), |text| piece.answer(text.into()));
+        script.live.complete(reply);
+    }
+    let shown = script.live.snapshot().expect("going on");
+    assert_eq!(
+        (shown.committed.as_str(), &shown.gaps[..]),
+        ("a", &[0, 1, 1][..])
+    );
+    script.lost(0);
+    let rest = script.live.job().expect("the rest");
+    script.live.complete(rest.answer("b".into()));
+    let finished = script.live.pop_finished().expect("done");
+    let shown = shown.committed_with("[?]");
+    assert_eq!(final_text(finished), format!("{shown} b"));
 }
 
 #[test]
@@ -517,8 +545,7 @@ fn the_public_loop_divides_chunked_audio_and_keeps_the_tail_at_a_loss() {
             }
         ]
     );
-    let snapshot = live.snapshot().expect("going on");
-    assert_eq!(snapshot.received, spoken * FRAME_SAMPLES + TAIL);
+    assert!(live.snapshot().is_some());
 
     assert_eq!(
         live.audio_lost(Lost::Interrupted),
@@ -538,5 +565,5 @@ fn the_public_loop_divides_chunked_audio_and_keeps_the_tail_at_a_loss() {
     }
     assert!(live.job().is_none());
     let finished = live.pop_finished().expect("done");
-    assert_eq!(finished.live.text(), Some(format!("0-410 410-{spoken}")));
+    assert_eq!(final_text(finished), format!("0-410 410-{spoken}"));
 }

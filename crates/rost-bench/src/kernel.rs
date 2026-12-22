@@ -17,7 +17,7 @@ use roest_whisper::kernels::{
 use roest_whisper::layers::EncoderScratch;
 use roest_whisper::model::FeedForward;
 
-use crate::digest::digest;
+use crate::digest::Digest;
 use crate::report::{self, micros};
 
 // The case names freeze these shapes for comparisons across commits, even
@@ -174,7 +174,7 @@ pub fn run(args: &Args) -> Result<()> {
         count,
         setup_us: micros(start.elapsed().saturating_sub(timed.time)),
         kernel_us: micros(timed.time),
-        output: digest(timed.out.iter().flat_map(|x| x.to_bits().to_le_bytes())),
+        output: Digest::of(timed.out.iter().flat_map(|x| x.to_bits().to_le_bytes())),
     })
 }
 
@@ -492,35 +492,21 @@ mod tests {
         }
     }
 
-    /// brokkr offers what bench.toml lists, and cannot ask this program what it takes.
     #[test]
-    fn bench_toml_offers_exactly_the_kernels_and_levels_there_are() {
-        let config: toml::Table =
-            toml::from_str(include_str!("../../../brokkr.d/bench.toml")).expect("bench config");
-
-        let levels = config["bench"]["kernel"]["params"]["isa"]["choices"]
-            .as_array()
-            .expect("choices");
-        let levels: Vec<&str> = levels.iter().map(|l| l.as_str().expect("a name")).collect();
-        assert_eq!(levels, Level::ALL.map(Level::name));
+    fn a_level_is_read_by_its_name() {
         for level in Level::ALL {
             assert_eq!(parse("gelu", level.name(), "1").isa, level);
         }
+    }
 
-        let counts = config["data"]["kernels"].as_table().expect("kernels");
-        for (kernel, entry) in counts {
+    #[test]
+    fn every_count_in_bench_toml_is_one_a_kernel_takes() {
+        let config: toml::Table =
+            toml::from_str(include_str!("../../../brokkr.d/bench.toml")).expect("bench config");
+        for (kernel, entry) in config["data"]["kernels"].as_table().expect("kernels") {
             let count = entry["count"].to_string();
             assert_eq!(parse(kernel, "scalar", &count).count.to_string(), count);
         }
-        let mut offered: Vec<&str> = counts.keys().map(String::as_str).collect();
-        let mut kernels: Vec<String> = Kernel::value_variants()
-            .iter()
-            .filter_map(Kernel::to_possible_value)
-            .map(|value| value.get_name().to_owned())
-            .collect();
-        offered.sort_unstable();
-        kernels.sort_unstable();
-        assert_eq!(offered, kernels);
     }
 
     #[test]

@@ -83,6 +83,13 @@ test("rost receives its prompt, weights, and cache format", function()
     assert(r.record.engine == "rost" and r.record.audio_cache == "bf16")
 end)
 
+test("rost is told in so many words that there is no prompt", function()
+    local r = transcribe({ stdout = json.encode(report({ engine = "rost", threads_used = 6, audio_cache = "f32" })) },
+        {}, "rost")
+    assert(r.outcome == "completed", r.reason)
+    assert(value_of(r.calls[1].argv, "--prompt") == "", "the prompt is not an empty argument")
+end)
+
 test("whisper.cpp is refused what only this crate's engine has", function()
     for _, words in ipairs({ { "--prompt", "words" }, { "--encoder-weights", "f32" },
         { "--context", "fit-then-full" }, { "--audio-cache", "bf16" } }) do

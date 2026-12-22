@@ -25,10 +25,7 @@ const _: () = assert!(DEFAULT_FALLBACK_TEMPERATURES.len() <= FALLBACK_BATCH_CAP)
 #[derive(Clone, Debug, PartialEq)]
 pub struct TranscribeOptions {
     pub language: Language,
-    /// Words to encourage, given after `<|startofprev|>` with a leading space.
-    /// Blank text gives no prompt. At most half the model's text context
-    /// less one token. Longer prompts are refused.
-    pub prompt: String,
+    pub prompt: Option<Prompt>,
     pub beam: BeamWidth,
     pub audio_context: AudioContext,
     pub timing: Timing,
@@ -45,7 +42,7 @@ impl TranscribeOptions {
     pub fn new(language: Language) -> Self {
         Self {
             language,
-            prompt: String::new(),
+            prompt: None,
             beam: BeamWidth::GREEDY,
             audio_context: AudioContext::Full,
             timing: Timing::Recover,
@@ -61,7 +58,7 @@ impl TranscribeOptions {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PreviewOptions {
     pub language: Language,
-    pub prompt: String,
+    pub prompt: Option<Prompt>,
     pub audio_context: AudioContext,
     pub suppress_non_speech: bool,
     pub stop_on_repetition: bool,
@@ -98,6 +95,24 @@ impl PreviewOptions {
             fallback: TemperatureLadder::OFF,
             thresholds: self.thresholds,
         }
+    }
+}
+
+/// Text the model reads before every window, to encourage its words. It goes
+/// after `<|startofprev|>` with a leading space. Preparing the options refuses
+/// one that takes more than half the model's text context less one token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prompt(String);
+
+impl Prompt {
+    /// `text` without the white space around it. Blank text is no prompt.
+    pub fn new(text: &str) -> Option<Self> {
+        let text = text.trim();
+        (!text.is_empty()).then(|| Self(text.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 

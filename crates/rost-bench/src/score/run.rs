@@ -5,13 +5,15 @@ use anyhow::{Context, Result};
 use clap::ValueEnum;
 use roest::live::{Decoders, Dictation, Settings, Source, Update};
 use roest::transcribe::{Cleaner, policy};
+use roest::vad::Silero;
 use roest_whisper::{
-    BeamWidth, Cancel, Engine, EngineOptions, Language, Positions, TranscribeOptions,
+    BeamWidth, Cancel, Engine, EngineOptions, Language, Positions, Prompt, TranscribeOptions,
 };
 
-use super::align::{Counts, compare, reference};
+use super::align::{Counts, Reference};
 use crate::cli::{Cache, Switch};
 use crate::corpus;
+use crate::live::complete_text;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -55,7 +57,7 @@ fn name(value: &impl ValueEnum) -> String {
 }
 
 /// The options of one prompt's run, from the command line.
-fn run_options(args: &Args, prompt: String, language: Language) -> TranscribeOptions {
+fn run_options(args: &Args, prompt: Option<Prompt>, language: Language) -> TranscribeOptions {
     policy::Policy {
         language,
         beam: args.beam,
@@ -76,7 +78,7 @@ impl Counts {
 }
 
 pub fn run(args: &Args) -> Result<()> {
-    let (key, language) = corpus::load(&args.folder)?;
+    let key = corpus::load(&args.folder)?;
     println!("Language: {}", key.language);
     println!(
         "Beam {}, fallback {}, audio cache {}, margin {}",
@@ -91,23 +93,18 @@ pub fn run(args: &Args) -> Result<()> {
         .iter()
         .map(|clip| {
             let samples = corpus::load_clip(&args.folder, clip)?;
-            let reference = reference(clip)
-                .with_context(|| format!("invalid answer for {}", clip.file.display()))?;
+            let reference = Reference::new(clip)
+                .with_context(|| format!("invalid answer for {}", clip.file))?;
             Ok((clip, samples, reference))
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let silero = match &args.live {
-        Some(path) => Some(match roest::vad::Silero::load(path) {
-            Err(error @ roest::vad::Error::Io { .. }) => return Err(error.into()),
-            result => result.with_context(|| format!("cannot load {}", path.display()))?,
-        }),
-        None => None,
-    };
+    let silero = args.live.as_deref().map(Silero::load).transpose()?;
+    // An empty prompt is a run of its own, without one.
     let prompts = if args.prompt.is_empty() {
-        vec![String::new()]
+        vec![None]
     } else {
-        args.prompt.clone()
+        args.prompt.iter().map(|text| Prompt::new(text)).collect()
     };
     for model in &args.model {
         println!("\nModel: {}", model.display());
@@ -118,19 +115,18 @@ pub fn run(args: &Args) -> Result<()> {
                 audio_cache: args.audio_cache.into(),
                 ..EngineOptions::default()
             };
-            let loaded = Engine::load(model, &options)
-                .with_context(|| format!("cannot load {}", model.display()))?;
+            let loaded = Engine::load(model, &options)?;
             println!("Whisper compute {}", loaded.compute());
             Some(Arc::new(loaded))
         };
         for prompt in &prompts {
-            println!("\nPrompt: {prompt:?}");
+            println!("\nPrompt: {:?}", prompt.as_ref().map_or("", Prompt::as_str));
             let mut total = Counts::default();
             let Some(engine) = &engine else {
                 total.print("Total (0 clips)");
                 continue;
             };
-            let raw = run_options(args, prompt.clone(), language);
+            let raw = run_options(args, prompt.clone(), key.language);
             let how = match &silero {
                 Some(silero) => How::Live(
                     silero,
@@ -141,14 +137,14 @@ pub fn run(args: &Args) -> Result<()> {
             };
             for (clip, samples, reference) in &clips {
                 let transcript = transcribe(engine, &how, samples)
-                    .with_context(|| format!("cannot transcribe {}", clip.file.display()))?;
-                let counts = compare(reference, &transcript, &clip.ignore);
-                counts.print(&clip.file.display().to_string());
+                    .with_context(|| format!("cannot transcribe {}", clip.file))?;
+                let counts = reference.score(&transcript);
+                counts.print(&clip.file.to_string());
                 println!(
                     "  Answer:     {:?}\n  Transcript: {transcript:?}",
                     clip.text
                 );
-                total = total.add(counts);
+                total += counts;
             }
             total.print(&format!("Total ({} clips)", clips.len()));
         }
@@ -163,7 +159,7 @@ enum How<'a> {
     /// One whole decode, cleaned as røst cleans a piece.
     Clean(Cleaner),
     /// One dictation through the driver røst runs: its pieces, cleaned.
-    Live(&'a roest::vad::Silero, Arc<Decoders>),
+    Live(&'a Silero, Arc<Decoders>),
 }
 
 /// One clip, whole or as røst types a dictation of it.
@@ -192,7 +188,7 @@ fn transcribe(engine: &Engine, how: &How<'_>, samples: &[f32]) -> Result<String>
                 });
                 for update in &updates {
                     match update {
-                        Update::Done { text: done, .. } => text = Some(done.render("[...]")),
+                        Update::Done { text: done, .. } => text = Some(done),
                         Update::Abandoned { reason, .. } => abandoned = Some(reason),
                         _ => {}
                     }
@@ -202,7 +198,9 @@ fn transcribe(engine: &Engine, how: &How<'_>, samples: &[f32]) -> Result<String>
             if let Some(reason) = abandoned {
                 anyhow::bail!("abandoned: {reason}");
             }
-            text.context("the dictation never ended")?
+            let text = text.context("the dictation never ended")?;
+            complete_text(&text)
+                .with_context(|| format!("incomplete: {:?}", text.render("[...]")))?
         }
     })
 }
@@ -220,7 +218,7 @@ mod tests {
             let crate::Command::Score(args) = cli.command else {
                 panic!("expected score");
             };
-            run_options(&args, String::new(), policy::LANGUAGE)
+            run_options(&args, None, policy::LANGUAGE)
         };
         let defaults = parse(&[]);
         assert_eq!(defaults, crate::cli::live_options());
