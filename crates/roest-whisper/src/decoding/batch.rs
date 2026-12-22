@@ -5,8 +5,8 @@
 use super::search::{Attempt, Choice, Random, Search, Text};
 use super::{DecodedWindow, Plan, Rules, Window, probability, segments};
 use crate::decoder::Decoder;
+use crate::report::WindowSegment;
 use crate::token_model::{Scored, Selection, Step, TokenModel};
-use crate::transcript::WindowSegment;
 use crate::{BeamWidth, Cancel, Frames, Result, vocab::Vocab};
 
 /// Two windows of independent audio with a common model and options. A short search

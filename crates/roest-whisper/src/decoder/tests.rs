@@ -161,15 +161,13 @@ fn a_single_stream_can_request_both_ranked_and_raw_rows() {
         end_of_text: 20,
         start_of_transcript: 21,
         languages: 0,
-        translate: 22,
         transcribe: 23,
-        start_of_lm: 24,
         previous_text: 25,
         no_speech: 26,
         no_timestamps: 27,
         timestamp_begin: 28,
     };
-    let vocab = Vocab::new(Vec::new(), special);
+    let vocab = Vocab::scripted(Vec::new(), special);
     let rules = Rules::new(
         &vocab,
         Window {

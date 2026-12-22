@@ -181,8 +181,13 @@ fn cancellation_during_recovery_reaches_the_caller() {
 fn failed_recovery_keeps_the_original_and_reports_the_failure() {
     let before = original(300, " one two");
     let mut decoded = before.clone();
+    let error = Error::Scores {
+        window_start: Frames::ZERO,
+        step: 0,
+        row: 0,
+    };
     HALVES
-        .settle(&mut decoded, Err(Error::Model("invalid scores".to_owned())))
+        .settle(&mut decoded, Err(error))
         .expect("original survives");
     assert_eq!(decoded.segments, before.segments);
     assert_eq!(decoded.report.recovery, Recovery::DecodeFailed);

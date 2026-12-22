@@ -33,9 +33,7 @@ const SPECIAL: SpecialTokens = SpecialTokens {
     end_of_text: END,
     start_of_transcript: 11,
     languages: 30,
-    translate: 42,
     transcribe: 43,
-    start_of_lm: 44,
     previous_text: 45,
     no_speech: 46,
     no_timestamps: 47,
@@ -63,7 +61,7 @@ fn vocab() -> Vocab {
         b" -",
         b"-",
     ];
-    Vocab::new(pieces.map(<[u8]>::to_vec).to_vec(), SPECIAL)
+    Vocab::scripted(pieces.map(<[u8]>::to_vec).to_vec(), SPECIAL)
 }
 
 /// A model whose probabilities follow from the text so far. What the script leaves out is next to
@@ -350,7 +348,8 @@ fn every_segment_takes_time() {
 #[test]
 fn the_callers_text_comes_first_and_alone() {
     let special = SpecialTokens::for_vocab_size(51_865).expect("a Whisper size");
-    let bytes = Vocab::new((0..=u8::MAX).map(|b| vec![b]).collect(), special);
+    let bytes = (0..=u8::MAX).map(|b| vec![b]).collect();
+    let bytes = Vocab::new(bytes, special).expect("a piece for every byte");
     let with = |text: &str, limit| {
         let options = TranscribeOptions {
             prompt: Prompt::new(text),
@@ -378,13 +377,6 @@ fn the_callers_text_comes_first_and_alone() {
         with(&"a".repeat(223), 448),
         Err(Error::Options(_))
     ));
-    // A vocabulary that cannot encode refuses a prompt, but not the lack of one.
-    assert!(prompt(&vocab(), &options(), 448).is_ok());
-    let prompted = TranscribeOptions {
-        prompt: Prompt::new("a"),
-        ..options()
-    };
-    assert!(prompt(&vocab(), &prompted, 448).is_err());
 }
 
 #[test]
@@ -408,7 +400,7 @@ fn prompts_follow_the_options_and_the_model() {
         ..SPECIAL
     };
     let pieces = (0..END).map(|id| vocab().piece(id).to_vec()).collect();
-    let english = Vocab::new(pieces, special);
+    let english = Vocab::scripted(pieces, special);
     let run = |language: Language| {
         // The start of the transcript is also the last position here.
         let mut model = Scripted::new(says(&[A]));

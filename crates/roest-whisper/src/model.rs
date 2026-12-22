@@ -68,12 +68,13 @@ impl Dims {
     }
 }
 
+/// A loaded model file, with its matrices packed for the kernels.
 pub struct Model {
-    pub dims: Dims,
-    pub mel_filters: MelFilters,
-    pub vocab: Vocab,
-    pub encoder: EncoderWeights,
-    pub decoder: DecoderWeights,
+    pub(crate) dims: Dims,
+    pub(crate) mel_filters: MelFilters,
+    pub(crate) vocab: Vocab,
+    pub(crate) encoder: EncoderWeights,
+    pub(crate) decoder: DecoderWeights,
 }
 
 pub struct EncoderWeights {

@@ -2,9 +2,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
-use roest_whisper::options::Thresholds;
 use roest_whisper::{
-    AudioContext, BeamWidth, Timing, TranscribeOptions, WINDOW_POSITIONS, transcript,
+    AudioContext, BeamWidth, Thresholds, Timing, TranscribeOptions, WINDOW_POSITIONS, transcript,
 };
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 

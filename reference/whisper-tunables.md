@@ -6,7 +6,7 @@ Paths in the table are relative to `crates/roest-whisper/src`.
 |---|---|---|
 | Fallback quality thresholds | Average log probability -1.0, no-speech probability 0.6, tail entropy 2.4 nats | `options.rs` and `options/thresholds.rs`, `Thresholds::default` |
 | Fallback temperatures | 0.2, 0.4, 0.6, 0.8, 1.0 | `options.rs`, `DEFAULT_FALLBACK_TEMPERATURES` |
-| Beam width and fallback batch capacity | 8 each. Longer temperature ladders span multiple batches | `options.rs`, `MAX_BEAM_WIDTH` and `FALLBACK_BATCH_CAP` |
+| Beam width and fallback batch capacity | 8 each. Longer temperature ladders span multiple batches | `options.rs`, `BeamWidth::MAX` and `FALLBACK_BATCH_CAP` |
 | Search repetition | Last 32 tokens, repeated phrases up to 8 tokens | `decoding/search.rs`, `TAIL` and `LONGEST_PHRASE` |
 | Latest first timestamp | 50 encoder positions (1 s) | `token_model/scoring/rules.rs`, `LATEST_FIRST_STEP` |
 | Minimum window | 10 frames or fewer produce no text | `token_model/window.rs`, `TOO_SHORT` |

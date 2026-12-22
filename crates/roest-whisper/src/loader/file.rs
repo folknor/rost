@@ -93,9 +93,9 @@ impl<'p, R: Read + Seek> ModelFile<'p, R> {
     pub fn open(input: R, path: &'p Path) -> Result<Self> {
         let mut input = Input::new(input, path)?;
         let (dims, quantization_version) = read_header(&mut input)?;
-        let special = SpecialTokens::for_vocab_size(dims.vocab)
-            .map_err(|_| input.invalid(ModelError::VocabularySize { size: dims.vocab }))?;
-        check_contexts(&dims, &special).map_err(|kind| input.invalid(kind))?;
+        let special =
+            SpecialTokens::for_vocab_size(dims.vocab).map_err(|source| input.invalid(source))?;
+        check_contexts(&dims, &special).map_err(|source| input.invalid(source))?;
         let mel_filters = read_mel_filters(&mut input, dims.mel_bins)?;
         let vocab = read_vocab(&mut input, dims.vocab, special)?;
         let mut records = HashMap::new();
@@ -121,8 +121,8 @@ impl<'p, R: Read + Seek> ModelFile<'p, R> {
         })
     }
 
-    pub fn invalid(&self, kind: ModelError) -> Error {
-        self.input.invalid(kind)
+    pub fn invalid(&self, source: ModelError) -> Error {
+        self.input.invalid(source)
     }
 
     pub fn quantized(&self, name: &str) -> bool {
@@ -150,7 +150,7 @@ impl<'p, R: Read + Seek> ModelFile<'p, R> {
         if record.kind == TensorType::Q5_0 {
             let (blocks, _) = bytes.as_chunks::<Q5_0_BLOCK_BYTES>();
             let scales = blocks.iter().map(|block| half([block[0], block[1]]));
-            check_finite(name, scales).map_err(|kind| self.invalid(kind))?;
+            check_finite(name, scales).map_err(|source| self.invalid(source))?;
         }
         Ok((record.kind, bytes))
     }
@@ -253,7 +253,7 @@ fn read_header(input: &mut Input<'_, impl Read + Seek>) -> Result<(Dims, u32)> {
         state: audio_state,
         mel_bins,
     };
-    dims.validate().map_err(|kind| input.invalid(kind))?;
+    dims.validate().map_err(|source| input.invalid(source))?;
     Ok((dims, file_type / VERSION_FACTOR))
 }
 
@@ -326,11 +326,7 @@ fn read_vocab(
     let pieces = (0..count)
         .map(|_| input.string(LONGEST_PIECE, what))
         .collect::<Result<_>>()?;
-    let vocab = Vocab::new(pieces, special);
-    if !vocab.can_encode() {
-        return Err(input.invalid(ModelError::Vocabulary));
-    }
-    Ok(vocab)
+    Vocab::new(pieces, special).map_err(|source| input.invalid(source))
 }
 
 /// Reads what comes before a tensor's data, and skips the data.
@@ -338,7 +334,7 @@ fn read_record(input: &mut Input<'_, impl Read + Seek>) -> Result<(String, Recor
     let what = "a tensor header";
     let axes = input.count(what)?;
     let name_len = input.count(what)?;
-    let kind = input.number(what)?;
+    let number = input.number(what)?;
     if !(1..=4).contains(&axes) {
         return Err(input.invalid(ModelError::TensorAxes { axes }));
     }
@@ -347,9 +343,8 @@ fn read_record(input: &mut Input<'_, impl Read + Seek>) -> Result<(String, Recor
         .collect::<Result<Vec<_>>>()?;
     let name = input.string_of(name_len, LONGEST_NAME, what)?;
     let name = String::from_utf8(name)
-        .map_err(|error| input.invalid(ModelError::TensorName { source: error }))?;
-    let number = kind;
-    let kind = TensorType::from_number(number, &name).map_err(|kind| input.invalid(kind))?;
+        .map_err(|source| input.invalid(ModelError::TensorName { source }))?;
+    let kind = TensorType::from_number(number, &name).map_err(|source| input.invalid(source))?;
     let bytes = kind
         .bytes(&extents)
         .filter(|&bytes| bytes > 0)
@@ -477,10 +472,10 @@ impl<'p, R: Read + Seek> Input<'p, R> {
         self.seek(end)
     }
 
-    fn invalid(&self, kind: ModelError) -> Error {
+    fn invalid(&self, source: ModelError) -> Error {
         Error::ModelFile {
             path: self.path.to_owned(),
-            kind,
+            source,
         }
     }
 

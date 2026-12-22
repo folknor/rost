@@ -39,7 +39,7 @@ impl Language {
     }
 
     /// The position of the language's token among the language tokens.
-    pub fn index(self) -> u32 {
+    pub(crate) fn index(self) -> u32 {
         u32::from(self.0)
     }
 }

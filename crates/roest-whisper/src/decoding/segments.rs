@@ -2,8 +2,8 @@
 
 use super::Window;
 use crate::Frames;
+use crate::report::WindowSegment;
 use crate::token_model::scoring::{Last, Progress};
-use crate::transcript::WindowSegment;
 use crate::vocab::Vocab;
 
 /// The segments in `tokens`, which must not include the end token, and how far the window moves the

@@ -347,10 +347,10 @@ fn flash_matches_scalar_across_tiles() {
                     capacity: 1504,
                 });
                 source.store(
-                    compute.pool(),
+                    &compute,
                     Rows::dense(&vec![f32::NAN; 1504 * 2 * state], 2 * state),
                 );
-                source.store(compute.pool(), Rows::dense(&kv, 2 * state));
+                source.store(&compute, Rows::dense(&kv, 2 * state));
                 let mut out = vec![0.; count * state];
                 compute.window_attention(queries, &source, &mut out);
                 out

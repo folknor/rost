@@ -27,7 +27,7 @@ fn audio_context_fits_whole_positions_plus_the_margin() {
 fn only_supported_beams_can_be_requested() {
     for width in 0..=u8::MAX {
         let parsed = width.to_string().parse::<BeamWidth>();
-        assert_eq!(parsed.is_ok(), (1..=MAX_BEAM_WIDTH).contains(&width));
+        assert_eq!(parsed.is_ok(), (1..=BeamWidth::MAX.get()).contains(&width));
         assert_eq!(parsed.ok(), BeamWidth::try_from(width).ok());
     }
     assert_eq!("1".parse().ok(), Some(BeamWidth::GREEDY));

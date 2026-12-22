@@ -2,7 +2,7 @@ use std::io::Cursor;
 use std::path::Path;
 
 use super::{frames_first, load, read};
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, chain};
 use crate::kernels::{Compute, Isa, LayerNorm, Linear, Matrix, dequantize, f16_to_f32};
 use crate::loader::WeightFormat::{self, AsStored, F32};
 use crate::model::{Model, SelfAttention};
@@ -266,7 +266,11 @@ fn parse(bytes: &[u8], format: WeightFormat) -> Result<Model> {
 /// What is wrong with a file that must be refused as a bad model.
 fn refusal(bytes: &[u8]) -> String {
     match parse(bytes, AsStored) {
-        Err(Error::ModelFile { path, kind }) => format!("{}: {kind}", path.display()),
+        Err(error @ Error::ModelFile { .. }) => {
+            let told = chain(&error);
+            assert_eq!(told[0], "unusable model sample.bin");
+            told[1..].join(": ")
+        }
         Err(other) => panic!("the wrong kind of error: {other}"),
         Ok(_) => panic!("a bad file was loaded"),
     }
@@ -587,9 +591,34 @@ fn unusable_files_say_what_is_wrong() {
         let mut sample = Sample::new(TYPE_Q5_0);
         change(&mut sample);
         let what = refusal(&sample.bytes());
-        assert!(what.starts_with("sample.bin: "), "{what}");
         assert!(what.contains(expected), "{expected:?} is not in {what:?}");
     }
+}
+
+#[test]
+fn each_level_of_a_refusal_says_something_new() {
+    let sample = Sample::new(TYPE_F32);
+    let mut bytes = sample.bytes();
+    let name = b"decoder.ln.bias";
+    let at = bytes.windows(name.len()).position(|w| w == name);
+    bytes[at.expect("the name")] = 0xff;
+    let error = parse(&bytes, AsStored).err().expect("a damaged name");
+    let utf8 = String::from_utf8(vec![0xff]).expect_err("not text");
+    let expected = [
+        "unusable model sample.bin",
+        "a tensor with a damaged name",
+        &utf8.to_string(),
+    ];
+    assert_eq!(chain(&error), expected);
+
+    let mut sample = sample;
+    sample.filter_value = -0.5;
+    let error = parse(&sample.bytes(), AsStored).err().expect("a weight");
+    let expected = [
+        "unusable model sample.bin",
+        "mel filter weight 401 is -0.5, which is negative or not finite",
+    ];
+    assert_eq!(chain(&error), expected);
 }
 
 #[test]
@@ -601,7 +630,7 @@ fn a_vocabulary_without_every_byte_is_refused_at_load() {
     assert!(matches!(
         parse(&bytes, AsStored),
         Err(Error::ModelFile {
-            kind: crate::ModelError::Vocabulary,
+            source: crate::ModelError::Vocabulary,
             ..
         })
     ));
@@ -618,7 +647,7 @@ fn validation_retains_the_path_and_reason() {
         parse(&sample.bytes(), AsStored),
         Err(Error::ModelFile {
             path,
-            kind: ModelError::MelFilters(MelFilterError::Weight { weight: -0.5, .. }),
+            source: ModelError::MelFilters(MelFilterError::Weight { weight: -0.5, .. }),
         }) if path == Path::new("sample.bin")
     ));
 
@@ -628,7 +657,7 @@ fn validation_retains_the_path_and_reason() {
         parse(&sample.bytes(), AsStored),
         Err(Error::ModelFile {
             path,
-            kind: ModelError::Dimension { field: "audio layer count", value: 999, maximum: 256 },
+            source: ModelError::Dimension { field: "audio layer count", value: 999, maximum: 256 },
         }) if path == Path::new("sample.bin")
     ));
 }
@@ -675,14 +704,14 @@ fn check_norwegian_model(
     let names = " Horpestad, Pollestad, Vigrestad, Undheim, Nærbø, Jæren.";
     let mixed = "Det er'ke 12 kr  i  hjørnet\n";
     assert_eq!(
-        vocab.encode(names).expect("it encodes"),
+        vocab.encode(names),
         [
             10691, 79, 377, 345, 11, 31304, 377, 345, 11, 691, 328, 4149, 345, 11, 2719, 18673, 11,
             426, 32011, 65, 6715, 11, 508, 7303, 1095, 13
         ]
     );
     assert_eq!(
-        vocab.encode(mixed).expect("it encodes"),
+        vocab.encode(mixed),
         [
             41444, 1189, 6, 330, 2272, 15913, 220, 741, 220, 23731, 15499, 7129, 198
         ]

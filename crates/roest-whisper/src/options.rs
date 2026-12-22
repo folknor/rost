@@ -11,8 +11,6 @@ use crate::{ContextLength, Frames, Language, Positions};
 mod thresholds;
 pub use thresholds::{AverageLogProb, Entropy, NoSpeechProb, Thresholds};
 
-/// Maximum beam width accepted by the engine, to bound its decoder cache.
-pub const MAX_BEAM_WIDTH: u8 = 8;
 const FALLBACK_BATCH_CAP: usize = 8;
 const DEFAULT_AVG_LOGPROB: f32 = -1.0;
 const DEFAULT_NO_SPEECH_PROB: f32 = 0.6;
@@ -150,8 +148,11 @@ pub struct BeamWidth(u8);
 impl BeamWidth {
     pub const GREEDY: Self = Self(1);
 
+    /// The widest the engine takes, to bound its decoder cache.
+    pub const MAX: Self = Self(8);
+
     pub const fn new(width: u8) -> Option<Self> {
-        if width >= 1 && width <= MAX_BEAM_WIDTH {
+        if width >= Self::GREEDY.0 && width <= Self::MAX.0 {
             Some(Self(width))
         } else {
             None
@@ -169,7 +170,7 @@ impl TryFrom<u8> for BeamWidth {
     fn try_from(width: u8) -> Result<Self> {
         Self::new(width).ok_or(Error::Options(OptionError::BeamWidth {
             width: width.into(),
-            capacity: MAX_BEAM_WIDTH.into(),
+            capacity: Self::MAX.0.into(),
         }))
     }
 }
@@ -181,7 +182,7 @@ impl FromStr for BeamWidth {
         text.parse()
             .ok()
             .and_then(Self::new)
-            .ok_or_else(|| format!("expected 1 to {MAX_BEAM_WIDTH} beams"))
+            .ok_or_else(|| format!("expected 1 to {} beams", Self::MAX))
     }
 }
 

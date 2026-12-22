@@ -56,7 +56,7 @@ impl EncoderScratch {
             queries,
             keys_values,
         } = Qkv::new(products, state);
-        cache.store(compute.pool(), keys_values);
+        cache.store(compute, keys_values);
         self.narrow
             .attend(compute, queries, cache, &layer.out)
             .write(rows, Epilogue::Add);

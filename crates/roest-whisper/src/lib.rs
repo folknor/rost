@@ -3,64 +3,77 @@
 //! The input is 16 kHz mono `f32` audio, the output text segments. The crate knows nothing about
 //! audio devices, wake words, voice detection or any program's configuration.
 //!
-//! Each machine builds its own binary and may use `target-cpu=native`. [`kernels::Isa`] selects
-//! kernels at run time based on the CPU's supported instructions.
+//! Each machine builds its own binary and may use `target-cpu=native`. The kernels are selected at
+//! run time based on the CPU's supported instructions, see [`KernelLevel`].
 //!
-//! How a transcription flows:
+//! Load an [`Engine`], prepare [`TranscribeOptions`] on it, and transcribe a clip or a
+//! [`GrowingClip`]. [`transcript`] has the rules by which segments become text, for a program that
+//! filters them first.
 //!
-//! 1. [`loader`] reads a model file into a [`model::Model`]. Weights are packed by [`kernels`].
-//! 2. [`mel`] turns the clip into a log-mel spectrogram.
-//! 3. [`encoder`] encodes a window of it.
-//! 4. [`decoder`] runs the text decoder over that window, behind [`token_model::TokenModel`].
-//! 5. [`decoding`] searches for the best text through that trait.
-//! 6. [`Engine`] loops over the windows of the clip.
-//!
-//! The modules are public so that benchmarks and comparisons can run one stage at a time. Programs
-//! need only what is re-exported here.
+//! The feature `bench` adds a module with single stages of the engine, for røst's own benchmarks. It
+//! is not for programs, and nothing in it is kept from one version to the next.
 //!
 //! Some parts are adapted from other projects. `THIRD-PARTY-NOTICES.md` in this crate lists them with
 //! their copyright notices, and has to go along with every copy.
 
+// How a transcription flows:
+//
+// 1. `loader` reads a model file into a `model::Model`. Weights are packed by `kernels`.
+// 2. `mel` turns the clip into a log-mel spectrogram.
+// 3. `encoder` encodes a window of it.
+// 4. `decoder` runs the text decoder over that window, behind `token_model::TokenModel`.
+// 5. `decoding` searches for the best text through that trait.
+// 6. `engine` loops over the windows of the clip.
+//
+// The modules are private, and what is public has one path: here, in `transcript` or in `bench`.
+
 #![deny(clippy::undocumented_unsafe_blocks)]
+// A type that callers meet is exported.
+#![deny(unnameable_types)]
 
 /// The example in the crate's readme, compiled as a doctest.
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct Readme;
 
-pub mod beams;
-pub mod cancel;
-pub mod cpu;
-pub mod decoder;
-pub mod decoding;
-pub mod encoder;
-pub mod engine;
-pub mod error;
-pub mod kernels;
-pub mod language;
-pub mod layers;
-pub mod loader;
-pub mod mel;
-pub mod model;
-pub mod options;
-pub mod pool;
+mod beams;
+#[cfg(feature = "bench")]
+pub mod bench;
+mod cancel;
+mod cpu;
+mod decoder;
+mod decoding;
+mod encoder;
+mod engine;
+mod error;
+mod kernels;
+mod language;
+mod layers;
+mod loader;
+mod mel;
+mod model;
+mod options;
+mod pool;
 #[cfg(test)]
 mod reference;
-pub mod token_model;
+mod report;
+mod token_model;
 pub mod transcript;
-pub mod units;
-pub mod vocab;
+mod units;
+mod vocab;
 
 pub use cancel::Cancel;
+pub use cpu::KernelLevel;
 pub use engine::{Engine, EngineOptions, GrowingClip, PreparedOptions, PreparedPreview};
-pub use error::{Error, ModelError, OptionError, Result};
+pub use error::{Error, MelFilterError, ModelError, OptionError, Result};
+pub use kernels::CacheFormat;
 pub use language::Language;
 pub use loader::WeightFormat;
 pub use options::{
-    AudioContext, BeamWidth, PreviewOptions, Prompt, TemperatureLadder, Thresholds, Timing,
-    TranscribeOptions,
+    AudioContext, AverageLogProb, BeamWidth, Entropy, NoSpeechProb, PreviewOptions, Prompt,
+    TemperatureLadder, Thresholds, Timing, TranscribeOptions,
 };
-pub use transcript::{
+pub use report::{
     MelWork, Recovery, Segment, StopReason, Transcript, TranscriptionReport, WindowReport, Work,
 };
 pub use units::{ContextLength, Frames, Positions};

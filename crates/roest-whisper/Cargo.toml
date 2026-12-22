@@ -21,5 +21,10 @@ include = [
 [lints]
 workspace = true
 
+[features]
+# The stages of the engine one at a time, for røst's benchmarks. Programs have no use for it, and what
+# it exports changes without notice.
+bench = []
+
 # Deliberately empty. Nothing in this crate's tree may compile C or C++ or link a native library.
 [dependencies]

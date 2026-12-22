@@ -22,6 +22,38 @@ pub(super) struct Workspace {
     pub right: decoder::Storage,
 }
 
+impl Engine {
+    /// Encodes the first `length` of `mel` and makes a decoder of up to `capacity` texts ready for
+    /// its first token over it.
+    pub(super) fn stream<'a>(
+        &'a self,
+        storage: &'a mut decoder::Storage,
+        audio: &mut EncoderState,
+        mel: MelSection<'_>,
+        length: ContextLength,
+        capacity: usize,
+        cancel: Cancel<'_>,
+    ) -> Result<Decoder<'a>> {
+        encode(
+            &self.model.encoder,
+            &self.compute,
+            mel,
+            length,
+            audio,
+            cancel,
+        )?;
+        Decoder::new(
+            &self.model.decoder,
+            &self.compute,
+            storage,
+            audio,
+            capacity,
+            self.audio_cache,
+            cancel,
+        )
+    }
+}
+
 /// The windows of one clip, with what they have in common.
 pub(super) struct Pass<'a> {
     pub engine: &'a Engine,
@@ -70,24 +102,8 @@ impl Pass<'_> {
         mel: MelSection<'_>,
         length: ContextLength,
     ) -> Result<Decoder<'a>> {
-        let engine = self.engine;
-        encode(
-            &engine.model.encoder,
-            &engine.compute,
-            mel,
-            length,
-            audio,
-            self.cancel,
-        )?;
-        Decoder::new(
-            &engine.model.decoder,
-            &engine.compute,
-            storage,
-            audio,
-            self.plan.capacity,
-            engine.audio_cache,
-            self.cancel,
-        )
+        self.engine
+            .stream(storage, audio, mel, length, self.plan.capacity, self.cancel)
     }
 
     /// Decodes two parts of a clip side by side, each on its own.

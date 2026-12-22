@@ -38,6 +38,7 @@ impl MelFilters {
     }
 
     /// Flat weights in bin order, with `FFT_SIZE / 2 + 1` weights per bin.
+    #[cfg(test)]
     pub fn weights(&self) -> &[f32] {
         &self.weights
     }

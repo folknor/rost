@@ -41,12 +41,14 @@ pub enum WeightFormat {
     F32,
 }
 
-/// Loads the model at `path`, with its matrices packed for `compute`.
+/// Loads the model at `path`, with its matrices packed for `compute`: this stage of
+/// [`Engine::load`](crate::Engine::load) alone.
 ///
 /// Tensors can be `f32` or `f16`, and matrices other than the convolutions also q5_0. Matrices that
-/// [`crate::model`] stacks into one must be all q5_0 or all floats.
+/// the model stacks into one must be all q5_0 or all floats.
 ///
 /// A damaged, truncated or unsupported file is an [`crate::Error::ModelFile`] that says what is wrong.
+#[cfg(any(test, feature = "bench"))]
 pub fn load(
     path: &Path,
     compute: &Compute,

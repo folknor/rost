@@ -1,4 +1,4 @@
-pub use crate::cpu::{Avx, Avx2, Isa, Level, VectorIsa};
+pub use crate::cpu::{Avx, Avx2, Isa, VectorIsa};
 
 /// Both vector kernels read the same panels. Beam step tables always use rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

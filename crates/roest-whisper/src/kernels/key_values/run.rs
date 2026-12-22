@@ -22,7 +22,8 @@ pub(in crate::kernels) enum Seen<'a> {
 
 impl TextCache {
     /// Each query looks at the same first `positions` rows.
-    pub fn first(&self, positions: usize, queries: usize) -> Run<'_> {
+    #[cfg(test)]
+    pub(crate) fn first(&self, positions: usize, queries: usize) -> Run<'_> {
         assert!(
             (1..=self.len()).contains(&positions),
             "a query sees {positions} of {} positions",
@@ -67,6 +68,7 @@ impl WindowCache {
 }
 
 impl<'a> Run<'a> {
+    #[cfg(any(test, feature = "bench"))]
     pub fn queries(&self) -> usize {
         self.queries
     }

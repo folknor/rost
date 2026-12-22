@@ -44,9 +44,11 @@ mod stacked;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub use isa::{Isa, Level, VectorIsa};
+pub use isa::{Isa, VectorIsa};
 pub use key_values::{AudioCache, CacheFormat, CacheShape, Run, TextCache, WindowCache};
-pub use matrix::{Matrix, MatrixError};
+pub use matrix::Matrix;
+#[cfg(feature = "bench")]
+pub use matrix::MatrixError;
 pub use q5_0::{BLOCK as Q5_0_BLOCK, BLOCK_BYTES as Q5_0_BLOCK_BYTES, dequantize, f16_to_f32};
 pub use rows::{RowLayout, Rows};
 pub use stacked::Qkv;
@@ -101,31 +103,27 @@ pub enum Epilogue {
 /// feed-forward block in the small model take 150 KB.
 pub(crate) const PRODUCT_BLOCK: usize = 12;
 
-/// The instruction set and the threads to compute with.
+/// The instruction set and the threads to compute with. What it leaves open to the benchmarks is
+/// `pub`, see the crate's `bench` module.
 pub struct Compute {
     isa: Isa,
     pool: Pool,
 }
 
-impl std::fmt::Display for Compute {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:?}, {} threads", self.isa().level(), self.threads())
-    }
-}
-
 impl Compute {
-    pub fn new(isa: Isa, threads: NonZeroUsize) -> Result<Self> {
+    pub(crate) fn new(isa: Isa, threads: NonZeroUsize) -> Result<Self> {
         Ok(Self {
             isa,
             pool: Pool::new(threads)?,
         })
     }
 
-    pub fn isa(&self) -> Isa {
+    #[inline]
+    pub(crate) fn isa(&self) -> Isa {
         self.isa
     }
 
-    pub fn pool(&self) -> &Pool {
+    pub(crate) fn pool(&self) -> &Pool {
         &self.pool
     }
 
@@ -207,6 +205,9 @@ impl Compute {
 impl Isa {
     /// The exact GELU, `x * (1 + erf(x / sqrt(2))) / 2`, which Whisper was trained with. ggml uses
     /// the `tanh` approximation instead, so its activations differ slightly.
+    ///
+    /// The engine only applies it to products, as an [`Epilogue`].
+    #[cfg(any(test, feature = "bench"))]
     pub fn gelu(self, x: &mut [f32]) {
         match self {
             Self::Scalar => {

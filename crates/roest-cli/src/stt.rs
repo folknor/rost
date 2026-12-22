@@ -23,7 +23,11 @@ pub fn decoders(config: &SttConfig, previews: bool) -> Result<Arc<Decoders>> {
     info!(path = %model_path.display(), "Loading whisper model");
     let engine = Engine::load(model_path, &EngineOptions::default())
         .context("Failed to load whisper model")?;
-    info!(compute = %engine.compute(), "Whisper compute");
+    info!(
+        kernels = engine.level().name(),
+        threads = engine.threads(),
+        "Whisper compute"
+    );
     let decoders = Decoders::new(Arc::new(engine), options(config), previews)
         .context("Cannot prepare whisper options")?;
 

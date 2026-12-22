@@ -122,6 +122,7 @@ impl Matrix {
     pub const SMALLEST_ACTIVATION: f32 = 1e-30;
 
     /// See the note on q5_0 above. Up to here nothing overflows, whatever the weights.
+    #[cfg(any(test, feature = "bench"))]
     pub const LARGEST_ACTIVATION: f32 = 1e25;
 }
 

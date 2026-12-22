@@ -51,14 +51,16 @@ took. `TranscriptionReport::work` adds up the counts.
 An `Engine` can be shared between threads. `Cancel::when` stops a transcription early.
 
 By default each engine uses the highest kernel level the CPU supports. To compare
-kernels, import `roest_whisper::kernels::Level` and set `EngineOptions::isa` to
-`Some(Level::Scalar)`, `Some(Level::Avx)` or `Some(Level::Avx2)`. An unsupported level fails at load.
-This selects the kernels for the whole transcription, including score reductions.
-It does not change the target features used to compile the binary.
+kernels, set `EngineOptions::level` to `KernelLevel::Scalar`, `Avx` or `Avx2`. An
+unsupported level fails at load. This selects the kernels for the whole transcription,
+including score reductions. It does not change the target features used to compile the
+binary. `Engine::level` and `Engine::threads` tell what an engine computes with.
 
-The modules are public so that benchmarks can run one stage at a time. Build matrices
-and caches with the engine's `Compute`. AVX and AVX2 can share them. Scalar kernels
-use a different layout.
+An error does not repeat its source in its own text. Print the whole chain, or the reason
+a model file was refused is lost.
+
+The feature `bench` exports single stages of the engine for røst's own benchmarks. It is not
+meant for programs, and what it has can change in any version.
 
 ## Notices
 

@@ -7,20 +7,19 @@
 use std::collections::HashMap;
 
 use crate::Positions;
-use crate::error::{Error, OptionError, Result};
+use crate::error::{Error, ModelError, OptionError, Result};
 use crate::language::Language;
 
-/// The ids of the tokens that are not text. Every id from `end_of_text` up is special, and every id
-/// from `timestamp_begin` up is a time in the window, in steps of 20 ms.
+/// The ids of the tokens that are not text, as far as the engine uses them. Every id from
+/// `end_of_text` up is special, and every id from `timestamp_begin` up is a time in the window, in
+/// steps of 20 ms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpecialTokens {
     pub end_of_text: u32,
     pub start_of_transcript: u32,
     /// Language tokens, directly after `start_of_transcript`. None in English-only models.
     pub languages: u32,
-    pub translate: u32,
     pub transcribe: u32,
-    pub start_of_lm: u32,
     pub previous_text: u32,
     pub no_speech: u32,
     pub no_timestamps: u32,
@@ -59,16 +58,12 @@ impl SpecialTokens {
 
     /// The special tokens of a model with `vocab` tokens. They follow from that number alone, and
     /// only the three sizes that Whisper models have are known.
-    pub fn for_vocab_size(vocab: usize) -> Result<Self> {
+    pub fn for_vocab_size(vocab: usize) -> Result<Self, ModelError> {
         let (end_of_text, languages) = match vocab {
             51_864 => (50_256, 0),
             51_865 => (50_257, 99),
             51_866 => (50_257, 100),
-            _ => {
-                return Err(Error::Model(format!(
-                    "a vocabulary of {vocab} tokens, which no Whisper model has"
-                )));
-            }
+            _ => return Err(ModelError::VocabularySize { size: vocab }),
         };
         let start_of_transcript = end_of_text + 1;
         // English-only models have ids for 99 languages too, but were not trained to use them.
@@ -78,9 +73,8 @@ impl SpecialTokens {
             end_of_text,
             start_of_transcript,
             languages,
-            translate,
             transcribe: translate + 1,
-            start_of_lm: translate + 2,
+            // The one between is `<|startoflm|>`, which the engine has no use for.
             previous_text: translate + 3,
             no_speech: translate + 4,
             no_timestamps: translate + 5,
@@ -198,16 +192,29 @@ pub struct Vocab {
     blank: Option<u32>,
     suppressed: Vec<u32>,
     special: SpecialTokens,
-    /// The id of each text piece, or `None` if the pieces cannot be used to encode text: one is
-    /// empty or there twice, or a single byte has no piece of its own.
-    ids: Option<HashMap<Vec<u8>, u32>>,
+    /// The id of each text piece that is not empty, with one for every single byte.
+    ids: HashMap<Vec<u8>, u32>,
 }
 
 impl Vocab {
     /// `pieces[id]` is the text of token `id`. Pieces are bytes, since a character can be split
     /// over several tokens. Files can leave out special tokens at the end, which then have no text.
-    pub fn new(pieces: Vec<Vec<u8>>, special: SpecialTokens) -> Self {
-        let ids = encoder(&pieces, special.text_ids());
+    ///
+    /// Refused if the pieces cannot be used to encode text: one is there twice, or a single byte
+    /// has no piece of its own.
+    pub fn new(pieces: Vec<Vec<u8>>, special: SpecialTokens) -> Result<Self, ModelError> {
+        let ids = encoder(&pieces, special.text_ids()).ok_or(ModelError::Vocabulary)?;
+        Ok(Self::with_ids(pieces, special, ids))
+    }
+
+    /// A vocabulary of just these pieces, for tests of what comes out of a model. It has no table
+    /// to encode text with.
+    #[cfg(test)]
+    pub fn scripted(pieces: Vec<Vec<u8>>, special: SpecialTokens) -> Self {
+        Self::with_ids(pieces, special, HashMap::new())
+    }
+
+    fn with_ids(pieces: Vec<Vec<u8>>, special: SpecialTokens, ids: HashMap<Vec<u8>, u32>) -> Self {
         let mut blank = None;
         let mut suppressed = Vec::new();
         for (id, piece) in special.text_ids().zip(&pieces) {
@@ -231,24 +238,12 @@ impl Vocab {
     /// byte-pair merges. Whisper's tokens are numbered in the order of their merges, so the id is the
     /// rank of a merge, and the file needs no list of merges. Special tokens are never produced:
     /// text that looks like one is encoded as ordinary text.
-    ///
-    /// Returns a model error if the encoder table is absent. Building that table requires
-    /// unique nonempty text pieces and a single-byte piece for each byte value. Empty
-    /// pieces are skipped when building the table.
-    pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
-        let ids = self
-            .ids
-            .as_ref()
-            .ok_or_else(|| Error::Model("a vocabulary that cannot encode text".to_owned()))?;
+    pub fn encode(&self, text: &str) -> Vec<u32> {
         let mut tokens = Vec::new();
         for part in split(text) {
-            merge(part.as_bytes(), ids, &mut tokens);
+            merge(part.as_bytes(), &self.ids, &mut tokens);
         }
-        Ok(tokens)
-    }
-
-    pub(crate) fn can_encode(&self) -> bool {
-        self.ids.is_some()
+        tokens
     }
 
     pub(crate) fn blank(&self) -> Option<u32> {
@@ -276,6 +271,7 @@ impl Vocab {
 
     /// The text token with exactly these bytes. It searches the whole vocabulary, so look tokens up
     /// once and keep the ids.
+    #[cfg(test)]
     pub fn find(&self, piece: &[u8]) -> Option<u32> {
         self.special
             .text_ids()
@@ -432,24 +428,45 @@ mod tests {
             end_of_text: 259,
             ..SPECIAL
         };
-        let vocab = Vocab::new(pieces.clone(), special);
-        let encode = |text| vocab.encode(text).expect("it encodes");
+        let vocab = Vocab::new(pieces, special).expect("it can encode");
+        let encode = |text| vocab.encode(text);
         assert_eq!(encode("abc"), [256, u32::from(b'c')]);
         assert_eq!(encode("xbc"), [u32::from(b'x'), 257]);
         assert_eq!(encode(" abc"), [258, u32::from(b'c')]);
         assert_eq!(vocab.text(&encode(" æ, bc!")), " æ, bc!");
+    }
+
+    #[test]
+    fn only_pieces_that_can_encode_any_text_are_a_vocabulary() {
+        let bytes: Vec<Vec<u8>> = (0..=u8::MAX).map(|b| vec![b]).collect();
+        let accepts = |pieces: &[Vec<u8>]| {
+            let special = SpecialTokens {
+                end_of_text: 258,
+                ..SPECIAL
+            };
+            match Vocab::new(pieces.to_vec(), special) {
+                Ok(_) => true,
+                Err(ModelError::Vocabulary) => false,
+                Err(other) => panic!("the wrong error: {other}"),
+            }
+        };
+        assert!(accepts(&bytes));
+        // Multilingual models have an empty piece, and what special tokens are called is no text.
+        let more =
+            |a: &[u8], b: &[u8], c: &[u8]| [&bytes[..], &[a.into(), b.into(), c.into()]].concat();
+        assert!(accepts(&more(b"", b"", b"a")));
+        assert!(!accepts(&more(b"ab", b"ab", b"")));
         // A missing byte leaves nothing to fall back on.
-        pieces[7] = b"q".to_vec();
-        assert!(Vocab::new(pieces, special).encode("a").is_err());
+        let mut missing = bytes.clone();
+        missing[7] = b"qq".to_vec();
+        assert!(!accepts(&missing));
     }
 
     const SPECIAL: SpecialTokens = SpecialTokens {
         end_of_text: 4,
         start_of_transcript: 5,
         languages: 30,
-        translate: 36,
         transcribe: 37,
-        start_of_lm: 38,
         previous_text: 39,
         no_speech: 40,
         no_timestamps: 41,
@@ -459,7 +476,7 @@ mod tests {
     #[test]
     fn text_joins_split_characters_and_skips_special_tokens() {
         let pieces = [&b" r"[..], b"\xc3", b"\xb8", b"st", b"<|endoftext|>"];
-        let vocab = Vocab::new(pieces.map(<[u8]>::to_vec).to_vec(), SPECIAL);
+        let vocab = Vocab::scripted(pieces.map(<[u8]>::to_vec).to_vec(), SPECIAL);
         assert_eq!(vocab.text(&[0, 1, 2, 3, 4, 45]), " røst");
         assert_eq!(vocab.find(b"st"), Some(3));
         assert_eq!(vocab.find(b"<|endoftext|>"), None);
@@ -487,8 +504,8 @@ mod tests {
                 special.end_of_text,
                 special.start_of_transcript,
                 special.languages,
-                special.translate,
                 special.transcribe,
+                special.previous_text,
                 special.no_speech,
                 special.no_timestamps,
                 special.timestamp_begin,
@@ -496,15 +513,15 @@ mod tests {
         };
         assert_eq!(
             ids(51_864),
-            [50_256, 50_257, 0, 50_357, 50_358, 50_361, 50_362, 50_363]
+            [50_256, 50_257, 0, 50_358, 50_360, 50_361, 50_362, 50_363]
         );
         assert_eq!(
             ids(51_865),
-            [50_257, 50_258, 99, 50_358, 50_359, 50_362, 50_363, 50_364]
+            [50_257, 50_258, 99, 50_359, 50_361, 50_362, 50_363, 50_364]
         );
         assert_eq!(
             ids(51_866),
-            [50_257, 50_258, 100, 50_359, 50_360, 50_363, 50_364, 50_365]
+            [50_257, 50_258, 100, 50_360, 50_362, 50_363, 50_364, 50_365]
         );
         for vocab in [0, 51_863, 51_867] {
             assert!(SpecialTokens::for_vocab_size(vocab).is_err());

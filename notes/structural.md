@@ -33,18 +33,6 @@ hunters read the code and did not run it.
 the `Arc` can stay as an owned variant if a `'static` form is needed.
 (whisper-model 1.7)
 
-### STR-025 - Every roest-whisper module is public
-
-`lib.rs` makes all modules `pub` "so that benchmarks and comparisons can run one
-stage at a time", publishing `Window`'s fields, `EncoderState::length`,
-`Decoder::new`, `BeamCache`, `Dims`, `Model`'s weights, `SpecialTokens`'s fields
-and `MelSection::copy_to`. The crate is being prepared for crates.io and shared
-with a second program.
-Put the stage-by-stage API behind a `stages` (or `unstable`) feature used by
-rost-bench, and keep the default surface to what `lib.rs` re-exports. `Pool` and
-`Tile` are `pub` too and could be `pub(crate)` unless the bench needs them.
-(whisper-model 3.7; whisper-kernels 3.6)
-
 ## VAD, wake and listen
 
 ### STR-034 - Smaller VAD notes

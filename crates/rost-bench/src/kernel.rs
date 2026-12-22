@@ -10,12 +10,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 use clap::builder::{PossibleValuesParser, TypedValueParser};
-use roest_whisper::kernels::{
-    CacheFormat, CacheShape, Compute, Epilogue, Isa, LayerNorm, Level, Linear, Matrix, Q5_0_BLOCK,
-    Q5_0_BLOCK_BYTES, Qkv, Rows, Run, TextCache,
+use roest_whisper::bench::{
+    CacheShape, Compute, EncoderScratch, Epilogue, FeedForward, LayerNorm, Linear, Matrix,
+    Q5_0_BLOCK, Q5_0_BLOCK_BYTES, Qkv, Rows, Run, TextCache,
 };
-use roest_whisper::layers::EncoderScratch;
-use roest_whisper::model::FeedForward;
+use roest_whisper::{CacheFormat, KernelLevel};
 
 use crate::digest::Digest;
 use crate::report::{self, micros};
@@ -58,7 +57,7 @@ pub struct Args {
     kernel: Kernel,
     /// The instructions to compute with. This fails on a CPU without them
     #[arg(long, value_parser = level())]
-    isa: Level,
+    isa: KernelLevel,
     #[arg(long)]
     threads: NonZeroU16,
     /// How many times to run the kernel per thread, or in all for one that uses one thread
@@ -126,8 +125,8 @@ enum Kernel {
 }
 
 impl Kernel {
-    /// The threads that the operation has to itself: all of them, or one for an operation of
-    /// [`Isa`], which has no pool. How many of them find work is up to the engine.
+    /// The threads that the operation has to itself: all of them, or one for an operation on a
+    /// single slice, which does not use the pool. How many of them find work is up to the engine.
     ///
     /// The number of repeats follows from it, so it is part of the work that a case's name
     /// stands for. A case that gets another team needs a new name.
@@ -140,9 +139,9 @@ impl Kernel {
 }
 
 /// Reads the name of a level. The engine has the names, and no dependency on clap.
-fn level() -> impl TypedValueParser<Value = Level> {
-    PossibleValuesParser::new(Level::ALL.map(Level::name)).map(|name| {
-        Level::ALL
+fn level() -> impl TypedValueParser<Value = KernelLevel> {
+    PossibleValuesParser::new(KernelLevel::ALL.map(KernelLevel::name)).map(|name| {
+        KernelLevel::ALL
             .into_iter()
             .find(|level| level.name() == name)
             .expect("one of the possible values")
@@ -156,8 +155,7 @@ struct Timed {
 
 pub fn run(args: &Args) -> Result<()> {
     let start = Instant::now();
-    let isa = Isa::new(args.isa).context("this CPU does not have the instructions asked for")?;
-    let compute = Compute::new(isa, args.threads.into())?;
+    let compute = Compute::with_level(args.isa, args.threads.into())?;
     let team = args.kernel.team(&compute);
     // A kernel that shares its work runs once more per thread, so that every thread count takes
     // about as long and stays long enough to measure.
@@ -168,7 +166,7 @@ pub fn run(args: &Args) -> Result<()> {
     let timed = measure(args.kernel, count, &compute)?;
     report::print(&report::Kernel {
         report_schema: report::KERNEL_SCHEMA,
-        isa: isa.level().name(),
+        isa: compute.level().name(),
         threads_requested: usize::from(args.threads.get()),
         threads_used: team,
         count,
@@ -179,7 +177,6 @@ pub fn run(args: &Args) -> Result<()> {
 }
 
 fn measure(kernel: Kernel, count: u32, compute: &Compute) -> Result<Timed> {
-    let isa = compute.isa();
     let audio_layers =
         |dims, beams, format| attention_audio_layers(compute, count, dims, beams, format);
     Ok(match kernel {
@@ -239,20 +236,20 @@ fn measure(kernel: Kernel, count: u32, compute: &Compute) -> Result<Timed> {
             let input = noise(HIDDEN, 1);
             repeat(count, input.len(), |out| {
                 out.copy_from_slice(black_box(&input));
-                isa.gelu(out);
+                compute.gelu(out);
             })
         }
         Kernel::Softmax => {
             let input = scores();
             repeat(count, input.len(), |out| {
                 out.copy_from_slice(black_box(&input));
-                isa.softmax(out);
+                compute.softmax(out);
             })
         }
         Kernel::LogSumExp => {
             let input = scores();
             repeat(count, 1, |out| {
-                out[0] = isa.log_sum_exp(black_box(&input));
+                out[0] = compute.log_sum_exp(black_box(&input));
             })
         }
     })
@@ -346,7 +343,7 @@ fn attention_encoder(compute: &Compute, count: u32, positions: usize) -> Timed {
     });
     let rows = noise(positions * Qkv::width(STATE), 2);
     let qkv = Qkv::new(&rows, STATE);
-    source.store(compute.pool(), qkv.keys_values);
+    source.store(compute, qkv.keys_values);
     repeat(count, positions * STATE, |out| {
         compute.window_attention(black_box(qkv.queries), &source, out);
     })
@@ -492,9 +489,13 @@ mod tests {
         }
     }
 
+    fn compute(threads: NonZeroU16) -> Compute {
+        Compute::with_level(KernelLevel::detect(), threads.into()).expect("threads start")
+    }
+
     #[test]
     fn a_level_is_read_by_its_name() {
-        for level in Level::ALL {
+        for level in KernelLevel::ALL {
             assert_eq!(parse("gelu", level.name(), "1").isa, level);
         }
     }
@@ -512,7 +513,7 @@ mod tests {
     #[test]
     fn only_kernels_with_a_pool_get_the_threads() {
         let threads = NonZeroU16::new(3).expect("not zero");
-        let compute = Compute::new(Isa::detect(), threads.into()).expect("threads start");
+        let compute = compute(threads);
         assert_eq!(Kernel::LayerNorm.team(&compute), 3);
         assert_eq!(Kernel::Gelu.team(&compute), 1);
     }
@@ -522,7 +523,7 @@ mod tests {
         for weight in [floats, q5_0] {
             let [one, three] = [1, 3].map(|count| {
                 let threads = NonZeroU16::new(count).expect("not zero");
-                let compute = Compute::new(Isa::detect(), threads.into()).expect("threads start");
+                let compute = compute(threads);
                 feed_forward_encoder(&compute, count.into(), 65, 96, weight)
                     .expect("it runs")
                     .out
@@ -540,7 +541,7 @@ mod tests {
     fn encoder_attention_crosses_a_tile_boundary() {
         let [one, three] = [1, 3].map(|threads| {
             let threads = NonZeroU16::new(threads).expect("not zero");
-            let compute = Compute::new(Isa::detect(), threads.into()).expect("threads start");
+            let compute = compute(threads);
             attention_encoder(&compute, 1, 65).out
         });
         assert_eq!(one.len(), 65 * STATE);
@@ -566,7 +567,7 @@ mod tests {
         for kernel in kernels {
             let [one, three] = [1, 3].map(|threads| {
                 let threads = NonZeroU16::new(threads).expect("not zero");
-                let compute = Compute::new(Isa::detect(), threads.into()).expect("threads start");
+                let compute = compute(threads);
                 let timed = measure(kernel, 2, &compute).expect("it runs");
                 timed.out.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
             });

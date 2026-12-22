@@ -6,7 +6,8 @@ use std::ops::Range;
 
 use crate::decoding::{DecodedWindow, Window};
 use crate::error::{Error, Result};
-use crate::transcript::{WindowSegment, fits_speech_rate, join, letters};
+use crate::report::WindowSegment;
+use crate::transcript::{fits_speech_rate, join, letters};
 use crate::{FRAMES_PER_SECOND, Frames, Recovery, SAMPLES_PER_FRAME};
 
 #[cfg(test)]

@@ -14,6 +14,7 @@ use super::align::{Counts, Reference};
 use crate::cli::{Cache, Switch};
 use crate::corpus;
 use crate::live::complete_text;
+use crate::report;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -116,7 +117,7 @@ pub fn run(args: &Args) -> Result<()> {
                 ..EngineOptions::default()
             };
             let loaded = Engine::load(model, &options)?;
-            println!("Whisper compute {}", loaded.compute());
+            println!("Whisper compute {}", report::compute(&loaded));
             Some(Arc::new(loaded))
         };
         for prompt in &prompts {

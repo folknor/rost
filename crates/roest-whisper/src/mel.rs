@@ -23,8 +23,7 @@ use filters::sparse;
 use crate::cancel::Cancel;
 use crate::error::Result;
 use crate::kernels::Compute;
-use crate::transcript::MelWork;
-use crate::{Frames, SAMPLES_PER_FRAME, WINDOW_POSITIONS};
+use crate::{Frames, MelWork, SAMPLES_PER_FRAME, WINDOW_POSITIONS};
 
 /// Samples in the window of one mel frame.
 pub const FFT_SIZE: usize = 400;
@@ -86,6 +85,7 @@ impl Mel {
         }
     }
 
+    #[cfg(test)]
     pub fn bins(&self) -> usize {
         self.bins
     }

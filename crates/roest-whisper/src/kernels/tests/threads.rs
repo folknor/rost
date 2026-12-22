@@ -68,7 +68,7 @@ fn attention() {
     independent("attention", |team| {
         let mut result = vec![0.; data.len()];
         let mut window = team.window_cache(shape);
-        window.store(team.pool(), rows);
+        window.store(team, rows);
         team.window_attention(queries, &window, &mut result);
         let mut text = team.text_cache(shape);
         text.store(0, rows);

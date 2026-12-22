@@ -228,16 +228,19 @@ impl WindowCache {
     }
 
     /// Replace the window. Each row is a key followed by its value.
-    pub fn store(&mut self, pool: &crate::pool::Pool, rows: Rows<'_>) {
+    pub fn store(&mut self, compute: &Compute, rows: Rows<'_>) {
         let shape = self.shape();
         let write = self.0.begin(0, rows.count());
         let size = shape.size(write.end);
         let data = &mut write.cache.data;
-        pool.for_each_chunk(&mut data[..size.0], shape.chunk().0, &|i, chunk| {
-            let first = i * shape.lanes();
-            let count = shape.lanes().min(rows.count() - first);
-            shape.store(chunk, 0, rows.slice(first, count));
-        });
+        let chunks = &mut data[..size.0];
+        compute
+            .pool()
+            .for_each_chunk(chunks, shape.chunk().0, &|i, chunk| {
+                let first = i * shape.lanes();
+                let count = shape.lanes().min(rows.count() - first);
+                shape.store(chunk, 0, rows.slice(first, count));
+            });
         write.commit();
     }
 }

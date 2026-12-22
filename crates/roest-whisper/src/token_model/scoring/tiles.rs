@@ -170,7 +170,7 @@ mod tests {
     fn rows_with_different_scores_keep_to_their_own_tiles() {
         let size = 51865;
         let special = SpecialTokens::for_vocab_size(size).expect("vocab");
-        let vocab = Vocab::new(vec![b"a".to_vec(); 10], special);
+        let vocab = Vocab::scripted(vec![b"a".to_vec(); 10], special);
         let rules = Rules::new(&vocab, full_window(), true, false);
         let rank = Selection::Rank(RankRequest {
             rules: &rules,
@@ -216,7 +216,7 @@ mod tests {
     fn a_tile_of_invalid_scores_is_an_error() {
         let size = 51865;
         let special = SpecialTokens::for_vocab_size(size).expect("vocab");
-        let vocab = Vocab::new(vec![b"a".to_vec(); 10], special);
+        let vocab = Vocab::scripted(vec![b"a".to_vec(); 10], special);
         let rules = Rules::new(&vocab, full_window(), true, false);
         let request = RankRequest {
             rules: &rules,

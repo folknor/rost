@@ -1,10 +1,9 @@
-use crate::SAMPLES_PER_FRAME;
 use crate::cancel::Cancel;
 use crate::error::{Error, OptionError, Result};
 use crate::kernels::Compute;
+use crate::{MelWork, SAMPLES_PER_FRAME};
 
 use super::{Input, LEAD, MelFilters, log_energy, scaled, stored_frames, transform};
-use crate::transcript::MelWork;
 
 /// An append-only recording with reusable, unscaled log-mel frames.
 /// Keep the samples for the boundary frames and the engine's recovery test.

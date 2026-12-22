@@ -18,7 +18,7 @@ pub struct Outcome {
     /// What each pass heard, before any of røst's filters.
     pub text: Option<String>,
     pub threads_used: Option<usize>,
-    pub work: Option<roest_whisper::transcript::Work>,
+    pub work: Option<roest_whisper::Work>,
     /// Which build of the engine this is, and the instructions it uses.
     pub build: String,
 }

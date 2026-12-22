@@ -41,9 +41,9 @@ pub fn transcribe(
         load,
         passes: Vec::new(),
         text: None,
-        threads_used: Some(engine.compute().threads()),
+        threads_used: Some(engine.threads()),
         work: None,
-        build: crate::report::build(engine.compute().isa()),
+        build: crate::report::build(&engine),
     };
     for pass in 1..=args.passes.get() {
         let start = Instant::now();

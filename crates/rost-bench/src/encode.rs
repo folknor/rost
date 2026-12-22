@@ -1,7 +1,8 @@
 //! The engine up to the first token of the first window, repeated: the spectrogram of the whole
 //! recording, the encoder over the first window, and the decoder made ready with the audio's keys
 //! and values in every layer. Each pass starts from the spectrogram, as `Engine::transcribe` does, and
-//! like it computes in the buffers of the pass before: the first pass also pays for making them.
+//! like it computes in the buffers of the pass before: the first pass also pays for making them. It is
+//! the engine's own code, through [`FirstWindow`].
 //!
 //! What "ready" takes may move between the encoder and the decoder, or into the load: the work stays
 //! the same as long as the next step could be the first token of a fresh transcription. Nothing is
@@ -11,11 +12,9 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
-use roest_whisper::decoder::{Decoder, Storage};
-use roest_whisper::encoder::{EncoderState, encode};
-use roest_whisper::mel::log_mel;
-use roest_whisper::{BeamWidth, Cancel, EngineOptions, Frames, Positions};
+use anyhow::{Context, Result};
+use roest_whisper::bench::FirstWindow;
+use roest_whisper::{BeamWidth, Engine, EngineOptions, Positions};
 
 use crate::cli::{Cache, Weights, Window};
 use crate::report::micros;
@@ -54,51 +53,27 @@ pub fn run(args: &Args) -> Result<()> {
     let options = EngineOptions {
         threads: Some(NonZeroUsize::from(args.threads)),
         encoder_weights: args.encoder_weights.into(),
+        audio_cache: args.audio_cache.into(),
         ..EngineOptions::default()
     };
-    let engine = roest_whisper::Engine::load(&args.model, &options)?;
+    let engine = Engine::load(&args.model, &options)?;
     let load = start.elapsed();
-    let (model, compute) = (engine.model(), engine.compute());
     let length = args.context.fixed(args.margin, samples.len());
-    let format = args.audio_cache.into();
-    let cancel = Cancel::never();
+    let mut first = FirstWindow::new(&engine, length, args.beam);
     let mut mel_times: Vec<Duration> = Vec::new();
     let mut passes: Vec<Duration> = Vec::new();
-    let (mut audio, mut storage) = (EncoderState::default(), Storage::default());
     for _ in 0..args.passes.get() {
         let start = Instant::now();
-        let mel = log_mel(&model.mel_filters, compute, &samples, cancel)?;
-        mel_times.push(start.elapsed());
-        encode(
-            &model.encoder,
-            compute,
-            mel.after(Frames::ZERO),
-            length,
-            &mut audio,
-            cancel,
-        )?;
-        ensure!(audio.length() == Some(length), "the window was not encoded");
-        let decoder = Decoder::new(
-            &model.decoder,
-            compute,
-            &mut storage,
-            &audio,
-            args.beam.get().into(),
-            format,
-            cancel,
-        )?;
-        // The handle and the spectrogram end with the pass, as in a transcription; the buffers they
-        // computed in stay for the next.
-        drop((decoder, mel));
+        first.run(&samples, || mel_times.push(start.elapsed()))?;
         passes.push(start.elapsed());
     }
     let pass_us: Vec<u64> = passes.into_iter().map(micros).collect();
     let mel_us: Vec<u64> = mel_times.into_iter().map(micros).collect();
     let report = crate::report::Encode {
         report_schema: crate::report::SPEECH_SCHEMA,
-        build: crate::report::build(compute.isa()),
+        build: crate::report::build(&engine),
         threads_requested: usize::from(args.threads.get()),
-        threads_used: compute.threads(),
+        threads_used: engine.threads(),
         positions: length.positions().get(),
         frames: length.frames().get(),
         samples: samples.len(),

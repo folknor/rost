@@ -3,10 +3,9 @@
 
 use clap::ValueEnum;
 use roest::transcribe::policy;
-use roest_whisper::kernels::CacheFormat;
 use roest_whisper::{
-    AudioContext, ContextLength, Frames, Positions, TemperatureLadder, TranscribeOptions,
-    WeightFormat,
+    AudioContext, CacheFormat, ContextLength, Frames, Positions, TemperatureLadder,
+    TranscribeOptions, WeightFormat,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -164,7 +163,7 @@ mod tests {
         let beam = &window["beam"];
         // Brokkr validates its static parameters before running the binary.
         // Check both bounds here against the parser used by all three commands.
-        let max = i64::from(roest_whisper::options::MAX_BEAM_WIDTH);
+        let max = i64::from(roest_whisper::BeamWidth::MAX.get());
         assert_eq!(beam["min"].as_integer(), Some(1));
         assert_eq!(beam["max"].as_integer(), Some(max));
         let margin = window["margin"]["default"]

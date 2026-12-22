@@ -46,7 +46,12 @@ pub struct BeamCache {
 
 impl Compute {
     /// Room for texts of `shape.capacity` tokens.
-    pub fn beam_cache(&self, max_beams: usize, layers: usize, shape: CacheShape) -> BeamCache {
+    pub(crate) fn beam_cache(
+        &self,
+        max_beams: usize,
+        layers: usize,
+        shape: CacheShape,
+    ) -> BeamCache {
         assert!(max_beams > 0 && layers > 0);
         BeamCache {
             layers: (0..layers)
@@ -96,10 +101,6 @@ impl BeamCache {
     /// Positions that are complete, and so the position the next row goes to.
     pub fn len(&self) -> usize {
         self.len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
     }
 
     /// Live texts.

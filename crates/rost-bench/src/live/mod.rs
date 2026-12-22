@@ -69,7 +69,7 @@ struct Replay {
     busy: Duration,
     /// The same on the clock, where jobs take longer by the slowdown.
     busy_on_clock: ClockTime,
-    work: roest_whisper::transcript::Work,
+    work: roest_whisper::Work,
     jobs: usize,
     cancelled: usize,
     pieces: usize,
@@ -115,17 +115,15 @@ pub fn run(args: &Args) -> Result<()> {
         },
     )?;
     let silero = Silero::load(&args.silero)?;
-    let compute = engine.compute().to_string();
-    let isa = engine.compute().isa();
-    let threads = engine.compute().threads();
     let decoders = Arc::new(Decoders::new(Arc::new(engine), cli::live_options(), true)?);
     if args.json {
-        return json_report(args, &decoders, &silero, isa, threads);
+        return json_report(args, &decoders, &silero);
     }
     println!(
-        "model {}, slowdown {}, compute {compute}",
+        "model {}, slowdown {}, compute {}",
         args.model.display(),
         args.slowdown,
+        reports::compute(decoders.engine()),
     );
     for path in &args.recording {
         let samples = wav::read(path)?;
@@ -140,13 +138,7 @@ pub fn run(args: &Args) -> Result<()> {
     Ok(())
 }
 
-fn json_report(
-    args: &Args,
-    decoders: &Arc<Decoders>,
-    silero: &Silero,
-    isa: roest_whisper::kernels::Isa,
-    threads: usize,
-) -> Result<()> {
+fn json_report(args: &Args, decoders: &Arc<Decoders>, silero: &Silero) -> Result<()> {
     let [path] = args.recording.as_slice() else {
         anyhow::bail!("--json takes one recording");
     };
@@ -190,9 +182,9 @@ fn json_report(
     let text = text.unwrap_or_default();
     let report = reports::Live {
         report_schema: reports::SPEECH_SCHEMA,
-        build: crate::report::build(isa),
+        build: reports::build(decoders.engine()),
         threads_requested: usize::from(args.threads.get()),
-        threads_used: threads,
+        threads_used: decoders.engine().threads(),
         slowdown: args.slowdown,
         samples: samples.len(),
         passes,

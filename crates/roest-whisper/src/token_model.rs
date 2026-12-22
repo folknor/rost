@@ -3,7 +3,7 @@
 pub(crate) mod scoring;
 mod window;
 
-pub use scoring::{InvalidScores, RankRequest, Ranked, Selection};
+pub use scoring::{InvalidScores, Ranked, Selection};
 pub use window::Window;
 
 use crate::cancel::Cancel;

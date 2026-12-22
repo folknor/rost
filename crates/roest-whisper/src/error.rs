@@ -1,12 +1,15 @@
 use std::fmt;
 use std::path::PathBuf;
 
-use crate::{Frames, Positions};
+use crate::{Frames, KernelLevel, Positions};
 
-pub type Result<T> = std::result::Result<T, Error>;
+pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// What can go wrong for a caller. Broken contracts between the crate's own modules, such as a
 /// slice of the wrong length, panic instead.
+///
+/// An error that has a [`source`](std::error::Error::source) does not repeat it in its own text,
+/// so print the whole chain. That goes for everything that can go wrong while loading a model.
 #[derive(Debug)]
 pub enum Error {
     /// An operation on a model file failed.
@@ -16,9 +19,7 @@ pub enum Error {
         source: std::io::Error,
     },
     /// The model file is damaged or of a kind the engine does not support.
-    Model(String),
-    /// The model file failed validation.
-    ModelFile { path: PathBuf, kind: ModelError },
+    ModelFile { path: PathBuf, source: ModelError },
     /// Not a language code Whisper knows.
     UnknownLanguage(String),
     /// An option has a value that cannot work, alone or with this model.
@@ -43,23 +44,16 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io {
-                operation,
-                path,
-                source,
-            } => write!(f, "cannot {operation} {}: {source}", path.display()),
-            Self::ModelFile { path, kind } => {
-                write!(f, "unusable model: {}: {kind}", path.display())
-            }
-            Self::Model(what) => write!(f, "unusable model: {what}"),
+                operation, path, ..
+            } => write!(f, "cannot {operation} {}", path.display()),
+            Self::ModelFile { path, .. } => write!(f, "unusable model {}", path.display()),
             Self::UnknownLanguage(code) => write!(f, "unknown language code {code:?}"),
             Self::Options(what) => write!(f, "invalid option: {what}"),
             Self::Threads {
-                requested,
-                worker,
-                source,
+                requested, worker, ..
             } => write!(
                 f,
-                "cannot start worker {worker} for a pool of {requested} threads: {source}"
+                "cannot start worker {worker} for a pool of {requested} threads"
             ),
             Self::Scores {
                 window_start,
@@ -78,12 +72,11 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io { source, .. } | Self::Threads { source, .. } => Some(source),
-            Self::ModelFile { kind, .. } => Some(kind),
-            Self::Model(_)
-            | Self::UnknownLanguage(_)
-            | Self::Options(_)
-            | Self::Scores { .. }
-            | Self::Cancelled => None,
+            Self::ModelFile { source, .. } => Some(source),
+            // The text of an option error is part of this one's.
+            Self::Options(_) | Self::UnknownLanguage(_) | Self::Scores { .. } | Self::Cancelled => {
+                None
+            }
         }
     }
 }
@@ -91,7 +84,7 @@ impl std::error::Error for Error {
 /// Invalid input to model loading, option preparation or transcription.
 #[derive(Debug)]
 pub enum OptionError {
-    UnsupportedIsa(crate::kernels::Level),
+    UnsupportedLevel(KernelLevel),
     BeamWidth {
         width: usize,
         capacity: usize,
@@ -123,8 +116,8 @@ pub enum OptionError {
 impl fmt::Display for OptionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnsupportedIsa(level) => {
-                write!(f, "this CPU does not support the {level:?} kernels")
+            Self::UnsupportedLevel(level) => {
+                write!(f, "this CPU does not support the {} kernels", level.name())
             }
             Self::BeamWidth { width, capacity } => {
                 write!(f, "beam width {width}, expected 1 to {capacity}")
@@ -170,6 +163,8 @@ impl fmt::Display for OptionError {
         }
     }
 }
+
+impl std::error::Error for OptionError {}
 
 /// Why a model file could not be loaded.
 #[derive(Debug)]
@@ -324,7 +319,7 @@ impl fmt::Display for ModelError {
                 found.0, found.1, expected.0, expected.1
             ),
             Self::TensorAxes { axes } => write!(f, "a tensor with {axes} axes"),
-            Self::TensorName { source } => write!(f, "a tensor with a damaged name: {source}"),
+            Self::TensorName { .. } => f.write_str("a tensor with a damaged name"),
             Self::TensorLayout {
                 tensor,
                 extents,
@@ -372,8 +367,8 @@ impl fmt::Display for ModelError {
 
 impl std::error::Error for ModelError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        // A filter bank's error is shown in full as this one's text.
         match self {
-            Self::MelFilters(error) => Some(error),
             Self::TensorName { source } => Some(source),
             _ => None,
         }
@@ -414,3 +409,41 @@ impl fmt::Display for MelFilterError {
 }
 
 impl std::error::Error for MelFilterError {}
+
+/// What `error` and each of its sources say, outermost first.
+#[cfg(test)]
+pub(crate) fn chain(error: &dyn std::error::Error) -> Vec<String> {
+    std::iter::successors(Some(error), |error| error.source())
+        .map(ToString::to_string)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_cause_is_told_once() {
+        let cause = || std::io::Error::other("the cause");
+        let threads = Error::Threads {
+            requested: 4,
+            worker: 2,
+            source: cause(),
+        };
+        assert_eq!(
+            chain(&threads),
+            ["cannot start worker 2 for a pool of 4 threads", "the cause"]
+        );
+        let io = Error::Io {
+            operation: "open".into(),
+            path: "model.bin".into(),
+            source: cause(),
+        };
+        assert_eq!(chain(&io), ["cannot open model.bin", "the cause"]);
+        let level = Error::Options(OptionError::UnsupportedLevel(KernelLevel::Avx2));
+        assert_eq!(
+            chain(&level),
+            ["invalid option: this CPU does not support the avx2 kernels"]
+        );
+    }
+}

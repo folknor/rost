@@ -113,7 +113,7 @@ pub(super) fn prompt(
     let special = vocab.special();
     let mut prompt = Vec::new();
     if let Some(text) = &options.prompt {
-        let tokens = vocab.encode(&format!(" {}", text.as_str()))?;
+        let tokens = vocab.encode(&format!(" {}", text.as_str()));
         let most = (limit / 2).saturating_sub(1);
         if tokens.len() > most {
             return Err(Error::Options(OptionError::PromptLength {

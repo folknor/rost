@@ -23,7 +23,7 @@ fn compare(c: &Compute, size: usize) {
     let mut pieces = vec![b"a".to_vec(); 2050];
     pieces[1023] = b"(".to_vec();
     pieces[1024] = b" ".to_vec();
-    let vocab = Vocab::new(pieces, special);
+    let vocab = Vocab::scripted(pieces, special);
     let window = Window {
         start: Frames::ZERO,
         length: ContextLength::FULL,

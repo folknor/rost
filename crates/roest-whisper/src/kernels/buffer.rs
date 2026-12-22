@@ -61,7 +61,7 @@ impl Bf16Line {
 /// The upper 16 bits of an f32, rounded to nearest with ties to even.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Bf16(pub u16);
+pub(super) struct Bf16(pub u16);
 
 impl From<f32> for Bf16 {
     fn from(x: f32) -> Self {

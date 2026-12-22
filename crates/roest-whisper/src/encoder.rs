@@ -82,11 +82,6 @@ impl EncoderState {
         let encoded = self.length.map_or(0, |length| length.positions().get());
         self.context.max(encoded)
     }
-
-    /// How much was encoded, or `None` if this holds no window.
-    pub fn length(&self) -> Option<ContextLength> {
-        self.length
-    }
 }
 
 /// Runs the encoder layers over the first `length` of `mel`, into `state`.
@@ -236,7 +231,7 @@ mod tests {
             cancel,
         )
         .expect("not cancelled");
-        assert_eq!(state.length(), Some(length(positions)));
+        assert_eq!(state.length, Some(length(positions)));
         assert_eq!(state.rows.len(), positions * STATE);
     }
 
@@ -293,7 +288,7 @@ mod tests {
                 break;
             }
             assert!(matches!(result, Err(Error::Cancelled)));
-            assert_eq!(state.length(), None);
+            assert_eq!(state.length, None);
             encoded(&tiny, &compute, 0, 6, &mut state);
             assert_eq!(reference::bits(&state.rows), expected);
             stops += 1;

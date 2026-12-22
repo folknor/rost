@@ -90,7 +90,7 @@ pub(super) fn replay(
         busy: Duration::ZERO,
         busy_on_clock: ClockTime::default(),
         jobs: 0,
-        work: roest_whisper::transcript::Work::default(),
+        work: roest_whisper::Work::default(),
         cancelled: 0,
         pieces: 0,
         text: String::new(),

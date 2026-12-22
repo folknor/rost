@@ -18,7 +18,7 @@ pub struct Rows<'a> {
 impl<'a> Rows<'a> {
     /// `count` rows of `width` values, each starting `stride` values after the one before.
     #[inline(always)]
-    pub fn strided(data: &'a [f32], layout: RowLayout) -> Self {
+    pub(crate) fn strided(data: &'a [f32], layout: RowLayout) -> Self {
         let RowLayout {
             count,
             width,

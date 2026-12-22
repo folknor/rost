@@ -12,6 +12,15 @@ debug = true
 [test]
 debug = true
 
+# Everything that `brokkr check` compiles has all features, so the engine has its `bench` module
+# there. This is what programs build: without it, and without what only it uses.
+[[lint_sweep]]
+name = "without-bench"
+packages = ["roest-whisper", "roest", "roest-cli"]
+
+# Most modules are private, and a link to one from public documentation is found by nothing else.
+[rustdoc]
+
 # `brokkr run live`: the microphone loop with the text shown live instead of typed.
 [program.live]
 bin = "rost"

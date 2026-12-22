@@ -8,8 +8,7 @@ use crate::language::Language;
 use crate::loader::tests::sample_model;
 use crate::mel::log_mel;
 use crate::options::{AverageLogProb, BeamWidth, NoSpeechProb, TemperatureLadder, Timing};
-use crate::transcript::Transcript;
-use crate::{AudioContext, Frames, Positions};
+use crate::{AudioContext, Frames, Positions, Transcript};
 
 fn fixed() -> AudioContext {
     AudioContext::Fixed(50.try_into().expect("positions"))
@@ -24,7 +23,7 @@ fn engine(threads: usize) -> Engine {
     load(threads, None)
 }
 
-fn load(threads: usize, isa: Option<Level>) -> Engine {
+fn load(threads: usize, level: Option<KernelLevel>) -> Engine {
     // Exercise the public loader, including packing the fixture for this engine.
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
     std::fs::create_dir_all(&dir).expect("test directory");
@@ -36,24 +35,23 @@ fn load(threads: usize, isa: Option<Level>) -> Engine {
     std::fs::write(&path, sample_model()).expect("write test model");
     let options = EngineOptions {
         threads: NonZeroUsize::new(threads),
-        isa,
+        level,
         ..EngineOptions::default()
     };
     let result = Engine::load(&path, &options);
     std::fs::remove_file(path).expect("remove test model");
     let loaded = result.expect("load test model");
-    assert_eq!(
-        loaded.compute().isa().level(),
-        isa.unwrap_or_else(|| Isa::detect().level())
-    );
+    let best = || Isa::detect().level();
+    assert_eq!(loaded.level(), level.unwrap_or_else(best));
+    assert_eq!(loaded.threads(), threads);
     loaded
 }
 
 #[test]
 fn the_requested_level_is_checked_before_opening_the_model() {
-    for level in Level::ALL {
+    for level in KernelLevel::ALL {
         let options = EngineOptions {
-            isa: Some(level),
+            level: Some(level),
             threads: Some(NonZeroUsize::MIN),
             ..EngineOptions::default()
         };
@@ -63,7 +61,7 @@ fn the_requested_level_is_checked_before_opening_the_model() {
         } else {
             assert!(matches!(
                 result,
-                Err(Error::Options(OptionError::UnsupportedIsa(requested))) if requested == level
+                Err(Error::Options(OptionError::UnsupportedLevel(requested))) if requested == level
             ));
         }
     }
@@ -415,6 +413,23 @@ fn the_caller_can_stop_it_at_any_point() {
     }
     // Three windows with at least two layers each.
     assert!(stops > 6, "{stops}");
+}
+
+/// Nothing comes out of it but the time it takes, so this only shows that it does the whole way for
+/// clips of any length, also with the buffers of a longer one.
+#[cfg(feature = "bench")]
+#[test]
+fn a_first_window_is_made_ready_whatever_the_clip() {
+    let engine = engine(2);
+    let length = 50.try_into().expect("positions");
+    let mut first = FirstWindow::new(&engine, length, BeamWidth::GREEDY);
+    for frames in [350, 1, 0] {
+        let mut heard = 0;
+        first
+            .run(&sound(frames), || heard += 1)
+            .expect("nothing stops it");
+        assert_eq!(heard, 1);
+    }
 }
 
 #[test]

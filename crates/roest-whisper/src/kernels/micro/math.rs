@@ -4,6 +4,7 @@ entry! {
     layer_norm => layer_norm_body(norm: &LayerNorm, x: &[f32], out: &mut [f32])
 }
 entry! {
+    #[cfg(any(test, feature = "bench"))]
     gelu => gelu_body(x: &mut [f32])
 }
 entry! {
@@ -121,6 +122,7 @@ pub(super) fn gelu_of<S: Simd>(s: S, x: S::F) -> S::F {
     s.sub(s.max(x, zero), s.mul(size, tail))
 }
 
+#[cfg(any(test, feature = "bench"))]
 #[inline(always)]
 fn gelu_body<S: Simd>(s: S, x: &mut [f32]) {
     for x in x.chunks_mut(LANES) {

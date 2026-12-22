@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::cancel::Cancel;
-use crate::cpu::{Isa, Level, physical_cores};
+use crate::cpu::{Isa, KernelLevel, physical_cores};
 use crate::decoding::{Draft, Plan};
 use crate::error::{Error, OptionError, Result};
 use crate::kernels::{CacheFormat, Compute};
@@ -12,9 +12,11 @@ use crate::loader::{self, WeightFormat};
 use crate::mel::Input;
 use crate::model::Model;
 use crate::options::{PreviewOptions, TranscribeOptions};
-use crate::transcript::TranscriptionReport;
+use crate::report::TranscriptionReport;
 
 mod clip;
+#[cfg(feature = "bench")]
+mod first_window;
 mod pass;
 mod recovery;
 #[cfg(test)]
@@ -22,6 +24,8 @@ mod tests;
 mod windows;
 
 pub use clip::GrowingClip;
+#[cfg(feature = "bench")]
+pub use first_window::FirstWindow;
 use pass::{Pass, Workspace};
 use windows::transcribe_windows;
 
@@ -32,7 +36,7 @@ pub struct EngineOptions {
     /// Select a kernel level for this engine, including score reductions.
     /// Defaults to the best supported level. Loading fails if the CPU lacks
     /// the requested instructions. This does not change the compiler target.
-    pub isa: Option<Level>,
+    pub level: Option<KernelLevel>,
     /// Threads that compute, the calling one included. By default one per physical core when known,
     /// otherwise one per logical CPU. A second thread on a core adds nothing to kernels that
     /// keep its arithmetic units busy.
@@ -71,12 +75,7 @@ pub struct PreparedPreview(PreparedOptions);
 
 impl Engine {
     pub fn load(path: &Path, options: &EngineOptions) -> Result<Self> {
-        let isa = match options.isa {
-            Some(level) => {
-                Isa::new(level).ok_or(Error::Options(OptionError::UnsupportedIsa(level)))?
-            }
-            None => Isa::detect(),
-        };
+        let isa = options.level.map_or_else(|| Ok(Isa::detect()), Isa::new)?;
         let file = loader::open(path)?;
         let threads = options.threads.unwrap_or_else(physical_cores);
         let compute = Compute::new(isa, threads)?;
@@ -95,12 +94,14 @@ impl Engine {
         })
     }
 
-    pub fn model(&self) -> &Model {
-        &self.model
+    /// The level of the kernels it computes with.
+    pub fn level(&self) -> KernelLevel {
+        self.compute.isa().level()
     }
 
-    pub fn compute(&self) -> &Compute {
-        &self.compute
+    /// The threads it computes with, the calling one included.
+    pub fn threads(&self) -> usize {
+        self.compute.threads()
     }
 
     /// Check the language, tokenize the prompt and resolve the search limits once.

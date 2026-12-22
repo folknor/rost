@@ -2,9 +2,11 @@
 
 use std::num::NonZeroUsize;
 
-/// Vector instructions, from least to most.
+use crate::error::{Error, OptionError, Result};
+
+/// The instructions the kernels are written for, from least to most.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Level {
+pub enum KernelLevel {
     /// Plain Rust, the reference for the others.
     Scalar,
     /// AVX for floats, and 128-bit SSSE3 and SSE4.1 for integers: Sandy Bridge. There is no FMA and
@@ -14,9 +16,14 @@ pub enum Level {
     Avx2,
 }
 
-impl Level {
+impl KernelLevel {
     /// From least to most, whether or not this CPU has them.
     pub const ALL: [Self; 3] = [Self::Scalar, Self::Avx, Self::Avx2];
+
+    /// The highest this CPU supports, which is what an engine uses if not told otherwise.
+    pub fn detect() -> Self {
+        Isa::detect().level()
+    }
 
     /// The name to choose a level by, on a command line or in a config file.
     pub fn name(self) -> &'static str {
@@ -28,7 +35,7 @@ impl Level {
     }
 }
 
-/// Proof that this CPU has the instructions of a [`Level`].
+/// Proof that this CPU has the instructions of a [`KernelLevel`].
 ///
 /// Scalar needs no special instructions. Vector proofs can only be obtained
 /// by asking this CPU which instructions it supports.
@@ -59,48 +66,52 @@ impl Isa {
     }
 
     /// `level`, if this CPU has it. Lets tests and benchmarks run the kernels of older CPUs.
-    pub fn new(level: Level) -> Option<Self> {
+    pub fn new(level: KernelLevel) -> Result<Self> {
         if !supported(level) {
-            return None;
+            return Err(Error::Options(OptionError::UnsupportedLevel(level)));
         }
-        Some(match level {
-            Level::Scalar => Self::Scalar,
-            Level::Avx => Self::Vector(VectorIsa::Avx(Avx(()))),
-            Level::Avx2 => Self::Vector(VectorIsa::Avx2(Avx2(()))),
+        Ok(match level {
+            KernelLevel::Scalar => Self::Scalar,
+            KernelLevel::Avx => Self::Vector(VectorIsa::Avx(Avx(()))),
+            KernelLevel::Avx2 => Self::Vector(VectorIsa::Avx2(Avx2(()))),
         })
     }
 
     /// All levels this CPU supports, from least to most.
-    pub(crate) fn all() -> impl DoubleEndedIterator<Item = Self> {
-        Level::ALL.into_iter().filter_map(Self::new)
+    pub fn all() -> impl DoubleEndedIterator<Item = Self> {
+        KernelLevel::ALL
+            .into_iter()
+            .filter_map(|level| Self::new(level).ok())
     }
 
-    pub fn level(self) -> Level {
+    pub fn level(self) -> KernelLevel {
         match self {
-            Self::Scalar => Level::Scalar,
-            Self::Vector(VectorIsa::Avx(_)) => Level::Avx,
-            Self::Vector(VectorIsa::Avx2(_)) => Level::Avx2,
+            Self::Scalar => KernelLevel::Scalar,
+            Self::Vector(VectorIsa::Avx(_)) => KernelLevel::Avx,
+            Self::Vector(VectorIsa::Avx2(_)) => KernelLevel::Avx2,
         }
     }
 }
 
 #[cfg(target_arch = "x86_64")]
-fn supported(level: Level) -> bool {
+fn supported(level: KernelLevel) -> bool {
     let avx = || {
         is_x86_feature_detected!("avx")
             && is_x86_feature_detected!("ssse3")
             && is_x86_feature_detected!("sse4.1")
     };
     match level {
-        Level::Scalar => true,
-        Level::Avx => avx(),
-        Level::Avx2 => avx() && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma"),
+        KernelLevel::Scalar => true,
+        KernelLevel::Avx => avx(),
+        KernelLevel::Avx2 => {
+            avx() && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
+        }
     }
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-fn supported(level: Level) -> bool {
-    level == Level::Scalar
+fn supported(level: KernelLevel) -> bool {
+    level == KernelLevel::Scalar
 }
 
 /// One thread per physical core where the topology is available, otherwise
@@ -153,11 +164,11 @@ mod tests {
 
     #[test]
     fn the_best_level_is_detected() {
-        assert_eq!(Level::ALL[0], Level::Scalar);
-        assert!(Level::ALL.is_sorted_by(|a, b| a < b));
+        assert_eq!(KernelLevel::ALL[0], KernelLevel::Scalar);
+        assert!(KernelLevel::ALL.is_sorted_by(|a, b| a < b));
         let best = Isa::detect().level();
-        for level in Level::ALL {
-            assert_eq!(Isa::new(level).is_some(), level <= best);
+        for level in KernelLevel::ALL {
+            assert_eq!(Isa::new(level).is_ok(), level <= best);
         }
     }
 

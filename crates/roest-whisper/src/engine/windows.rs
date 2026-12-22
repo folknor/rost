@@ -2,8 +2,7 @@
 
 use crate::decoding::{DecodedWindow, Window};
 use crate::error::Result;
-use crate::transcript::Transcript;
-use crate::{AudioContext, Frames, WindowReport};
+use crate::{AudioContext, Frames, Transcript, WindowReport};
 
 /// What the windows of a clip gave together.
 #[derive(Debug, Default)]
@@ -50,7 +49,7 @@ mod tests {
     use super::*;
     use crate::Positions;
     use crate::error::Error;
-    use crate::transcript::WindowSegment;
+    use crate::report::WindowSegment;
 
     fn fixed() -> AudioContext {
         AudioContext::Fixed(50.try_into().expect("positions"))

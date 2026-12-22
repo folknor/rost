@@ -12,10 +12,10 @@ use crate::Frames;
 use crate::cancel::Cancel;
 use crate::error::Result;
 use crate::kernels::Isa;
+use crate::report::WindowSegment;
 use crate::token_model::TokenModel;
 pub use crate::token_model::Window;
 use crate::token_model::scoring::{InvalidScores, Rules, index};
-use crate::transcript::WindowSegment;
 use crate::vocab::Vocab;
 #[cfg(test)]
 use crate::{Error, TranscribeOptions};

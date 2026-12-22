@@ -65,7 +65,7 @@ the final text does not depend on that.
 The root `Cargo.toml` is a virtual workspace manifest. Version and shared metadata are in its `[workspace.package]`, and every crate inherits them.
 
 - **crates/roest-cli/** - The program, package `roest-cli`, binary `rost`. Everything is in its library target `roest_cli` (`src/lib.rs`, not an API); `src/main.rs` only calls `roest_cli::run()`. Targets are declared, not discovered
-- **crates/roest-whisper/** - Whisper speech-to-text library in pure Rust, shared with a second program on a CPU without AVX2. No dependencies, no C
+- **crates/roest-whisper/** - Whisper speech-to-text library in pure Rust, shared with a second program on a CPU without AVX2. No dependencies, no C. Its modules are private: programs use what `lib.rs` exports, and `rost-bench` gets single stages and kernels from `src/bench.rs` through the feature `bench`
 - **crates/roest/** - The rest of the library, one module per Cargo feature of the same name. Depends only on `roest-whisper` (for `transcribe` and thus `live`)
   - `src/audio.rs` - The sample rate, conversion to and from 16-bit samples, and time in a stream, for every module
   - `src/onnx/` - Reads what is in an ONNX file, without running it. Private to the crate. `roest::fnv1a` lives in `src/digest.rs` and also serves benchmarks

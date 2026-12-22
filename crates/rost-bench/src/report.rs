@@ -3,6 +3,8 @@
 
 use std::time::Duration;
 
+use roest_whisper::{Engine, KernelLevel};
+
 use crate::digest::Digest;
 
 /// The version of [`Encode`], [`Transcribe`] and [`Live`].
@@ -15,15 +17,19 @@ pub fn micros(time: Duration) -> u64 {
     u64::try_from(time.as_micros()).unwrap_or(u64::MAX)
 }
 
-pub fn build(isa: roest_whisper::kernels::Isa) -> String {
-    use roest_whisper::kernels::Level;
-    // Keep the spellings used by historical records independent of Debug.
-    let name = match isa.level() {
-        Level::Scalar => "Scalar",
-        Level::Avx => "Avx",
-        Level::Avx2 => "Avx2",
+pub fn build(engine: &Engine) -> String {
+    // Keep the spellings used by historical records independent of Debug and of the level's name.
+    let name = match engine.level() {
+        KernelLevel::Scalar => "Scalar",
+        KernelLevel::Avx => "Avx",
+        KernelLevel::Avx2 => "Avx2",
     };
     format!("rost-whisper, {name}")
+}
+
+/// What an engine computes with, for people.
+pub fn compute(engine: &Engine) -> String {
+    format!("{}, {} threads", engine.level().name(), engine.threads())
 }
 
 #[derive(Default, serde::Serialize)]
@@ -119,9 +125,9 @@ pub struct LivePass {
     pub revisions: usize,
 }
 
-impl From<roest_whisper::transcript::Work> for Work {
-    fn from(counts: roest_whisper::transcript::Work) -> Self {
-        let roest_whisper::transcript::Work {
+impl From<roest_whisper::Work> for Work {
+    fn from(counts: roest_whisper::Work) -> Self {
+        let roest_whisper::Work {
             windows,
             overlap_frames,
             fallbacks,
