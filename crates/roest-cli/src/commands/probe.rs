@@ -51,7 +51,7 @@ pub(crate) fn run_probe_vad(path: &std::path::Path, config: &config::VadConfig) 
 
 pub(crate) fn run_probe_wakeword(
     path: &std::path::Path,
-    config: &config::WakeConfig<'_>,
+    config: &config::WordsConfig,
 ) -> Result<()> {
     let samples = roest::wav::read(path)?;
     info!(

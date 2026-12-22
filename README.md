@@ -98,8 +98,8 @@ Røst reads `--config FILE` when supplied. Otherwise it looks for
 `XDG_CONFIG_HOME` is unset or relative), then `./config.toml`. For example,
 `rost --config /path/to/config.toml live-test` works from any directory.
 
-Relative model and wake sound paths, including the default wake and VAD model
-paths, are relative to the selected config file's directory. The repository's
+Røst resolves the word model directory, VAD and STT model paths, and wake sound
+path from the selected config file's directory, including defaults. The repository's
 `config.toml` therefore works with the repository's `models/` layout. For an
 installed config, put the models relative to that file or set absolute paths.
 
@@ -140,14 +140,31 @@ default.
 Configuration tables reject unknown keys. Sound volume and explicit word
 thresholds must be between 0 and 1 inclusive.
 
-### Wake word
+### Wake, submit and cancel words
+
+All three words share the mel and embedding models in `models_dir`. The default
+is `models/wake_word` beside the config file, so you can start with just
+`[words.wake]`. Whenever you configure words, the wake word is required.
 
 ```toml
-[wake_word]
+[words]
+models_dir = "./models/wake_word"
+
+[words.wake]
 model = "hey_jarvis_v0.1"
 threshold = 0.5
-models_dir = "./models/wake_word"
+
+# The next two tables are optional. Include only classifiers you have.
+[words.submit]
+model = "custom/thank_you"
+
+[words.cancel]
+model = "never_mind"
 ```
+
+For each `model`, give a name or a path relative to `models_dir`, or an absolute
+path. Leave off `.onnx`. For example, the submit word above loads
+`models/wake_word/custom/thank_you.onnx` relative to the config file.
 
 For each wake, submit or cancel classifier, a JSON file beside the ONNX file can
 set its confidence cutoff. For example, place `hey_jarvis.json` beside
@@ -157,6 +174,14 @@ configured threshold. If the file or cutoff is absent, røst uses the configured
 threshold, defaulting to 0.5.
 Lower confidence cutoffs trigger more readily. The ONNX classifier defines its
 input window.
+
+The submit word sends speech to STT immediately, skipping the silence timeout.
+Pause briefly (about 0.3 s) before the submit word so that røst can leave it
+out of the typed text. Røst treats everything after the last such pause as the
+submit word if it began less than 2 s before recognition. Without a pause røst
+cannot tell where the word begins and types it too.
+
+The cancel word discards captured speech and returns røst to idle.
 
 ### End of speech
 
@@ -170,30 +195,6 @@ no_speech_timeout_ms = 5000    # stop listening if nobody has spoken by then
 ```
 
 VAD durations must be positive. Omitting `silence_duration_ms` uses 2000 ms.
-
-### Submit word (optional)
-
-Detected during listening to immediately submit speech to STT, skipping the silence timeout:
-
-```toml
-[submit_word]
-model = "thank_you"
-threshold = 0.5
-models_dir = "./models/wake_word"
-```
-
-Pause briefly (about 0.3 s) before the submit word, so that it is not typed along with the text. Whatever you say after the last such pause is taken to be the submit word, if it began less than 2 s before the word was recognized. Without a pause røst cannot tell where the word begins, and types it too.
-
-### Cancel word (optional)
-
-Detected during listening to discard captured speech and return to idle:
-
-```toml
-[cancel_word]
-model = "never_mind"
-threshold = 0.5
-models_dir = "./models/wake_word"
-```
 
 ### STT
 Optional `vocabulary` entries must contain text and have no leading or trailing

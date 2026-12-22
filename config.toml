@@ -4,11 +4,13 @@ output_device = "default"
 # wake_sound = "/path/to/wake.wav"       # WAV, MP3, Ogg, FLAC, MP4 or AAC played on wake word detection
 sound_volume = 1.0                       # sound effects volume (0.0-1.0)
 
-[wake_word]
+[words]
+models_dir = "./models/wake_word"
+
+[words.wake]
 model = "hey_jarvis_v0.1"
 # Fallback when the classifier JSON sidecar has no probability_cutoff.
 threshold = 0.5
-models_dir = "./models/wake_word"
 
 [vad]
 model_path = "./models/vad/silero_vad.onnx"

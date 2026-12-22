@@ -13,24 +13,16 @@ use serde::{Deserialize, Deserializer};
 #[serde(deny_unknown_fields)]
 pub struct Config {
     audio: Option<AudioConfig>,
-    wake_word: Option<WakeWordConfig>,
-    submit_word: Option<WakeWordConfig>,
-    cancel_word: Option<WakeWordConfig>,
+    words: Option<WordsConfig>,
     vad: Option<VadConfig>,
     stt: Option<SttConfig>,
     #[serde(skip)]
     default_vad: VadConfig,
 }
 
-pub(crate) struct WakeConfig<'a> {
-    pub wake: &'a WakeWordConfig,
-    pub submit: Option<&'a WakeWordConfig>,
-    pub cancel: Option<&'a WakeWordConfig>,
-}
-
 pub(crate) struct ListenConfig<'a> {
     pub vad: &'a VadConfig,
-    pub words: WakeConfig<'a>,
+    pub words: &'a WordsConfig,
 }
 
 impl Config {
@@ -46,15 +38,8 @@ impl Config {
         let mut config: Self = toml::from_str(&contents)
             .with_context(|| format!("Failed to parse {}", file.display()))?;
         let base = file.parent().expect("absolute config file has a parent");
-        for word in [
-            &mut config.wake_word,
-            &mut config.submit_word,
-            &mut config.cancel_word,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            word.models_dir = base.join(&word.models_dir);
+        if let Some(words) = &mut config.words {
+            words.models_dir = base.join(&words.models_dir);
         }
         if let Some(sound) = config
             .audio
@@ -114,15 +99,8 @@ impl Config {
         self.vad.as_ref().unwrap_or(&self.default_vad)
     }
 
-    pub(crate) fn words(&self) -> Result<WakeConfig<'_>> {
-        Ok(WakeConfig {
-            wake: self
-                .wake_word
-                .as_ref()
-                .context("Missing [wake_word] section")?,
-            submit: self.submit_word.as_ref(),
-            cancel: self.cancel_word.as_ref(),
-        })
+    pub(crate) fn words(&self) -> Result<&WordsConfig> {
+        self.words.as_ref().context("Missing [words.wake] section")
     }
 
     pub(crate) fn listen(&self) -> Result<ListenConfig<'_>> {
@@ -149,53 +127,55 @@ pub struct AudioConfig {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct WakeWordConfig {
-    pub model: String,
-    /// Confidence cutoff used when the classifier has no manifest cutoff.
-    #[serde(default, deserialize_with = "crate::wakeword::probability")]
-    pub threshold: Option<roest::Probability>,
-    /// Directory holding the classifier. The shared mel and embedding models
-    /// are loaded from the wake word's directory only.
+pub struct WordsConfig {
+    /// Shared mel and embedding models and the base for classifier paths.
     #[serde(default = "default_models_dir")]
     pub models_dir: PathBuf,
+    pub wake: WordConfig,
+    pub submit: Option<WordConfig>,
+    pub cancel: Option<WordConfig>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct WordConfig {
+    pub model: String,
+    /// Confidence cutoff used when the classifier has no manifest cutoff.
+    #[serde(default, deserialize_with = "crate::wakeword::probability")]
+    pub threshold: Option<roest::Probability>,
+}
+
+impl WordConfig {
+    pub fn path_in(&self, models_dir: &Path) -> PathBuf {
+        // Dots in a name like hey_jarvis_v0.1 belong to the model.
+        models_dir.join(format!("{}.onnx", self.model))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct VadConfig {
-    #[serde(default = "default_vad_model")]
     pub model_path: PathBuf,
-    #[serde(default, deserialize_with = "threshold")]
+    #[serde(deserialize_with = "threshold")]
     pub speech_threshold: Threshold,
-    #[serde(
-        rename = "silence_duration_ms",
-        default = "default_silence",
-        deserialize_with = "positive_ms"
-    )]
-    pub silence: Duration,
-    #[serde(
-        rename = "min_speech_duration_ms",
-        default = "default_min_speech",
-        deserialize_with = "positive_ms"
-    )]
-    pub min_speech: Duration,
+    #[serde(rename = "silence_duration_ms", deserialize_with = "positive_ms")]
+    silence: Duration,
+    #[serde(rename = "min_speech_duration_ms", deserialize_with = "positive_ms")]
+    min_speech: Duration,
     /// Stop listening when no speech has begun this long after the wake word.
-    #[serde(
-        rename = "no_speech_timeout_ms",
-        default = "default_no_speech_timeout",
-        deserialize_with = "positive_ms"
-    )]
-    pub no_speech_timeout: Duration,
+    #[serde(rename = "no_speech_timeout_ms", deserialize_with = "positive_ms")]
+    no_speech_timeout: Duration,
 }
 
 impl Default for VadConfig {
     fn default() -> Self {
+        let endpoint = EndpointOptions::default();
         Self {
-            model_path: default_vad_model(),
-            speech_threshold: Threshold::default(),
-            silence: default_silence(),
-            min_speech: default_min_speech(),
-            no_speech_timeout: default_no_speech_timeout(),
+            model_path: "models/vad/silero_vad.onnx".into(),
+            speech_threshold: endpoint.threshold,
+            silence: endpoint.silence,
+            min_speech: endpoint.min_speech,
+            no_speech_timeout: endpoint.no_speech_timeout,
         }
     }
 }
@@ -205,14 +185,13 @@ impl VadConfig {
         self.model_path = base.join(&self.model_path);
     }
 
-    /// When a recording of at most `max` is over.
-    pub fn endpoint(&self, max: Duration) -> EndpointOptions {
+    pub fn endpoint(&self) -> EndpointOptions {
         EndpointOptions {
             threshold: self.speech_threshold,
             silence: self.silence,
             min_speech: self.min_speech,
             no_speech_timeout: self.no_speech_timeout,
-            max,
+            ..EndpointOptions::default()
         }
     }
 }
@@ -276,18 +255,6 @@ fn device_choice<'de, D: Deserializer<'de>>(deserializer: D) -> Result<DeviceCho
 fn default_models_dir() -> PathBuf {
     "models/wake_word".into()
 }
-fn default_vad_model() -> PathBuf {
-    "models/vad/silero_vad.onnx".into()
-}
-fn default_silence() -> Duration {
-    Duration::from_secs(2)
-}
-fn default_min_speech() -> Duration {
-    Duration::from_millis(250)
-}
-fn default_no_speech_timeout() -> Duration {
-    Duration::from_secs(5)
-}
 fn default_language() -> Language {
     policy::LANGUAGE
 }
@@ -347,7 +314,7 @@ mod tests {
         let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
         let file = folder.path().join("custom.toml");
         let contents = "[audio]\nwake_sound = 'chime.wav'\n[stt]\nmodel_path = '/whisper.bin'\n\
-                        [wake_word]\nmodel = 'wake'\n[submit_word]\nmodel = 'submit'\nmodels_dir = 'words'";
+                        [words.wake]\nmodel = 'hey_jarvis_v0.1'";
         std::fs::write(&file, contents)?;
         let config = Config::load(Some(&file))?;
         assert_eq!(
@@ -355,25 +322,83 @@ mod tests {
             Some(folder.path().join("chime.wav").as_path())
         );
         assert_eq!(config.stt()?.model_path, Path::new("/whisper.bin"));
+        let words = config.words()?;
+        assert_eq!(words.models_dir, folder.path().join("models/wake_word"));
         assert_eq!(
-            config.words()?.wake.models_dir,
-            folder.path().join("models/wake_word")
-        );
-        assert_eq!(
-            config
-                .words()?
-                .submit
-                .context("missing submit word")?
-                .models_dir,
-            folder.path().join("words")
+            words.wake.path_in(&words.models_dir),
+            words.models_dir.join("hey_jarvis_v0.1.onnx")
         );
         assert!(config.vad().is_err());
         assert_eq!(
             config.transcribe_vad().model_path,
             folder.path().join("models/vad/silero_vad.onnx")
         );
-        std::fs::write(&file, format!("{contents}\n[wkae_word]\nmodel = 'typo'"))?;
+        std::fs::write(&file, format!("{contents}\n[wake_word]\nmodel = 'old'"))?;
         assert!(Config::load(Some(&file)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn words_share_a_directory_but_allow_absolute_model_paths() -> Result<()> {
+        let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let file = folder.path().join("custom.toml");
+        std::fs::write(
+            &file,
+            "
+            [words]
+            models_dir = 'detectors'
+            [words.wake]
+            model = 'wake'
+            [words.submit]
+            model = 'custom/thank_you'
+            [words.cancel]
+            model = '/elsewhere/cancel'
+        ",
+        )?;
+        let config = Config::load(Some(&file))?;
+        let words = config.words()?;
+        let dir = &words.models_dir;
+        assert_eq!(*dir, folder.path().join("detectors"));
+        let submit = words.submit.as_ref().context("missing submit word")?;
+        let cancel = words.cancel.as_ref().context("missing cancel word")?;
+        assert_eq!(submit.path_in(dir), dir.join("custom/thank_you.onnx"));
+        assert_eq!(cancel.path_in(dir), Path::new("/elsewhere/cancel.onnx"));
+        Ok(())
+    }
+
+    #[test]
+    fn words_are_optional_but_must_be_valid_even_for_transcribe() -> Result<()> {
+        let stt = "[stt]\nmodel_path = 'model'";
+        let config: Config = toml::from_str(stt)?;
+        assert!(config.words().is_err());
+        for input in [
+            "[words.submit]\nmodel = 'submit'",
+            "[words]\nmodel_dir = 'typo'\n[words.wake]\nmodel = 'wake'",
+            "[words.wake]\nmodel = 'wake'\nmodels_dir = 'old'",
+        ] {
+            assert!(
+                toml::from_str::<Config>(&format!("{stt}\n{input}")).is_err(),
+                "{input}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vad_settings_override_only_the_supplied_endpoint_fields() -> Result<()> {
+        let defaults = EndpointOptions::default();
+        for input in ["", "[vad]"] {
+            let config: Config = toml::from_str(input)?;
+            assert_eq!(config.transcribe_vad().endpoint(), defaults);
+        }
+        let vad: VadConfig = toml::from_str("silence_duration_ms = 1234")?;
+        assert_eq!(
+            vad.endpoint(),
+            EndpointOptions {
+                silence: Duration::from_millis(1234),
+                ..defaults
+            }
+        );
         Ok(())
     }
 
@@ -413,7 +438,7 @@ mod tests {
         ] {
             assert!(toml::from_str::<VadConfig>(input).is_err());
         }
-        assert!(toml::from_str::<WakeWordConfig>("model = 'word'\nthreshold = 5").is_err());
+        assert!(toml::from_str::<WordConfig>("model = 'word'\nthreshold = 5").is_err());
         for input in ["language = 'nb'", "beam_size = 0", "beam_size = 9"] {
             assert!(stt(input).is_err(), "{input}");
         }

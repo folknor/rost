@@ -5,25 +5,26 @@
 use anyhow::Result;
 use roest::Probability;
 use roest::listen::{Classification, Roles, Score, WakeWords, Word, WordObservation, Words};
-use roest::wake::{Classifier, ThresholdSource};
+use roest::wake::{Classifier, FrontEnd, ThresholdSource};
 use serde::{Deserialize, Deserializer};
 use tracing::{debug, info, warn};
 
-use crate::config::{WakeConfig, WakeWordConfig};
+use crate::config::{WordConfig, WordsConfig};
 
-/// Load the shared models from the wake word's directory, then each word.
-pub fn load(config: &WakeConfig<'_>) -> Result<WakeWords> {
-    let front_end = crate::embedding::load(&config.wake.models_dir)?;
+pub fn load(config: &WordsConfig) -> Result<WakeWords> {
+    info!(path = %config.models_dir.display(), "Loading embedding models");
+    let front_end = FrontEnd::load(&config.models_dir)?;
+    let load_word = |word| load_classifier(word, &config.models_dir);
     let words = Words {
-        wake: word(config.wake)?,
-        submit: config.submit.map(word).transpose()?,
-        cancel: config.cancel.map(word).transpose()?,
+        wake: load_word(&config.wake)?,
+        submit: config.submit.as_ref().map(load_word).transpose()?,
+        cancel: config.cancel.as_ref().map(load_word).transpose()?,
     };
     Ok(WakeWords::new(front_end, words))
 }
 
-fn word(config: &WakeWordConfig) -> Result<Word> {
-    let path = config.models_dir.join(format!("{}.onnx", config.model));
+fn load_classifier(config: &WordConfig, models_dir: &std::path::Path) -> Result<Word> {
+    let path = config.path_in(models_dir);
     let classifier = Classifier::load(&path)?;
     let source = ThresholdSource::load(&path, config.threshold, manifest_cutoff)?;
     if let ThresholdSource::Manifest(cutoff) = source

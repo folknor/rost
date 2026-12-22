@@ -14,7 +14,6 @@ mod audio;
 mod commands;
 mod config;
 mod devices;
-mod embedding;
 mod env;
 mod listener;
 mod live_test;
@@ -137,7 +136,7 @@ pub fn run() -> Result<()> {
     match cli.command {
         Some(Command::Transcribe { path }) => commands::transcribe::run_transcribe(&path, &config),
         Some(Command::ProbeWakeword { path }) => {
-            commands::probe::run_probe_wakeword(&path, &config.words()?)
+            commands::probe::run_probe_wakeword(&path, config.words()?)
         }
         Some(Command::ProbeVad { path }) => commands::probe::run_probe_vad(&path, config.vad()?),
         Some(Command::ProbeDictation { path }) => {

@@ -3,7 +3,6 @@
 
 use anyhow::{Context, Result};
 use roest::listen::{Dropped, Kept, Observation, WakeWords};
-use roest::vad::EndpointOptions;
 use tracing::{info, warn};
 
 pub use roest::listen::Listener;
@@ -16,15 +15,13 @@ use crate::wakeword::WakeDiag;
 /// than its window of 30s at once, so a long dictation is cut into pieces that
 /// fit, at pauses if there are any.
 pub fn new(config: &ListenConfig<'_>) -> Result<Listener> {
-    let words = crate::wakeword::load(&config.words)
+    let words = crate::wakeword::load(config.words)
         .context("Failed to initialize wake, submit and cancel word detection")?;
     let vad = crate::vad::load(config.vad)
         .context("Failed to initialize Silero VAD")?
         .stream();
-    // The config has no setting for the longest dictation.
-    let endpoint = config.vad.endpoint(EndpointOptions::default().max);
     let mut diag = ListenerDiag::new(&words);
-    Ok(Listener::new(words, vad, endpoint)
+    Ok(Listener::new(words, vad, config.vad.endpoint())
         .with_observer(move |_, observation| diag.observe(observation)))
 }
 
