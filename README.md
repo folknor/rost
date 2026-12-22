@@ -20,7 +20,7 @@ mic → wake word (ONNX) → VAD (Silero) → STT (nb-whisper) → ydotool type 
 
 A **cancel word** can discard captured speech mid-sentence and return to idle.
 
-A dictation can last up to 5 minutes. Whisper hears at most 30 seconds at a time, so a longer one is cut, at a pause if there is one, and transcribed while you speak. Nothing is typed before the dictation is over. If part of it could not be transcribed, `[...]` is typed in its place.
+A dictation can last up to 5 minutes. Whisper hears at most 30 seconds at a time, so a longer one is cut, at a pause if there is one, and transcribed while you speak. Nothing is typed before the dictation is over. If part of it could not be transcribed, røst logs the cause and types `[...]` in its place. If no piece has text, it types nothing.
 
 If the microphone disappears, røst types what it heard until then and keeps trying to open the microphone again.
 
@@ -220,6 +220,8 @@ beam_size = 5     # texts the search keeps at a time (1-8), with 1 for greedy de
 `brokkr run -- probe-dictation recording.wav` runs a 16 kHz mono WAV through the same driver and prints what would be typed.
 
 The cancel word discards only the dictation being recorded. If transcription falls so far behind that audio no longer fits in the driver's queue, the dictation going on ends as interrupted. Once a dictation is over, saying the wake word again does not take its text back. Finished dictations are typed in order.
+
+If either driver thread panics, røst and `live-test` stop with the panic. The microphone recovery loop handles audio interruptions only.
 
 Keep the intended window focused until typing finishes. If you switch windows while a dictation is pending, its text can land in the new window. Ctrl+C cancels pending work, with a last check just before typing. After the final check, `ydotool` may keep typing even after røst exits.
 

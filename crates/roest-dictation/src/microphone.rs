@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
-use roest::live::Dictation;
+use roest::live::{Dictation, PushError};
 use tracing::{debug, info, warn};
 
 use crate::{audio, devices};
@@ -22,13 +22,13 @@ pub(crate) fn listen(
         audio::AudioStream::recv,
         |audio_stream, received| {
             match received {
-                Ok(chunk) => {
-                    if dictation.push(&chunk).is_err() {
-                        warn!(
-                            "Audio comes faster than it is handled. The dictation going on is cut short"
-                        );
-                    }
-                }
+                Ok(chunk) => match dictation.push(&chunk) {
+                    Ok(()) => {}
+                    Err(PushError::Overflow) => warn!(
+                        "Audio comes faster than it is handled. The dictation going on is cut short"
+                    ),
+                    Err(PushError::Stopped) => shutdown.store(true, Ordering::SeqCst),
+                },
                 Err(e) => {
                     warn!(microphone = %audio_stream.device_name(), error = %format_args!("{e:#}"), "Audio interrupted. Opening the microphone again");
                     dictation.lost();
@@ -45,7 +45,7 @@ pub(crate) fn listen(
             refresh();
         },
     );
-    info!("Ctrl+C received, shutting down...");
+    info!("Stopping microphone capture");
 }
 
 /// A handler may reopen the stream. Check shutdown again before waiting for

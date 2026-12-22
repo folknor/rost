@@ -9,6 +9,10 @@
 //! with [`Update::Done`] or [`Update::Abandoned`]. `Done` gives the
 //! [`FinalText`](crate::transcribe::FinalText) and the last snapshot shown, if any. The two can differ.
 //!
+//! A driver thread panic sets [`Settings::shutdown`], abandons open dictations and closes the
+//! updates. [`Dictation::push`] returns [`PushError::Stopped`]. Joining or dropping the driver
+//! propagates the panic.
+//!
 //! What the final text is:
 //!
 //! - If the frame that fills a 28 s piece does not end the dictation, the listener cuts at the
@@ -23,6 +27,7 @@
 //! - Each piece is cleaned by [`Cleaner`](crate::transcribe::Cleaner). A piece whose final failed is
 //!   [`PieceText::Failed`](crate::transcribe::PieceText::Failed), which
 //!   [`FinalText::render`](crate::transcribe::FinalText::render) marks.
+//!   [`FinalText::failures`](crate::transcribe::FinalText::failures) gives the cause of each gap.
 //!
 //! What is shown while someone speaks:
 //!
@@ -54,8 +59,8 @@ use crate::transcribe::join;
 
 pub use crate::listen::{DictationId, Dropped, Kept, Lost};
 pub use dictation::{
-    Decoders, Diagnostic, Dictation, JobOutcome, Overflow, PreviewPolicy, Settings, Source, Update,
-    Updates,
+    Decoders, Diagnostic, Dictation, JobOutcome, PreviewPolicy, PushError, Settings, Source,
+    Update, Updates,
 };
 use job::Job;
 use listener::{ListenerEvent, LiveListener};

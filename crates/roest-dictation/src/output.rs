@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 
 use anyhow::{Context, Result};
 use crossbeam_channel::Receiver;
-use roest::live::{DictationId, Update, Updates};
+use roest::live::{DictationId, Dropped, Update, Updates};
 use tracing::{debug, error, info};
 
 use crate::playback::AudioPlayer;
@@ -54,14 +54,20 @@ pub fn spawn(
                     }
                     Update::Abandoned { id, reason } => {
                         info!(dictation_id = id.get(), %reason, "Dictation abandoned");
-                        info!("Listening for wake word...");
+                        if !matches!(
+                            reason,
+                            Dropped::Shutdown | Dropped::OwnerDied | Dropped::WorkerDied
+                        ) {
+                            info!("Listening for wake word...");
+                        }
                     }
                     Update::Done { id, text, .. } => {
+                        let failed = crate::stt::log_failures(id.get(), &text);
                         if text.has_text() {
                             info!(dictation_id = id.get(), "Dictation queued for typing");
                             // The typist lives until this sender goes.
                             typing.send((id, text.render(GAP_MARK))).ok();
-                        } else {
+                        } else if !failed {
                             info!(dictation_id = id.get(), "Transcription was empty, ignoring");
                         }
                     }

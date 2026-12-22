@@ -5,16 +5,8 @@ in the code and remove it here.
 
 ## Before 0.1.0
 
-- **A failed final transcription is logged nowhere.** The user gets `[...]` with no cause, and if every piece
-  fails the log only says the transcription was empty. `live/text.rs` drops the error. Report it as a `Note`
-  from `live/dictation.rs`, and let `stt::log` warn.
-- **røst stays up but deaf if a driver thread panics.** `Dictation::push` still says yes, and the microphone
-  loop goes on until Ctrl+C. Let `push` say that the driver is gone, and stop.
 - **Get the release check green.** `release.yml` ran for the first time on 22 December. The Sandy Bridge jobs
   failed because the runner's own glibc needs AVX2. They now use ubuntu-24.04, untried.
-- **Score the private recordings** with small and medium: `rost-bench score` on `.plans/score/first`, `second`
-  and `dialect`, on bygg only. Compare with `reference/performance.md`. The mel filters, the AVX sums and the
-  listener have all changed since those numbers.
 - **Publish** `roest-whisper`, `roest`, `roest-dictation`, in that order, each with a dry run first.
   `repository` points at a private repository, and the README's relative links will not work on crates.io.
 
@@ -36,8 +28,11 @@ in the code and remove it here.
 
 ## Maybe later
 
+- If the output or typing thread panics, røst can keep listening and discard the text until shutdown.
+- A failed preview can be retried on the same audio over and over while no new audio comes.
 - Measure words lost to the speech detection, with silence, noise and low volume added to the NPSC clips and
-  the user's recordings.
+  the user's recordings. As they are, the user's recordings lose no more words through the live driver than as
+  whole clips. `.plans/score/rescore.py`, on bygg only, scores them.
 - Live text on slow machines: sweep `brokkr bench live --preview-margin` and `--preview-wait` on kdbrain before
   shortening the preview window.
 - Long files and overload: an open-ended dictation keeps all its audio, about 230 MB an hour, a WAV file is

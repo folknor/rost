@@ -20,8 +20,11 @@ never adds or removes a space between segments: where it leaves nothing out, a p
 has the engine's own text until loops are removed.
 
 A dictation's final text comes as `roest::transcribe::FinalText`, the text of each
-piece or its failure. `FinalText::render` joins the texts with one space,
+piece or its failure. `FinalText::failures` gives the zero-based piece index and
+the Whisper error for each gap. The program warns for each of these at `Done`.
+A failed prediction that succeeds once the cut is known leaves no gap.
+`FinalText::render` joins the texts with one space,
 leaving out empty ones, and puts a mark (`[...]` in `rost`) where a piece
 failed. `FinalText::has_text` is false when every piece is empty or failed, and
-then `rost` types nothing. Every consumer renders the same way, so live-test
-shows what `rost` types.
+then `rost` types nothing. `live-test` and `transcribe` show the gap marks
+even when there is nothing to type.

@@ -2,7 +2,7 @@ use std::fmt;
 use std::num::NonZeroU64;
 
 /// Assigned in order by one listener, starting at one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DictationId(NonZeroU64);
 
 impl DictationId {
@@ -78,6 +78,7 @@ pub enum Dropped {
     ConsumerLag,
     Shutdown,
     WorkerDied,
+    OwnerDied,
 }
 
 impl fmt::Display for Dropped {
@@ -90,6 +91,7 @@ impl fmt::Display for Dropped {
             Self::Cancelled => "cancelled",
             Self::ConsumerLag => "the updates were not read",
             Self::Shutdown => "shutting down",
+            Self::OwnerDied => "the dictation thread panicked",
             Self::WorkerDied => "the transcription thread panicked",
         })
     }

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use roest::live::{Decoders, Dictation, PreviewPolicy, Settings, Source, Update};
-use roest::transcribe::{Note, policy};
+use roest::transcribe::{FinalText, Note, policy};
 use roest_whisper::{Cancel, Engine, EngineOptions, Prompt, TranscribeOptions};
 use tracing::{debug, info, warn};
 
@@ -72,14 +72,31 @@ pub fn run_file(
         scope.spawn(|| {
             for chunk in samples.chunks(crate::CHUNK_SAMPLES) {
                 dictation.feed(chunk);
+                if dictation.stopped() {
+                    break;
+                }
             }
             dictation.end_of_input();
         });
         for update in &updates {
+            if let Update::Done { id, text, .. } = &update {
+                log_failures(id.get(), text);
+            }
             each(update);
         }
     });
     dictation.join();
+}
+
+/// Report only failures that left gaps. A speculative decode may have
+/// failed and then succeeded once the cut was known.
+pub fn log_failures(dictation_id: u64, text: &FinalText) -> bool {
+    let mut failed = false;
+    for (piece, error) in text.failures() {
+        warn!(dictation_id, piece, %error, "Final transcription failed");
+        failed = true;
+    }
+    failed
 }
 
 /// The log lines of the filters.
@@ -120,6 +137,41 @@ fn prompt(vocabulary: &[String]) -> Option<Prompt> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_failed_pieces_warn_with_their_cause() {
+        use roest::transcribe::PieceText;
+        use roest_whisper::{Error, Frames};
+
+        let (read, write) = std::io::pipe().expect("log pipe");
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(Arc::new(write))
+            .finish();
+        let failure = PieceText::Failed(Arc::new(Error::Scores {
+            window_start: Frames::ZERO,
+            step: 7,
+            row: 2,
+        }));
+        let mut text = FinalText::default();
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(!log_failures(1, &text));
+            text.pieces.push(failure.clone());
+            assert!(log_failures(2, &text));
+            text.pieces = vec![PieceText::Text("Hei".into()), failure];
+            assert!(log_failures(3, &text));
+        });
+        let log = std::io::read_to_string(read).expect("warning log");
+        let lines: Vec<_> = log.lines().collect();
+        assert_eq!(lines.len(), 2, "{log}");
+        for (line, id, piece) in [(lines[0], 2, 0), (lines[1], 3, 1)] {
+            assert!(line.contains("WARN"), "{line}");
+            assert!(line.contains(&format!("dictation_id={id}")), "{line}");
+            assert!(line.contains(&format!("piece={piece}")), "{line}");
+            assert!(line.contains("step 7, row 2"), "{line}");
+        }
+    }
 
     fn parse(settings: &str) -> TranscribeOptions {
         options(&toml::from_str(&format!("model_path = 'model'\n{settings}")).expect("config"))

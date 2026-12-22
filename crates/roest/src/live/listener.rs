@@ -146,6 +146,7 @@ impl LiveListener {
         self.active().is_none() && self.sessions.finished.is_empty()
     }
 
+    #[cfg(test)]
     pub fn finished(&self) -> impl Iterator<Item = &Finished> {
         self.sessions.finished.iter()
     }

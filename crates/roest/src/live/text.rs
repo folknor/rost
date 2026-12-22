@@ -139,7 +139,7 @@ impl TextState {
                     .flat_map(|state| state.pieces.iter_mut().chain(&mut state.candidate))
                     .find(|piece| piece.matches(&request))
                 {
-                    piece.complete(result.ok().map(|(text, _)| text));
+                    piece.complete(result.map(|(text, _)| text));
                 }
             }
         }
@@ -175,7 +175,7 @@ impl TextState {
                         committed_range = Some(piece.range.clone());
                     }
                 }
-                Some(PieceText::Failed) => gaps.push(committed.len()),
+                Some(PieceText::Failed(_)) => gaps.push(committed.len()),
             }
         }
         let shown = match pending {

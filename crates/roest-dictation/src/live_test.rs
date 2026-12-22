@@ -192,6 +192,7 @@ impl Screen {
                 if let Some(d) = &mut self.display {
                     d.release();
                 }
+                crate::stt::log_failures(id.get(), &text);
                 say(format_args!(
                     "{YELLOW}{BELL}ding{RESET} {DIM}(final in {wait:.2}s){RESET} dictation {id}\n{ENTER}  {typed}"
                 ));

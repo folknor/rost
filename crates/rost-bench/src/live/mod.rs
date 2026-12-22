@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use anyhow::{Result, ensure};
 use roest::live::{Decoders, PreviewPolicy};
-use roest::transcribe::{FinalText, PieceText};
+use roest::transcribe::FinalText;
 use roest::vad::{Frames, Silero};
 use roest_whisper::{Engine, EngineOptions, Positions};
 
@@ -238,10 +238,9 @@ fn report(path: &Path, replay: &Replay) {
 /// The text of a dictation without gaps. A failed piece leaves no words, so measuring one that has
 /// it would count the failure as silence.
 pub fn complete_text(text: &FinalText) -> Result<String> {
-    ensure!(
-        !text.pieces.contains(&PieceText::Failed),
-        "a piece failed to transcribe"
-    );
+    if let Some((i, error)) = text.failures().next() {
+        anyhow::bail!("piece {i} failed to transcribe: {error}");
+    }
     Ok(text.render(""))
 }
 
@@ -275,6 +274,14 @@ mod tests {
 
     #[test]
     fn a_failed_piece_is_not_silence() {
+        use roest::transcribe::PieceText;
+        let failed = || {
+            PieceText::Failed(Arc::new(roest_whisper::Error::Scores {
+                window_start: roest_whisper::Frames::ZERO,
+                step: 0,
+                row: 0,
+            }))
+        };
         let said = |text: &str| PieceText::Text(text.into());
         let complete = |pieces| complete_text(&FinalText { pieces }).ok();
         assert_eq!(complete(vec![]).as_deref(), Some(""));
@@ -283,10 +290,7 @@ mod tests {
             complete(vec![said("Hei"), said("du")]).as_deref(),
             Some("Hei du")
         );
-        assert_eq!(
-            complete(vec![said("Hei"), PieceText::Failed, said("du")]),
-            None
-        );
-        assert_eq!(complete(vec![PieceText::Failed]), None);
+        assert_eq!(complete(vec![said("Hei"), failed(), said("du")]), None);
+        assert_eq!(complete(vec![failed()]), None);
     }
 }

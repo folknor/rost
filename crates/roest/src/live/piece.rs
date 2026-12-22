@@ -32,7 +32,7 @@ impl Piece {
     pub fn confirm(mut self) -> Self {
         self.state = match self.state {
             State::Running(pending) => State::Confirmed(pending),
-            State::Done(PieceText::Failed) => State::Wanted,
+            State::Done(PieceText::Failed(_)) => State::Wanted,
             other => other,
         };
         self
@@ -57,7 +57,7 @@ impl Piece {
 
     /// A failed final of a cut piece is not tried again. Decoding is deterministic, so
     /// the same audio would fail the same way. The text gets a gap mark.
-    pub fn complete(&mut self, text: Option<String>) {
+    pub fn complete(&mut self, text: roest_whisper::Result<String>) {
         let next = match &mut self.state {
             State::Confirmed(pending) => {
                 pending.complete();
@@ -65,7 +65,10 @@ impl Piece {
             }
             State::Running(pending) => {
                 pending.complete();
-                State::Done(text.map_or(PieceText::Failed, PieceText::Text))
+                State::Done(match text {
+                    Ok(text) => PieceText::Text(text),
+                    Err(error) => PieceText::Failed(error.into()),
+                })
             }
             _ => unreachable!("only a pending request matches"),
         };

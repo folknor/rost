@@ -1,18 +1,33 @@
+use std::sync::Arc;
+
+use roest_whisper::Error;
+
 /// The text of one piece of a finished recording.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum PieceText {
     Text(String),
     /// The final of the piece failed for good.
-    Failed,
+    Failed(Arc<Error>),
 }
 
 /// The final text of a recording, piece by piece.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct FinalText {
     pub pieces: Vec<PieceText>,
 }
 
 impl FinalText {
+    /// The zero-based piece index and cause of each gap, in order.
+    pub fn failures(&self) -> impl Iterator<Item = (usize, &Error)> {
+        self.pieces
+            .iter()
+            .enumerate()
+            .filter_map(|(i, piece)| match piece {
+                PieceText::Failed(error) => Some((i, error.as_ref())),
+                PieceText::Text(_) => None,
+            })
+    }
+
     /// Whether any piece has text. A recording whose every piece failed or
     /// came back empty has nothing to type.
     pub fn has_text(&self) -> bool {
@@ -27,7 +42,7 @@ impl FinalText {
         for piece in &self.pieces {
             match piece {
                 PieceText::Text(piece) => join(&mut text, piece),
-                PieceText::Failed => join(&mut text, mark),
+                PieceText::Failed(_) => join(&mut text, mark),
             }
         }
         text
@@ -54,13 +69,21 @@ mod tests {
     #[test]
     fn empty_pieces_are_silent_and_failed_pieces_leave_marks() {
         use PieceText::{Failed, Text};
+        let failed = || {
+            Failed(Arc::new(Error::Scores {
+                window_start: roest_whisper::Frames::ZERO,
+                step: 0,
+                row: 0,
+            }))
+        };
         let mut text = FinalText {
-            pieces: vec![Failed, Text(String::new()), Failed],
+            pieces: vec![failed(), Text(String::new()), failed()],
         };
         assert!(!text.has_text());
+        assert_eq!(text.failures().map(|(i, _)| i).collect::<Vec<_>>(), [0, 2]);
         assert_eq!(text.render("[...]"), "[...] [...]");
         text.pieces.push(Text("Hei".into()));
-        text.pieces.push(Failed);
+        text.pieces.push(failed());
         assert!(text.has_text());
         assert_eq!(text.render("[...]"), "[...] [...] Hei [...]");
         assert_eq!(text.render(""), "Hei");

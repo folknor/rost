@@ -42,7 +42,13 @@ repository, types by. Push audio from the thread that records it: `push` never b
 that starts ends once, with `Done` or `Abandoned`. `Done` has the final text piece by piece,
 cleaned of known hallucinations and repetition loops as `rost` types it, and the text last
 shown before the end, since the two can differ. `Source::Whole` makes a whole file one
-dictation, with no wake word.
+dictation, with no wake word. For each gap, `FinalText::failures()` gives the piece index
+(starting at zero) and the Whisper error.
+
+Keep sending new audio after `PushError::Overflow`. Stop on `PushError::Stopped`. A panic in
+either driver thread sets `Settings::shutdown`, abandons open dictations and closes the
+update stream. Joining or dropping the driver propagates the panic. If the microphone can
+go quiet, check the shared shutdown flag between attempts to read or reopen it.
 
 Every update carries a `DictationId` assigned by the listener. Pass that ID to
 `Dictation::cancel` to withdraw a dictation still awaiting its final text.
@@ -55,7 +61,7 @@ starts the VAD afresh on the next wake.
 use std::sync::Arc;
 
 use roest::listen::{Listener, WakeWords, Word, Words};
-use roest::live::{Decoders, Dictation, PreviewPolicy, Settings, Source, Update};
+use roest::live::{Decoders, Dictation, PreviewPolicy, PushError, Settings, Source, Update};
 use roest::vad::{EndpointOptions, Silero};
 use roest::wake::{FrontEnd, ThresholdSource};
 use roest_whisper::{Engine, EngineOptions, Language, TranscribeOptions};
@@ -98,6 +104,9 @@ fn dictate(microphone: impl Iterator<Item = Vec<f32>>) -> Result<()> {
                 Update::Text { view, .. } => println!("{} | {}", view.committed, view.tentative),
                 // A piece whose text failed shows as the mark.
                 Update::Done { id, text, shown } => {
+                    for (piece, error) in text.failures() {
+                        eprintln!("{id} piece {piece} failed: {error}");
+                    }
                     println!("{id}: {}", text.render("[...]"));
                     if let Some(shown) = shown {
                         println!("{id} was shown as: {} {}", shown.committed, shown.tentative);
@@ -109,8 +118,11 @@ fn dictate(microphone: impl Iterator<Item = Vec<f32>>) -> Result<()> {
         }
     });
     for chunk in microphone {
-        // Refused only if the audio comes faster than it is handled.
-        dictation.push(&chunk).ok();
+        match dictation.push(&chunk) {
+            Ok(()) => {}
+            Err(PushError::Overflow) => eprintln!("audio lost"),
+            Err(PushError::Stopped) => break,
+        }
     }
     dictation.end_of_input();
     dictation.join();

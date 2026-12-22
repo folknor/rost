@@ -15,7 +15,10 @@
 //! one transcription at a time, the finals of dictations that are over first,
 //! in the order they ended, then the jobs of the one going on.
 
-use std::collections::HashMap;
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -119,7 +122,7 @@ pub enum Source {
     /// cut into pieces as usual. For a file, use [`Dictation::feed`], which
     /// waits for room.
     ///
-    /// After the first sample, [`Dictation::lost`] or a refused [`Dictation::push`]
+    /// After the first sample, [`Dictation::lost`] or a [`PushError::Overflow`]
     /// ends the recording early with [`Update::Ended`]. The driver still accepts
     /// audio but ignores it. Call [`Dictation::end_of_input`] to let it stop.
     Whole { vad: Stream, threshold: Threshold },
@@ -176,6 +179,9 @@ pub enum Diagnostic {
 /// What the driver is told beside the source and the decoders.
 pub struct Settings {
     /// Set by whoever stops the program, such as at Ctrl+C. Jobs stop early.
+    /// After setting the flag, drop the driver to wake an idle owner.
+    /// The driver also sets this on drop or if either thread panics, even
+    /// when there is no audio to push.
     pub shutdown: Arc<AtomicBool>,
     /// Gets diagnostics while there is room. Those that find none are
     /// counted by [`Dictation::diagnostics_dropped`].
@@ -194,9 +200,27 @@ impl Default for Settings {
     }
 }
 
-/// Audio was refused: the dictation going on will end as interrupted.
-#[derive(Debug)]
-pub struct Overflow;
+/// Why the driver refused audio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PushError {
+    /// Too much audio is waiting. The current recording ends as interrupted.
+    /// Keep sending new audio.
+    Overflow,
+    /// Input has ended, shutdown was requested or a driver thread panicked.
+    /// Stop sending audio. Joining or dropping the driver propagates any driver panic.
+    Stopped,
+}
+
+impl std::fmt::Display for PushError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Overflow => std::fmt::Display::fmt(&Lost::Overflow, f),
+            Self::Stopped => f.write_str("the dictation driver no longer accepts audio"),
+        }
+    }
+}
+
+impl std::error::Error for PushError {}
 
 enum Message {
     Audio(Vec<f32>),
@@ -205,8 +229,6 @@ enum Message {
     EndOfInput,
     Cancel(DictationId),
     Completed(Completion),
-    /// The worker panicked, with what it panicked with.
-    WorkerDied(Box<dyn std::any::Any + Send>),
     Shutdown,
 }
 
@@ -241,6 +263,7 @@ pub struct Dictation {
     queued: Arc<AtomicUsize>,
     /// A loss was sent for refused audio, and no audio got in since.
     gap_sent: bool,
+    input_ended: bool,
     shutdown: Arc<AtomicBool>,
     dropped: Arc<AtomicUsize>,
     owner: Option<JoinHandle<()>>,
@@ -301,6 +324,18 @@ impl Dictation {
             Source::Whole { vad, threshold } => Listener::open_ended(vad, threshold),
         };
         let live = LiveListener::new(listener, decoders.previews().map(|p| p.agreement));
+        let mut notes = settings.notes;
+        let shutdown = Arc::clone(&settings.shutdown);
+        Self::start_with(live, settings, move |job| {
+            run(&decoders, job, &shutdown, &mut notes)
+        })
+    }
+
+    fn start_with(
+        live: LiveListener,
+        settings: Settings,
+        decode: impl FnMut(Job) -> Reply + Send + 'static,
+    ) -> (Self, Updates) {
         let (mailbox, messages) = mpsc::channel();
         let (send_updates, updates) = mpsc::channel();
         let queued = Arc::new(AtomicUsize::new(0));
@@ -316,18 +351,19 @@ impl Dictation {
             dropped: Arc::clone(&dropped),
             settings,
             busy: false,
-            shown: HashMap::new(),
+            open: BTreeMap::new(),
             input_ended: false,
         };
         let owner = std::thread::Builder::new()
             .name("dictation".into())
-            .spawn(move || owner.run(&decoders, &messages))
+            .spawn(move || owner.run(decode, &messages))
             .expect("spawn the dictation thread");
         (
             Self {
                 mailbox,
                 queued,
                 gap_sent: false,
+                input_ended: false,
                 shutdown,
                 dropped,
                 owner: Some(owner),
@@ -343,20 +379,26 @@ impl Dictation {
     /// waiting, it is refused, and the dictation going on ends as if the
     /// audio had been interrupted there. With [`Source::Whole`], this ends
     /// the only dictation if it has started.
-    pub fn push(&mut self, audio: &[f32]) -> std::result::Result<(), Overflow> {
+    /// After [end of input](Self::end_of_input), on shutdown or after a
+    /// driver panic, returns [`PushError::Stopped`] even for an empty slice.
+    pub fn push(&mut self, audio: &[f32]) -> Result<(), PushError> {
+        if self.stopped() {
+            return Err(PushError::Stopped);
+        }
         if audio.is_empty() {
             return Ok(());
         }
         if self.queued.load(Ordering::SeqCst) + audio.len() > AUDIO_BUDGET {
             if !self.gap_sent {
                 self.gap_sent = true;
-                self.send(Message::Lost(Lost::Overflow));
+                if !self.send(Message::Lost(Lost::Overflow)) {
+                    return Err(PushError::Stopped);
+                }
             }
-            return Err(Overflow);
+            return Err(PushError::Overflow);
         }
         self.gap_sent = false;
-        self.audio(audio);
-        Ok(())
+        self.audio(audio)
     }
 
     /// Audio from a file: waits for room rather than refusing it. Returns at
@@ -372,22 +414,27 @@ impl Dictation {
                 std::thread::sleep(Duration::from_millis(1));
             }
             self.gap_sent = false;
-            self.audio(now);
+            if self.stopped() || self.audio(now).is_err() {
+                return;
+            }
             audio = rest;
         }
     }
 
     /// Count `audio` as waiting and send it.
-    fn audio(&self, audio: &[f32]) {
+    fn audio(&self, audio: &[f32]) -> Result<(), PushError> {
         self.queued.fetch_add(audio.len(), Ordering::SeqCst);
         if !self.send(Message::Audio(audio.to_vec())) {
             self.queued.fetch_sub(audio.len(), Ordering::SeqCst);
+            return Err(PushError::Stopped);
         }
+        Ok(())
     }
 
-    /// The owner has stopped or is stopping, and takes no more audio.
-    fn stopped(&self) -> bool {
-        self.shutdown.load(Ordering::SeqCst)
+    /// Whether the driver has stopped accepting audio.
+    pub fn stopped(&self) -> bool {
+        self.input_ended
+            || self.shutdown.load(Ordering::SeqCst)
             || self.owner.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
@@ -402,6 +449,7 @@ impl Dictation {
 
     /// No more audio comes. The driver stops once every dictation has ended.
     pub fn end_of_input(&mut self) {
+        self.input_ended = true;
         self.send(Message::EndOfInput);
     }
 
@@ -441,8 +489,10 @@ impl Drop for Dictation {
         };
         self.shutdown.store(true, Ordering::SeqCst);
         self.send(Message::Shutdown);
-        if owner.join().is_err() && !std::thread::panicking() {
-            panic!("the dictation thread panicked");
+        if let Err(panic) = owner.join()
+            && !std::thread::panicking()
+        {
+            std::panic::resume_unwind(panic);
         }
     }
 }
@@ -457,26 +507,55 @@ struct Owner {
     settings: Settings,
     /// A job is on the worker.
     busy: bool,
-    /// Last text published for each dictation still awaiting its final.
-    shown: HashMap<DictationId, Snapshot>,
+    /// Every Started still owed a Done or Abandoned, even if the listener
+    /// panics halfway through a chunk. The value is its last published text.
+    open: BTreeMap<DictationId, Option<Snapshot>>,
     input_ended: bool,
 }
 
+impl Drop for Owner {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.settings.shutdown.store(true, Ordering::SeqCst);
+            self.abandon_all(Dropped::OwnerDied);
+        }
+    }
+}
+
 impl Owner {
-    fn run(mut self, decoders: &Arc<Decoders>, messages: &Receiver<Message>) {
-        let (jobs, work) = mpsc::channel::<Job>();
-        let worker = {
-            let decoders = Arc::clone(decoders);
+    fn run(mut self, decode: impl FnMut(Job) -> Reply + Send, messages: &Receiver<Message>) {
+        // The worker must also stop and be joined if the listener panics.
+        std::thread::scope(move |scope| {
+            let (jobs, work) = mpsc::channel();
             let mailbox = self.mailbox.clone();
             let shutdown = Arc::clone(&self.settings.shutdown);
-            let notes = self.settings.notes;
-            std::thread::Builder::new()
+            let worker = std::thread::Builder::new()
                 .name("dictation-stt".into())
-                .spawn(move || worker(&decoders, &work, &mailbox, &shutdown, notes))
-                .expect("spawn the transcription thread")
-        };
+                .spawn_scoped(scope, move || {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        worker(decode, &work, &mailbox);
+                    }));
+                    if let Err(panic) = result {
+                        // Stop input even if the owner has a backlog. If it
+                        // is sleeping instead, wake it to join us.
+                        shutdown.store(true, Ordering::SeqCst);
+                        mailbox.send(Message::Shutdown).ok();
+                        std::panic::resume_unwind(panic);
+                    }
+                })
+                .expect("spawn the transcription thread");
+            self.drive(messages, &jobs);
+            drop(jobs);
+            if let Err(panic) = worker.join() {
+                self.abandon_all(Dropped::WorkerDied);
+                std::panic::resume_unwind(panic);
+            }
+            self.abandon_all(Dropped::Shutdown);
+        });
+    }
+
+    fn drive(&mut self, messages: &Receiver<Message>, jobs: &Sender<Job>) {
         let mut events = Vec::new();
-        let mut died = None;
         while let Ok(message) = messages.recv() {
             if self.settings.shutdown.load(Ordering::SeqCst) {
                 break;
@@ -500,10 +579,6 @@ impl Owner {
                 }
                 Message::Cancel(id) => self.cancel(id),
                 Message::Completed(completion) => self.complete(completion),
-                Message::WorkerDied(panic) => {
-                    died = Some(panic);
-                    break;
-                }
                 Message::Shutdown => break,
             }
             for event in events.drain(..) {
@@ -511,33 +586,16 @@ impl Owner {
             }
             self.publish();
             self.finish();
-            self.schedule(&jobs);
+            self.schedule(jobs);
             if self.input_ended && self.live.is_empty() && !self.busy {
                 break;
             }
         }
-        // Every dictation that started ends once.
-        let open = self
-            .live
-            .active()
-            .into_iter()
-            .chain(self.live.finished().map(|f| f.dictation_id));
-        let reason = if died.is_some() {
-            Dropped::WorkerDied
-        } else {
-            Dropped::Shutdown
-        };
-        for id in open {
+    }
+
+    fn abandon_all(&mut self, reason: Dropped) {
+        for id in std::mem::take(&mut self.open).into_keys() {
             self.send(Update::Abandoned { id, reason });
-        }
-        drop(jobs);
-        if worker.join().is_err() {
-            panic!("the transcription thread panicked");
-        }
-        // The updates end before the panic goes on to whoever joins.
-        drop(self);
-        if let Some(panic) = died {
-            std::panic::resume_unwind(panic);
         }
     }
 
@@ -548,7 +606,10 @@ impl Owner {
 
     fn event(&mut self, event: ListenerEvent) {
         match event {
-            ListenerEvent::Started { id } => self.send(Update::Started { id }),
+            ListenerEvent::Started { id } => {
+                self.open.insert(id, None);
+                self.send(Update::Started { id });
+            }
             ListenerEvent::Piece { id, range, forced } => {
                 self.send(Update::Cut { id, range, forced });
             }
@@ -558,7 +619,7 @@ impl Owner {
     }
 
     fn abandon(&mut self, id: DictationId, reason: Dropped) {
-        self.shown.remove(&id);
+        self.open.remove(&id);
         self.send(Update::Abandoned { id, reason });
     }
 
@@ -573,7 +634,8 @@ impl Owner {
         let (Some(id), Some(view)) = (self.live.active(), self.live.snapshot()) else {
             return;
         };
-        let previous = self.shown.get(&id);
+        let shown = self.open.get_mut(&id).expect("started dictation");
+        let previous = shown.as_ref();
         let changed = previous.is_none_or(|shown| {
             shown.committed != view.committed
                 || shown.tentative != view.tentative
@@ -591,7 +653,7 @@ impl Owner {
             return;
         }
         self.queued_updates.fetch_add(cost, Ordering::SeqCst);
-        self.shown.insert(id, view.clone());
+        *shown = Some(view.clone());
         self.send(Update::Text { id, view });
     }
 
@@ -600,12 +662,9 @@ impl Owner {
     fn finish(&mut self) {
         while let Some(finished) = self.live.pop_finished() {
             let id = finished.dictation_id;
-            let shown = self.shown.remove(&id);
-            self.send(Update::Done {
-                id,
-                text: finished.into_final_text(),
-                shown,
-            });
+            let text = finished.into_final_text();
+            let shown = self.open.remove(&id).expect("started dictation");
+            self.send(Update::Done { id, text, shown });
         }
     }
 
@@ -614,7 +673,7 @@ impl Owner {
             return;
         }
         if let Some(job) = self.live.job() {
-            // The worker lives as long as this thread.
+            // If the worker panicked, its shutdown message will wake us.
             jobs.send(job).ok();
             self.busy = true;
         }
@@ -631,31 +690,14 @@ impl Owner {
     }
 }
 
-fn worker(
-    decoders: &Decoders,
-    jobs: &Receiver<Job>,
-    mailbox: &Sender<Message>,
-    shutdown: &AtomicBool,
-    mut notes: fn(Note<'_>),
-) {
+fn worker(mut decode: impl FnMut(Job) -> Reply, jobs: &Receiver<Job>, mailbox: &Sender<Message>) {
     for job in jobs {
         let started = Instant::now();
-        // A panic, in the engine or in `notes`, is handed to the owner, which
-        // ends every dictation before passing it on, so that nothing waits
-        // for a job that never comes back.
-        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run(decoders, job, shutdown, &mut notes)
-        }));
-        let message = match run {
-            Ok(reply) => Message::Completed(Completion {
-                reply,
-                took: started.elapsed(),
-            }),
-            Err(panic) => {
-                mailbox.send(Message::WorkerDied(panic)).ok();
-                return;
-            }
-        };
+        let reply = decode(job);
+        let message = Message::Completed(Completion {
+            reply,
+            took: started.elapsed(),
+        });
         if mailbox.send(message).is_err() {
             return;
         }
