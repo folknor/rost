@@ -51,7 +51,7 @@ fn load(threads: usize, isa: Option<Level>) -> Engine {
 
 #[test]
 fn the_requested_level_is_checked_before_opening_the_model() {
-    for level in [Level::Scalar, Level::Avx, Level::Avx2] {
+    for level in Level::ALL {
         let options = EngineOptions {
             isa: Some(level),
             threads: Some(NonZeroUsize::MIN),

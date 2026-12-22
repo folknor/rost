@@ -45,26 +45,6 @@ rost-bench, and keep the default surface to what `lib.rs` re-exports. `Pool` and
 `Tile` are `pub` too and could be `pub(crate)` unless the bench needs them.
 (whisper-model 3.7; whisper-kernels 3.6)
 
-### STR-026 - roest-whisper's tests follow file length
-
-`decoder.rs` keeps a large inline test module, where the engine, `decoding.rs`
-and `mel.rs` have a file for theirs.
-`encoder/reference.rs` is a test-only reference model used by decoder tests too
-(`crate::encoder::reference::Tiny`); a crate-level `#[cfg(test)] mod reference`
-(the tiny model of both halves) follows the real dependency. (whisper-model 3.8,
-3.9)
-
-### STR-027 - Smaller roest-whisper notes
-
-- `Random::for_attempt(i, context)` seeds by `INCREMENT * i * context`, so
-  fallback draws depend on `context_limit`; a different text context gives
-  different samples for the same ladder index. Probably intended, not documented
-  on the option (WSP-010 has the attempt-0 seed).
-- `BeamWidth` documents the use of the likeliest continuations. Beam results differ from
-  whisper.cpp's beam mode, and rost-bench comparisons should say so.
-
-(whisper-model 4)
-
 ## VAD, wake and listen
 
 ### STR-034 - Smaller VAD notes

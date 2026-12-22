@@ -14,6 +14,20 @@ pub enum Level {
     Avx2,
 }
 
+impl Level {
+    /// From least to most, whether or not this CPU has them.
+    pub const ALL: [Self; 3] = [Self::Scalar, Self::Avx, Self::Avx2];
+
+    /// The name to choose a level by, on a command line or in a config file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Scalar => "scalar",
+            Self::Avx => "avx",
+            Self::Avx2 => "avx2",
+        }
+    }
+}
+
 /// Proof that this CPU has the instructions of a [`Level`].
 ///
 /// Scalar needs no special instructions. Vector proofs can only be obtained
@@ -41,10 +55,7 @@ pub struct Avx2(());
 impl Isa {
     /// The best this CPU has.
     pub fn detect() -> Self {
-        [Level::Avx2, Level::Avx]
-            .into_iter()
-            .find_map(Self::new)
-            .unwrap_or(Self::Scalar)
+        Self::all().next_back().expect("scalar is always supported")
     }
 
     /// `level`, if this CPU has it. Lets tests and benchmarks run the kernels of older CPUs.
@@ -59,12 +70,9 @@ impl Isa {
         })
     }
 
-    /// Every one this CPU has, so that tests can compare them.
-    #[cfg(test)]
-    pub fn all() -> impl Iterator<Item = Self> {
-        [Level::Scalar, Level::Avx, Level::Avx2]
-            .into_iter()
-            .filter_map(Self::new)
+    /// All levels this CPU supports, from least to most.
+    pub(crate) fn all() -> impl DoubleEndedIterator<Item = Self> {
+        Level::ALL.into_iter().filter_map(Self::new)
     }
 
     pub fn level(self) -> Level {
@@ -145,8 +153,10 @@ mod tests {
 
     #[test]
     fn the_best_level_is_detected() {
+        assert_eq!(Level::ALL[0], Level::Scalar);
+        assert!(Level::ALL.is_sorted_by(|a, b| a < b));
         let best = Isa::detect().level();
-        for level in [Level::Scalar, Level::Avx, Level::Avx2] {
+        for level in Level::ALL {
             assert_eq!(Isa::new(level).is_some(), level <= best);
         }
     }

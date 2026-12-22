@@ -44,6 +44,8 @@ pub mod mel;
 pub mod model;
 pub mod options;
 pub mod pool;
+#[cfg(test)]
+mod reference;
 pub mod token_model;
 pub mod transcript;
 pub mod units;

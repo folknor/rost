@@ -127,7 +127,8 @@ impl Timing {
 }
 
 /// Texts kept side by side. Width one is greedy. Wider beams follow
-/// the likeliest continuations, unlike whisper.cpp's random draws.
+/// the likeliest continuations. At the same width, whisper.cpp can
+/// return different text because it draws candidates with replacement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BeamWidth(u8);
 
@@ -176,7 +177,9 @@ impl fmt::Display for BeamWidth {
 }
 
 /// Retry a bad decode in order, keeping the first good sample or the last.
-/// Each ladder index seeds its own sampler, independent of batching.
+/// Each retry reserves one full text context of random draws in ladder order.
+/// Changing the model's text context length shifts the draws for every retry
+/// after the first. Batching has no effect on the draws.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TemperatureLadder(Cow<'static, [f32]>);
 

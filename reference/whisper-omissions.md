@@ -31,6 +31,10 @@ more at token 46, another timestamp. Both paths are legal in both engines.
 
 ## Beam search
 
+For a greedy comparison in `brokkr bench transcribe`, use `--beam 1 --fallback off`.
+At wider beams, roest-whisper keeps the likeliest continuations and whisper.cpp
+samples with replacement. Even identical token scores can lead to different texts.
+
 At width five the winning paths differ from the very first timestamp. Rust's
 winner starts at 0.06 s, whisper.cpp's at 0.02 s. The latter is the most
 likely first token in both engines. Both paths survive in Rust until token
@@ -43,9 +47,8 @@ The scores are cumulative log probabilities, before length normalization.
 | roest-whisper | -7.457 | 9 | -7.014 |
 | whisper.cpp | -7.339 | 11 | -6.818 |
 
-Neither keeps that path. The two runs return identical tokens. The
-whisper.cpp beam search draws candidates with replacement. It can
-miss higher scoring alternatives and keep this path.
+Neither run keeps that path. The two runs return identical tokens.
+Sampling in whisper.cpp can miss higher scoring alternatives and keep this path.
 
 Restricting token nine to 4.52 s in Rust recovers the seven-repetition text
 at width five too. Its mean log probability is -0.26661, just below the

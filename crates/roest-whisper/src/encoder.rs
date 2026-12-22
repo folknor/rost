@@ -1,8 +1,5 @@
 //! The audio encoder.
 
-#[cfg(test)]
-pub(crate) mod reference;
-
 use crate::cancel::Cancel;
 use crate::error::Result;
 use crate::kernels::{
@@ -203,9 +200,9 @@ fn between_zeros(buffer: &mut Vec<f32>, count: usize, width: usize) -> &mut [f32
 mod tests {
     use std::cell::Cell;
 
-    use super::reference::{self, AUDIO_CONTEXT, BINS, STATE, TestWeights, Tiny, compute};
     use super::*;
     use crate::error::Error;
+    use crate::reference::{self, AUDIO_CONTEXT, BINS, STATE, TestWeights, Tiny, compute};
     use crate::{Frames, mel::Mel};
 
     fn length(positions: usize) -> ContextLength {
