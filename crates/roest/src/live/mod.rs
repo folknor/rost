@@ -3,8 +3,11 @@
 //! [`Dictation`] is the one way in: it takes 16 kHz mono audio from a [`Source`], a listener or
 //! a whole file, and gives [`Update`]s. Every consumer runs it, the program that types as much as
 //! one that shows: while someone speaks, [`Update::Text`] gives a [`Snapshot`] in two parts, words
-//! that will not change any more and words that still may; at the end, [`Update::Done`] gives the
-//! [`FinalText`](crate::transcribe::FinalText) and the last snapshot before the end. The two can differ.
+//! that will not change any more and words that still may.
+//!
+//! [`Update::Ended`] means recording has stopped. Every dictation that starts ends exactly once,
+//! with [`Update::Done`] or [`Update::Abandoned`]. `Done` gives the
+//! [`FinalText`](crate::transcribe::FinalText) and the last snapshot shown, if any. The two can differ.
 //!
 //! What the final text is:
 //!

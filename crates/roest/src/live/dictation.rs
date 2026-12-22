@@ -107,7 +107,9 @@ pub enum Update {
         range: Range<usize>,
         forced: bool,
     },
-    /// No more audio for this dictation. Its final text follows.
+    /// Recording has stopped. Wait for either [`Self::Done`] or
+    /// [`Self::Abandoned`] for this `id`. [`Dictation::cancel`] can still
+    /// withdraw the dictation while its final text is pending.
     Ended { id: DictationId, reason: Kept },
     /// The final text, and the last text given for it before it ended. `shown`
     /// is `None` if no text was given while it was spoken.

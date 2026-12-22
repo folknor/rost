@@ -59,11 +59,12 @@ Cut placement is chosen at three sites that share `cut_point` but pick
 gives a wrong answer silently: a rate checked at `Dictation::start`, or a 16 kHz
 mono buffer type (CON-001). (live 4.4, 5.1, 7.2, 11; live T2, D2, S4)
 
-## VL-400 - `Update::Ended` promises final text even if the caller cancels
+## VL-410 - The driver never publishes a snapshot with `done` set
 
-In `crates/roest/src/live/dictation.rs`, the rustdoc of `Update::Ended` says
-"Its final text follows." While the final is pending, `Dictation::cancel` can
-still withdraw it. `LiveListener::cancel` in `live/listener.rs` removes the
-dictation from the finished queue and the owner sends `Abandoned`. Say on
-`Ended` that the recording has stopped and either `Done` or `Abandoned` will
-follow, so consumers know when to stop waiting. (lateral)
+In `crates/roest/src/live/dictation.rs`, `Owner::publish` takes snapshots only
+of the active recording. `Update::Done.shown` reuses the last such snapshot.
+In `live/text.rs`, `TextState::is_done` requires an ended recording, so
+`Snapshot::done` is always false for consumers. Only tests take snapshots of
+finished recordings. Consider removing the public field and letting the tests
+ask the text state directly. Consumers get completion from `Update::Done` or
+`Update::Abandoned`. (lateral)

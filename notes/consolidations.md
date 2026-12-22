@@ -32,39 +32,6 @@ can turn a ragged ending into an extra quiet frame that gives padding. `live`
 and `listen` hand the partial tail to `finish` unscored. Both deliberate, two
 answers. (vad lateral)
 
-## CON-020 - The shared wake front end is configured on one classifier
-
-`wakeword::load` reads mel and embedding from `wake.models_dir`, though all
-words share them, and each word has a `models_dir` of its own. Another directory
-can never supply a different front end, since the loader accepts only the exports
-it knows. The defect is who owns the setting, not what the models compute.
-
-The design is settled: one table for the subsystem in the CLI's config.
-
-    [words]
-    models_dir = "models/wake_word"
-    [words.wake]
-    model = "hey_jarvis_v0.1"
-    [words.submit]
-    model = "custom/thank_you"
-
-- `WordsConfig` holds `models_dir`, a required `wake` and optional `submit` and
-  `cancel`, and refuses unknown keys at each level. `Config` holds it as an
-  option, `ListenConfig` borrows it, and the borrowed `WakeConfig` goes. The
-  sections `[wake_word]`, `[submit_word]` and `[cancel_word]` go.
-- The front end and every classifier come from `words.models_dir`, resolved
-  against the config file's folder also when it is omitted, as with a lone
-  `[words.wake]`. `model` is a name, or a path without `.onnx` relative to that
-  directory. An absolute path works too, so a classifier can live elsewhere.
-- Append `.onnx` as now: `with_extension` would cut `hey_jarvis_v0.1` short.
-- `[words.submit]` without `[words.wake]` fails for every command that reads the
-  config. That is intended.
-- Fold `embedding.rs` into `wakeword.rs`, and update `config.toml` and README.
-
-It has to change the parameter of `run_probe_wakeword` in
-`roest-cli/src/commands/probe.rs`, and a needless borrow in `listener.rs`.
-(wake-listen 2.7)
-
 ## CON-032 - Whether text is too long to have been said: two crates, two units
 
 `roest_whisper::engine::recovery::credible` (`letters * FRAMES_PER_SECOND <=
@@ -169,38 +136,3 @@ works only because the caller knows which variants are possible. Owner:
 `roest::vad::Error`'s `Display`, or a `Silero::load` whose error already carries
 the path, as roest-whisper's loader does in `Error::Io`. (bench 1.6;
 vad 1.4)
-
-## CON-310 - roest-whisper lists its ISA levels beside `Level::ALL`
-
-`Level::ALL` and `Level::name()` are in `kernels/isa.rs`, away from the enum in
-`cpu.rs`. `Isa::detect`, `Isa::all`, a test in `cpu.rs` and one in
-`engine/tests.rs` still write the levels out. Move the two beside the enum and let the others
-iterate `ALL`, with `detect` going from the last. A level missing from `ALL` is
-then never detected either. The spellings in `rost-bench/src/report.rs::build`
-stay as they are, for stored records. (kernel bench lateral)
-
-## CON-360 - The CLI's config repeats the endpoint defaults of the library
-
-`EndpointOptions::default()` in `crates/roest/src/vad/policy/endpoint.rs` owns
-the dictation policy, the longest recording included. In
-`crates/roest-cli/src/config.rs`, `default_silence`, `default_min_speech` and
-`default_no_speech_timeout` write three of its values again: take them from it.
-`VadConfig::endpoint` takes the longest recording as an argument, which
-`listener.rs` fills from the default. Drop the argument and end the struct with
-`..EndpointOptions::default()`, so that no caller has to know which fields the
-config leaves out. `live/listener/tests.rs` copies the values too, with a 90 s
-onset timeout on purpose. (lateral)
-
-## CON-361 - Benchmark versions do not say that WAV samples changed scale
-
-`roest::wav` now divides 16-bit samples by 32768, before that by 32767. So
-`transcribe`, `encode` and `live` compute on samples that are 0.003 percent
-quieter than before, from the same files, and a text digest can differ for that
-reason alone. The digests in `fasit.json` are of the files and stay valid.
-`kernel` reads no WAV.
-
-Give the three benches in `brokkr.d/bench.toml` a new version, with a changelog
-entry that names the commit titled "Give 16-bit samples one scale and WAV files
-typed errors" and warns that a build from before it decodes the same file
-differently. Brokkr uses the working tree's bench definitions for `--commit`
-too, so the version number alone does not tell the two apart. (lateral)
