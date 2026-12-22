@@ -1,71 +1,131 @@
 # roest-whisper
 
-Pure Rust Whisper inference with zero dependencies. No C, no C++, no BLAS, no GPU. It runs
-on the CPU and picks its kernels for the instructions the CPU has, at run time.
+Whisper speech-to-text on the CPU, in pure Rust with zero dependencies. No C, no C++, no BLAS, no GPU.
 
-It reads GGML model files, as whisper.cpp does, and turns 16 kHz mono `f32` audio into text.
-It knows nothing about audio devices, wake words or voice detection; `roest` does those.
+It reads Whisper models in whisper.cpp's GGML format and turns 16 kHz mono `f32` audio into text with
+timestamps. It does greedy and beam search, retries a result that looks bad, and can give previews of a
+recording that is still growing.
+
+What it does not do:
+
+- Read audio files, resample, or record from a microphone.
+- Detect speech. Whisper often makes up words for silence and noise, so leave those out. The crate
+  [`roest`](https://crates.io/crates/roest) has voice detection, wake words and live dictation on top of
+  this one.
+- Detect the language, or translate. You say which language is spoken, and get text in it.
+- Give timestamps for single words. They are for segments.
+
+The API can change in any release before 1.0.
+
+## Getting a model
+
+The file must be in the older GGML format, not GGUF, and either q5_0 or not quantized (`f16` or `f32`).
+**Other quantizations, such as q5_1 and q8_0, do not load.**
+
+- For Norwegian, [nb-whisper](https://huggingface.co/NbAiLab/nb-whisper-small) from the National Library of
+  Norway: `ggml-model-q5_0.bin`. The engine is developed and tested with these models, mostly
+  small and medium.
+- For other languages, [OpenAI's models as converted for whisper.cpp](https://huggingface.co/ggerganov/whisper.cpp).
+  Take a file without a quantization in its name, such as `ggml-small.bin`, or one that ends in `-q5_0.bin`,
+  such as `ggml-large-v3-turbo-q5_0.bin`. They have the same format, but are not part of our tests.
 
 ## Example
 
 ```rust,no_run
 use std::path::Path;
 
-use roest_whisper::{BeamWidth, Cancel, Engine, EngineOptions, Language, PreviewOptions, TranscribeOptions};
+use roest_whisper::{BeamWidth, Cancel, Engine, EngineOptions, Language, TranscribeOptions};
 
 fn main() -> roest_whisper::Result<()> {
-    let engine = Engine::load(
-        Path::new("models/stt/nb-whisper-small-q5_0.bin"),
-        &EngineOptions::default(),
-    )?;
-    let settings = TranscribeOptions {
+    let engine = Engine::load(Path::new("ggml-model-q5_0.bin"), &EngineOptions::default())?;
+    let options = engine.prepare_options(TranscribeOptions {
         beam: BeamWidth::try_from(5)?,
         ..TranscribeOptions::new(Language::NORWEGIAN)
-    };
-    let previews = engine.prepare_preview_options(PreviewOptions::from(&settings))?;
-    let options = engine.prepare_options(settings)?;
+    })?;
 
-    let samples: Vec<f32> = vec![0.0; 16_000]; // 16 kHz mono, of any length
+    // Put your recording here: 16 kHz mono, of any length. This is a second of silence.
+    let samples: Vec<f32> = vec![0.0; 16_000];
     let report = engine.transcribe(&samples, &options, Cancel::never())?;
+    for segment in &report.transcript.segments {
+        println!("{:?} to {:?}:{}", segment.start, segment.end, segment.text);
+    }
     println!("{}", report.transcript.text());
     Ok(())
 }
 ```
 
-Preparation checks the language, tokenizes the prompt and resolves the search
-limits once for that engine. Reuse the prepared options across clips. Width
-one is greedy. `Timing::Recover` is the default. To cap a window at a positive
-number of tokens, choose `Timing::Timed` or `Timing::Untimed` and supply
-`max_tokens`. Both disable missed-speech recovery. `TemperatureLadder::OFF`
-disables temperature retries independently.
+`Language::from_code` takes Whisper's code for any other language, such as `de`.
 
-For audio that is still arriving, append it to a `GrowingClip`. `Engine::transcribe_range`
-gives the same text as `Engine::transcribe` on those samples. `Engine::preview` takes
-`previews` for untimed greedy decoding without retries. The clip remembers its log-mel
-frames and the words of the last preview from the same start, so the next one is faster.
-That never changes the text.
+**Build with optimizations.** Without them a transcription can take minutes. Use `cargo run --release`, or
+put this in the `Cargo.toml` of your program, at the root of the workspace:
 
-`TranscriptionReport` has the text, a report for each window and what the spectrogram
-took. `TranscriptionReport::work` adds up the counts.
+```toml
+[profile.dev.package.roest-whisper]
+opt-level = 3
+```
+
+## Options
+
+`TranscribeOptions::new` gives greedy decoding, with whisper.cpp's thresholds and temperature retries. A
+wider beam, as in the example, compares more candidate texts and takes longer. Preparing the options checks
+them against the model once. Keep the result and use it for every clip, on the engine that made it.
+
+- `prompt` is text the model reads first, to encourage names and spellings.
+- `audio_context` is how much of Whisper's 30 second window to compute. The default is all of it, also for a
+  short clip. `AudioContext::Fit { margin: Positions::new(100), minimum: None }` computes only the audio and
+  two seconds more. That is faster for short clips, but can change the text, and very short clips can end in
+  repetition.
+- `timing` is `Timing::Recover` by default: if a window's text ends long before the sound does, the engine
+  tries that window again in two halves. `Timing::Timed` leaves that out. `Timing::Untimed` also leaves out
+  the timestamps, for one segment per window. Both can limit the tokens per window.
+- `fallback` is the temperatures for the retries. `TemperatureLadder::OFF` turns them off.
 
 An `Engine` can be shared between threads. `Cancel::when` stops a transcription early.
 
-On x86_64 the engine defaults to the highest kernel level the CPU supports.
-Other architectures use the scalar kernels. To compare
-kernels, set `EngineOptions::level` to `KernelLevel::Scalar`, `Avx` or `Avx2`. An
-unsupported level fails at load. This selects the kernels for the whole transcription,
-including score reductions. It does not change the target features used to compile the
-binary. For example, picking `Avx` in a build made with `target-cpu=native` on an
-AVX2 machine does not make that binary safe to run on Sandy Bridge.
-`Engine::level` and `Engine::threads` tell what an engine computes with.
+An error does not repeat its cause in its own text. Print the whole chain of `source()`, or you will not see
+why a model file was refused.
 
-An error does not repeat its source in its own text. Print the whole chain, or the reason
-a model file was refused is lost.
+## Audio that is still arriving
 
-The feature `bench` exports single stages of the engine for røst's own benchmarks. It is not
-meant for programs, and what it has can change in any version.
+Append it to a `GrowingClip` and ask for previews as it grows:
 
-## Notices
+```rust,no_run
+use roest_whisper::{Cancel, Engine, GrowingClip, PreviewOptions, TranscribeOptions};
 
-Some parts are adapted from other projects. `THIRD-PARTY-NOTICES.md` lists them with their
-copyright notices, and has to go along with every copy, also one compiled into a program.
+fn show_live(
+    engine: &Engine,
+    options: &TranscribeOptions,
+    chunks: impl Iterator<Item = Vec<f32>>,
+) -> roest_whisper::Result<()> {
+    let previews = engine.prepare_preview_options(PreviewOptions::from(options))?;
+    let mut clip = GrowingClip::default();
+    for chunk in chunks {
+        clip.append(&chunk);
+        let all = 0..clip.samples().len();
+        let report = engine.preview(&clip, all, &previews, Cancel::never())?;
+        println!("{}", report.transcript.text());
+    }
+    Ok(())
+}
+```
+
+A preview is greedy, without timestamps or retries. The clip remembers its spectrogram and the words of the
+last preview from the same start, which makes the next one faster and never changes its text. For the final
+text use `Engine::transcribe_range`, which gives the same text as `Engine::transcribe` on those samples.
+
+## Speed and CPUs
+
+On x86_64 the engine picks its kernels at run time: AVX2 with FMA, AVX alone, or plain Rust. Other
+architectures, ARM among them, run the plain Rust kernels, which have no hand-written vector code.
+
+As an example, 27 seconds of speech took 3.2 seconds on a Xeon E5-1650 with 6 threads, nb-whisper-small q5_0
+and a beam of 5. That is a single measurement.
+
+By default the engine uses one thread per physical core on Linux, and one per logical CPU where it cannot
+tell. `EngineOptions` sets the threads and the kernels. Choosing lower kernels does not make a build with
+`target-cpu=native` safe on an older CPU: build for the oldest CPU you intend to run on.
+
+## License
+
+MIT. Some parts are adapted from other projects. `THIRD-PARTY-NOTICES.md` in the crate lists them with
+their copyright notices, and has to go along with every copy, also one compiled into a program.

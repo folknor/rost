@@ -1,15 +1,21 @@
-//! Speech detection, wake words and text while someone speaks, in pure Rust.
+//! The parts of a voice dictation program, in pure Rust: speech detection, wake words, and Whisper
+//! text while someone speaks.
 //!
-//! Each part is a module behind a Cargo feature of the same name:
+//! Each part is a module behind a Cargo feature of the same name, all on by default:
 //!
-//! - `vad`: finds speech in audio with Silero VAD.
-//! - `wake`: streaming openWakeWord inference.
-//! - `listen`: wake, submit and cancel words, plus the listener when `live` is enabled.
-//! - `transcribe`: transcription settings, cleaned text and piece rendering with `roest-whisper`.
-//! - `live`: dictation while someone speaks, with `listen` and `transcribe`.
-//! - `wav`: PCM-16 WAV for recordings and benchmarks.
+//! - [`vad`]: finds speech in audio with Silero VAD. Start with [`vad::Silero`].
+//! - [`wake`]: hears words with openWakeWord models.
+//! - [`listen`]: wake, submit and cancel words, plus the listener when `live` is enabled.
+//! - [`transcribe`]: transcription settings and cleaned text. Start with [`transcribe::Cleaner`].
+//! - [`live`]: from audio to text while someone speaks. Start with [`live::Dictation`].
+//! - [`wav`]: reads and writes 16 kHz mono PCM-16 WAV files.
 //!
-//! [`audio`] says what audio they all take, and is there with any of them.
+//! [`audio`] says what audio they all take, 16 kHz mono, and is there with any of them. The crate
+//! opens no microphone and has no models in it. The [readme](https://crates.io/crates/roest) says
+//! which model files to download, and has an example of a clip, a file and a microphone.
+//!
+//! In a debug build, set `opt-level = 3` for the packages `roest` and `roest-whisper`, or live audio
+//! comes faster than it is handled.
 //!
 //! Some parts are adapted from other projects. `THIRD-PARTY-NOTICES.md` in this crate lists them with
 //! their copyright notices, and has to go along with every copy.
@@ -36,6 +42,11 @@ pub use probability::Probability;
 pub mod audio;
 mod digest;
 pub use digest::fnv1a;
+
+/// The speech-to-text engine. Its types are part of this crate's API, so use them from here to
+/// be sure of the same version.
+#[cfg(feature = "transcribe")]
+pub use roest_whisper;
 
 #[cfg(feature = "listen")]
 pub mod listen;

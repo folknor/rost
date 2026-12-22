@@ -39,8 +39,10 @@ window.
   is not heard.
 
 Known limitation: typing goes through `ydotool`, which by its source (1.0.4) has no keys for "æ", "ø" and "å"
-and assumes a US keyboard layout.
+and assumes a US keyboard layout. Version 0.1.8, which older Debian and Ubuntu releases have, also drops text
+after such a letter.
 
 ### Requirements
 
-Rust 1.97 or newer. The models are downloaded separately and have their own licenses. See the README.
+Rust 1.97 or newer. The models are downloaded separately and have their own licenses. See the README of
+`roest-dictation`.

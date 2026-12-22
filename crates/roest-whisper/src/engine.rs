@@ -29,8 +29,8 @@ pub use first_window::FirstWindow;
 use pass::{Pass, Workspace};
 use windows::transcribe_windows;
 
-/// How to load and run a model. The app uses defaults; rost-bench can override
-/// thread count, encoder and decoder weight formats, and audio cache format.
+/// How to load and run a model. The defaults suit most programs. The weight and cache formats are
+/// there to compare speed and text.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EngineOptions {
     /// Select a kernel level for this engine, including score reductions.
@@ -42,8 +42,9 @@ pub struct EngineOptions {
     /// keep its arithmetic units busy.
     pub threads: Option<NonZeroUsize>,
     /// Defaults to the stored format on every CPU. Expanding q5_0 also skips
-    /// activation quantization and can change the text. Explicit formats are exercised by rost-bench.
+    /// activation quantization and can change the text.
     pub encoder_weights: WeightFormat,
+    /// The same for the decoder, which can differ from the encoder.
     pub decoder_weights: WeightFormat,
     /// Storage for decoder cross-attention keys and values. Defaults to [`CacheFormat::F32`].
     pub audio_cache: CacheFormat,
@@ -76,6 +77,11 @@ pub struct PreparedOptions {
 pub struct PreparedPreview(PreparedOptions);
 
 impl Engine {
+    /// Loads a Whisper model in whisper.cpp's legacy GGML format, not GGUF. Its tensors can be `f32`
+    /// or `f16`, and its matrices also q5_0. Other quantizations, such as q5_1 and q8_0, are refused.
+    ///
+    /// A damaged or unsupported file is an [`Error::ModelFile`], whose
+    /// [`source`](std::error::Error::source) says what is wrong.
     pub fn load(path: &Path, options: &EngineOptions) -> Result<Self> {
         let isa = options.level.map_or_else(|| Ok(Isa::detect()), Isa::new)?;
         let file = loader::open(path)?;

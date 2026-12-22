@@ -6,7 +6,7 @@ rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
 license.workspace = true
-description = "Speech detection, wake words and text while someone speaks, in pure Rust"
+description = "Voice dictation in pure Rust: Silero speech detection, openWakeWord wake words, and Whisper text while someone speaks"
 readme = "README.md"
 keywords = ["vad", "wake-word", "speech", "dictation", "whisper"]
 categories = ["multimedia::audio", "science", "accessibility"]
@@ -37,4 +37,6 @@ wav = []
 
 # Nothing in this crate's tree may compile C or C++ or link a native library.
 [dependencies]
-roest-whisper = { version = "0.1", path = "../roest-whisper", optional = true }
+# Exact, since its API can change in any release before 1.0. The crates share one version, so
+# this goes up with it.
+roest-whisper = { version = "=0.1.0", path = "../roest-whisper", optional = true }

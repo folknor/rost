@@ -57,9 +57,14 @@ pub enum Note<'a> {
     Loop { words: usize, repetitions: usize },
 }
 
-/// The first decode and its full-context retry, prepared together so they
-/// always use the same search and prompt.
+/// Transcribes a clip and cleans its text.
+///
+/// Segments that are only a phrase Whisper is known to make up from silence,
+/// such as "Thank you.", or a short label in brackets are left out, also when
+/// someone really said them. A group of words repeated over and over is kept
+/// once. More text than fits in the audio is decoded again with the full context.
 pub struct Cleaner {
+    // Prepared together, so that both use the same search and prompt.
     first: PreparedOptions,
     full_context: PreparedOptions,
 }

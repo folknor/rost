@@ -5,10 +5,8 @@ in the code and remove it here.
 
 ## Before 0.1.0
 
-- **Get the release check green.** `release.yml` ran for the first time on 22 December. The Sandy Bridge jobs
-  failed because the runner's own glibc needs AVX2. They now use ubuntu-24.04, untried.
 - **Publish** `roest-whisper`, `roest`, `roest-dictation`, in that order, each with a dry run first.
-  `repository` points at a private repository, and the README's relative links will not work on crates.io.
+  `repository` points at a private repository, so that link on crates.io is dead until it is public.
 
 ## Needs the user or a machine
 

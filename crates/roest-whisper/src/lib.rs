@@ -1,18 +1,39 @@
 //! Whisper speech-to-text on the CPU, in pure Rust.
 //!
-//! The input is 16 kHz mono `f32` audio, the output text segments. The crate knows nothing about
-//! audio devices, wake words, voice detection or any program's configuration.
+//! The input is 16 kHz mono `f32` audio, the output text segments. The crate does not read audio
+//! files, resample or detect speech. The API can change in any release before 1.0.
+//!
+//! Load an [`Engine`], prepare [`TranscribeOptions`] on it, and transcribe a clip or a
+//! [`GrowingClip`]:
+//!
+//! ```no_run
+//! use std::path::Path;
+//!
+//! use roest_whisper::{Cancel, Engine, EngineOptions, Language, TranscribeOptions};
+//!
+//! # fn main() -> roest_whisper::Result<()> {
+//! let engine = Engine::load(Path::new("ggml-model-q5_0.bin"), &EngineOptions::default())?;
+//! let options = engine.prepare_options(TranscribeOptions::new(Language::NORWEGIAN))?;
+//! # let samples: Vec<f32> = Vec::new();
+//! let report = engine.transcribe(&samples, &options, Cancel::never())?;
+//! println!("{}", report.transcript.text());
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! [`Engine::load`] says which model files it takes. The readme says where to get them.
+//! [`transcript`] has the rules by which segments become text, for a program that filters them first.
+//!
+//! Build with optimizations, or a transcription can take minutes. To have them for this crate in
+//! debug builds too, set `opt-level = 3` under `[profile.dev.package.roest-whisper]` in the
+//! `Cargo.toml` at the root of your workspace.
 //!
 //! On x86_64 the engine selects kernels at run time, see [`KernelLevel`]. Other architectures
 //! use the scalar kernels. Build for the oldest CPU you intend to run on. A build with
 //! `target-cpu=native` can require the build machine's instructions even in scalar code.
 //!
-//! Load an [`Engine`], prepare [`TranscribeOptions`] on it, and transcribe a clip or a
-//! [`GrowingClip`]. [`transcript`] has the rules by which segments become text, for a program that
-//! filters them first.
-//!
-//! The feature `bench` adds a module with single stages of the engine, for røst's own benchmarks. It
-//! is not for programs, and nothing in it is kept from one version to the next.
+//! The feature `bench` adds a module with single stages of the engine, for this project's own
+//! benchmarks. It is not for programs, and nothing in it is kept from one version to the next.
 //!
 //! Some parts are adapted from other projects. `THIRD-PARTY-NOTICES.md` in this crate lists them with
 //! their copyright notices, and has to go along with every copy.
@@ -32,7 +53,7 @@
 // A type that callers meet is exported.
 #![deny(unnameable_types)]
 
-/// The example in the crate's readme, compiled as a doctest.
+/// The examples in the crate's readme, compiled as doctests.
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct Readme;

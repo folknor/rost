@@ -60,10 +60,14 @@ impl DiagWindow {
     }
 }
 
+/// Dictation for Norwegian: say the wake word, speak, and the text is typed into the focused window
+///
+/// Without a command, rost listens on the microphone and types until Ctrl+C.
 #[derive(Parser)]
-#[command(name = "rost", about = "Røst - voice-to-keystrokes dictation")]
+#[command(name = "rost", version)]
 struct Cli {
-    /// Read configuration from this file
+    /// Read configuration from this file instead of ~/.config/rost/config.toml
+    /// or, if there is none, config.toml in the current directory
     #[arg(long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
 
@@ -75,18 +79,28 @@ struct Cli {
 enum Command {
     /// List microphones and speakers
     Devices,
-    /// Transcribe a 16kHz mono PCM-16 WAV file through whisper (debugging)
+    /// Print the text of a WAV file, all of it as one dictation without a wake word
     Transcribe {
-        /// Path to the WAV file (e.g. dump.wav from ROST_DUMP_WAV)
+        /// A 16 kHz mono WAV file with 16 bits per sample. `ROST_DUMP_WAV=dump.wav rost`
+        /// records what rost hears as one
         path: PathBuf,
     },
-    /// Feed a WAV through the wake word pipeline and print per-classification scores
-    ProbeWakeword { path: PathBuf },
-    /// Feed a WAV through the Silero VAD and print per-frame speech probabilities
-    ProbeVad { path: PathBuf },
-    /// Run a WAV through everything but the microphone and ydotool, and print
+    /// Print how sure the wake word detection is through a WAV file
+    ProbeWakeword {
+        /// A 16 kHz mono WAV file with 16 bits per sample
+        path: PathBuf,
+    },
+    /// Print where the speech detection finds speech in a WAV file
+    ProbeVad {
+        /// A 16 kHz mono WAV file with 16 bits per sample
+        path: PathBuf,
+    },
+    /// Run a WAV file through everything but the microphone and the typing, and print
     /// each dictation in it
-    ProbeDictation { path: PathBuf },
+    ProbeDictation {
+        /// A 16 kHz mono WAV file with 16 bits per sample
+        path: PathBuf,
+    },
     /// Listen on the microphone and show each dictation live instead of typing it
     LiveTest {
         /// Hide the log below warnings, so only the dictations show. RUST_LOG still wins

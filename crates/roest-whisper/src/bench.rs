@@ -1,4 +1,4 @@
-//! Single stages of the engine, to measure them. Only røst's own benchmarks need this, and it
+//! Single stages of the engine, to measure them. Only this project's own benchmarks need this, and it
 //! changes with the engine's internals: there is no promise that a later version has any of it.
 //!
 //! [`FirstWindow`] is a transcription up to its first token, and [`load`] reads a model without the

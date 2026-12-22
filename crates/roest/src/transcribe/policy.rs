@@ -1,5 +1,6 @@
-//! Røst's tuned transcription settings. Live callers may choose other final
-//! options. The piece limit always uses the default margin.
+//! Transcription settings for dictation, tuned on Norwegian with the nb-whisper
+//! models. For another language, set [`Policy::language`]. Live callers may choose
+//! other final options. The piece limit always uses the default margin.
 
 use roest_whisper::{
     AudioContext, BeamWidth, Language, Positions, PreviewOptions, Prompt, TemperatureLadder,
@@ -22,7 +23,8 @@ pub const DEFAULT_BEAM: BeamWidth = BeamWidth::new(5).expect("supported default 
 /// With roest-whisper at beam 5, 50 lost seven extra words on small in one
 /// clip. At 75 the totals improved, but medium missed more words on both
 /// short and long NPSC cuts. Even restricting the saving to clips up to
-/// 6 s would include the short losses. See reference/whisper-omissions.md.
+/// 6 s would include the short losses.
+// The measurements are in reference/whisper-omissions.md.
 pub const CONTEXT_MARGIN: Positions = Positions::new(100);
 
 /// Samples in the audio positions left after reserving the margin.
@@ -85,8 +87,8 @@ pub fn preview_options(options: &TranscribeOptions, margin: Positions) -> Previe
     }
 }
 
-/// Repeat the same search with all available audio positions. The app decides
-/// from its filtered text whether to retry. The benchmark's `fit-then-full` times both calls.
+/// Repeat the same search with all available audio positions.
+/// [`Cleaner`](super::Cleaner) decides from its filtered text whether to retry.
 pub fn full_context_retry(first: &TranscribeOptions) -> TranscribeOptions {
     TranscribeOptions {
         audio_context: AudioContext::Full,

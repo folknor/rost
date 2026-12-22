@@ -1,4 +1,4 @@
-//! How røst transcribes audio. [`policy`] sets the search and audio context.
+//! From a clip to clean text. [`policy`] sets the search and audio context.
 //! [`Cleaner`] transcribes a clip, filters its text and retries implausibly
 //! long results. [`FinalText`] renders a recording made up of such pieces.
 

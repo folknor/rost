@@ -10,7 +10,7 @@ pub(crate) fn run(config: &config::Config) -> Result<()> {
     let audio = config.audio()?;
     let listen = config.listen()?;
     let stt = config.stt()?;
-    info!("Røst v2 starting...");
+    info!("Røst {} starting...", env!("CARGO_PKG_VERSION"));
 
     let mut audio_stream = audio::AudioStream::start(audio.input_device.clone())
         .context("Failed to start audio capture")?;
@@ -46,7 +46,7 @@ pub(crate) fn run(config: &config::Config) -> Result<()> {
     if output.join().is_err() {
         warn!("The output thread panicked");
     }
-    info!("Røst v2 stopped.");
+    info!("Røst stopped.");
     Ok(())
 }
 

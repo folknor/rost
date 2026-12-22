@@ -1,96 +1,169 @@
 # roest
 
-Speech detection, wake words and text while someone speaks, in pure Rust. No C, no C++, no
-native libraries. The only dependency is `roest-whisper`, for `transcribe` and thus `live`.
+The parts of a voice dictation program, in pure Rust: speech detection, wake words, and Whisper
+text while someone speaks. Use one part alone, or `live`, which runs them all from audio to text.
 
-All audio is 16 kHz mono `f32` with a full scale of 1. `audio::from_pcm16` converts 16-bit
-samples, dividing by 32768. Models are read from the bytes of their files, which you
-download yourself: Silero VAD and openWakeWord as ONNX, Whisper as GGML.
+- Everything runs on the CPU. No C, no C++, no ONNX Runtime, no native libraries. The only
+  dependency is [`roest-whisper`](https://crates.io/crates/roest-whisper), and only for
+  `transcribe` and `live`.
+- You bring the audio. The crate opens no microphone and does not resample: everything takes
+  16 kHz mono `f32` samples from -1 to 1. `audio::from_pcm16` converts 16-bit samples.
+- You bring the models, see [below](#models). None are included and nothing is downloaded.
+
+It was made for [`roest-dictation`](https://crates.io/crates/roest-dictation), a program that
+types Norwegian speech into the focused window. The language is yours to choose, but the
+transcription defaults were tuned on Norwegian.
+
+## Getting started
+
+```toml
+[dependencies]
+roest = "0.1"
+
+# Without these, a debug build is far too slow for live audio.
+[profile.dev.package.roest]
+opt-level = 3
+[profile.dev.package.roest-whisper]
+opt-level = 3
+```
+
+It needs Rust 1.97 or newer. Before 1.0 the API can change in any release, so write
+`roest = "=0.1.0"` if an update must not break your build.
 
 ## Features
 
-All are on by default. Each is a module of the same name.
+All are on by default. Each is a module of the same name. For one part alone, turn the defaults
+off, as in `roest = { version = "0.1", default-features = false, features = ["vad"] }`.
 
-- `vad`: Silero VAD. Speech probabilities per frame, where a recording ends, where to cut it
-  and where the speech is in a whole clip.
-- `wake`: openWakeWord in Rust. The mel front end, the streaming embeddings and the word
-  classifiers.
-- `listen` detects wake, submit and cancel words. With `live`, its `Listener` also follows
-  the recording and end of a dictation using `vad` and `wake`.
-- `transcribe` supplies the tuned Whisper options in `policy`, cleans a clip with `Cleaner`
-  and renders the pieces of a recording with `FinalText`. It works without a listener.
-- `live` uses `listen` and `transcribe` for text while someone speaks, telling the
-  text that will not change apart from the text that may, and the final text at the end.
-- `wav`: reading and writing 16 kHz mono PCM-16 WAV files. A `WavError` tells a file in another
-  format from one that is damaged.
+| Feature | What it does | Also turns on |
+|---|---|---|
+| `vad` | Silero VAD: how likely each 32 ms of audio is speech, where the speech is in a clip, and when a speaker is done | |
+| `wake` | openWakeWord: hears wake words in a stream of audio | |
+| `listen` | `WakeWords`: a wake word with optional submit and cancel words. With `live` also `Listener`, which follows a dictation from the wake word to its end | `vad`, `wake` |
+| `transcribe` | Whisper settings for dictation in `policy`, and `Cleaner`, which turns a clip into text without known hallucinations and repetition loops | |
+| `live` | `Dictation`: audio in, text out while someone speaks, and the final text at the end | `listen`, `transcribe` |
+| `wav` | Reads and writes 16 kHz mono PCM-16 WAV files | |
 
-Nothing in the library logs. A listener can be given an observer, which gets what is worth
-reporting. `WakeWords::process` reports all classifications for a chunk together.
-Each score has its own end sample, even when the chunk spans several embeddings.
-`wake::ThresholdSource::load` reads the classifier's optional JSON sidecar.
-Supply a decoder for its optional `probability_cutoff` field. The sidecar wins
-over a configured probability, with 0.5 as the fallback.
+With `transcribe`, the engine is there as `roest::roest_whisper`, so you need not depend on it
+yourself.
 
-## Examples
+## Models
 
-`listener` builds a listener, and `dictate` shows each dictation while it is said and
-prints its text when it is over. The paths are where the models happen to be; use your own.
+| For | File |
+|---|---|
+| `vad` | `silero_vad.onnx` from [Silero VAD](https://github.com/snakers4/silero-vad), version 5.0 to 6.3. The file of that name in openWakeWord's releases is older and is refused |
+| `wake` | `melspectrogram.onnx`, `embedding_model.onnx` and one classifier for each word, such as `hey_jarvis_v0.1.onnx`, from [openWakeWord 0.5.1](https://github.com/dscripka/openWakeWord/releases/tag/v0.5.1) |
+| `transcribe` | A Whisper model in whisper.cpp's GGML format, as q5_0 or without quantization. Others, such as q5_1 and q8_0, are refused. For Norwegian there is [nb-whisper](https://huggingface.co/NbAiLab/nb-whisper-small) (`ggml-model-q5_0.bin`), for other languages the [models of whisper.cpp](https://huggingface.co/ggerganov/whisper.cpp) |
 
-`Dictation` is the one way from audio to text, the same that `rost`, the program in the same
-repository, types by. Push audio from the thread that records it: `push` never blocks.
-`Dictation` transcribes on threads of its own and gives `Update`s in order. Every dictation
-that starts ends once, with `Done` or `Abandoned`. `Done` has the final text piece by piece,
-cleaned of known hallucinations and repetition loops as `rost` types it, and the text last
-shown before the end, since the two can differ. `Source::Whole` makes a whole file one
-dictation, with no wake word. For each gap, `FinalText::failures()` gives the piece index
-(starting at zero) and the Whisper error.
+The networks are written in Rust and only their weights come from the files, so another network
+is refused when it is loaded. A word classifier must have two hidden layers with layer
+normalization, as Hey Jarvis and the
+[community collection](https://github.com/fwartner/home-assistant-wakewords-collection) do.
 
-Keep sending new audio after `PushError::Overflow`. Stop on `PushError::Stopped`. A panic in
-either driver thread sets `Settings::shutdown`, abandons open dictations and closes the
-update stream. Joining or dropping the driver propagates the panic. If the microphone can
-go quiet, check the shared shutdown flag between attempts to read or reopen it.
+The models have their own licenses. openWakeWord's pretrained words, Hey Jarvis among them, are
+under CC BY-NC-SA 4.0, which does not allow commercial use.
 
-Every update carries a `DictationId` assigned by the listener. Pass that ID to
-`Dictation::cancel` to withdraw a dictation still awaiting its final text.
-`Ended` gives the `Kept` reason, including whether a submit word was removed.
-`Abandoned` gives the `Dropped` reason. Call `Dictation::lost()` at an audio
-interruption. The listener keeps qualified speech, clears word history and
-starts the VAD afresh on the next wake.
+## Finding speech in a clip
+
+```rust,no_run
+use std::time::Duration;
+
+use roest::vad::{ClipOptions, Silero};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let audio = roest::wav::read("recording.wav".as_ref())?;
+    let silero = Silero::load("models/silero_vad.onnx".as_ref())?;
+    // No range is longer than this. Longer speech is divided, at a pause if there is one.
+    let options = ClipOptions::new(Duration::from_secs(28));
+    for range in silero.speech(&audio, &options)? {
+        println!("speech in samples {range:?}");
+    }
+    Ok(())
+}
+```
+
+For audio that is still arriving, feed `Silero::stream` and let an `Endpointer` say when the
+speaker is done.
+
+## A file to text
+
+`Source::Whole` makes everything you feed it one dictation, with no wake word. It can be longer than
+the 30 seconds Whisper hears at a time: it is cut into pieces, at pauses where there are any.
+
+```rust,no_run
+use std::sync::Arc;
+
+use roest::live::{Decoders, Dictation, Settings, Source, Update};
+use roest::roest_whisper::{Engine, EngineOptions, Language};
+use roest::transcribe::policy::Policy;
+use roest::vad::{Silero, Threshold};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let engine = Engine::load("models/ggml-small.bin".as_ref(), &EngineOptions::default())?;
+    let options = Policy { language: Language::ENGLISH, ..Policy::default() }.options();
+    // None: no previews, since nobody is watching.
+    let decoders = Arc::new(Decoders::new(Arc::new(engine), options, None)?);
+    let source = Source::Whole {
+        vad: Silero::load("models/silero_vad.onnx".as_ref())?.stream(),
+        threshold: Threshold::default(),
+    };
+    let (mut dictation, updates) = Dictation::start(source, decoders, Settings::default());
+
+    // Unlike push, feed waits for room, so a long file is not refused.
+    dictation.feed(&roest::wav::read("recording.wav".as_ref())?);
+    dictation.end_of_input();
+    for update in &updates {
+        if let Update::Done { text, .. } = update {
+            println!("{}", text.render("[...]"));
+        }
+    }
+    dictation.join();
+    Ok(())
+}
+```
+
+## Dictation from a microphone
+
+`listener` waits for "Hey Jarvis" and follows what is said after it. `dictate` shows the text while
+someone speaks, and prints the final text when they stop.
 
 ```rust,no_run
 use std::sync::Arc;
 
 use roest::listen::{Listener, WakeWords, Word, Words};
 use roest::live::{Decoders, Dictation, PreviewPolicy, PushError, Settings, Source, Update};
+use roest::roest_whisper::{Engine, EngineOptions, Language};
+use roest::transcribe::policy::Policy;
 use roest::vad::{EndpointOptions, Silero};
 use roest::wake::{FrontEnd, ThresholdSource};
-use roest_whisper::{Engine, EngineOptions, Language, TranscribeOptions};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn listener() -> Result<Listener> {
-    let read = std::fs::read;
+    // The directory with melspectrogram.onnx and embedding_model.onnx.
     let front_end = FrontEnd::load("models/wake_word")?;
     let wake = Word::from_bytes(
         "hey_jarvis",
-        &read("models/wake_word/hey_jarvis_v0.1.onnx")?,
+        &std::fs::read("models/wake_word/hey_jarvis_v0.1.onnx")?,
+        // 0.5. A lower threshold hears the word more readily.
         ThresholdSource::Default.value(),
     )?;
-    // Use the submit and cancel fields of Words for optional ending words.
+    // Set the submit and cancel fields of Words to end a dictation by a word.
     let words = WakeWords::new(front_end, Words::wake_only(wake));
-    let vad = Silero::from_bytes(&read("models/vad/silero_vad.onnx")?)?.stream();
-    // About two seconds of silence after speech end a dictation, and five minutes in any case.
+    let vad = Silero::load("models/silero_vad.onnx".as_ref())?.stream();
+    // Two seconds of silence after speech end a dictation, and five minutes in any case.
     Ok(Listener::new(words, vad, EndpointOptions::default()))
 }
 
+/// `microphone` gives 16 kHz mono audio in chunks of any size.
 fn dictate(microphone: impl Iterator<Item = Vec<f32>>) -> Result<()> {
     let engine = Engine::load(
-        "models/stt/nb-whisper-small-q5_0.bin".as_ref(),
+        "models/nb-whisper-small-q5_0.bin".as_ref(),
         &EngineOptions::default(),
     )?;
-    let options = TranscribeOptions::new(Language::NORWEGIAN);
-    // Pass None for committed text alone. The preview margin and wait for
-    // agreement affect only what is shown while someone speaks.
+    let options = Policy { language: Language::NORWEGIAN, ..Policy::default() }.options();
+    // With None instead, text shows only once a piece of up to 28 seconds is done.
+    // The final text is the same.
     let previews = Some(PreviewPolicy::default());
     let decoders = Arc::new(Decoders::new(Arc::new(engine), options, previews)?);
     let source = Source::Listener(listener()?);
@@ -100,20 +173,21 @@ fn dictate(microphone: impl Iterator<Item = Vec<f32>>) -> Result<()> {
     let shown = std::thread::spawn(move || {
         for update in &updates {
             match update {
-                Update::Started { id } => println!("dictation {id}"),
-                Update::Text { view, .. } => println!("{} | {}", view.committed, view.tentative),
-                // A piece whose text failed shows as the mark.
-                Update::Done { id, text, shown } => {
-                    for (piece, error) in text.failures() {
-                        eprintln!("{id} piece {piece} failed: {error}");
-                    }
-                    println!("{id}: {}", text.render("[...]"));
-                    if let Some(shown) = shown {
-                        println!("{id} was shown as: {} {}", shown.committed, shown.tentative);
-                    }
+                Update::Started { id } => println!("{id}: listening"),
+                // The committed text will not change any more. The tentative text may.
+                Update::Text { id, view } => {
+                    println!("{id}: {} | {}", view.committed, view.tentative);
                 }
-                Update::Abandoned { id, reason } => println!("{id} abandoned: {reason}"),
-                Update::Cut { .. } | Update::Ended { .. } => {}
+                Update::Ended { id, reason } => println!("{id}: stopped listening: {reason}"),
+                Update::Done { id, text, .. } => {
+                    for (piece, error) in text.failures() {
+                        eprintln!("{id}: piece {piece} failed: {error}");
+                    }
+                    // A piece that failed shows as the mark.
+                    println!("{id}: {}", text.render("[...]"));
+                }
+                Update::Abandoned { id, reason } => println!("{id}: no text: {reason}"),
+                Update::Cut { .. } => {}
             }
         }
     });
@@ -131,7 +205,29 @@ fn dictate(microphone: impl Iterator<Item = Vec<f32>>) -> Result<()> {
 }
 ```
 
-## Notices
+What to know when you build on it:
 
-Some parts are adapted from other projects. `THIRD-PARTY-NOTICES.md` lists them with their
-copyright notices, and has to go along with every copy, also one compiled into a program.
+- `push` never blocks, so you can call it from the thread that records. `Dictation` transcribes on
+  threads of its own.
+- Every dictation that starts ends once, with `Done` or `Abandoned`. The next one can start while
+  the text of the last is still being made, and texts come in the order the dictations ended.
+- `Done` also has the text last shown before the end. The final text can differ from it, since it
+  comes from a more thorough search.
+- `Dictation::cancel` drops a dictation by its `id`, until its `Done` is sent.
+- After `PushError::Overflow`, keep pushing new audio. After `PushError::Stopped`, stop.
+- Call `Dictation::lost` when the microphone was interrupted. The dictation going on ends there and
+  keeps its text if there was enough speech in it.
+- To stop at once, drop the `Dictation`. What is not done is abandoned.
+- If one of its threads panics, the open dictations are abandoned, the updates end, and `join` or
+  dropping the `Dictation` passes the panic on. `Settings::shutdown` is then set too: check it if
+  your microphone can go quiet, since `push` cannot tell you while you are not calling it.
+- Nothing is logged. `Listener::with_observer` gives you every wake word score and speech
+  probability, for finding out why a word is not heard.
+
+`Cleaner`, and thus `live`, leaves out segments that are only a phrase Whisper is known to make up
+from silence, such as "Thank you." and "Takk for at du så på.", also when someone really said it.
+
+## License
+
+MIT. Some parts are adapted from other projects. `THIRD-PARTY-NOTICES.md` in the crate lists them
+with their copyright notices, and has to go along with every copy, also one compiled into a program.

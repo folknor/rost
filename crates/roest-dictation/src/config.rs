@@ -80,7 +80,16 @@ impl Config {
                 result => return result,
             }
         }
-        read_file(Path::new("config.toml"))
+        let local = read_file(Path::new("config.toml"));
+        match installed {
+            Some(path) => local.with_context(|| {
+                format!(
+                    "There is no {}, and config.toml in the current directory cannot be used either",
+                    path.display()
+                )
+            }),
+            None => local,
+        }
     }
 
     pub fn audio(&self) -> Result<&AudioConfig> {

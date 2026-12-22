@@ -6,9 +6,10 @@ rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
 license.workspace = true
-description = "Voice-to-keystrokes dictation for Norwegian: a wake word, speech to text, typed into the focused window"
-# Like LICENSE, a symlink to the file in the repository root, which cargo packages as the
-# target's content.
+description = "Norwegian dictation for Linux: say a wake word, speak, and the text is typed into the focused window. Runs on the CPU, offline"
+# For someone who only has the published package, so it links to nothing in the repository. The
+# README in the repository root is for the repository. LICENSE is a symlink to the one in the root,
+# which cargo packages as the target's content.
 readme = "README.md"
 keywords = ["dictation", "speech-to-text", "whisper", "norwegian", "wake-word"]
 categories = ["command-line-utilities", "multimedia::audio", "accessibility"]
@@ -53,9 +54,10 @@ symphonia = { version = "0.6", default-features = false, features = [
   "aac", "flac", "isomp4", "mp3", "ogg", "pcm", "vorbis", "wav", "id3v1", "id3v2",
 ] }
 
-# ML inference
-roest = { version = "0.1", path = "../roest" }
-roest-whisper = { version = "0.1", path = "../roest-whisper" }
+# ML inference. Exact versions: the API may change in any 0.1.x, and `cargo install` takes the newest
+# that a requirement allows, so a later library release could break this one after it is published.
+roest = { version = "=0.1.0", path = "../roest" }
+roest-whisper = { version = "=0.1.0", path = "../roest-whisper" }
 
 # Stopping a process group, and telling the sound server who we are
 libc = "0.2.186"
