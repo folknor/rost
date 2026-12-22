@@ -54,6 +54,8 @@ The brokkr lock serializes demanding work across all the user's projects. Before
 
 The GitHub Actions workflows in `.github/workflows` run only when started by hand. Before any release, push the commit to be released, run `release.yml` ("Release check") on it, which runs all the others, and release only when it passes. Each of the others can also be started alone. The user starts them, or asks for it explicitly: `gh workflow run release.yml --ref master`. They cover what our own machines do not: other platforms and CPUs, and the Rust version declared in the root `Cargo.toml`, since every machine here runs nightly. Also run the checks in `reference/whisper-cpu.md`.
 
+The user publishes, with `BROKKR_CARGO=1 cargo publish -p roest-whisper -p roest -p roest-dictation`, after the same command with `--dry-run`. The variable lets the build past brokkr's guard while another project holds the lock. Then tag the published commit, such as `v0.1.0`, and make a GitHub release from the changelog.
+
 The crates depend on each other by exact version, such as `=0.1.0`. Raise those together with `version` in the root `Cargo.toml`, and add an entry to `CHANGELOG.md`. `crates/roest-dictation/README.md` is the program's page on crates.io, for people without the repository. The root `README.md` is for those who have it.
 
 ## Machines

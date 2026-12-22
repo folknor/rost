@@ -3,11 +3,6 @@
 The only list. Remove an item when it is done. If something is left alone on purpose, say why in a comment
 in the code and remove it here.
 
-## Before 0.1.0
-
-- **Publish** `roest-whisper`, `roest`, `roest-dictation`, in that order, each with a dry run first.
-  `repository` points at a private repository, so that link on crates.io is dead until it is public.
-
 ## Needs the user or a machine
 
 - **plantasjen: does ydotool type æ, ø and å?** By the source of 1.0.4 it does not, and røst would log
