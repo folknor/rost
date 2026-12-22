@@ -1,2 +1,4 @@
 [env]
+# Debian and Ubuntu x86_64, for whisper.cpp in rost-bench. Elsewhere set BLAS_INCLUDE_DIRS in
+# the environment, which wins over this.
 BLAS_INCLUDE_DIRS = "/usr/include/x86_64-linux-gnu/openblas-pthread"

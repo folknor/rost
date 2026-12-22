@@ -11,6 +11,8 @@ use std::ops::Range;
 
 /// Three nearly equal pieces give an integral number of tasks per core
 /// for both 16 and 20 heads on six cores. Leave short histories whole.
+/// Changing this or `WHOLE` changes how the result is rounded. Neither may
+/// follow the thread count, which must not change the text.
 const PIECES: usize = 3;
 const WHOLE: usize = 256;
 

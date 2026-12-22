@@ -64,6 +64,9 @@ pub struct Engine {
 }
 
 /// Validated options and tokenized prompt for a particular loaded engine.
+///
+/// The engine is checked at run time rather than tied by a lifetime, so that options can be
+/// kept beside an `Arc<Engine>`.
 pub struct PreparedOptions {
     identity: Arc<()>,
     plan: Plan,

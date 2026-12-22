@@ -21,7 +21,8 @@ pub struct Key {
 #[serde(deny_unknown_fields)]
 pub struct Clip {
     pub file: FileName,
-    /// Of the complete WAV file.
+    /// Of the complete WAV file. bench.toml pins some of the same files, but score reads
+    /// any folder.
     pub digest: Digest,
     pub text: String,
     pub accept: Vec<Accept>,

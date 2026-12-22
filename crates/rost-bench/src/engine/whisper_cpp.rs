@@ -116,6 +116,7 @@ fn parameters(options: &TranscribeOptions, threads: i32) -> Result<FullParams<'s
         anyhow::bail!("whisper.cpp comparison needs one fixed window size");
     };
     params.set_audio_ctx(i32::try_from(length.positions().get())?);
+    // whisper.cpp hands this to ggml's BLAS backend too, which gives it to OpenBLAS.
     params.set_n_threads(threads);
     params.set_language(Some(language.code()));
     params.set_no_context(true);

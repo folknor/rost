@@ -14,6 +14,7 @@ use super::policy;
 const BRACKETED_SEGMENT_LIMIT_BYTES: usize = 30;
 
 /// Known Whisper hallucination phrases that appear in silent or noisy audio.
+/// Where this selection was collected is not recorded.
 const HALLUCINATION_PHRASES: &[&str] = &[
     "thank you.",
     "thank you!",

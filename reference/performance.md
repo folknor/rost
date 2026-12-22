@@ -40,6 +40,12 @@ correction. Brokkr invocation `425c28f56025465780c3175c402794ed`.
 
 The final text was the same in all four replays.
 
+## Audio attention kernel
+
+On bygg on 21 December 2026, `attention-audio-small-beam5-f32` with avx2 on one thread, two rounds: 68.7
+and 64.5 s at fdfbecc, 62.2 and 62.6 s at 3814a50, with the same output. Brokkr invocation
+`3bf6a66d511c480ab431f6d647d8f57f`.
+
 ## Against whisper.cpp
 
 On the Xeon at commit 3ab9691, 50 passes of small on `npsc-window` took about 145 s with our engine and about

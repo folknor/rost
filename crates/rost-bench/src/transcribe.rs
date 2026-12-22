@@ -218,6 +218,7 @@ mod tests {
         strict.thresholds.entropy = Entropy::new(entropy).expect("a threshold");
         strict.thresholds.avg_logprob = AverageLogProb::NEVER_SUSPECT;
 
+        // Vector levels only: on a CPU without AVX this checks nothing.
         let levels = [KernelLevel::Avx, KernelLevel::Avx2];
         for level in levels.into_iter().filter(|&l| l <= KernelLevel::detect()) {
             let engine = Engine::load(

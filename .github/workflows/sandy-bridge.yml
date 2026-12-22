@@ -18,7 +18,9 @@ permissions:
 jobs:
   emulated:
     name: Sandy Bridge, built for ${{ matrix.target-cpu }}
-    runs-on: ubuntu-26.04
+    # Not newer: the glibc of the ubuntu-26.04 runner is built for x86-64-v3 and refuses to start
+    # any program on a CPU without AVX2.
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
       fail-fast: false

@@ -55,6 +55,8 @@ impl Piece {
         }
     }
 
+    /// A failed final of a cut piece is not tried again. Decoding is deterministic, so
+    /// the same audio would fail the same way. The text gets a gap mark.
     pub fn complete(&mut self, text: Option<String>) {
         let next = match &mut self.state {
             State::Confirmed(pending) => {

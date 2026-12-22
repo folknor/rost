@@ -52,6 +52,8 @@ impl fmt::Display for TypeError {
 #[derive(Default)]
 pub struct Typist {
     reaper: Option<std::thread::JoinHandle<Option<ExitStatus>>>,
+    /// Stays set: no thread could be started to wait for a killed ydotool, which takes a
+    /// machine out of resources. Restarting rost clears it.
     reaper_failed: bool,
 }
 

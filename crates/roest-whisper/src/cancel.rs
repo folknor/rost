@@ -9,6 +9,10 @@ use crate::error::{Error, Result};
 ///
 /// A transcription can still succeed just before the caller interrupts it, so a caller that must
 /// not act on an interrupted transcription checks once more when it returns.
+///
+/// Keep the check quick and nonblocking, such as reading a flag. During a decoder pass the
+/// pool's other threads spin while they wait for it, and other callers of the engine wait
+/// their turn.
 #[derive(Clone, Copy, Default)]
 pub struct Cancel<'a>(Option<&'a dyn Fn() -> bool>);
 
