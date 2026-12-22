@@ -13,6 +13,30 @@ fn products(weights: &[f32], bias: &[f32], input: Rows<'_>) -> Vec<f32> {
 }
 
 #[test]
+fn avx_rounds_the_product_before_adding_even_on_a_cpu_with_fma() {
+    // (1 + e) * (1 - e) rounds to 1. Only a fused multiply-add keeps
+    // the -e^2 when accumulating that product into -1.
+    let e = 1.0_f32 / 8192.0;
+    let input = [1.0, 1.0 + e];
+    for isa in vector_levels() {
+        let expected = match isa {
+            VectorIsa::Avx(_) => 0.0,
+            VectorIsa::Avx2(_) => -e * e,
+        };
+        let compute = compute(Isa::Vector(isa), 1);
+        let layer = Linear {
+            weight: compute
+                .matrix_f32(1, 2, &[-1.0, 1.0 - e])
+                .expect("right size"),
+            bias: None,
+        };
+        let mut out = [0.0];
+        compute.linear(&layer, Rows::dense(&input, 2), &mut out, Epilogue::Store);
+        assert_eq!(out[0].to_bits(), expected.to_bits(), "{isa:?}");
+    }
+}
+
+#[test]
 fn float_products_with_every_epilogue() {
     for isa in Isa::all() {
         let (rows, cols) = (37, 19);

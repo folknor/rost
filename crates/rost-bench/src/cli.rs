@@ -157,6 +157,22 @@ mod tests {
     }
 
     #[test]
+    fn replay_defaults_match_the_driver() {
+        let config = bench_config();
+        let replay = &config["bench_params"]["replay"];
+        let default = roest::live::PreviewPolicy::default();
+        for (name, value) in [
+            ("preview-margin", default.margin.get()),
+            ("preview-wait", default.agreement.get()),
+        ] {
+            assert_eq!(
+                replay[name]["default"].as_str().expect(name),
+                value.to_string()
+            );
+        }
+    }
+
+    #[test]
     fn benchmark_defaults_follow_the_transcription_policy() {
         let config = bench_config();
         let window = &config["bench_params"]["window"];

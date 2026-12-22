@@ -15,31 +15,27 @@
 
 Filed from the hygiene hunt. This file covers `crates/rost-vad`, `crates/rost-onnx` and `crates/rost-live`, and the values the library crates share with the binary. The other areas are in `notes/hygiene-app.md`, `notes/hygiene-whisper.md`, `notes/hygiene-vad-live.md` and `notes/hygiene-bench.md`, and the defects in `notes/bugs.md`. Each entry names the scope reports it came from, in parentheses. Unverified: hunters read the code and did not run it.
 
-## VL-006 - rost-live's piece and preview policy are private consts, partly unnamed, and the bench cannot sweep them
+## VL-006 - Measure whether slower machines need shorter preview windows
 
-- `segmentation.rs` sets the piece limits, submit word gap and length,
-  the 2 s head start for a speculative cut and the preview window. Preview
-  rolls at a pause of at least 3 frames after 6 s or unconditionally after 8 s,
-  covers at most 10 s, keeps 10 frames of lead-in after long silence and
-  needs at least 4 frames of audio.
-- `live/preview.rs` holds a guess for agreement for up to 8 frames.
-- `transcribe::policy::preview_options` overrides the caller's search, timestamps, fallback
-  and audio context with greedy search, no timestamps, no fallback and
-  `Fit { margin: 100, minimum: 0 }`.
+First sweep `brokkr bench live` with `--preview-margin` and `--preview-wait`.
+Compare ages and gaps alongside words erased and final latency. If the
+worker still falls behind, try a shorter window in `Boundary::preview`.
+Keep the pause, roll and catch-up limits ordered so every window can
+advance. Use `npsc-long` to see whether the two-second speculative head
+start in `Boundary::candidate` helps enough to justify interrupting previews.
 
-None of it is injected: `Dictation::start` takes a `Source`, the `Decoders` and
-`Settings`, and the threshold comes with the source. A second program that wants
-beam previews or a smaller margin has to fork the crate. `brokkr bench live`
-measures exactly the latency and revisions these knobs trade, but cannot sweep
-them. Consider passing
-`LiveOptions` (piece policy plus preview policy) with documented units
-in `Settings` and adding bench flags or a TOML for it. `PIECE_FRAMES` and
-`MIN_PIECE_FRAMES` may stay fixed, since they define the rule røst types by.
-(live 1.4, 1.7, 2.1, 2.2, 2.3)
+Keep piece cuts and submit-word removal fixed in those comparisons. They
+change the audio that gets typed, and a whole-file replay has no submit word.
+Making them settings needs accuracy measurements first.
 
-The design hunt (live T4, D10; vad 2.1) also found that
-`preview_options` forces `policy::fit(policy::CONTEXT_MARGIN)` whatever the
-final options are.
+Keep the defaults until then. The one round measured so far, in
+`reference/performance.md`, says the wait for agreement pays for itself, but it is
+one recording on bygg and says nothing about kdbrain. A 50-position margin gave the
+same final text there.
+
+Previews with beam search would need another decoding strategy: the engine checks a
+preview against its draft, which requires greedy decoding without timestamps or
+fallback.
 
 ## VL-009 - Verify whole-clip API usage
 

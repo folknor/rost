@@ -1,5 +1,5 @@
 //! Røst's tuned transcription settings. Live callers may choose other final
-//! options. The piece limit and fast previews use the default margin.
+//! options. The piece limit always uses the default margin.
 
 use roest_whisper::{
     AudioContext, BeamWidth, Language, Positions, PreviewOptions, Prompt, TemperatureLadder,
@@ -75,11 +75,12 @@ impl Policy {
     }
 }
 
-/// Keep the final's static prompt. Bound preview cost with the usual
-/// margin even when a caller requests a different context for finals.
-pub fn preview_options(options: &TranscribeOptions) -> PreviewOptions {
+/// Keep the final's prompt but fit the audio with an independent preview margin.
+/// Verifying a draft requires greedy decoding without timestamps or retries,
+/// as enforced by the engine's [`PreviewOptions`].
+pub fn preview_options(options: &TranscribeOptions, margin: Positions) -> PreviewOptions {
     PreviewOptions {
-        audio_context: fit(CONTEXT_MARGIN),
+        audio_context: fit(margin),
         ..PreviewOptions::from(options)
     }
 }
@@ -120,8 +121,10 @@ mod tests {
             ..Policy::default()
         }
         .options();
-        let preview = preview_options(&options);
-        assert_eq!(preview.audio_context, fit(CONTEXT_MARGIN));
+        let margin = Positions::new(50);
+        let preview = preview_options(&options, margin);
+        assert_eq!(preview.audio_context, fit(margin));
+        assert_eq!(options.audio_context, AudioContext::Full);
         assert_eq!(preview.prompt, options.prompt);
         assert!(options.timing.timestamps() && !options.fallback.as_slice().is_empty());
     }

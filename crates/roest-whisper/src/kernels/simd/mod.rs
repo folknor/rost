@@ -81,6 +81,7 @@ mod x86;
 macro_rules! entry {
     ($(#[$doc:meta])* $name:ident => $body:ident($($arg:ident: $type:ty),*) $(-> $out:ty)?) => {
         $(#[$doc])*
+        #[cfg(target_arch = "x86_64")]
         pub fn $name(isa: $crate::kernels::isa::VectorIsa, $($arg: $type),*) $(-> $out)? {
             #[target_feature(enable = "avx,ssse3,sse4.1")]
             fn avx(s: $crate::kernels::isa::Avx, $($arg: $type),*) $(-> $out)? {
@@ -96,6 +97,12 @@ macro_rules! entry {
                 // SAFETY: this token proves AVX2 and FMA.
                 $crate::kernels::isa::VectorIsa::Avx2(s) => unsafe { avx2(s, $($arg),*) },
             }
+        }
+
+        $(#[$doc])*
+        #[cfg(not(target_arch = "x86_64"))]
+        pub fn $name(_: $crate::kernels::isa::VectorIsa, $(_: $type),*) $(-> $out)? {
+            unreachable!("Isa::new only issues vector tokens on x86_64")
         }
     };
 }

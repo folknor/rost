@@ -68,9 +68,18 @@ pub(crate) struct Boundary {
     audio: Vec<f32>,
     // Start of the scored frames in audio, in samples. Live keeps the prefix for pending jobs.
     open: usize,
-    ended: bool,
+    state: State,
     // Quiet immediately before this piece. The recording starts after a long pause.
     quiet_before: Frames,
+}
+
+#[derive(PartialEq, Eq)]
+enum State {
+    Recording,
+    // A preview may still have the discarded samples at these offsets.
+    // Only finish with an empty tail from here.
+    Trimmed,
+    Ended,
 }
 
 impl Boundary {
@@ -81,15 +90,19 @@ impl Boundary {
             scores: Vec::new(),
             audio: Vec::new(),
             open: 0,
-            ended: false,
+            state: State::Recording,
             quiet_before: MIN_WORD_GAP,
         }
     }
 
+    fn append(&mut self, samples: &[f32]) {
+        assert!(self.state == State::Recording, "audio after the end");
+        self.audio.extend_from_slice(samples);
+    }
+
     /// Add one 16 kHz mono frame.
     pub(crate) fn push_frame(&mut self, frame: &[f32; FRAME_SAMPLES], score: Score) {
-        assert!(!self.ended, "audio after the end");
-        self.audio.extend_from_slice(frame);
+        self.append(frame);
         self.scores.push(score);
         self.check_alignment();
     }
@@ -116,7 +129,7 @@ impl Boundary {
     }
 
     pub(crate) fn ended(&self) -> bool {
-        self.ended
+        self.state == State::Ended
     }
 
     fn frame_of(&self, sample: usize) -> Frames {
@@ -243,17 +256,20 @@ impl Boundary {
     }
 
     /// Seal the rest with a final incomplete frame. It is quiet if every
-    /// whole frame is. Panics for a tail of a frame or more.
+    /// whole frame is. Panics for a tail of a frame or more, or any
+    /// tail after removing a submit word.
     pub(crate) fn finish(&mut self, tail: &[f32]) -> Sealed {
-        assert!(!self.ended, "already finished");
+        assert!(!self.ended(), "already finished");
         assert!(tail.len() < FRAME_SAMPLES, "tail contains a whole frame");
         // A tail alone is too short to transcribe. It only extends an audible piece.
         let quiet = !self.audible(Frames::ZERO..self.frames());
-        self.audio.extend_from_slice(tail);
+        if !tail.is_empty() {
+            self.append(tail);
+        }
         let range = self.open..self.audio.len();
         self.open = range.end;
         self.scores.clear();
-        self.ended = true;
+        self.state = State::Ended;
         self.check_alignment();
         Sealed {
             range,
@@ -263,12 +279,14 @@ impl Boundary {
 
     /// Remove a short submit word after a clear pause. Keep the audio and
     /// return false if the word is uncertain or would cross a previous cut.
+    /// On success no new samples can follow, even in the final partial frame.
     pub(crate) fn remove_last_word(&mut self) -> bool {
         let Some(start) = self.last_word_start() else {
             return false;
         };
         self.scores.truncate(start.get());
         self.audio.truncate(self.sample_of(start));
+        self.state = State::Trimmed;
         self.check_alignment();
         true
     }
@@ -296,5 +314,29 @@ impl Boundary {
         let short_enough = self.frames() - start <= MAX_WORD_FRAMES;
         (gap >= MIN_WORD_GAP && short_enough && self.first_speech(start..self.frames()).is_some())
             .then_some(start)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn trimmed() -> Boundary {
+        let mut boundary = Boundary::new(Threshold::default());
+        boundary.push_frame(&[1.0; FRAME_SAMPLES], Score::heard(0.9));
+        assert!(boundary.remove_last_word());
+        boundary
+    }
+
+    #[test]
+    #[should_panic(expected = "audio after the end")]
+    fn a_frame_cannot_replace_a_removed_word() {
+        trimmed().push_frame(&[0.0; FRAME_SAMPLES], Score::Failed);
+    }
+
+    #[test]
+    #[should_panic(expected = "audio after the end")]
+    fn a_partial_frame_cannot_replace_a_removed_word() {
+        trimmed().finish(&[0.0]);
     }
 }

@@ -1,0 +1,63 @@
+name: Linux
+
+# The whole workspace on the Rust version the root Cargo.toml declares, on a clean machine with
+# AVX2, and the crates as they would be published.
+
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  RUSTFLAGS: -Dwarnings
+  RUSTDOCFLAGS: -Dwarnings
+  # As brokkr runs them. Some tests measure time.
+  RUST_TEST_THREADS: 1
+  ROST_TEST_KERNEL_LEVEL: avx2
+
+jobs:
+  x86_64:
+    name: Linux x86_64
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust
+      - uses: ./.github/actions/download
+        with:
+          whisper: "true"
+
+      # For whisper.cpp in rost-bench. .cargo/config.toml names the folder of the pthread variant.
+      - name: Install OpenBLAS and libclang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libopenblas-pthread-dev libclang-dev
+
+      - name: Test the workspace
+        run: cargo test --locked --workspace --all-features
+
+      - name: Compare VAD and wake words with ONNX Runtime
+        run: cargo test --locked -p roest --all-features --lib -- --ignored
+
+      # One at a time, because crates built together share their features.
+      - name: Build each feature of roest alone
+        run: |
+          for feature in "" vad wake listen transcribe live wav; do
+            echo "::group::${feature:-no features}"
+            cargo check --locked -p roest --no-default-features --features "$feature"
+            echo "::endgroup::"
+          done
+
+      - name: Build the documentation
+        run: cargo doc --locked --workspace --all-features --no-deps
+
+      # In one call, so that each finds the others although none is on crates.io yet.
+      - name: Package the published crates and build them from their packages
+        run: cargo package --locked -p roest-whisper -p roest -p roest-dictation
+
+      - name: Transcribe with the program
+        run: bash .github/transcribe.sh avx2

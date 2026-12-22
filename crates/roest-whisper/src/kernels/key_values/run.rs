@@ -40,6 +40,7 @@ impl TextCache {
 
     pub(crate) fn branching<'a>(&'a self, branches: Branches<'a>) -> Run<'a> {
         assert!(!self.is_empty());
+        debug_assert_eq!(branches.prefix_len, self.len());
         self.run(branches.paths.len(), Seen::Branches(branches))
     }
 

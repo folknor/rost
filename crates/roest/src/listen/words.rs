@@ -51,7 +51,7 @@ impl WakeWords {
     }
 
     /// Forget all audio, for when the next does not follow the last, such as
-    /// after losing the microphone. Not for changes of state, see above. The
+    /// after losing the microphone. A high first score counts as a rise. The
     /// next call to [`Self::process`] reports [`WordObservation::Reset`] first.
     pub fn reset(&mut self) {
         self.detectors.reset();
@@ -61,8 +61,9 @@ impl WakeWords {
     /// Feed audio samples (16kHz mono f32) to every detector, and report
     /// each score and failure to `observe`, with the samples fed so far.
     ///
-    /// An inference error clears whatever would otherwise span the gap, and
-    /// counts as nothing heard.
+    /// A classifier error clears its window. A front end error clears all
+    /// windows. Each word keeps its last successful threshold state, so a
+    /// held word cannot fire again just because inference resumed.
     pub fn process(
         &mut self,
         audio: &[f32],
@@ -94,14 +95,14 @@ pub(super) struct Detectors {
 impl Detectors {
     pub(super) fn reset(&mut self) {
         self.front_end.reset();
-        self.reset_classifiers();
+        self.for_each_detector(Detector::reset);
         self.pending_reset = false;
     }
 
-    fn reset_classifiers(&mut self) {
+    fn for_each_detector(&mut self, mut f: impl FnMut(&mut Detector)) {
         for (_, detector) in self.words.each_mut() {
             if let Some(detector) = detector {
-                detector.reset();
+                f(detector);
             }
         }
     }
@@ -142,7 +143,7 @@ impl Detectors {
                 Ok(self.classifications.as_slice())
             }
             Err(error) => {
-                self.reset_classifiers();
+                self.for_each_detector(Detector::clear_window);
                 Err(error)
             }
         };
@@ -177,6 +178,35 @@ mod tests {
         let word = Word::from_bytes("jarvis", &bytes, threshold).expect("classifier");
         let first = FrontEnd::FIRST_EMBEDDING_SAMPLES + (word.window() - 1) * HOP;
         Some((WakeWords::new(front_end, Words::wake_only(word)), first))
+    }
+
+    #[test]
+    #[ignore = "requires the openWakeWord v0.5.1 files"]
+    fn word_held_across_a_front_end_error_only_rises_again_after_reset() {
+        let Some((mut words, first)) = jarvis() else {
+            return;
+        };
+        let audio = vec![0.0; first];
+        assert!(words.process(&audio, |_, _| {}).wake);
+        let mut failed = false;
+        let heard = words.process(&[f32::NAN], |_, event| {
+            failed = matches!(
+                event,
+                WordObservation::Chunk {
+                    classifications: Err(_),
+                    ..
+                }
+            );
+        });
+        assert!(failed && !heard.wake);
+
+        let mut rises = Vec::new();
+        let heard = words.observe_scores(&audio, |_, score| rises.push(score.rose));
+        assert_eq!(rises, [false]);
+        assert!(!heard.wake);
+
+        words.reset();
+        assert!(words.process(&audio, |_, _| {}).wake);
     }
 
     #[test]

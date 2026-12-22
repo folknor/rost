@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use super::*;
 use crate::listen::Heard;
+use crate::live::PreviewPolicy;
 use crate::vad::{EndpointOptions, FRAME_SAMPLES, Score, Threshold};
 
 /// Frames in a full piece, to index scripted scores with.
@@ -62,7 +63,7 @@ impl Script {
             endpoint(),
         );
         Self {
-            live: LiveListener::new(listener),
+            live: LiveListener::new(listener, Some(PreviewPolicy::default().agreement)),
             scores,
             events: Vec::new(),
             refuse_pieces: false,
@@ -518,7 +519,10 @@ fn the_public_loop_divides_chunked_audio_and_keeps_the_tail_at_a_loss() {
         next += 1;
         score
     };
-    let mut live = LiveListener::new(Listener::scripted(script, endpoint()));
+    let mut live = LiveListener::new(
+        Listener::scripted(script, endpoint()),
+        Some(PreviewPolicy::default().agreement),
+    );
 
     // Every sample holds the number of its frame, the wake frame being 0.
     let audio: Vec<f32> = (0..(1 + spoken) * FRAME_SAMPLES + TAIL)

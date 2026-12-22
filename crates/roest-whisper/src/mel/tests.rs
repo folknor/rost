@@ -269,6 +269,38 @@ fn cancelled_growth_does_not_publish_unfinished_frames() {
 }
 
 #[test]
+fn a_panicking_caller_does_not_disable_frame_reuse() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let compute = compute(2);
+    let filters = filters();
+    let samples = noise(4000);
+    let mut stream = Spectrogram::default();
+    stream.append(&samples);
+    let section = |cancel| {
+        stream
+            .section(0..samples.len(), &filters, &compute, cancel)
+            .expect("section")
+    };
+    let fresh = section(Cancel::never());
+    // The nested reader bypasses the cache only while the outer call holds it.
+    let interrupt = || {
+        if section(Cancel::never()).work.cache_bypassed {
+            panic!("interrupt while the cache is locked");
+        }
+        false
+    };
+    assert!(catch_unwind(AssertUnwindSafe(|| section(Cancel::when(&interrupt)))).is_err());
+    let rebuilt = section(Cancel::never());
+    assert_eq!(rebuilt.mel, fresh.mel);
+    assert!(!rebuilt.work.cache_bypassed);
+    assert_eq!(rebuilt.work.reused_frames, 0);
+    let warm = section(Cancel::never());
+    assert_eq!(warm.mel, fresh.mel);
+    assert!(warm.work.reused_frames > 0);
+}
+
+#[test]
 fn threads_do_not_change_the_result() {
     let samples = noise(WINDOW + 777);
     let with = |threads| {

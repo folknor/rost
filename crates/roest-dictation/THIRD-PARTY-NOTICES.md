@@ -1,6 +1,6 @@
 # Third-party notices for røst
 
-Parts of the program, the package `roest-cli` with its sources in `src/`, are adapted from other
+Parts of the program, the package `roest-dictation` with its sources in `src/`, are adapted from other
 projects. Their notices are below. Each other crate that took something from others has its own
 `THIRD-PARTY-NOTICES.md`, and a program built from it needs that file too.
 

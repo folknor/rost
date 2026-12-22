@@ -15,50 +15,19 @@
 
 Filed from the hygiene hunt. This file covers `crates/rost-whisper`: the engine, decoding, the pool and the kernels. The other areas are in `notes/hygiene-app.md`, `notes/hygiene-whisper.md`, `notes/hygiene-vad-live.md` and `notes/hygiene-bench.md`, and the defects in `notes/bugs.md`. Each entry names the scope reports it came from, in parentheses. Unverified: hunters read the code and did not run it.
 
-## WSP-005 - The AVX kernel tested on the dev host is not the AVX kernel that ships, and other arches do not build
+## WSP-005 - The AVX kernels have never run on Sandy Bridge in their current form
 
-`lib.rs` says "Each machine builds its own binary and may use `target-cpu=native`".
-On the 5900X, a native build enables AVX2 and FMA globally, and then:
-- `#[target_feature(enable = "avx,ssse3,sse4.1")]` adds features to a baseline
-  that already has AVX2 and FMA. LLVM may then emit AVX2 and FMA inside the
-  "Avx" kernel, fusing `mul` and `add` (which changes rounding) and widening the
-  128-bit integer halves.
-- `Avx::add_16` picks wrapping adds under `cfg!(target_feature = "avx2")` and
-  saturating adds otherwise. So the run-time `Isa::detect` and the compile-time
-  `cfg!` read the host in two different ways, and the AVX2 branch is dead on the
-  host that ships the AVX kernel.
+The tests of a build for Sandy Bridge pass on bygg, and the assembly inspected had
+no AVX2, FMA or F16C in the AVX code. bygg's own builds use `target-cpu=native`,
+which puts AVX2 and AVX-512 instructions into the AVX kernels, so they prove
+nothing about that CPU. On AArch64 and RISC-V the crate has only been compiled,
+with the scalar kernels. The checks are in `reference/whisper-cpu.md`.
 
-So `Isa::all()` tests and `rost-bench kernel --isa avx` on the dev host prove
-neither that the kernel runs on Sandy Bridge (no illegal instruction) nor that
-its bits match what the AVX-only host computes. The kernels doc's strongest
-invariant, that results do not depend on the thread count, is tested, but not
-across `target-cpu` builds. `.cargo/config.toml` sets no `rustflags`, so whether
-any of this applies depends on each developer's environment, which is itself an
-ambient assumption.
-
-Separately, `isa.rs` has a non-x86 fallback to `Scalar`, but `vector.rs`'s
-`entry!` names `Avx` and `Avx2` unconditionally while `simd.rs` exports them only
-on x86_64. So the crate does not compile on aarch64, and the non-x86 `supported`
-is dead code that suggests portability the crate does not have.
-
-Suggested: a `brokkr check` sweep or CI job that builds the tests with
-`-C target-cpu=sandybridge` (or `x86-64-v2` plus avx) and runs them under Intel
-SDE or `qemu-x86_64 -cpu SandyBridge`; remove the `cfg!(target_feature = "avx2")`
-branch or test both arms; either cfg-gate `vector` and every vector dispatch on
-x86_64, or delete the non-x86 branch and add a `compile_error!`. Enforcement: an
-emulated run wired into the build. A cheaper partial check is to run `objdump`
-on the avx monomorphisations of a Sandy Bridge build and grep for `vpbroadcast`,
-`vfmadd` and 256-bit integer ops. Add a
-`cargo check --target aarch64-unknown-linux-gnu` step. (whisper-kernels 6.2,
-10.4, 11.1, 11.4, 11.5)
-
-The design hunt (whisper-kernels 4.1, 4.4) reached both halves from code: the
-crate cannot build off x86_64 because `vector.rs` imports `Avx`/`Avx2`
-unconditionally and `entry!` emits `#[target_feature(enable = "avx...")]`,
-which matters if the second program ever targets ARM; and `Avx::add_16`'s
-`adds` against `add` on `cfg!(target_feature = "avx2")` gives the same result
-only because no prefix overflows, an argument made in `quantize_body`, so if it
-broke, AVX results would differ between a native and a generic build.
+- Run the tests on kdbrain when it is back. That is the definitive check. The
+  release need not wait for it.
+- The workflows `sandy-bridge.yml`, under an emulator, and `arm.yml` are written but
+  have never run. Nothing covers RISC-V.
+- Vector kernels for ARM only when someone needs the speed.
 
 ## WSP-009 - Thread defaults and waiting across decoder callbacks
 
@@ -84,84 +53,37 @@ broke, AVX results would differ between a native and a generic build.
 (whisper-engine 2.4, 6.1, 6.2, 7.1, 7.2, 7.3, 11.1, 11.2; bench-tooling 6;
 whisper-kernels 3.6)
 
-## WSP-010 - Engine state reuse, poisoned locks, and retained memory
+## WSP-010 - What the one spare workspace costs under concurrent load is unmeasured
 
-- `Engine::prepared` pops a workspace, runs, and pushes it back, after an error
-  too (only a panic drops it). Whether a workspace is reusable after `Cancelled`
-  mid-step depends on `Decoder::new` and `BeamCache::prepare` resetting it
-  fully. The comment covers panics, not errors, and the invariant ("storage is
-  reset on take, never trusted on return") lives in `decoder.rs` and `beams.rs`.
-  `the_caller_can_stop_it_at_any_point` does not compare the next run's results.
-- `Engine::spare` holds the workspaces of peak concurrency forever. Each is
-  hundreds of MB, nothing trims them, and the bound is only the peak.
-- `pool.rs` has a `lock()` helper with a documented rationale. `engine.rs`
-  repeats `lock().unwrap_or_else(PoisonError::into_inner)` inline with another
-  rationale. `mel.rs` uses `try_lock` and treats a poisoned lock as busy, so one
-  panic while holding the spectrogram cache disables reuse for the life of that
-  `Spectrogram`, silently (WSP-003).
-- `Transcript::work.computed_frames -= reused` in `Engine::section` relies on
-  `reused <= stored_frames`, which holds by construction.
-- `Attempt::arena` is bounded by `width * text_context`, an implicit bound.
-- `Random::for_attempt(index, context)` seeds attempt 0 with
-  `INCREMENT * 0 = 0`, so for every model, clip and window the first fallback
-  draws the same sequence, and a window that fails at 0.2 fails the same way on
-  every run. That is by design, but it should be stated in the
-  `fallback_temperatures` doc.
-- `recovery::pause` sums 20 energies for each of about frames/3 candidates, and
-  `levels` sorts a full copy three or four times per retry (once in `pause` via
-  `loud`, then in each `active`).
+The engine keeps at most one idle workspace, so sustained concurrent
+transcriptions allocate more often than before. Neither memory nor throughput was
+measured. The f32 audio cache of a full window on medium is about 281 MiB per
+decoder, calculated from the model's dimensions. Measure such a load before adding
+a setting or a public way to release buffers.
 
-Suggested: a doc line on `Workspace` that every user resets on take, plus a
-test that cancels mid-window and checks the next transcription is identical; a
-capped spare list (for example at the thread count) or
-`Engine::release_buffers()`; one crate-level `lock()` helper, with a poisoned
-mel cache cleared; a `debug_assert` or `checked_sub`. Enforcement: the test, and
-`disallowed_methods` for `Mutex::lock` outside the helper. (whisper-engine 5.1,
-5.3, 6.3, 8.2, 8.3, other)
+Considered and left alone: one shared `lock()` helper with a lint, since the locks
+protect different things and need different recovery, and the sorting and summing
+in `recovery::pause`, which sees at most 3000 powers a window and whose cut could
+move if the order of summation changed.
 
-The design hunt (whisper-model 3.4, 4) reached the `computed_frames -= reused`
-subtraction too, as part of a report assembled over four functions
-(STR-022 in `notes/structural.md`).
+## WSP-011 - A long recording stays in memory until its dictation ends
 
-## WSP-011 - Audio and spectrograms grow without bound, and caches trust that the audio is append-only
+A microphone recording stops after five minutes by default, and live pieces and
+previews are bounded, so this concerns long files and overload. It does not hold
+up 0.1.0.
 
-- `Spectrogram` in `rost-whisper`: `samples`, `Prefix::data` (bins times frames)
-  and `Prefix::peaks` grow with every `append`, uncapped. Each `section` call
-  copies all of `prefix.data` into a new `Vec`, which is O(n) per preview and
-  O(n^2) overall. rost-live creates a new `Spectrogram` per utterance
-  (`job.rs` `through`), so in practice the caller's VAD is the bound, and a VAD
-  that never closes a segment (steady noise, a stuck microphone) grows memory by
-  about 64 KB/s of samples plus about 32 KB/s of mel. Reuse is valid only while
-  `samples` is append-only, which is structural today, since the field is
-  private and only `append` mutates it. `filters` equality compares the whole
-  weight vector (about 16k floats) on every call.
-- `rost-live`'s `job::Input::through` reuses a cached `Spectrogram` keyed only
-  by `range.start` and only ever appends, which is correct only while
-  `self.audio[start..]` never changes once seen. `end_before_submit` truncates
-  `self.audio`, and is safe today only because it calls `end()` at once. A
-  feature that kept listening after removing the last word would make the cache
-  serve stale samples.
-- `Live::audio` is never drained, and offsets count from the start of the
-  recording. There is no maximum length, while the binary's `Dictation` has
-  `MAX_SECONDS = 300` because "a noise that the VAD takes for speech would keep
-  røst from ever hearing the wake word again". That is about 230 MB an hour,
-  plus `pieces` growing, and a detector that is never quiet makes it more
-  likely. `Preview::prefix` is bounded by a piece.
+- The recording of an open-ended dictation grows by about 230 MB an hour until its
+  final text is handed off. Release audio once no piece needs it, keeping absolute
+  sample offsets. That changes who owns the recording and its pending jobs.
+- The CLI loads a whole WAV file before it feeds the driver, which stores another
+  copy.
+- The 30 s audio budget covers only the driver's mailbox. Finished dictations that
+  wait for transcription can pile up if the engine falls behind.
+- `GrowingClip` grows for as long as its caller appends. That is documented and
+  deliberate: a spectrogram is scaled by the loudest point in the requested range,
+  so dropping a prefix could change the text.
 
-Suggested: a documented maximum length on `Spectrogram` (refuse `section` past N
-windows) or a way for the caller to drop a prefix; invalidate rost-live's
-`inputs` on truncation, or key the cache by a generation counter; drain audio
-before the oldest piece that still lacks text, keep a base offset for the
-ranges, and add an optional maximum duration to `LiveOptions`. Enforcement:
-tests with a cap, a test that truncates and requests the same start, a debug
-assertion on the cached prefix length, and a test that pushes N minutes and
-bounds `audio.capacity()`. (whisper-engine 7.4, 8.1; live 7.1, 8.1, 8.2)
-
-The design hunt (whisper-model 4, 2.12) adds that `Spectrogram::section`
-compares `MelFilters` by value (about 16k floats for 80 bins) and clones them
-into the cache on every call, where an identity would do because the engine's
-filters never change, and that the comparison exists only because the fields
-are `pub` (STR-023 in `notes/structural.md`).
+Take the first three together when long files or sustained overload matter.
 
 ## WSP-012 - Kernel tiling is tuned to one host
 
@@ -236,9 +158,3 @@ dynamic otherwise) and picks its own task count. The pool could expose
 `pool.split(len, quantum)` or `for_each_split`, knowing whether it is in a
 region, so kernels say only "this many units, multiples of N".
 (whisper-kernels 2.7)
-
-## WSP-130 - The spectrogram cache poisoning note has a stale cross-reference
-
-WSP-010's spectrogram-cache bullet cites WSP-003, which covered Silero model
-identity and has closed. Drop the unrelated citation when WSP-010 is next
-edited.

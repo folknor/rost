@@ -51,17 +51,16 @@ pub struct EngineOptions {
 
 /// A loaded model, ready to transcribe.
 ///
-/// It can be shared between threads. Transcriptions share nothing but the weights and the thread
-/// pool, so one never affects another's text, only its speed.
+/// Threads can share the weights and the thread pool without affecting one another's text.
+/// Each concurrent transcription needs its own workspace, which can take hundreds of megabytes.
+/// The engine keeps at most one idle workspace so that successive calls can reuse its buffers,
+/// even after cancellation.
 pub struct Engine {
     identity: Arc<()>,
     model: Model,
     compute: Compute,
     audio_cache: CacheFormat,
-    /// What finished transcriptions computed in, for the next ones: one for each that ran at the
-    /// same time. Allocating and touching hundreds of megabytes of caches anew would otherwise cost
-    /// every call, and a dictation is short.
-    spare: Mutex<Vec<Workspace>>,
+    spare: Mutex<Option<Box<Workspace>>>,
 }
 
 /// Validated options and tokenized prompt for a particular loaded engine.
@@ -206,13 +205,16 @@ impl Engine {
             input,
             cancel,
         };
-        // A panic drops the workspace with it, so a half-written one is never used again.
+        // Only move the box under the lock. A panic during transcription drops it.
         let spare = || self.spare.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut workspace = spare().pop().unwrap_or_default();
+        let available = spare().take();
+        let mut workspace = available.unwrap_or_default();
         let windows = transcribe_windows(input.mel.audio_frames(), plan.audio_context, |window| {
             pass.window(&mut workspace, window, draft.take())
         });
-        spare().push(workspace);
+        // Return it even on error. Free any other caller's buffers outside the lock.
+        let previous = spare().replace(workspace);
+        drop(previous);
         let windows = windows?;
         Ok(TranscriptionReport {
             transcript: windows.transcript,

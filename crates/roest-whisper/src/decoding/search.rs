@@ -165,6 +165,9 @@ impl Path {
 pub(super) struct Attempt {
     choice: Choice,
     live: Vec<Path>,
+    // At most one beam width of survivors per depth, plus endings. Fewer than a
+    // beam width have ended before the last step, which can end every candidate
+    // (up to width + 1 per parent). The text context bounds the depth.
     arena: Vec<Node>,
     depth: usize,
     ended: Vec<Text>,

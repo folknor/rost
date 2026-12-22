@@ -56,6 +56,13 @@ apart for the first search and the retries, in `Work` and in the reports. That
 raises the speech report schema, after which `--commit` refuses builds from
 before it unless the scripts also read the old one, as `kernel.lua` does.
 
+## BEN-441 - A test of the `counting` recording passes without testing on a scalar-only machine
+
+The ignored test `counting_is_decoded_again_by_a_clear_margin` in
+`crates/rost-bench/src/transcribe.rs` goes through AVX and AVX2 only. On a machine
+with neither it passes without checking anything. That can wait until the
+benchmarks matter on something other than x86.
+
 ## BEN-006 - `.cargo/config.toml` hard-codes a Debian BLAS path for the whole workspace
 
 `BLAS_INCLUDE_DIRS = "/usr/include/x86_64-linux-gnu/openblas-pthread"` is the

@@ -3,7 +3,16 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use crate::decoding::Draft;
 use crate::mel::Spectrogram;
 
-/// A recording that is transcribed again and again while it grows.
+/// An append-only recording that is transcribed again and again while it grows.
+///
+/// The clip keeps all samples (64 kB per second) until dropped. Its cache can grow to the
+/// longest range requested from the current start (about 32 kB per second for 80 mel bins).
+/// A shorter range leaves the rest available for a later request. Each call still scales a
+/// fresh spectrogram for the requested range because a new peak can change every frame.
+///
+/// For continuous input, use one clip per piece and limit the length of each preview.
+/// Start a new clip when you no longer need the old audio. Ranges count from the first
+/// sample of each clip.
 ///
 /// It remembers what makes the next time cheaper: the log-mel frames of one start, and the words
 /// that the last completed preview chose there. Neither ever changes a text. The frames are the same
@@ -28,6 +37,7 @@ impl GrowingClip {
         self.spectrogram.append(samples);
     }
 
+    /// All samples appended so far, including any outside the last requested range.
     pub fn samples(&self) -> &[f32] {
         self.spectrogram.samples()
     }

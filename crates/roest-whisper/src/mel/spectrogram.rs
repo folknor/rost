@@ -1,3 +1,5 @@
+use std::sync::{Mutex, TryLockError};
+
 use crate::cancel::Cancel;
 use crate::error::{Error, OptionError, Result};
 use crate::kernels::Compute;
@@ -14,7 +16,7 @@ pub(crate) struct Spectrogram {
     samples: Vec<f32>,
     // Only the worker preparing a section needs the cache. Appending audio
     // never takes the lock. Changing the start changes the frame grid.
-    cache: std::sync::Mutex<Option<Prefix>>,
+    cache: Mutex<Option<Prefix>>,
 }
 
 struct Prefix {
@@ -49,12 +51,21 @@ impl Spectrogram {
                 samples: self.samples.len(),
             })
         })?;
-        // Concurrent readers, even a caller re-entering from its cancellation
-        // check, can always compute independently.
-        let Ok(mut cache) = self.cache.try_lock() else {
-            let mut input = Input::new(filters, compute, samples, cancel)?;
-            input.work.cache_bypassed = true;
-            return Ok(input);
+        let mut cache = match self.cache.try_lock() {
+            Ok(cache) => cache,
+            Err(TryLockError::WouldBlock) => {
+                // Even a caller re-entering from its cancellation check can read independently.
+                let mut input = Input::new(filters, compute, samples, cancel)?;
+                input.work.cache_bypassed = true;
+                return Ok(input);
+            }
+            Err(TryLockError::Poisoned(error)) => {
+                // A panic may have left peaks and data out of step. Rebuild from the samples.
+                let mut cache = error.into_inner();
+                *cache = None;
+                self.cache.clear_poison();
+                cache
+            }
         };
         if !cache
             .as_ref()

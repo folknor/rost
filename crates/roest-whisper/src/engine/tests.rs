@@ -400,6 +400,22 @@ fn a_clip_remembers_the_last_completed_preview_of_one_start_and_engine() {
 #[test]
 fn the_caller_can_stop_it_at_any_point() {
     let (engine, samples) = (engine(2), sound(250));
+    // A different window and cache capacity, first with fresh buffers and then after
+    // every possible interruption, including between layers of an open beam step.
+    let next = &samples[Frames::new(120).samples()..Frames::new(150).samples()];
+    let prepared = engine
+        .prepare_options(TranscribeOptions {
+            fallback: TemperatureLadder::OFF,
+            ..options(FIT)
+        })
+        .expect("options");
+    let resume = || {
+        engine
+            .transcribe(next, &prepared, Cancel::never())
+            .expect("next clip")
+    };
+    let fresh = resume();
+    assert!(!fresh.windows.is_empty());
     let options = engine.prepare_options(options(fixed())).expect("options");
     let mut stops = 0;
     loop {
@@ -409,6 +425,8 @@ fn the_caller_can_stop_it_at_any_point() {
             Ok(_) => break,
             Err(error) => assert!(matches!(error, Error::Cancelled)),
         }
+        assert!(engine.spare.try_lock().expect("unlocked").is_some());
+        assert_eq!(resume(), fresh, "after cancellation at check {stops}");
         stops += 1;
     }
     // Three windows with at least two layers each.
@@ -454,6 +472,31 @@ fn options_the_model_cannot_follow_are_refused_without_audio() {
         engine.prepare_options(bad),
         Err(Error::Options(_))
     ));
+}
+
+#[test]
+fn overlapping_calls_can_both_return_their_workspace() {
+    let engine = engine(2);
+    let options = engine.prepare_options(options(FIT)).expect("options");
+    let samples = sound(60);
+    let run = |audio: &[f32], cancel| engine.transcribe(audio, &options, cancel).expect("clip");
+    let outer = run(&samples, Cancel::never());
+    let shorter = &samples[samples.len() / 2..];
+    let inner = run(shorter, Cancel::never());
+
+    // Wait until the outer call has taken the warm workspace. The nested call
+    // has to allocate its own and returns it before the outer one finishes.
+    let nested = Cell::new(false);
+    let overlap = || {
+        if !nested.get() && engine.spare.try_lock().expect("unlocked").is_none() {
+            nested.set(true);
+            assert_eq!(run(shorter, Cancel::never()), inner);
+        }
+        false
+    };
+    assert_eq!(run(&samples, Cancel::when(&overlap)), outer);
+    assert!(nested.get());
+    assert_eq!(run(shorter, Cancel::never()), inner);
 }
 
 #[test]

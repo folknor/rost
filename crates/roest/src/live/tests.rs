@@ -24,7 +24,7 @@ fn live() -> Script {
     Script {
         recording: Recording::open_ended(Threshold::default()),
         partial: FrameBuffer::default(),
-        text: TextState::new(false),
+        text: TextState::new(false, Some(PreviewPolicy::default().agreement)),
     }
 }
 
@@ -100,7 +100,7 @@ impl Script {
     fn text(&mut self) -> Option<String> {
         let done = self.recording.boundary().ended() && self.text.has_all_results();
         done.then(|| {
-            std::mem::replace(&mut self.text, TextState::new(false))
+            std::mem::replace(&mut self.text, TextState::new(false, None))
                 .into_final_text()
                 .render("[?]")
         })
@@ -531,6 +531,29 @@ fn a_preview_from_another_recording_cannot_supply_even_an_identical_range() {
     assert!(!other.cancelled());
     drop(first);
     assert!(job.cancelled());
+}
+
+#[test]
+fn agreement_changes_only_when_corrections_appear() {
+    use crate::vad::Frames;
+
+    for (wait, shown) in [
+        (None, ["", "", ""]),
+        (Some(Frames::ZERO), ["0-4", "0-5", "0-6"]),
+        (Some(Frames::new(2)), ["0-4", "0-4", "0-6"]),
+        (Some(Frames::new(usize::MAX)), ["0-4", "0-4", "0-4"]),
+    ] {
+        let mut live = live();
+        live.text = TextState::new(false, wait);
+        for (count, expected) in [4, 1, 1].into_iter().zip(shown) {
+            live.push_frames(&vec![SPEECH; count]);
+            assert_eq!(run_all(&mut live).len(), usize::from(wait.is_some()));
+            assert_eq!(live.snapshot().tentative, expected);
+        }
+        live.end();
+        run_all(&mut live);
+        assert_eq!(live.text().as_deref(), Some("0-6"));
+    }
 }
 
 #[test]

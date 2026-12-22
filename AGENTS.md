@@ -10,6 +10,15 @@ Single Rust binary. CPU-only (5900X, 32GB RAM). No Python. No CUDA.
 - Don't use gremlins! Em-dash, en-dash, strange quotes, whatever - they're all verboten.
 - Don't remind the user of the rules. They wrote them, so they know them.
 - The user can exempt you from any rule at any time.
+- The user's recordings never go into git: no audio, and no texts of what was said. Paths in notes are fine.
+- `LLM.md` is the user's own document. Do not edit it or file findings about it.
+- If brokkr lacks something, bring it to the user. Never work around brokkr.
+
+### Code we may not use
+
+- **franken_whisper** (Dicklesworthstone): do not fetch, read, run or copy it. Its license has a rider that grants no rights to OpenAI, Anthropic or anyone acting for them, and counts copying, testing and analyzing as use.
+- **webgpu-runtime** (Mratter): no license was found, so nothing may be copied from it.
+- **tinyasr**: GPL-3.0, its models too. Ideas only, never code.
 
 ### Bash rules
 
@@ -20,8 +29,9 @@ Single Rust binary. CPU-only (5900X, 32GB RAM). No Python. No CUDA.
 
 Use `brokkr` (not `cargo`) for check/test/clippy. Output is never capped or scoped: every diagnostic prints, every time. Errors in files with unstaged changes are listed first.
 
-- `brokkr run` - replaces cargo run
-- `brokkr check` - gremlins + clippy + all tests
+- `brokkr run` - replaces cargo run. Never pass `--release`: `brokkr.toml` sets `[bin] debug = true` on purpose, and the dev profile builds the engine crates at full optimisation
+- `brokkr check` - gremlins + clippy + all tests, but not doctests
+- `brokkr check -p roest -- --doc` - the doctests of `roest`, its README among them. The same for `roest-whisper`
 - `brokkr check -p <crate>` - scope to one package
 - `brokkr check -- --test <file>` - forward args to `cargo test` (args after the second `--` go to the test binary)
 - `brokkr test -p <crate> <NAME>` - run unit and integration tests matching a case-sensitive substring. Use `brokkr check -p <crate>` for the whole package.
@@ -37,6 +47,20 @@ Use `brokkr` (not `cargo`) for check/test/clippy. Output is never capped or scop
   engines or commits, and how to read the results. Their program is `crates/rost-bench`.
 
 A healthy `brokkr check` finishes well under 4 minutes. If it does not, something is wrong - kill it and investigate.
+
+The brokkr lock serializes demanding work across all the user's projects. Before a benchmark, work out rounds x arms x the time of one run, and keep it to what the spread needs, usually one to three rounds.
+
+## Before a release
+
+The GitHub Actions workflows in `.github/workflows` run only when started by hand. Before any release, push the commit to be released, run `release.yml` ("Release check") on it, which runs all the others, and release only when it passes. Each of the others can also be started alone. The user starts them, or asks for it explicitly: `gh workflow run release.yml --ref master`. They cover what our own machines do not: other platforms and CPUs, and the Rust version declared in the root `Cargo.toml`, since every machine here runs nightly. Also run the checks in `reference/whisper-cpu.md`.
+
+## Machines
+
+- **bygg** - Development, and where benchmarks run. Ryzen 9950X3D2, 16 cores, 192 MB L3. The ignored parts of `research/` and `recordings/` exist only here
+- **plantasjen** - Where røst runs, the user's own working machine. Ryzen 5900X. Never build or benchmark there; the user runs things there themselves. Do not touch the natle servers on it
+- **kdbrain** - The customer's machine, which runs the second program. Xeon E5-1650 (Sandy Bridge): AVX, no AVX2, FMA or F16C, 6 cores, 12 MB L3. CPU only, since its Quadro 4000 is no help. A run takes 3 to 4 times as long as on bygg, and whisper.cpp far longer. A non-interactive ssh shell needs `PATH=$HOME/.cargo/bin:$PATH`
+
+Code reaches other machines only through `cowbell --apply -p røst`, never by copying files. The user allows that command at any time, always scoped with `-p røst`. Models are not in git: they are copied by hand, and only with the user's yes.
 
 ## Architecture
 
@@ -64,7 +88,7 @@ the final text does not depend on that.
 
 The root `Cargo.toml` is a virtual workspace manifest. Version and shared metadata are in its `[workspace.package]`, and every crate inherits them.
 
-- **crates/roest-cli/** - The program, package `roest-cli`, binary `rost`. Everything is in its library target `roest_cli` (`src/lib.rs`, not an API); `src/main.rs` only calls `roest_cli::run()`. Targets are declared, not discovered
+- **crates/roest-dictation/** - The program, package `roest-dictation`, binary `rost`. Everything is in its library target `roest_dictation` (`src/lib.rs`, not an API); `src/main.rs` only calls `roest_dictation::run()`. Targets are declared, not discovered
 - **crates/roest-whisper/** - Whisper speech-to-text library in pure Rust, shared with a second program on a CPU without AVX2. No dependencies, no C. Its modules are private: programs use what `lib.rs` exports, and `rost-bench` gets single stages and kernels from `src/bench.rs` through the feature `bench`
 - **crates/roest/** - The rest of the library, one module per Cargo feature of the same name. Depends only on `roest-whisper` (for `transcribe` and thus `live`)
   - `src/audio.rs` - The sample rate, conversion to and from 16-bit samples, and time in a stream, for every module
@@ -73,11 +97,10 @@ The root `Cargo.toml` is a virtual workspace manifest. Version and shared metada
   - `src/transcribe/` (`transcribe`) - Whisper options for finals and previews, the window limit used to cut pieces, `Cleaner` for a piece or whole clip and `FinalText` for rendering pieces
   - `src/live/` (`live`) - Dictation, for røst and for the second program alike: `Dictation`, the driver from audio to `Update`s, through the listener into pieces, each transcribed and cleaned by `transcribe`, with the text that will not change told apart from the text that may while someone speaks, and the final text at the end. `brokkr bench live` replays recordings through it and times it, and `rost-bench score --live` scores its text
   - `src/wake/` (`wake`) - Mel, streaming embeddings and openWakeWord classifiers in Rust. Reads ONNX files at startup. `brokkr test -p roest word` checks the installed classifiers and compares with saved ONNX Runtime results
-  - `src/listen/` (`listen`) - The listener: wake word, recording and end of a dictation, from `vad` and `wake`. Logs nothing; an observer gets what is worth reporting, and the program's `crates/roest-cli/src/listener.rs` and `wakeword.rs` turn that into log lines
+  - `src/listen/` (`listen`) - The listener: wake word, recording and end of a dictation, from `vad` and `wake`. Logs nothing; an observer gets what is worth reporting, and the program's `crates/roest-dictation/src/listener.rs` and `wakeword.rs` turn that into log lines
   - `src/wav/` (`wav`) - PCM-16 WAV for recordings and benchmarks
 - **crates/rost-bench/** - What `brokkr bench` runs. The only crate that uses whisper.cpp, to compare with
 - **research/** - Analysis of 15 Rust voice/STT projects, `SUMMARY.md` has consolidated findings
-- **v1/** - Old Python prototype (WebSocket server, phone UI, faster-whisper). Archived, not actively developed.
 
 ## Debugging the audio pipeline
 
@@ -91,7 +114,7 @@ When the wake word doesn't fire or STT looks off, work from the bottom of the pi
 
 `brokkr run -- probe-vad recordings/dump.wav` feeds the WAV through Silero VAD and prints per-frame speech probabilities for any frame >0.05. It also runs three synthetic frames (silence, sine, noise) first so you can sanity-check that the model is loaded correctly even without a recording. Clean speech should peak at 1.0; if all frames are near zero, the model invocation is wrong (input shape, context buffer, sr tensor type or shape).
 
-The main loop also logs a `Wake word diag` line per configured word roughly every 3 seconds of audio at debug level (from the listener's observations, in `crates/roest-cli/src/wakeword.rs`) with `max_confidence`, `max_audio_peak`, and `classifications` for the window - quick way to see whether audio is reaching the detector and how close it's getting to threshold.
+The main loop also logs a `Wake word diag` line per configured word roughly every 3 seconds of audio at debug level (from the listener's observations, in `crates/roest-dictation/src/wakeword.rs`) with `max_confidence`, `max_audio_peak`, and `classifications` for the window - quick way to see whether audio is reaching the detector and how close it's getting to threshold.
 
 `brokkr run live` (the `live-test` subcommand) listens on the microphone like røst, on the same driver, but shows instead of types: a green light at the wake word, the live text while you speak, a ring (terminal bell) when the listener decides you stopped and why, then the final text after an enter mark (what røst would type), with the live text it replaced below it where the two differ, and back to waiting. The live text redraws in place. `brokkr run live --quiet` hides the log below warnings. Nothing goes to `ydotool`.
 
@@ -101,13 +124,13 @@ The main loop also logs a `Wake word diag` line per configured word roughly ever
 
 Requires the system package `ydotool`. `crates/rost-bench`, and so `brokkr check`, also needs
 `libopenblas-dev`, cmake and libclang for whisper.cpp. Its BLAS include path is set in `.cargo/config.toml`.
-Runtime requires a PulseAudio server or PipeWire with `pipewire-pulse` (`crates/roest-cli/src/pulse.rs` speaks its protocol over the socket, nothing native is linked), `ydotoold` running and the user in the `input` group (or some other path to `/dev/uinput`).
+Runtime requires a PulseAudio server or PipeWire with `pipewire-pulse` (`crates/roest-dictation/src/pulse.rs` speaks its protocol over the socket, nothing native is linked), `ydotoold` running and the user in the `input` group (or some other path to `/dev/uinput`).
 
 ## Key Concepts
 
 - **The driver's threads** - the audio thread only pushes into the driver's mailbox, which never blocks: audio beyond its budget is refused, and the dictation going on ends there as interrupted. One owner thread holds the state and one worker runs one transcription at a time, so a final that is ready is handed over even while no audio comes
 - **Cancellation** - a job the driver no longer wants is revoked. A new wake leaves finished dictations queued in order. Ctrl+C sets a shutdown flag shared by the main loop, the driver and the typist, which checks it last, just before typing.
-- **nb-whisper** normalizes Norwegian dialects to written standard (Bokmål)
+- **nb-whisper** normalizes Norwegian dialects to written standard (Bokmål). It still gets many dialect words wrong. The user's answer is live text, so that the speaker sees mistakes and corrects them, and no fine-tuning. Measured accuracy is in `reference/performance.md`
 - **Models**: nb-whisper GGML on HuggingFace, openWakeWord ONNX, Silero VAD ONNX. `roest::vad` runs Silero itself and accepts only files whose network it knows (`KNOWN` in `crates/roest/src/vad/file.rs`)
 - **Submit/cancel words** (optional): openWakeWord detectors that end listening early or discard speech
 - **`wake::FrontEnd`** in `crates/roest/src/wake/front_end.rs`: mel and embedding stages of openWakeWord, used by `WakeWords`. Each mel call gets 1760 samples, 480 of them history.

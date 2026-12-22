@@ -1,6 +1,6 @@
 # Dictation and wake tunables
 
-The program's sources are in `crates/roest-cli/src/`, written `cli/` below.
+The program's sources are in `crates/roest-dictation/src/`, written `cli/` below.
 
 | Area | Where to look |
 | --- | --- |

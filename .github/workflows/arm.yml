@@ -1,0 +1,41 @@
+name: ARM
+
+# The libraries and the program on 64-bit ARM Linux, where the engine has only its scalar kernels.
+# rost-bench is left out: it needs whisper.cpp, and an OpenBLAS folder that is set for x86_64.
+
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  RUSTFLAGS: -Dwarnings
+  RUSTDOCFLAGS: -Dwarnings
+  # As brokkr runs them. Some tests measure time.
+  RUST_TEST_THREADS: 1
+  ROST_TEST_KERNEL_LEVEL: scalar
+
+jobs:
+  aarch64:
+    name: Linux ARM64
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust
+      - uses: ./.github/actions/download
+        with:
+          whisper: "true"
+
+      - name: Test the libraries and the program
+        run: cargo test --locked -p roest-whisper -p roest -p roest-dictation --all-features
+
+      - name: Compare VAD and wake words with ONNX Runtime
+        run: cargo test --locked -p roest --all-features --lib -- --ignored
+
+      - name: Transcribe with the program
+        run: bash .github/transcribe.sh scalar

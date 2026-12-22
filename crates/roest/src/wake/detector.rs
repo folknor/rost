@@ -51,7 +51,8 @@ pub struct Score {
 }
 
 /// Finds the moments a score goes from below the threshold to at or above it.
-/// A high first score counts as a rise: it is the first evidence available.
+/// The first high score at startup or after a reset counts as a rise.
+/// Only successful scores update the edge. A failure is no evidence of a dip.
 #[derive(Default)]
 struct RisingEdge {
     above: bool,
@@ -87,7 +88,8 @@ impl Detector {
     }
 
     /// Add the next embedding and score the latest window once full.
-    /// A failed classification clears only this detector's history.
+    /// A failed classification calls [`Self::clear_window`]. The next score
+    /// is compared with the last successful one.
     pub fn push(&mut self, embedding: &Embedding) -> Result<Option<Score>> {
         let size = self.word.window();
         if self.window.len() == size {
@@ -105,19 +107,28 @@ impl Detector {
             .score(&self.window)
             .with_context(|| {
                 format!(
-                    "Classifier window starts at embedding frame {} since reset",
+                    "Classifier window starts at embedding frame {} since the window was cleared",
                     self.first_frame
                 )
             })
-            .inspect_err(|_| self.reset())?;
+            .inspect_err(|_| self.clear_window())?;
         let rose = self.edge.update(confidence >= self.word.threshold);
         Ok(Some(Score { confidence, rose }))
     }
 
-    /// Forget all embeddings, for when the next one does not follow the last.
-    pub fn reset(&mut self) {
+    /// Discard the embeddings after an inference error. A word already at
+    /// or above threshold must score below it before it can rise again. So a
+    /// word that is really repeated is missed if the dip between fell entirely
+    /// within the failure. We prefer that to a cancel word heard while idle
+    /// firing again during a dictation and discarding it.
+    pub fn clear_window(&mut self) {
         self.first_frame = 0;
         self.window.clear();
+    }
+
+    /// Start a new stream after losing audio. A high first score counts as a rise.
+    pub fn reset(&mut self) {
+        self.clear_window();
         self.edge = RisingEdge::default();
     }
 }

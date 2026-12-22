@@ -1,0 +1,22 @@
+name: Release check
+
+# Every other workflow on one commit, with one verdict. Start it by hand on the commit to be
+# released. It publishes nothing. The others can also be started alone, to look into one platform.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    uses: ./.github/workflows/linux.yml
+  arm:
+    uses: ./.github/workflows/arm.yml
+  sandy-bridge:
+    uses: ./.github/workflows/sandy-bridge.yml
+  macos:
+    uses: ./.github/workflows/macos.yml
+  windows:
+    uses: ./.github/workflows/windows.yml

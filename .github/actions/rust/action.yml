@@ -1,0 +1,47 @@
+name: Rust
+description: Install the exact Rust version that the root Cargo.toml declares
+
+# `rust-version` under [workspace.package] is the only place the version is written. Cargo itself
+# only refuses a toolchain older than that, and the runners come with a newer one.
+
+runs:
+  using: composite
+  steps:
+    - name: Install the declared Rust version
+      shell: bash
+      run: |
+        # A Windows checkout can end the line with a carriage return. None or several matches
+        # fail the test below.
+        version=$(sed -n 's/^rust-version = "\([0-9.]*\)"[[:space:]]*$/\1/p' Cargo.toml)
+        if ! [[ $version =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+          echo "::error::Cannot read one rust-version from Cargo.toml, found '$version'"
+          exit 1
+        fi
+        # 1.97 promises that 1.97.0 is enough, not only its last patch release.
+        [[ $version == *.*.* ]] || version=$version.0
+
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          Linux-X64) host=x86_64-unknown-linux-gnu ;;
+          Linux-ARM64) host=aarch64-unknown-linux-gnu ;;
+          macOS-X64) host=x86_64-apple-darwin ;;
+          macOS-ARM64) host=aarch64-apple-darwin ;;
+          Windows-X64) host=x86_64-pc-windows-msvc ;;
+          Windows-ARM64) host=aarch64-pc-windows-msvc ;;
+          *)
+            echo "::error::No Rust host is chosen for $RUNNER_OS on $RUNNER_ARCH"
+            exit 1
+            ;;
+        esac
+
+        rustup toolchain install "$version-$host" --profile minimal --no-self-update
+        echo "RUSTUP_TOOLCHAIN=$version-$host" >> "$GITHUB_ENV"
+
+    # In a step of its own, since only later steps see what was written to GITHUB_ENV.
+    - name: Check that it is the one in use
+      shell: bash
+      run: |
+        rust=$(rustc -vV)
+        echo "$rust"
+        cargo -V
+        grep -Fqx "release: ${RUSTUP_TOOLCHAIN%%-*}" <<< "$rust"
+        grep -Fqx "host: ${RUSTUP_TOOLCHAIN#*-}" <<< "$rust"

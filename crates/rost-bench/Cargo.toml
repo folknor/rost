@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
+license.workspace = true
 description = "What røst's benchmarks run: the speech-to-text engine beside whisper.cpp, and its kernels"
 publish = false
 

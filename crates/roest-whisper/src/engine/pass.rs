@@ -12,8 +12,9 @@ use crate::error::Result;
 use crate::mel::{Input, MelSection};
 use crate::{ContextLength, Frames};
 
-/// The buffers of one transcription. They hold no result: each window is encoded and projected into
-/// them afresh.
+/// Reuse only the allocations. Cancellation can leave a partially written window or an
+/// open beam step. Each stream must start with `encode` and `Decoder::new` to replace
+/// the audio and reset the text cache before reading either.
 #[derive(Default)]
 pub(super) struct Workspace {
     pub audio: EncoderState,

@@ -22,6 +22,8 @@ function M.bench(params)
         recording = params.recording.file,
         threads = params.threads,
         slowdown = params.slowdown,
+        ["preview-margin"] = params["preview-margin"],
+        ["preview-wait"] = params["preview-wait"],
         passes = passes,
     }):ok()
     local report = fields.decode(r.stdout, "speech")

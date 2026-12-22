@@ -1,20 +1,25 @@
 [package]
-name = "roest-cli"
+name = "roest-dictation"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
+license.workspace = true
 description = "Voice-to-keystrokes dictation for Norwegian: a wake word, speech to text, typed into the focused window"
-# A symlink to the repository-root README.md, which cargo packages as the target's content.
+# Like LICENSE, a symlink to the file in the repository root, which cargo packages as the
+# target's content.
 readme = "README.md"
 keywords = ["dictation", "speech-to-text", "whisper", "norwegian", "wake-word"]
 categories = ["command-line-utilities", "multimedia::audio", "accessibility"]
-# An allowlist of files shipped in the published crate.
+# An allowlist, so a new file stays out of the published crate unless it is named here. The test
+# fixtures under src/ (sounds and sound server replies) and the repository's config.toml are left
+# out on purpose: the tests need them and run only from the repository. Building does not.
 include = [
     "/src/**/*.rs",
     "/Cargo.toml",
     "/README.md",
+    "/LICENSE",
     "/THIRD-PARTY-NOTICES.md",
 ]
 # Targets are declared below rather than discovered: a stray src/bin/x.rs or tests/x.rs would be
@@ -24,14 +29,14 @@ autoexamples = false
 autotests = false
 autobenches = false
 
-# The program is a library target so `main` is only a call to `roest_cli::run`. Not an API, so
+# The program is a library target so `main` is only a call to `roest_dictation::run`. Not an API, so
 # no doctests.
 [lib]
-name = "roest_cli"
+name = "roest_dictation"
 path = "src/lib.rs"
 doctest = false
 
-# Only `main` calling `roest_cli::run`; nothing to unit-test.
+# Only `main` calling `roest_dictation::run`; nothing to unit-test.
 [[bin]]
 name = "rost"
 path = "src/main.rs"
@@ -40,6 +45,7 @@ test = false
 [lints]
 workspace = true
 
+# Nothing in this crate's tree may compile C or C++ or link a native library.
 [dependencies]
 # Audio
 socket2 = "0.6"

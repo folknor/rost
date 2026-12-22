@@ -28,6 +28,10 @@
 //! The rest is tiling and scheduling, which can be tuned without changing a bit of any result. What
 //! such a size still has to fit is asserted where it is defined or used.
 
+// The generic vector bodies and the panel data they read have no callers
+// where entry! has no instruction set to compile them for.
+#![cfg_attr(not(target_arch = "x86_64"), expect(dead_code))]
+
 mod attention;
 mod buffer;
 mod gemm;

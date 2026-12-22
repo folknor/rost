@@ -3,8 +3,9 @@
 //! The input is 16 kHz mono `f32` audio, the output text segments. The crate knows nothing about
 //! audio devices, wake words, voice detection or any program's configuration.
 //!
-//! Each machine builds its own binary and may use `target-cpu=native`. The kernels are selected at
-//! run time based on the CPU's supported instructions, see [`KernelLevel`].
+//! On x86_64 the engine selects kernels at run time, see [`KernelLevel`]. Other architectures
+//! use the scalar kernels. Build for the oldest CPU you intend to run on. A build with
+//! `target-cpu=native` can require the build machine's instructions even in scalar code.
 //!
 //! Load an [`Engine`], prepare [`TranscribeOptions`] on it, and transcribe a clip or a
 //! [`GrowingClip`]. [`transcript`] has the rules by which segments become text, for a program that

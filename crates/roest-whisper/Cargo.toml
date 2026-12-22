@@ -5,16 +5,19 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
+license.workspace = true
 description = "Pure Rust Whisper inference with zero dependencies"
 readme = "README.md"
 keywords = ["whisper", "speech-to-text", "transcription", "speech", "asr"]
 categories = ["multimedia::audio", "science", "accessibility"]
 # An allowlist, so a new file stays out of the published crate unless it is named here. It ships
-# the sources, the readme and the notices. The tests read model files outside the package.
+# the sources, the readme, the license and the notices. LICENSE is a symlink to the repository's.
+# The tests read model files outside the package.
 include = [
     "/src/**/*.rs",
     "/Cargo.toml",
     "/README.md",
+    "/LICENSE",
     "/THIRD-PARTY-NOTICES.md",
 ]
 

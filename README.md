@@ -31,7 +31,7 @@ If the microphone disappears, røst types what it heard until then and keeps try
 - `ydotool` and a running `ydotoold` daemon
 - User must have permission to write to `/dev/uinput` (typically by being in the `input` group)
 
-Note: `ydotool` does not respect your keyboard layout; it sends raw keycodes as if from a US layout. Norwegian characters work because `ydotool type` falls back to Unicode keysym injection, but layout-sensitive shortcuts will not be sent correctly.
+Note: `ydotool` does not respect your keyboard layout; it sends raw keycodes as if from a US layout, so some punctuation comes out wrong on a Norwegian one. The source of `ydotool` 1.0.4 has keys for ASCII only and no fallback for other characters, so do not count on "æ", "ø" and "å" being typed. Try them with your version first.
 
 ## Building
 
@@ -40,10 +40,10 @@ Note: `ydotool` does not respect your keyboard layout; it sends raw keycodes as 
 sudo apt install ydotool
 
 # Build
-cargo build --release -p rost
+cargo build --release -p roest-dictation
 ```
 
-Without `-p rost`, cargo also builds the benchmarks. They compare røst's speech-to-text engine with whisper.cpp, so they need a C++ compiler, cmake, libclang and `libopenblas-dev`.
+The program is `target/release/rost`. Without `-p roest-dictation`, cargo also builds the benchmarks. They compare røst's speech-to-text engine with whisper.cpp, so they need a C++ compiler, cmake, libclang and `libopenblas-dev`.
 
 ## Models
 
@@ -82,6 +82,8 @@ Other nb-whisper models (larger = more accurate, slower):
 | nb-whisper-small q5_0 | ~200MB | `NbAiLab/nb-whisper-small/ggml-model-q5_0.bin` |
 | nb-whisper-medium q5_0 | ~500MB | `NbAiLab/nb-whisper-medium/ggml-model-q5_0.bin` |
 | nb-whisper-large q5_0 | ~1.1GB | `NbAiLab/nb-whisper-large/ggml-model-q5_0.bin` |
+
+nb-whisper-small is under the Apache 2.0 license.
 
 The file must be in whisper.cpp's GGML format, as q5_0 or without quantization. Other quantizations do not load.
 
@@ -198,7 +200,9 @@ VAD durations must be positive. Omitting `silence_duration_ms` uses 2000 ms.
 
 ### STT
 Optional `vocabulary` entries must contain text and have no leading or trailing
-comma.
+comma. The model reads the list before the speech, which can change more than the
+listed words: in tests on a few recordings it fixed some names and missed others,
+and a list that did not apply added errors. Keep it short and relevant.
 
 ```toml
 [stt]
@@ -209,16 +213,15 @@ beam_size = 5     # texts the search keeps at a time (1-8), with 1 for greedy de
 
 ## Architecture
 
-Two threads connected by a bounded crossbeam channel:
+- **Main thread**: passes audio from the microphone to the dictation driver, without waiting for it
+- **Driver** (`roest::live::Dictation`): one thread runs wake word detection, VAD and speech capture, cut into pieces. A worker transcribes one piece at a time
+- **Output**: one thread logs and plays the wake sound. Another types the whole text of each finished dictation into the focused window with `ydotool type`
 
-- **Main thread**: audio capture → wake word detection → VAD → speech capture, cut into pieces
-- **Worker thread**: STT of each piece as it arrives → `ydotool type` of the whole text into the focused window
+`brokkr run -- probe-dictation recording.wav` runs a 16 kHz mono WAV through the same driver and prints what would be typed.
 
-`brokkr run -- probe-dictation recording.wav` runs a 16 kHz mono WAV through the listener and worker and prints what would be typed. It processes each event before reading more audio, so it does not simulate a live backlog.
+The cancel word discards only the dictation being recorded. If transcription falls so far behind that audio no longer fits in the driver's queue, the dictation going on ends as interrupted. Once a dictation is over, saying the wake word again does not take its text back. Finished dictations are typed in order.
 
-The cancel word discards only the dictation being recorded. If a piece cannot fit in the queue, røst drops that recording too. Once the last piece is queued, saying the wake word again no longer takes the text back. The worker types finished dictations in order.
-
-Keep the intended window focused until typing finishes. If you switch windows while a dictation is pending, its text can land in the new window. Ctrl+C cancels pending work at the worker's next check. After the final check, `ydotool` may keep typing even after røst exits.
+Keep the intended window focused until typing finishes. If you switch windows while a dictation is pending, its text can land in the new window. Ctrl+C cancels pending work, with a last check just before typing. After the final check, `ydotool` may keep typing even after røst exits.
 
 ## Model-backed tests
 
@@ -229,10 +232,6 @@ tests use `models/vad/silero_vad.onnx` by default. Set
 ignored tests with `brokkr test` to see skip messages for missing fixtures.
 The Silero ONNX Runtime comparison checks for the 6.2.1 export fingerprint
 before comparing against its golden data.
-
-## v1
-
-The old Python prototype (WebSocket server, phone UI, faster-whisper) is archived in `v1/`.
 
 ## Acknowledgements
 
@@ -250,10 +249,10 @@ The old Python prototype (WebSocket server, phone UI, faster-whisper) is archive
 
 ## License
 
-Copyright (c) 2026 folknor. All rights reserved.
+Copyright (c) 2026 folknor. røst is released under the [MIT License](LICENSE).
 
 Parts of røst are adapted from other projects or use their constants. Their notices are in
-`THIRD-PARTY-NOTICES.md` in [`crates/roest-cli`](crates/roest-cli/THIRD-PARTY-NOTICES.md), for the
+`THIRD-PARTY-NOTICES.md` in [`crates/roest-dictation`](crates/roest-dictation/THIRD-PARTY-NOTICES.md), for the
 program, and in [`crates/roest-whisper`](crates/roest-whisper/THIRD-PARTY-NOTICES.md) and
 [`crates/roest`](crates/roest/THIRD-PARTY-NOTICES.md). Each must go along with every copy of
 what it covers, also one compiled into a program.

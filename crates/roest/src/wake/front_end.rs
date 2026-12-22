@@ -51,8 +51,8 @@ impl FrontEnd {
     }
 
     /// Return each embedding with its exclusive end offset in this chunk.
-    /// On error the front end resets itself. Discard any classifier history
-    /// as well so no window spans the gap.
+    /// On error the front end resets itself. Call [`super::Detector::clear_window`]
+    /// on each detector so no window spans the gap.
     pub fn process(&mut self, audio: &[f32]) -> Result<Vec<(usize, Embedding)>> {
         let result = self.extract(audio);
         if result.is_err() {

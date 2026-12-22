@@ -1,0 +1,81 @@
+name: Sandy Bridge
+
+# The engine on a CPU with AVX but without AVX2, FMA, F16C or BMI, played by QEMU's Sandy Bridge
+# model. A step first checks that it runs an AVX instruction and refuses one from each of those
+# extensions.
+#
+# This shows that what the tests and one transcription execute runs under that model, with the AVX
+# kernels. It does not show code they do not reach, speed, or that a real Sandy Bridge agrees. TZCNT
+# and LZCNT are no error on either: a CPU without them runs BSF and BSR, with other results.
+
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  emulated:
+    name: Sandy Bridge, built for ${{ matrix.target-cpu }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        # The compiler's default, where AVX is found only at run time, and the baseline of the CPU
+        # itself, close to what target-cpu=native gives there.
+        target-cpu: [x86-64, sandybridge]
+    env:
+      RUSTFLAGS: -Dwarnings -Ctarget-cpu=${{ matrix.target-cpu }}
+      # Named, so that RUSTFLAGS leaves build scripts and proc macros alone.
+      CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: qemu-x86_64 -cpu SandyBridge
+      RUST_TEST_THREADS: 1
+      ROST_TEST_KERNEL_LEVEL: avx
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust
+      - uses: ./.github/actions/download
+        with:
+          whisper: "true"
+
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user
+          qemu-x86_64 --version
+
+      # Without this, a pass could also mean that the emulator lets everything through. The programs
+      # differ only in the instruction, so the first shows that they get as far as it.
+      - name: Check that the emulator refuses what the CPU lacks
+        run: |
+          expect() {
+            printf 'int main(void) { __asm__ volatile("%s" ::: "xmm0", "eax", "cc"); return 0; }\n' \
+              "$3" > "$RUNNER_TEMP/control.c"
+            gcc -o "$RUNNER_TEMP/control" "$RUNNER_TEMP/control.c"
+            status=0
+            qemu-x86_64 -cpu SandyBridge "$RUNNER_TEMP/control" || status=$?
+            echo "$2: status $status"
+            if [ "$status" != "$1" ]; then
+              echo "::error::$2 ended with status $status instead of $1"
+              exit 1
+            fi
+          }
+          illegal=132 # 128 + SIGILL
+          expect 0 AVX 'vaddps %%ymm0, %%ymm0, %%ymm0'
+          expect $illegal AVX2 'vpaddd %%ymm0, %%ymm0, %%ymm0'
+          expect $illegal FMA 'vfmadd231ps %%ymm0, %%ymm0, %%ymm0'
+          expect $illegal F16C 'vcvtph2ps %%xmm0, %%ymm0'
+          expect $illegal BMI1 'andn %%eax, %%eax, %%eax'
+          expect $illegal BMI2 'pdep %%eax, %%eax, %%eax'
+
+      # Optimized as a release is, since that decides which instructions there are. The program's own
+      # tests are about sockets and child processes, and run on Linux without an emulator.
+      - name: Test the libraries
+        run: cargo test --locked --release -p roest-whisper -p roest --all-features --lib
+
+      - name: Transcribe with the program
+        run: bash .github/transcribe.sh avx

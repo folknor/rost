@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use roest::live::{Decoders, Dictation, Settings, Source, Update};
+use roest::live::{Decoders, Dictation, PreviewPolicy, Settings, Source, Update};
 use roest::transcribe::{Note, policy};
 use roest_whisper::{Cancel, Engine, EngineOptions, Prompt, TranscribeOptions};
 use tracing::{debug, info, warn};
@@ -28,6 +28,7 @@ pub fn decoders(config: &SttConfig, previews: bool) -> Result<Arc<Decoders>> {
         threads = engine.threads(),
         "Whisper compute"
     );
+    let previews = previews.then(PreviewPolicy::default);
     let decoders = Decoders::new(Arc::new(engine), options(config), previews)
         .context("Cannot prepare whisper options")?;
 

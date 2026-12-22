@@ -101,6 +101,11 @@ impl Silero {
 
     /// The ranges of samples in a clip where someone speaks, in order. Returns an empty
     /// vector if nobody speaks.
+    ///
+    /// Very quiet speech is not found either: with test sentences scaled to 1% (40 dB
+    /// down) the network mostly stayed below 0.5, while at 10% it heard them almost as at
+    /// full level. ONNX Runtime gives the same scores. Raising the level of a quiet clip
+    /// first is up to the caller.
     pub fn speech(
         &self,
         clip: &[f32],

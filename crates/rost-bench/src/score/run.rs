@@ -131,7 +131,7 @@ pub fn run(args: &Args) -> Result<()> {
             let how = match &silero {
                 Some(silero) => How::Live(
                     silero,
-                    Arc::new(Decoders::new(Arc::clone(engine), raw, false)?),
+                    Arc::new(Decoders::new(Arc::clone(engine), raw, None)?),
                 ),
                 None if args.clean => How::Clean(Cleaner::new(engine, raw)?),
                 None => How::Raw(engine.prepare_options(raw)?),

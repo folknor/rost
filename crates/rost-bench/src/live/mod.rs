@@ -5,7 +5,8 @@
 //! thread while the driver's own worker transcribes, so the driver can interrupt work made stale by
 //! a cut or the end, exactly as it does for røst. `--slowdown` makes the audio arrive that many
 //! times faster than real time, so that every job takes that many times longer on the clock, to
-//! estimate a slower machine. The text measured is the text røst would show and type.
+//! estimate a slower machine. The preview margin and wait can vary independently.
+//! The final text is what røst would type.
 //!
 //! With `--json` it replays one recording `--passes` times and prints one JSON object of
 //! measurements, with a digest of the final text in place of the text, for `brokkr bench live`.
@@ -16,10 +17,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
-use roest::live::Decoders;
+use roest::live::{Decoders, PreviewPolicy};
 use roest::transcribe::{FinalText, PieceText};
-use roest::vad::Silero;
-use roest_whisper::{Engine, EngineOptions};
+use roest::vad::{Frames, Silero};
+use roest_whisper::{Engine, EngineOptions, Positions};
 
 mod clock;
 mod screen;
@@ -48,6 +49,12 @@ pub struct Args {
     /// How many times faster than real time the audio arrives
     #[arg(long)]
     slowdown: f64,
+    /// Silence after preview audio in 20 ms encoder positions
+    #[arg(long)]
+    preview_margin: u16,
+    /// Wait for agreement in 32 ms detector frames, 0 to show every guess
+    #[arg(long)]
+    preview_wait: u16,
     /// Print each update's text
     #[arg(long, conflicts_with = "json")]
     show_text: bool,
@@ -115,14 +122,24 @@ pub fn run(args: &Args) -> Result<()> {
         },
     )?;
     let silero = Silero::load(&args.silero)?;
-    let decoders = Arc::new(Decoders::new(Arc::new(engine), cli::live_options(), true)?);
+    let previews = PreviewPolicy {
+        margin: Positions::new(usize::from(args.preview_margin)),
+        agreement: Frames::new(usize::from(args.preview_wait)),
+    };
+    let decoders = Arc::new(Decoders::new(
+        Arc::new(engine),
+        cli::live_options(),
+        Some(previews),
+    )?);
     if args.json {
         return json_report(args, &decoders, &silero);
     }
     println!(
-        "model {}, slowdown {}, compute {}",
+        "model {}, slowdown {}, preview margin {} positions, wait {} frames, compute {}",
         args.model.display(),
         args.slowdown,
+        args.preview_margin,
+        args.preview_wait,
         reports::compute(decoders.engine()),
     );
     for path in &args.recording {

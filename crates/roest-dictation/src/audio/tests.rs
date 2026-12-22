@@ -66,7 +66,7 @@ fn audio_comes_whole_whatever_the_server_cuts_it_into() -> Result<()> {
 
 #[test]
 fn a_microphone_that_stops_without_a_word_is_lost() -> Result<()> {
-    let idle = Duration::from_millis(200);
+    let idle = Duration::from_millis(400);
     let timing = CaptureTiming {
         idle,
         ..CaptureTiming::DEFAULT
@@ -75,8 +75,9 @@ fn a_microphone_that_stops_without_a_word_is_lost() -> Result<()> {
     server.send_audio(&[0.5; CHUNK_SAMPLES])?;
     assert_eq!(stream.recv()?, [0.5; CHUNK_SAMPLES]);
     let started = Instant::now();
-    // Other messages are not audio, and neither are empty frames.
-    std::thread::sleep(idle / 2);
+    // Other messages are not audio, and neither are empty frames. They have to be sent
+    // before the limit, so most of it is left for a busy machine that wakes this thread late.
+    std::thread::sleep(idle / 4);
     server.tell(Event::Suspended(false))?;
     server.send_bytes(&[])?;
     assert!(matches!(stream.recv(), Err(AudioError::TimedOut(timeout)) if timeout == idle));

@@ -193,6 +193,7 @@ impl fmt::Display for BeamWidth {
 }
 
 /// Retry a bad decode in order, keeping the first good sample or the last.
+/// Every window of every clip starts the same deterministic sequence of random draws.
 /// Each retry reserves one full text context of random draws in ladder order.
 /// Changing the model's text context length shifts the draws for every retry
 /// after the first. Batching has no effect on the draws.

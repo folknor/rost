@@ -105,7 +105,9 @@ The loader enforces the full window size exported by `roest-whisper`.
 detector frames as fit in the remaining positions. Live can append a final
 partial frame, using a little of the margin. Whole-recording scoring with
 `--live` runs only final jobs and applies the requested margin to each
-decode. Streaming previews use the default margin independently.
+decode. Streaming previews fit their own audio independently. The default
+in `roest::live::PreviewPolicy` is also 100 positions. Vary it with
+`brokkr bench live --preview-margin` without changing the final search.
 
 On bygg with the engine at 51590b2, run `brokkr run rost-bench -- score`
 with each `--folder` below, `--model models/stt/nb-whisper-small-q5_0.bin`

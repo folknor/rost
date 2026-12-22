@@ -2,6 +2,11 @@
 //!
 //! It talks to the sound server over its Unix socket, so nothing native is
 //! linked. The server converts to and from the sample rate that is asked for.
+//!
+//! The protocol layout comes from the `pulseaudio` crate. We do not use the crate
+//! itself because, from reading its source when this was written, its reactor never
+//! reports a stream that was killed, moved or suspended, and røst must notice those to
+//! open the microphone again.
 
 use std::fmt;
 use std::io::ErrorKind;

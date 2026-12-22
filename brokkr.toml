@@ -2,11 +2,11 @@ project = "røst"
 include = ["brokkr.d/bench.toml"]
 bench_lib = "brokkr.d/bench_lib"
 
-# The program itself, which `brokkr run` starts: the binary `rost` of the package roest-cli.
+# The program itself, which `brokkr run` starts: the binary `rost` of the package roest-dictation.
 # rost-bench is for `brokkr bench`.
 [bin]
 default = "rost"
-install = ["roest-cli"]
+install = ["roest-dictation"]
 debug = true
 
 [test]
@@ -16,7 +16,7 @@ debug = true
 # there. This is what programs build: without it, and without what only it uses.
 [[lint_sweep]]
 name = "without-bench"
-packages = ["roest-whisper", "roest", "roest-cli"]
+packages = ["roest-whisper", "roest", "roest-dictation"]
 
 # Most modules are private, and a link to one from public documentation is found by nothing else.
 [rustdoc]
@@ -42,7 +42,7 @@ allow = ["roest-whisper"]
 # server, the config and the typing. A new dependency is a decision, made here.
 [[dependency_rule]]
 name = "program-dependencies"
-from = "roest-cli"
+from = "roest-dictation"
 allow = [
   "roest", "roest-whisper", "anyhow", "clap", "crossbeam-channel", "ctrlc", "libc", "serde",
   "serde_json", "socket2", "symphonia", "tempfile", "toml", "tracing", "tracing-subscriber",
@@ -110,14 +110,14 @@ message = "live reaches the wake words only through listen"
 
 [[textlint]]
 name = "no-crate-source-modules"
-paths = ["crates/roest-cli/src/**/*.rs"]
+paths = ["crates/roest-dictation/src/**/*.rs"]
 multiline = true
 pattern = '^\s*#\s*\[\s*path\s*=\s*(?:r#*)?"(?:\.\./)+(?:crates/|roest|rost-bench)'
 message = "Depend on the crate instead of compiling its source as an app module"
 
 [[textlint]]
 name = "no-global-pipeline-atomics"
-paths = ["crates/roest-cli/src/lib.rs", "crates/roest-cli/src/output.rs"]
+paths = ["crates/roest-dictation/src/lib.rs", "crates/roest-dictation/src/output.rs"]
 region = "code"
 multiline = true
 pattern = '\bstatic\s+(?:mut\s+)?\w+\s*:[^;=]*\bAtomic\w+\b'

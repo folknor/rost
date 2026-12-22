@@ -2,6 +2,10 @@
 
 ## More rules
 
+### Communication
+
+Write to the user in plain words. No item codes or agent jargon in what they read.
+
 ### Memory rules
 
 Do not use your Memory functionality. Durable context belongs in CLAUDE.md or the relevant docs.
@@ -51,3 +55,5 @@ Subagent prompt rules:
 ### Codex agents
 
 Never tell a codex agent to read CLAUDE.md (it is Claude-specific and contradicts their job), and never tell them to read AGENTS.md (codex loads it automatically). Put any rule they need directly in the prompt.
+
+Codex agents that implement run through hrafnar, with profile `write-l4` for engine work and `write-l2` for small items. The rules for parallel agents are in `research/swarm/parallel-rules.md` and the procedure in `research/swarm/spar-loop.md`, both ignored by git and on bygg only.

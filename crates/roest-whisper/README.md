@@ -50,11 +50,14 @@ took. `TranscriptionReport::work` adds up the counts.
 
 An `Engine` can be shared between threads. `Cancel::when` stops a transcription early.
 
-By default each engine uses the highest kernel level the CPU supports. To compare
+On x86_64 the engine defaults to the highest kernel level the CPU supports.
+Other architectures use the scalar kernels. To compare
 kernels, set `EngineOptions::level` to `KernelLevel::Scalar`, `Avx` or `Avx2`. An
 unsupported level fails at load. This selects the kernels for the whole transcription,
 including score reductions. It does not change the target features used to compile the
-binary. `Engine::level` and `Engine::threads` tell what an engine computes with.
+binary. For example, picking `Avx` in a build made with `target-cpu=native` on an
+AVX2 machine does not make that binary safe to run on Sandy Bridge.
+`Engine::level` and `Engine::threads` tell what an engine computes with.
 
 An error does not repeat its source in its own text. Print the whole chain, or the reason
 a model file was refused is lost.

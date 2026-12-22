@@ -34,9 +34,8 @@ a dead thread as a terminal update and refuse `push`. (app-pipeline 3.4, 4.1)
 The output worker polls child status against a deadline every 10 ms. A
 child-exit notification could remove that polling. The byte-based budget
 is calibrated for ydotool 1.0.4 defaults. Confirm supported versions and
-choose whether to pass timing explicitly or detect it at startup. Verify
-that `ydotool type --file -` works with the required keyboard layouts and
-Norwegian letters. The test suite exercises stdin and deadlines with shell
+choose whether to pass timing explicitly or detect it at startup. Keyboard
+layouts and Norwegian letters are F140 in `notes/findings.md`. The test suite exercises stdin and deadlines with shell
 commands. It does not exercise the installed ydotool CLI. The memfd
 capability is checked when typing begins. Consider startup validation if
 unsupported kernels are in scope. Audio deadlines live in W7 paths.

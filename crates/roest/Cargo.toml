@@ -5,18 +5,21 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
+license.workspace = true
 description = "Speech detection, wake words and text while someone speaks, in pure Rust"
 readme = "README.md"
 keywords = ["vad", "wake-word", "speech", "dictation", "whisper"]
 categories = ["multimedia::audio", "science", "accessibility"]
 # An allowlist, so a new file stays out of the published crate unless it is named here. It ships
-# the sources, the ONNX Runtime results the model tests compare with, the readme and the notices.
+# the sources, the ONNX Runtime results the model tests compare with, the readme, the license and
+# the notices. LICENSE is a symlink to the repository's.
 include = [
     "/src/**/*.rs",
     "/src/vad/golden.txt",
     "/src/wake/golden.txt",
     "/Cargo.toml",
     "/README.md",
+    "/LICENSE",
     "/THIRD-PARTY-NOTICES.md",
 ]
 

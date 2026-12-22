@@ -266,13 +266,7 @@ impl Simd for Avx {
         let (x, y) = halves(b);
         // Every prefix fits (see quantize_body). On AVX, saturating
         // adds keep LLVM from building a tree of partials that spill.
-        // When the build itself targets AVX2, ordinary adds let LLVM
-        // combine both halves into a single wide dot and add.
-        if cfg!(target_feature = "avx2") {
-            cpu!(join(_mm_add_epi16(lo, x), _mm_add_epi16(hi, y)))
-        } else {
-            cpu!(join(_mm_adds_epi16(lo, x), _mm_adds_epi16(hi, y)))
-        }
+        cpu!(join(_mm_adds_epi16(lo, x), _mm_adds_epi16(hi, y)))
     }
 
     #[inline(always)]

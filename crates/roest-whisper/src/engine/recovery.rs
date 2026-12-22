@@ -105,6 +105,8 @@ impl Split {
 /// Compare powers within this window so microphone gain does not decide. A steady fan can
 /// be loud and a quiet room can have variation. Require both level and contrast.
 fn pause(samples: &[f32], end: Frames) -> Option<Frames> {
+    // At most one 30 s window (3000 powers). Sort each range for its own percentiles
+    // and sum each candidate afresh so rounding in a running sum cannot move the cut.
     let power: Vec<f32> = samples
         .as_chunks::<SAMPLES_PER_FRAME>()
         .0

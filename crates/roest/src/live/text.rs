@@ -8,6 +8,7 @@ use super::piece::Piece;
 use super::preview::{Preview, Shown};
 use crate::segmentation::{Boundary, Seal, Sealed};
 use crate::transcribe::{FinalText, PieceText, join};
+use crate::vad::Frames;
 
 /// The text of one recording, read from a [`Boundary`] that the listener
 /// feeds and cuts.
@@ -20,13 +21,12 @@ pub(super) struct TextState {
     /// A possible upcoming cut or submit boundary, never published on a guess.
     candidate: Option<Piece>,
     submit: bool,
-    /// Hand out preview jobs. Without them the final text is the same: the
-    /// pieces and their speculative finals do not depend on previews.
-    previews: bool,
+    /// None disables preview jobs. Piece cuts and speculation are independent.
+    preview_wait: Option<Frames>,
 }
 
 impl TextState {
-    pub fn new(submit: bool) -> Self {
+    pub fn new(submit: bool, preview_wait: Option<Frames>) -> Self {
         Self {
             inputs: Inputs::default(),
             pieces: Vec::new(),
@@ -34,17 +34,13 @@ impl TextState {
             held: None,
             candidate: None,
             submit,
-            previews: true,
+            preview_wait,
         }
     }
 
     #[cfg(test)]
     pub fn with_submit_word(&mut self) {
         self.submit = true;
-    }
-
-    pub fn without_previews(&mut self) {
-        self.previews = false;
     }
 
     /// Of the pieces so far. More can come until the recording ends.
@@ -119,7 +115,7 @@ impl TextState {
         {
             return Some(job);
         }
-        if boundary.ended() || !self.previews {
+        if boundary.ended() || self.preview_wait.is_none() {
             return None;
         }
         self.preview.job(&mut self.inputs, boundary)
@@ -131,9 +127,11 @@ impl TextState {
         match reply {
             Reply::Preview(request, result) => {
                 if let Some(state) = states.find(|state| state.preview.matches(&request)) {
-                    state
-                        .preview
-                        .complete(request.range, result.ok().map(|(text, _)| text));
+                    state.preview.complete(
+                        request.range,
+                        result.ok().map(|(text, _)| text),
+                        state.preview_wait.expect("previews enabled"),
+                    );
                 }
             }
             Reply::Final(request, result) => {

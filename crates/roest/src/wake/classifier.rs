@@ -37,7 +37,10 @@ impl Classifier {
         self.first.inputs() / DIM
     }
 
-    /// Classify one window, oldest embedding first.
+    /// Classify one window, oldest embedding first. If the model has a
+    /// verifier, its score replaces the first score at or above the model's
+    /// cutoff. Switching branches can itself take the returned score across
+    /// the user's detection threshold.
     pub fn score(&mut self, input: &[Embedding]) -> Result<Probability> {
         let expected = self.window();
         ensure!(
@@ -92,39 +95,74 @@ impl Hidden {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wake::{Detector, Word};
 
-    fn constant(logit: f32) -> Network {
-        let hidden = |inputs| Hidden {
-            dense: Dense {
-                weights: vec![0.0; inputs],
-                bias: vec![0.0],
-            },
-            gain: vec![1.0],
-            offset: vec![0.0],
-            epsilon: 1e-5,
-            values: vec![0.0],
+    // Pass the first input through both layers. Input 0 gives a logit of
+    // bias and input 1 gives a logit close to bias + weight.
+    fn network(window: usize, weight: f32, bias: f32) -> Network {
+        let hidden = |inputs| {
+            let mut weights = vec![0.0; inputs * 2];
+            weights[0] = 1.0;
+            Hidden {
+                dense: Dense {
+                    weights,
+                    bias: vec![0.0; 2],
+                },
+                gain: vec![1.0; 2],
+                offset: vec![0.0; 2],
+                epsilon: 1e-5,
+                values: vec![0.0; 2],
+            }
         };
         Network {
-            hidden: [hidden(DIM), hidden(1)],
+            hidden: [hidden(window * DIM), hidden(2)],
             output: Dense {
-                weights: vec![0.0],
-                bias: vec![logit],
+                weights: vec![weight, 0.0],
+                bias: vec![bias],
             },
         }
     }
 
     #[test]
-    fn verifier_replaces_the_score_at_the_boundary() {
-        let mut c = Classifier {
-            first: constant(0.0),
-            verifier: Some((Probability::new(0.5).expect("half"), constant(-3.0))),
+    fn word_classifier_error_clears_the_window_but_keeps_a_held_score() {
+        // The older of the two embeddings sets the score. Zero reaches
+        // the threshold exactly and one falls below it.
+        let classifier = Classifier {
+            first: network(2, -1.0, 0.0),
+            verifier: None,
         };
-        let input = [[0.0; DIM]];
+        let threshold = Probability::new(0.5).expect("half");
+        let mut detector = Detector::new(Word::new("test", classifier, threshold));
+        let mut push = |x| detector.push(&[x; DIM]).map(|score| score.map(|s| s.rose));
+        assert_eq!(push(0.0).expect("warming"), None);
+        assert_eq!(push(0.0).expect("first high"), Some(true));
+        assert!(push(f32::NAN).is_err());
+        assert_eq!(push(0.0).expect("refilling"), None);
+        assert_eq!(push(1.0).expect("still high"), Some(false));
+        assert_eq!(push(0.0).expect("low"), Some(false));
+        assert!(push(f32::NAN).is_err());
+        assert_eq!(push(0.0).expect("refilling"), None);
+        assert_eq!(push(0.0).expect("new high"), Some(true));
+    }
+
+    #[test]
+    fn word_verifier_replaces_the_score_at_the_boundary() {
+        let mut c = Classifier {
+            first: network(1, -0.1, 0.0),
+            verifier: Some((Probability::new(0.5).expect("half"), network(1, 0.0, -3.0))),
+        };
         assert_eq!(c.window(), 1);
         assert!(c.score(&[]).is_err());
-        assert!(c.score(&input).expect("verified").get() < 0.05);
-        c.first = constant(-0.1);
-        assert!((0.47..0.5).contains(&c.score(&input).expect("original").get()));
         assert!(c.score(&[[f32::NAN; DIM]]).is_err());
+
+        // Both first scores exceed 0.4. Only the one at 0.5 is verified.
+        let threshold = Probability::new(0.4).expect("threshold");
+        let mut detector = Detector::new(Word::new("test", c, threshold));
+        let mut score = |x| detector.push(&[x; DIM]).expect("valid").expect("full");
+        let verified = score(0.0);
+        assert!(verified.confidence.get() < 0.05 && !verified.rose);
+        let original = score(1.0);
+        assert!((0.47..0.5).contains(&original.confidence.get()) && original.rose);
+        assert!(!score(1.0).rose);
     }
 }

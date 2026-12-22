@@ -51,6 +51,8 @@ audio-cache = { choices = ["f32", "bf16"], default = "f32", help = "the storage 
 
 [bench_params.replay]
 slowdown = { number = true, min = 1, default = "1", help = "how many times longer each job takes on the clock" }
+preview-margin = { integer = "u16", default = "100", help = "silence after preview audio in 20 ms encoder positions" }
+preview-wait = { integer = "u16", default = "8", help = "wait for agreement in 32 ms detector frames, 0 to show each guess" }
 vad = { from = "data.vad", default_only = true, help = "the speech detector" }
 
 # One engine on one recording. `rost` is crates/roest-whisper. Engine against engine:
@@ -184,6 +186,11 @@ params.context = { choices = ["fit", "full"], default = "fit", help = "fit: what
 #   brokkr bench --rounds 6 --commit OLD --commit NEW live --recording window
 #   brokkr bench --rounds 1 --versus model live --threads 6 --recording npsc-window \
 #     --model nb-whisper-small-q5_0,nb-whisper-medium-q5_0
+#   brokkr bench --rounds 1 --versus preview-wait live --recording npsc-window --preview-wait 0,8
+#
+# Sweep --preview-margin the same way. A smaller margin saves encoder work and can change
+# the guesses. A shorter wait can show corrections earlier and erase more words. Neither
+# changes the final search. With --commit both harnesses must take both preview flags.
 #
 # The wall is not what to read: a faster engine runs more jobs in the same audio, and brokkr keeps
 # the record of the fastest round, which may be one where a slow job held back later ones. Read the

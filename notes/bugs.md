@@ -24,23 +24,6 @@ whose structural findings are in `notes/structural.md` and `notes/consolidations
 Each entry names the scope reports it came from, in parentheses. Unverified:
 hunters read the code and did not run it.
 
-## BUG-103 - An error after a held, above-threshold score gives the same word a second rise
-
-`RisingEdge` owns "was this word heard", and "a high first score counts as a
-rise". Three other sites reset it: `Detector::reset` on a classifier error,
-`WakeWords::reset_classifiers` on a front-end error, and `WakeWords::reset` on
-lost audio. A transient inference error in the middle of a held score therefore
-produces a second rise for one utterance, which during a dictation could be a
-second submit or cancel. The window is reset too, so the next score arrives only
-after it refills (about 1.3 s), which hides this most of the time. Nothing
-states the policy. Decide once whether the first score after an error-reset
-counts as a rise (probably not for submit and cancel during a recording).
-
-Related, suspected: when a classifier has a verifier, `score >= threshold` runs
-the verifier and returns its score, so the score `RisingEdge` sees jumps between
-two networks as the first crosses its cutoff, and a rise can come from the
-switch alone. Worth a test with a verifier at the edge. (wake-listen 2.8, other)
-
 ## BUG-107 - A failed reaper spawn makes every later dictation fail with a message that says "yet"
 
 `Reaper::failed` in `ydotool.rs` is permanent: once spawning the reaper thread
@@ -54,8 +37,9 @@ reaped yet", for a state that never clears. Suggested: a typed
 `run_probe_vad` guards the average against an empty recording but not
 `global_rms`, which comes out as 0/0. (cli-app lateral)
 
-## BUG-114 - `probe-wakeword` hides the inference failures the main loop warns about
+## BUG-114 - `probe-wakeword` leaves out the failure totals
 
-`run_probe_wakeword` discards `WakeFaults` (its comment: "The probe never logged
-the failure totals of a window"), so a probe run hides classifier and front-end
-failures that the live main loop reports. (cli-app lateral)
+`WakeDiag::observe` logs the first failure in each run of failures, also in the
+probe. But `run_probe_wakeword` discards `WakeFaults`, so it never says how many
+there were, as the main loop does. A diagnostic improvement that can wait.
+(cli-app lateral)

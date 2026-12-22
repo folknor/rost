@@ -1,12 +1,23 @@
+use std::sync::Arc;
+
 use crate::error::MelFilterError;
 
 use super::FREQUENCIES;
 
 /// The filter bank that comes with a model.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct MelFilters {
     bins: usize,
-    weights: Vec<f32>,
+    weights: Arc<[f32]>,
+}
+
+impl PartialEq for MelFilters {
+    fn eq(&self, other: &Self) -> bool {
+        // A cached prefix shares the model's immutable, finite weights. Two
+        // separately loaded models can still have the same filter bank.
+        self.bins == other.bins
+            && (Arc::ptr_eq(&self.weights, &other.weights) || self.weights == other.weights)
+    }
 }
 
 impl MelFilters {
@@ -30,7 +41,10 @@ impl MelFilters {
         {
             return Err(MelFilterError::Weight { index, weight });
         }
-        Ok(Self { bins, weights })
+        Ok(Self {
+            bins,
+            weights: weights.into(),
+        })
     }
 
     pub fn bins(&self) -> usize {
@@ -76,4 +90,21 @@ pub(super) fn sparse(filters: &MelFilters) -> Vec<Filter<'_>> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_filters_share_weights_and_match_an_identical_reload() {
+        let bank = |weight| {
+            MelFilters::new(1, FREQUENCIES, vec![weight; FREQUENCIES]).expect("valid filters")
+        };
+        let model = bank(0.5);
+        let cached = model.clone();
+        assert!(Arc::ptr_eq(&model.weights, &cached.weights));
+        assert_eq!(cached, bank(0.5));
+        assert_ne!(cached, bank(0.25));
+    }
 }

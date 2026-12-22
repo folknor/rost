@@ -55,7 +55,7 @@ starts the VAD afresh on the next wake.
 use std::sync::Arc;
 
 use roest::listen::{Listener, WakeWords, Word, Words};
-use roest::live::{Decoders, Dictation, Settings, Source, Update};
+use roest::live::{Decoders, Dictation, PreviewPolicy, Settings, Source, Update};
 use roest::vad::{EndpointOptions, Silero};
 use roest::wake::{FrontEnd, ThresholdSource};
 use roest_whisper::{Engine, EngineOptions, Language, TranscribeOptions};
@@ -83,8 +83,10 @@ fn dictate(microphone: impl Iterator<Item = Vec<f32>>) -> Result<()> {
         &EngineOptions::default(),
     )?;
     let options = TranscribeOptions::new(Language::NORWEGIAN);
-    // With previews, so that there is text while someone speaks.
-    let decoders = Arc::new(Decoders::new(Arc::new(engine), options, true)?);
+    // Pass None for committed text alone. The preview margin and wait for
+    // agreement affect only what is shown while someone speaks.
+    let previews = Some(PreviewPolicy::default());
+    let decoders = Arc::new(Decoders::new(Arc::new(engine), options, previews)?);
     let source = Source::Listener(listener()?);
     let (mut dictation, updates) = Dictation::start(source, decoders, Settings::default());
 

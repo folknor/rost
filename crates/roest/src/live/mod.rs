@@ -11,10 +11,11 @@
 //!
 //! What the final text is:
 //!
-//! - Once a piece reaches the 28 s of Whisper's window less its margin, it is cut at the longest
-//!   pause leaving at least 10 s before it, or after the frame least like speech, on the frame
-//!   that filled it once nothing about that frame ends the dictation. Pieces do not overlap and
-//!   are transcribed on their own, with no text from another piece, and their texts are joined.
+//! - If the frame that fills a 28 s piece does not end the dictation, the listener cuts at the
+//!   midpoint of the longest eligible pause, or after the frame least like speech. The earliest
+//!   cut is 312 detector frames (10 s rounded down). These limits stay fixed across decoder
+//!   settings so every consumer transcribes the same non-overlapping pieces. Each piece is
+//!   transcribed on its own and the texts are joined.
 //! - A clearly quiet recording can skip the call, and removing a submit word can shorten the
 //!   audio sent to it.
 //! - A piece is left out if every whole frame of it is clearly quiet. A frame the detector failed on
@@ -27,8 +28,11 @@
 //!
 //! - Committed: the texts of the pieces already cut off and transcribed. They never change.
 //! - Tentative: previews of the growing piece. The display keeps earlier preview text while
-//!   updating a short tail. Fast guesses may wait for a second reading, up to the
-//!   first result covering another eight frames. All of it can change at the final decode.
+//!   updating a short tail. After about 6 s the next preview can start fresh at a pause.
+//!   After 8 s it starts fresh even without a pause. A worker catching up decodes at most
+//!   10 s per preview. Fast guesses may wait for a second reading, by default up to
+//!   the first result covering another eight frames. See [`PreviewPolicy`].
+//!   All of it can change at the final decode.
 //!   When a cut falls inside that text, the display holds it until the cut and the
 //!   remaining speech have replacement text or the recording ends.
 //! - Nothing is shown before the detector has heard speech. That does not decide the final text.
@@ -50,7 +54,8 @@ use crate::transcribe::join;
 
 pub use crate::listen::{DictationId, Dropped, Kept, Lost};
 pub use dictation::{
-    Decoders, Diagnostic, Dictation, JobOutcome, Overflow, Settings, Source, Update, Updates,
+    Decoders, Diagnostic, Dictation, JobOutcome, Overflow, PreviewPolicy, Settings, Source, Update,
+    Updates,
 };
 use job::Job;
 use listener::{ListenerEvent, LiveListener};

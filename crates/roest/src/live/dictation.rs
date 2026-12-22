@@ -24,7 +24,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use roest_whisper::{
-    Cancel, Engine, Error, PreparedOptions, PreparedPreview, Result, TranscribeOptions, Work,
+    Cancel, Engine, Error, Positions, PreparedOptions, PreparedPreview, Result, TranscribeOptions,
+    Work,
 };
 
 use super::job::Reply;
@@ -32,7 +33,7 @@ use crate::audio::SAMPLE_RATE;
 use crate::listen::{DictationId, Dropped, Kept, Listener, Lost};
 use crate::live::{Job, ListenerEvent, LiveListener, Snapshot};
 use crate::transcribe::{Cleaner, FinalText, Note, policy, preview_text};
-use crate::vad::{Stream, Threshold};
+use crate::vad::{Frames, Stream, Threshold};
 
 /// Audio waiting in the mailbox before [`Dictation::push`] refuses more: 30 s.
 const AUDIO_BUDGET: usize = 30 * SAMPLE_RATE;
@@ -41,21 +42,51 @@ const AUDIO_BUDGET: usize = 30 * SAMPLE_RATE;
 /// would go past it is abandoned, since updates are never merged or dropped.
 const UPDATE_BUDGET: usize = 8 << 20;
 
+/// How much work to spend on tentative text and when to show corrections.
+/// Neither setting changes piece boundaries or the search for final text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreviewPolicy {
+    /// Silence after the preview audio in 20 ms encoder positions, capped
+    /// by the model window. Defaults to 100 (2 s), independently of finals.
+    pub margin: Positions,
+    /// Wait for agreement until a result covers this much more audio than
+    /// the visible guess, in 32 ms detector frames. Defaults to 8 (256 ms).
+    /// Zero skips the wait. The first guess in a new window never waits
+    /// for agreement. A cut can still delay display until its text is ready.
+    pub agreement: Frames,
+}
+
+impl Default for PreviewPolicy {
+    fn default() -> Self {
+        Self {
+            margin: policy::CONTEXT_MARGIN,
+            agreement: Frames::new(8),
+        }
+    }
+}
+
 /// The engine and how it is asked, for finals and, optionally, previews.
 pub struct Decoders {
     engine: Arc<Engine>,
-    preview: Option<PreparedPreview>,
+    preview: Option<(PreviewPolicy, PreparedPreview)>,
     cleaner: Cleaner,
 }
 
 impl Decoders {
-    /// Without `previews`, nothing is shown while someone speaks but what is
-    /// final, and the final text is the same.
+    /// Pass `Some(PreviewPolicy::default())` for tentative text or `None`
+    /// for committed text alone. Both give the same final text.
     /// The engine can be shared, such as by decoders with other options.
-    pub fn new(engine: Arc<Engine>, options: TranscribeOptions, previews: bool) -> Result<Self> {
-        let preview = previews
-            .then(|| engine.prepare_preview_options(policy::preview_options(&options)))
-            .transpose()?;
+    pub fn new(
+        engine: Arc<Engine>,
+        options: TranscribeOptions,
+        previews: Option<PreviewPolicy>,
+    ) -> Result<Self> {
+        let preview = if let Some(previews) = previews {
+            let settings = policy::preview_options(&options, previews.margin);
+            Some((previews, engine.prepare_preview_options(settings)?))
+        } else {
+            None
+        };
         let cleaner = Cleaner::new(&engine, options)?;
         Ok(Self {
             engine,
@@ -73,8 +104,8 @@ impl Decoders {
         self.cleaner.options()
     }
 
-    pub fn previews(&self) -> bool {
-        self.preview.is_some()
+    pub fn previews(&self) -> Option<PreviewPolicy> {
+        self.preview.as_ref().map(|(policy, _)| *policy)
     }
 }
 
@@ -269,10 +300,7 @@ impl Dictation {
             Source::Listener(listener) => listener,
             Source::Whole { vad, threshold } => Listener::open_ended(vad, threshold),
         };
-        let mut live = LiveListener::new(listener);
-        if !decoders.previews() {
-            live = live.without_previews();
-        }
+        let live = LiveListener::new(listener, decoders.previews().map(|p| p.agreement));
         let (mailbox, messages) = mpsc::channel();
         let (send_updates, updates) = mpsc::channel();
         let queued = Arc::new(AtomicUsize::new(0));
@@ -638,7 +666,7 @@ fn run(decoders: &Decoders, job: Job, shutdown: &AtomicBool, notes: &mut fn(Note
     match job {
         Job::Preview(request) => {
             // Dictation::start enables previews only with these same decoders.
-            let options = decoders.preview.as_ref().expect("previews enabled");
+            let (_, options) = decoders.preview.as_ref().expect("previews enabled");
             let stop = || request.cancelled() || shutdown.load(Ordering::SeqCst);
             let result = decoders
                 .engine

@@ -10,6 +10,7 @@ edition = "2024"
 rust-version = "1.97"
 authors = ["folknor <folk@folk.wtf>"]
 repository = "https://github.com/folknor/rost"
+license = "MIT"
 
 [workspace.lints.clippy]
 uninlined_format_args = "deny"

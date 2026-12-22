@@ -5,12 +5,15 @@ use std::num::NonZeroUsize;
 use crate::error::{Error, OptionError, Result};
 
 /// The instructions the kernels are written for, from least to most.
+///
+/// Only x86_64 has vector kernels. Choosing a lower level does not lower the
+/// CPU requirements of the compiled binary, even inside the selected kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum KernelLevel {
     /// Plain Rust, the reference for the others.
     Scalar,
-    /// AVX for floats, and 128-bit SSSE3 and SSE4.1 for integers: Sandy Bridge. There is no FMA and
-    /// no conversion from half precision.
+    /// AVX, SSSE3 and SSE4.1 (Sandy Bridge). Products round before addition.
+    /// Neither FMA nor F16C is required.
     Avx,
     /// AVX2 and FMA.
     Avx2,
@@ -162,6 +165,11 @@ fn cpu_list(list: &str) -> Option<Vec<usize>> {
 mod tests {
     use super::*;
 
+    /// The tests cover the levels this CPU has, so on a CPU with fewer than expected they
+    /// pass with less tested. Where the level is known, `ROST_TEST_KERNEL_LEVEL` names the
+    /// highest, and any other is an error.
+    // This crate has no environment helper.
+    #[allow(clippy::disallowed_methods)]
     #[test]
     fn the_best_level_is_detected() {
         assert_eq!(KernelLevel::ALL[0], KernelLevel::Scalar);
@@ -169,6 +177,9 @@ mod tests {
         let best = Isa::detect().level();
         for level in KernelLevel::ALL {
             assert_eq!(Isa::new(level).is_ok(), level <= best);
+        }
+        if let Some(expected) = std::env::var_os("ROST_TEST_KERNEL_LEVEL") {
+            assert_eq!(best.name(), expected);
         }
     }
 

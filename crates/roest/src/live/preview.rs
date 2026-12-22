@@ -29,9 +29,6 @@ pub(super) struct Preview {
     pending: Option<Pending>,
 }
 
-/// Fast guesses wait for a second reading until this much more was heard.
-const LONGEST_WAIT: Frames = Frames::new(8);
-
 impl Preview {
     /// A cut can leave more than one preview window after it. Keep the
     /// earlier display until all the speech it covered has a replacement.
@@ -68,7 +65,7 @@ impl Preview {
         self.pending.as_ref().is_some_and(|p| p.matches(request))
     }
 
-    pub fn complete(&mut self, range: Range<usize>, text: Option<String>) {
+    pub fn complete(&mut self, range: Range<usize>, text: Option<String>, wait: Frames) {
         if let Some(mut pending) = self.pending.take() {
             pending.complete();
         }
@@ -85,10 +82,10 @@ impl Preview {
             self.prefix_range.end = self.range.end;
         }
         // Fast jobs can replace a sentence every frame. Prefer a
-        // complete guess that survived one more decode. Never hold a
-        // correction beyond the first result eight frames later,
-        // or wait for agreement on a slow worker or across a roll.
-        if roll || range.end - self.visible_end >= LONGEST_WAIT.samples() || text == self.visible {
+        // complete guess that survived one more decode. Count audio
+        // since the visible guess, so a slow worker need not wait again.
+        let elapsed = Frames::whole_in(range.end - self.visible_end);
+        if roll || elapsed >= wait || text == self.visible {
             self.visible.clone_from(&text);
             self.visible_end = range.end;
         } else if !self.tail.is_empty()

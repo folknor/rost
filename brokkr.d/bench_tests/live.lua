@@ -37,9 +37,20 @@ test("the replays reach the harness with the detector, and the verdict is the di
     assert(string.find(argv, " %-%-json ") and string.find(argv, " %-%-passes 2 "), argv)
     assert(string.find(argv, vad, 1, true), argv)
     assert(not string.find(argv, " --show-text ", 1, true), argv)
+    assert(string.find(argv, " --preview-margin 100 ", 1, true), argv)
+    assert(string.find(argv, " --preview-wait 8 ", 1, true), argv)
     assert(r.calls[1].measured, "the process is not measured")
     assert(r.verdict == "00112233445566ff", r.verdict)
     assert(r.record.passes[2].final_after_end_us == 1338000, "wrong record")
+end)
+
+test("preview overrides reach the harness including a zero wait", function()
+    local r = live({ stdout = json.encode(report(2)) },
+        { "--preview-margin", "50", "--preview-wait", "0" })
+    assert(r.outcome == "completed", r.reason)
+    local argv = " " .. table.concat(r.calls[1].argv, " ") .. " "
+    assert(string.find(argv, " --preview-margin 50 ", 1, true), argv)
+    assert(string.find(argv, " --preview-wait 0 ", 1, true), argv)
 end)
 
 test("only known fields of a replay are stored", function()

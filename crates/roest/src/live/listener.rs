@@ -6,6 +6,7 @@ use crate::listen::{DictationId, Dropped, Kept, Listener, Listening, Lost, Recor
 use crate::live::{Job, Snapshot, TextState};
 use crate::segmentation::{Boundary, Sealed};
 use crate::transcribe::FinalText;
+use crate::vad::Frames;
 
 /// Events can span several dictations in a single call with audio.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,13 +68,13 @@ pub struct LiveListener {
 }
 
 impl LiveListener {
-    pub fn new(listener: Listener) -> Self {
+    pub fn new(listener: Listener, preview_wait: Option<Frames>) -> Self {
         let submit = listener.submit;
         Self {
             listener: Listening::new(listener),
             sessions: Sessions {
                 submit,
-                previews: true,
+                preview_wait,
                 finished: VecDeque::new(),
             },
         }
@@ -88,12 +89,6 @@ impl LiveListener {
                 handle,
             },
         );
-    }
-
-    #[must_use]
-    pub fn without_previews(mut self) -> Self {
-        self.sessions.previews = false;
-        self
     }
 
     pub fn audio_lost(&mut self, reason: Lost) -> Option<ListenerEvent> {
@@ -163,7 +158,7 @@ impl LiveListener {
 
 struct Sessions {
     submit: bool,
-    previews: bool,
+    preview_wait: Option<Frames>,
     finished: VecDeque<Finished>,
 }
 
@@ -179,11 +174,10 @@ impl<F: FnMut(ListenerEvent) -> bool> RecordingHook for Driver<'_, F> {
         if !(self.handle)(ListenerEvent::Started { id }) {
             return None;
         }
-        let mut text = TextState::new(self.sessions.submit);
-        if !self.sessions.previews {
-            text.without_previews();
-        }
-        Some(text)
+        Some(TextState::new(
+            self.sessions.submit,
+            self.sessions.preview_wait,
+        ))
     }
 
     fn continued(

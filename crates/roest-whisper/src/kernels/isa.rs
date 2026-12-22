@@ -1,4 +1,6 @@
-pub use crate::cpu::{Avx, Avx2, Isa, VectorIsa};
+#[cfg(target_arch = "x86_64")]
+pub use crate::cpu::{Avx, Avx2};
+pub use crate::cpu::{Isa, VectorIsa};
 
 /// Both vector kernels read the same panels. Beam step tables always use rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
