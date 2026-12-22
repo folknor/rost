@@ -181,3 +181,67 @@ pub fn run(args: &Args) -> Result<()> {
     };
     report::print(&report)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use roest_whisper::{
+        AverageLogProb, Cancel, Engine, EngineOptions, Entropy, KernelLevel, Recovery,
+    };
+
+    use super::*;
+
+    /// `counting` is in the corpus to time the retries at higher temperatures. That holds only as
+    /// long as the engine takes its text for a loop, and not by a hair: the recording it replaced
+    /// was so near the threshold that a change of 1 in 32768 in the samples ended the retries.
+    /// The bench itself does not fail when they end. An engine that is no longer fooled is no
+    /// error, but then the retries need another recording.
+    #[test]
+    #[ignore = "needs models/stt/nb-whisper-small-q5_0.bin, which is not in the repository"]
+    fn counting_is_decoded_again_by_a_clear_margin() {
+        const MARGIN: f32 = 0.3;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let samples = wav::read(&root.join("brokkr.d/speech/counting.wav")).expect("a recording");
+        // The defaults of the bench, which a test in cli.rs keeps equal to the policy's.
+        let options = policy::Policy {
+            audio_context: AudioContext::Fixed(
+                Window::Fit.fixed(policy::CONTEXT_MARGIN, samples.len()),
+            ),
+            ..Default::default()
+        }
+        .options();
+        // Only the entropy can reject a text here, and it has to be this much lower. A beam that
+        // is no loop goes before those that are, so all of them were.
+        let mut strict = options.clone();
+        let entropy = options.thresholds.entropy.get() - MARGIN;
+        strict.thresholds.entropy = Entropy::new(entropy).expect("a threshold");
+        strict.thresholds.avg_logprob = AverageLogProb::NEVER_SUSPECT;
+
+        let levels = [KernelLevel::Avx, KernelLevel::Avx2];
+        for level in levels.into_iter().filter(|&l| l <= KernelLevel::detect()) {
+            let engine = Engine::load(
+                &root.join("models/stt/nb-whisper-small-q5_0.bin"),
+                &EngineOptions {
+                    level: Some(level),
+                    ..EngineOptions::default()
+                },
+            )
+            .expect("a model");
+            let windows = |options: &TranscribeOptions| {
+                let options = engine.prepare_options(options.clone()).expect("options");
+                let report = engine.transcribe(&samples, &options, Cancel::never());
+                report.expect("a transcription").windows
+            };
+            let [window] = windows(&options)[..] else {
+                panic!("{level:?}: more than one window");
+            };
+            assert_eq!(window.recovery, Recovery::NotAttempted, "{level:?}");
+            assert!(window.fallbacks > 0, "{level:?}: the first text passed");
+            // The lower threshold also applies to the retries, so what comes after the first
+            // text may differ.
+            let first = windows(&strict)[0];
+            assert!(first.winning_temperature > 0.0, "{level:?}: too near");
+        }
+    }
+}

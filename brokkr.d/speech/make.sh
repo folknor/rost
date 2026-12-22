@@ -20,12 +20,11 @@ because the train to the airport leaves at half past eleven and nobody wants to 
 If you cannot come, write to me before eight, and say who will take your place. \
 Thank you all, and see you there.'
 
-# One sentence over and over, which the engine takes for a loop and decodes again at higher
-# temperatures.
-say repeat 'I said that I would come. I said that I would come. I said that I would come. \
-I said that I would come. I said that I would come. I said that I would come. \
-I said that I would come. I said that I would come. I said that I would come. \
-I said that I would come. I said that I would come. I said that I would come.'
+# A few words over and over, which the engine takes for a loop and decodes again at higher
+# temperatures. How often they are said matters: with a few more or fewer, some settings accepted
+# the first text. It stays on one line, since a line break in the text reaches flite and gives other
+# bytes.
+say counting 'One, two, three. One, two, three. One, two, three. One, two, three. One, two, three. One, two, three. One, two, three. One, two, three. One, two, three. One, two, three. One, two, three. One, two, three.'
 
 say long 'The old harbour was quiet when the boats came in after the storm. Most of the fishermen \
 had stayed at home that week, but three of them had gone out anyway, because the price of cod \

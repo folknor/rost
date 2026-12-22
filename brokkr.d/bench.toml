@@ -87,10 +87,19 @@ vad = { from = "data.vad", default_only = true, help = "the speech detector" }
 # These fields are absent for whisper.cpp.
 #
 # What each recording is for: `short` is a dictation, where the costs of each call show. `window` is
-# all one window can hold, with a long text. `long` takes two windows. `repeat` looks like a loop to the
-# engine, so it is decoded again at higher temperatures: it shows what a bad window costs, and
-# `--fallback on` against `off` shows how much of it is the retries. `--prompt words` gives the model
-# a long list of words to read first, shared across retries in a window.
+# all one window can hold, with a long text. `long` takes two windows. `counting` says "One, two,
+# three." twelve times. The engine takes that for a loop and decodes it again at higher temperatures:
+# it shows what a bad window costs, and `--fallback on` against `off` shows how much of it is the
+# retries. rost draws the same random numbers every time, but a small change in the arithmetic can
+# still change what the retries write, and so the text and the time. `fallbacks` counts retries
+# started, not how far they got. brokkr check does not test that `counting` is still taken for a
+# loop, since that needs the model. After a change to how WAV files are read, to the decoding or to
+# the thresholds, run:
+#
+#   brokkr test -p rost-bench counting_is_decoded
+#
+# `--prompt words` gives the model a long list of words to read first, shared across retries in a
+# window.
 # `--context full` encodes the whole model window. Fit uses the recording length plus
 # `--margin` positions of silence, capped at the window size. Both engines keep that
 # size for every window. The app fits each remaining window separately. Compare
@@ -264,10 +273,10 @@ file = "brokkr.d/speech/long.wav"
 xxhash = "be199e167925bcdaf8ddd77b5c1d27cd"
 passes = { transcribe = 36, encode = 120, live = 2 }
 
-[data.recordings.repeat]
-file = "brokkr.d/speech/repeat.wav"
-xxhash = "9db9b5f51048f15798ae370e2cee54bf"
-passes = { transcribe = 200, encode = 240, live = 6 }
+[data.recordings.counting]
+file = "brokkr.d/speech/counting.wav"
+xxhash = "bd30f8931d4c7f7b19a869080be3cff7"
+passes = { transcribe = 120, encode = 260, live = 4 }
 
 [data.recordings.npsc-short]
 file = "brokkr.d/speech/npsc-short.wav"

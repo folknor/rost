@@ -12,7 +12,7 @@ Ortiz, "The Norwegian Parliamentary Speech Corpus", LREC 2022 (arXiv 2201.10881)
 to 16 kHz mono and otherwise unchanged. The texts are the transcribers' verbatim `sentence_text`,
 joined with spaces.
 
-The other clips here (`short`, `window`, `long`, `repeat`) are synthetic English from flite; see
+The other clips here (`short`, `window`, `long`, `counting`) are synthetic English from flite; see
 `make.sh`.
 
 `rost-bench score --folder brokkr.d/speech` reads the language and clip list

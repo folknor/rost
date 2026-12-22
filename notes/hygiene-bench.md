@@ -43,6 +43,19 @@ engine, if brokkr allows env per call. Enforcement: the wall-floor check, a Lua
 test on the call's env, and a type for the clock. (bench-tooling 2.2, 2.3, 6,
 11.3)
 
+## BEN-440 - Speech reports do not say how much decoding a pass did
+
+`work.fallbacks` counts the retries started. All five default temperatures start
+together, so it is 5 both when the first retry is accepted early and when the
+last one is. The retries that are thrown away can differ in length, and the text
+digest does not cover them. On `counting`, a change of 1 in 32768 in the samples
+moved the longest retry from 83 to 96 tokens. So when a change to the arithmetic
+moves the time of a recording that falls back, the record cannot say whether the
+engine got faster or decoded less. Count decoder steps and the rows in them,
+apart for the first search and the retries, in `Work` and in the reports. That
+raises the speech report schema, after which `--commit` refuses builds from
+before it unless the scripts also read the old one, as `kernel.lua` does.
+
 ## BEN-006 - `.cargo/config.toml` hard-codes a Debian BLAS path for the whole workspace
 
 `BLAS_INCLUDE_DIRS = "/usr/include/x86_64-linux-gnu/openblas-pthread"` is the
