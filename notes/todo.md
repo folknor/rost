@@ -33,6 +33,12 @@ in the code and remove it here.
 - Measure memory and speed of several transcriptions at once on one engine. It keeps one spare workspace.
 - A tool that downloads the models into `models/` and checks them. The user: not now.
 - Try other kernel tile sizes on kdbrain. They were tuned on the 5900X. ARM kernels only if someone needs them.
+- Ending a window early to avoid a scrap can lose words at its start. Decoding it as before first, and
+  keeping the earlier end only if no words are lost, would catch that. See "When a scrap is left at the end"
+  in `reference/whisper-omissions.md`.
+- Give urgent work priority in the engine's thread pool, if fylgja measures that "stopp" is heard later
+  while dictation is transcribed. All callers take turns today.
+- Characters: the model can write U+FFFD itself, and a segment that ends inside a character gets one too.
 - Ideas from other engines: a token limit from the length of the clip, phrase boosting, showing live words
   only once the beams agree.
 - Keep the text of a dictation that could not be typed. Today only the journal says that it failed.

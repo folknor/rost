@@ -16,18 +16,22 @@ pub struct Window {
     pub start: Frames,
     /// What the encoder sees.
     pub length: ContextLength,
-    /// The audio from the start of the window to the end of the clip. More than `length` if
-    /// other windows follow, less if the window ends in silence. It may end between positions.
+    /// Audio to the clip end or to an earlier planned cut treated as a local clip end.
+    /// Can exceed the context, fall short of it or end between positions.
     pub remaining: Frames,
 }
 
 impl Window {
+    /// Enough audio to start a separate window.
+    pub(crate) fn can_start(remaining: Frames) -> bool {
+        remaining > TOO_SHORT
+    }
+
     /// The window at `start` of a clip of `clip` frames, or `None` if the clip ends there: a
     /// timestamp at the start of the window would already end its text.
     pub(crate) fn starting_at(start: Frames, clip: Frames, context: AudioContext) -> Option<Self> {
         let remaining = clip - start;
-        (first_clip_end(remaining) > Positions::default())
-            .then(|| Self::new(start, context, remaining))
+        Self::can_start(remaining).then(|| Self::new(start, context, remaining))
     }
 
     /// The window at `start` with `remaining` left of the clip.

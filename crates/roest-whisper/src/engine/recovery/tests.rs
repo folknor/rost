@@ -1,4 +1,5 @@
 use super::*;
+use crate::SAMPLES_PER_FRAME;
 
 fn piece(frames: usize, text: &str) -> DecodedWindow {
     DecodedWindow {
@@ -63,6 +64,28 @@ fn a_split_covers_what_was_heard_on_the_clock_of_the_clip() {
         split.parts(Frames::new(70)).map(frames),
         [70..670, 670..1270]
     );
+}
+
+#[test]
+fn recovery_ends_at_the_planned_boundary_even_with_full_context() {
+    let start = Frames::from_secs(1);
+    let span = Frames::from_secs(24);
+    let middle = start + Frames::from_secs(12);
+    let end = start + span;
+    let mut samples = vec![0.; start.samples()];
+    samples.extend(audio());
+    samples.extend(audio());
+    let half = Frames::new(10);
+    samples[(middle - half).samples()..(middle + half).samples()].fill(0.);
+    samples.resize(end.samples() + Frames::new(625).samples(), 0.);
+    let window = Window::new(start, crate::AudioContext::Full, span);
+    let mut decoded = original(300, " test");
+    decoded.advance = span;
+    for extra in [0., 1.] {
+        samples[end.samples()..].fill(extra);
+        let split = Split::find(&decoded, window, &samples).expect("a split");
+        assert_eq!(split.parts(start), [start..middle, middle..end]);
+    }
 }
 
 #[test]

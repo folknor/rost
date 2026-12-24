@@ -75,9 +75,12 @@ them against the model once. Keep the result and use it for every clip, on the e
   short clip. `AudioContext::Fit { margin: Positions::new(100), minimum: None }` computes only the audio and
   two seconds more. That is faster for short clips, but can change the text, and very short clips can end in
   repetition.
-- `timing` is `Timing::Recover` by default: if a window's text ends long before the sound does, the engine
-  tries that window again in two halves. `Timing::Timed` leaves that out. `Timing::Untimed` also leaves out
-  the timestamps, for one segment per window. Both can limit the tokens per window.
+- With the default `Timing::Recover`, a 30 s window that would leave 11 to 99 complete 10 ms frames
+  can end earlier at a pause, giving the last window several seconds of audio. Without a suitable
+  pause the short window remains. This applies to `Full` and `Fit` contexts. The engine can retry
+  a window in two halves if its text ends long before the sound does. `Timing::Timed` leaves out
+  both steps. `Timing::Untimed` also leaves out the timestamps, for one segment per window. Both can
+  limit the tokens per window.
 - `fallback` is the temperatures for the retries. `TemperatureLadder::OFF` turns them off.
 
 An `Engine` can be shared between threads. `Cancel::when` stops a transcription early.

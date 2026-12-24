@@ -8,7 +8,7 @@ use crate::{MelWork, SAMPLES_PER_FRAME};
 use super::{Input, LEAD, MelFilters, log_energy, scaled, stored_frames, transform};
 
 /// An append-only recording with reusable, unscaled log-mel frames.
-/// Keep the samples for the boundary frames and the engine's recovery test.
+/// Keep the samples for boundary frames, planning window ends and recovering missed speech.
 /// A section is a new clip, with its own reflection, silence and scale.
 /// The cache holds one start offset. Alternating starts recomputes the whole section.
 #[derive(Default)]

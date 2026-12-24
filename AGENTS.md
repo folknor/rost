@@ -61,7 +61,7 @@ The crates depend on each other by exact version, such as `=0.1.0`. Raise those 
 ## Machines
 
 - **bygg** - Development, and where benchmarks run. Ryzen 9950X3D2, 16 cores, 192 MB L3. The ignored parts of `research/` and `recordings/` exist only here
-- **plantasjen** - Where røst runs, the user's own working machine. Ryzen 5900X. Never build or benchmark there; the user runs things there themselves. Do not touch the natle servers on it
+- **plantasjen** - Where røst runs, the user's own working machine. Ryzen 5900X. Do not touch the natle servers on it
 - **kdbrain** - The customer's machine, which runs the second program. Xeon E5-1650 (Sandy Bridge): AVX, no AVX2, FMA or F16C, 6 cores, 12 MB L3. CPU only, since its Quadro 4000 is no help. A run takes 3 to 4 times as long as on bygg, and whisper.cpp far longer. A non-interactive ssh shell needs `PATH=$HOME/.cargo/bin:$PATH`
 
 Code reaches other machines only through `cowbell --apply -p røst`, never by copying files. The user allows that command at any time, always scoped with `-p røst`. Models are not in git: they are copied by hand, and only with the user's yes.

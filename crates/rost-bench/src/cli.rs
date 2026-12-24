@@ -4,8 +4,8 @@
 use clap::ValueEnum;
 use roest::transcribe::policy;
 use roest_whisper::{
-    AudioContext, CacheFormat, ContextLength, Frames, Positions, TemperatureLadder,
-    TranscribeOptions, WeightFormat,
+    AudioContext, CacheFormat, ContextLength, Engine, Frames, Positions, TemperatureLadder,
+    TranscribeOptions, WeightFormat, bench,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -68,6 +68,41 @@ impl Window {
             Self::Full => AudioContext::Full,
         };
         context.length(Frames::whole_in(samples))
+    }
+}
+
+/// How much sound a full window may leave without being ended earlier. The names with `force`
+/// also cut where there is no pause.
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Tail {
+    /// Any, as in 0.1.0.
+    Off,
+    #[value(name = "0.5s")]
+    Half,
+    #[value(name = "0.5s-force")]
+    HalfForce,
+    #[value(name = "1s")]
+    One,
+    #[value(name = "1s-force")]
+    OneForce,
+    #[value(name = "3s")]
+    Three,
+    #[value(name = "3s-force")]
+    ThreeForce,
+}
+
+impl Tail {
+    pub fn set(self, engine: &mut Engine) {
+        let (below, force) = match self {
+            Self::Off => (0, false),
+            Self::Half => (50, false),
+            Self::HalfForce => (50, true),
+            Self::One => (100, false),
+            Self::OneForce => (100, true),
+            Self::Three => (300, false),
+            Self::ThreeForce => (300, true),
+        };
+        bench::set_tail_policy(engine, Frames::new(below), force);
     }
 }
 

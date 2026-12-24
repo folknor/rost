@@ -18,6 +18,7 @@ mod report;
 mod score;
 mod transcribe;
 mod wav;
+mod windows;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -41,6 +42,8 @@ enum Command {
     Kernel(kernel::Args),
     /// Replay recordings as if spoken now, and time the text shown while speaking
     Live(live::Args),
+    /// Print how parts of a recording become text, window by window
+    Windows(windows::Args),
     /// Print the Lua field manifest for the reports
     Schema,
 }
@@ -52,6 +55,7 @@ fn main() -> Result<()> {
         Command::Encode(args) => encode::run(&args),
         Command::Kernel(args) => kernel::run(&args),
         Command::Live(args) => live::run(&args),
+        Command::Windows(args) => windows::run(&args),
         Command::Schema => {
             print!("{}", report::schema()?);
             Ok(())

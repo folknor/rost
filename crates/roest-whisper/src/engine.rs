@@ -18,6 +18,7 @@ mod clip;
 #[cfg(feature = "bench")]
 mod first_window;
 mod pass;
+mod pause;
 mod recovery;
 #[cfg(test)]
 mod tests;
@@ -27,7 +28,7 @@ pub use clip::GrowingClip;
 #[cfg(feature = "bench")]
 pub use first_window::FirstWindow;
 use pass::{Pass, Workspace};
-use windows::transcribe_windows;
+use windows::{TailPolicy, transcribe_windows};
 
 /// How to load and run a model. The defaults suit most programs. The weight and cache formats are
 /// there to compare speed and text.
@@ -62,6 +63,9 @@ pub struct Engine {
     compute: Compute,
     audio_cache: CacheFormat,
     spare: Mutex<Option<Box<Workspace>>>,
+    pub(crate) tail: TailPolicy,
+    #[cfg(any(test, feature = "bench"))]
+    pub(crate) observe_window: Option<fn(crate::Frames, crate::Frames, crate::Frames)>,
 }
 
 /// Validated options and tokenized prompt for a particular loaded engine.
@@ -99,6 +103,9 @@ impl Engine {
             audio_cache: options.audio_cache,
             spare: Mutex::default(),
             identity: Arc::new(()),
+            tail: TailPolicy::DEFAULT,
+            #[cfg(any(test, feature = "bench"))]
+            observe_window: None,
         })
     }
 
@@ -135,10 +142,11 @@ impl Engine {
 
     /// Transcribes 16 kHz mono audio of any length.
     ///
-    /// The clip is worked through in windows. Each starts where the one before says, and encodes the
-    /// audio context that [`TranscribeOptions::audio_context`] gives for what is left of the clip.
-    /// What is left counts in complete frames of 10 ms. Ten or fewer of them give no text,
-    /// whether that is a whole clip or its end.
+    /// Each window starts where the one before says. A window starts only if more than ten
+    /// complete 10 ms frames remain. With [`crate::Timing::Recover`], if a 30 s window would
+    /// leave 11 to 99 frames, the engine can end it at a pause 20 to 26 s into the window.
+    /// The audio context applies to that shorter span. Without a suitable pause the short
+    /// window remains. Fixed contexts keep their usual boundaries.
     ///
     /// With [`crate::Timing::Recover`], a timed text that ends early with substantial
     /// sound left may be tried once more in two independent parts. Each uses the configured
@@ -218,8 +226,18 @@ impl Engine {
         let spare = || self.spare.lock().unwrap_or_else(PoisonError::into_inner);
         let available = spare().take();
         let mut workspace = available.unwrap_or_default();
-        let windows = transcribe_windows(input.mel.audio_frames(), plan.audio_context, |window| {
-            pass.window(&mut workspace, window, draft.take())
+        let policy = if plan.recover {
+            self.tail
+        } else {
+            TailPolicy::OFF
+        };
+        let windows = transcribe_windows(input.samples, plan.audio_context, policy, |window| {
+            let decoded = pass.window(&mut workspace, window, draft.take())?;
+            #[cfg(any(test, feature = "bench"))]
+            if let Some(observe) = self.observe_window {
+                observe(window.start, window.longest_advance(), decoded.advance);
+            }
+            Ok(decoded)
         });
         // Return it even on error. Free any other caller's buffers outside the lock.
         let previous = spare().replace(workspace);

@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use super::*;
 use crate::decoder::{self, Decoder};
@@ -111,12 +111,17 @@ fn with_fresh_state(engine: &Engine, samples: &[f32], options: &TranscribeOption
     } = engine;
     let cancel = Cancel::never();
     let mel = log_mel(&model.mel_filters, compute, samples, cancel).expect("a spectrogram");
-    transcribe_windows(mel.audio_frames(), options.audio_context, |window| {
+    let policy = if options.timing == Timing::Recover {
+        engine.tail
+    } else {
+        TailPolicy::OFF
+    };
+    transcribe_windows(samples, options.audio_context, policy, |window| {
         let mut audio = EncoderState::default();
         encode(
             &model.encoder,
             compute,
-            mel.after(window.start),
+            mel.section(window.start..window.start + window.longest_advance()),
             window.length,
             &mut audio,
             cancel,
@@ -179,6 +184,192 @@ fn windows_leave_nothing_behind_and_threads_change_nothing() {
             let end = segments.last().expect("not empty").end;
             assert!(end <= Frames::new(frames).duration());
         }
+    }
+}
+
+thread_local! {
+    static OBSERVED: RefCell<Vec<(Frames, Frames, Frames)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn record_window(start: Frames, span: Frames, advance: Frames) {
+    OBSERVED.with_borrow_mut(|seen| seen.push((start, span, advance)));
+}
+
+/// Check the planned span separately from how much text the model finished.
+fn check_windows(report: &TranscriptionReport, first_span: Frames, total: Frames) {
+    let seen = OBSERVED.take();
+    assert_eq!(seen.len(), report.windows.len());
+    assert_eq!(seen[0].1, first_span, "{seen:?}");
+    let mut next = Frames::ZERO;
+    let mut furthest = Frames::ZERO;
+    for ((start, span, advance), window) in seen.into_iter().zip(&report.windows) {
+        assert_eq!(start, next);
+        assert_eq!(window.start, start.duration());
+        assert!(advance > Frames::ZERO && advance <= span);
+        assert!(start + span <= total);
+        if total - start <= Frames::from_secs(30) {
+            assert_eq!(span, total - start);
+        }
+        let overlap = furthest.saturating_sub(start).min(span);
+        assert_eq!(window.overlap_frames, overlap.get());
+        furthest = furthest.max(start + span);
+        next += advance;
+    }
+    assert!(total - next <= Frames::new(10));
+}
+
+fn sound_with_pause() -> Vec<f32> {
+    let mut samples = sound(3025);
+    let frames = samples.as_chunks_mut::<{ crate::SAMPLES_PER_FRAME }>().0;
+    for (i, frame) in frames.iter_mut().enumerate() {
+        if (2390..2410).contains(&i) {
+            frame.fill(0.);
+        } else if i.is_multiple_of(2) {
+            for x in frame {
+                *x *= 0.01;
+            }
+        }
+    }
+    samples
+}
+
+#[test]
+fn a_full_context_planned_window_cannot_hear_the_later_audio() {
+    let mut engine = engine(1);
+    engine.observe_window = Some(record_window);
+    let mut options = options(AudioContext::Full);
+    options.fallback = TemperatureLadder::OFF;
+    let prepared = engine.prepare_options(options).expect("options");
+    let mut samples = sound_with_pause();
+    let cut = Frames::from_secs(24);
+    let first = |audio: &[f32]| {
+        let report = engine
+            .transcribe(audio, &prepared, Cancel::never())
+            .expect("clip");
+        check_windows(&report, cut, Frames::whole_in(audio.len()));
+        // Only compare the first window. Its actual advance can precede the planned end.
+        let next = report.windows[1].start;
+        let segments: Vec<_> = report
+            .transcript
+            .segments
+            .into_iter()
+            .take_while(|s| s.start < next)
+            .collect();
+        assert!(!segments.is_empty());
+        (next, segments)
+    };
+
+    // Duplicate a frame-aligned stretch, with silence on both sides wider than the FFT.
+    // Erasing just the copy cannot change the peak used to scale the whole clip.
+    let s = crate::SAMPLE_RATE;
+    for start in [10 * s, 25 * s] {
+        samples[start..start + s / 10].fill(0.);
+        samples[start + 9 * s / 10..start + s].fill(0.);
+    }
+    samples.copy_within(10 * s..11 * s, 25 * s);
+    let before = first(&samples);
+    samples[25 * s..26 * s].fill(0.);
+    // Segment equality includes the text, times, average log probability and silence score.
+    assert_eq!(first(&samples), before);
+}
+
+#[test]
+fn cancelling_after_a_planned_window_stops_the_next_encode() {
+    let mut engine = engine(1);
+    engine.observe_window = Some(record_window);
+    let samples = sound_with_pause();
+    let mut options = options(FIT);
+    options.fallback = TemperatureLadder::OFF;
+    let prepared = engine.prepare_options(options).expect("options");
+    let stop = || OBSERVED.with_borrow(|windows| !windows.is_empty());
+    let result = engine.transcribe(&samples, &prepared, Cancel::when(&stop));
+    assert!(matches!(result, Err(Error::Cancelled)));
+    let seen = OBSERVED.take();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].1, Frames::from_secs(24));
+    let again = engine
+        .transcribe(&samples, &prepared, Cancel::never())
+        .expect("after cancellation");
+    check_windows(
+        &again,
+        Frames::from_secs(24),
+        Frames::whole_in(samples.len()),
+    );
+}
+
+#[test]
+fn a_planned_end_applies_only_to_recover_and_stays_inside_the_requested_range() {
+    let mut engine = engine(1);
+    engine.observe_window = Some(record_window);
+    let cancel = Cancel::never();
+    let samples = sound_with_pause();
+    let total = Frames::whole_in(samples.len());
+    let cut = Frames::from_secs(24);
+    let full = Frames::from_secs(30);
+    let mut options = options(FIT);
+    options.fallback = TemperatureLadder::OFF;
+    let prepared = engine.prepare_options(options.clone()).expect("options");
+    let fresh = engine
+        .transcribe(&samples, &prepared, cancel)
+        .expect("clip");
+    check_windows(&fresh, cut, total);
+    assert_eq!(
+        fresh.transcript,
+        with_fresh_state(&engine, &samples, &options)
+    );
+
+    let mut clip = GrowingClip::default();
+    clip.append(&[1.; 317]);
+    clip.append(&samples);
+    let range = 317..clip.samples().len();
+    for extra in [0, 200] {
+        clip.append(&sound(extra));
+        let section = engine
+            .transcribe_range(&clip, range.clone(), &prepared, cancel)
+            .expect("section");
+        check_windows(&section, cut, total);
+        assert_eq!(section.windows, fresh.windows);
+        assert_eq!(section.transcript, fresh.transcript);
+    }
+    let preview = engine
+        .prepare_preview_options(PreviewOptions::from(&options))
+        .expect("preview");
+    let report = engine
+        .preview(&clip, range, &preview, cancel)
+        .expect("text");
+    check_windows(&report, full, total);
+    for timing in [
+        Timing::Timed { max_tokens: None },
+        Timing::Untimed { max_tokens: None },
+    ] {
+        options.timing = timing;
+        let prepared = engine.prepare_options(options.clone()).expect("options");
+        let report = engine
+            .transcribe(&samples, &prepared, cancel)
+            .expect("clip");
+        check_windows(&report, full, total);
+    }
+}
+
+#[cfg(feature = "bench")]
+#[test]
+fn the_benchmark_can_switch_boundaries_and_observe_real_frames() {
+    use crate::bench::{observe_cuts, observe_windows, set_tail_policy};
+
+    let mut engine = engine(1);
+    let mut options = options(FIT);
+    options.fallback = TemperatureLadder::OFF;
+    let prepared = engine.prepare_options(options).expect("options");
+    let total = Frames::new(3025);
+    let samples = vec![0.; total.samples()];
+    observe_windows(&mut engine, Some(record_window));
+    observe_cuts(&mut engine, Some(|_, _, depth| assert!(depth.is_none())));
+    for (limit, force, cut) in [(0, false, 3000), (100, false, 3000), (100, true, 2000)] {
+        set_tail_policy(&mut engine, Frames::new(limit), force);
+        let report = engine
+            .transcribe(&samples, &prepared, Cancel::never())
+            .expect("clip");
+        check_windows(&report, Frames::new(cut), total);
     }
 }
 

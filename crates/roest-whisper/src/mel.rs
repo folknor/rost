@@ -106,7 +106,7 @@ impl Mel {
     /// These frames alone, with silence in place of what comes after them. Only a section that
     /// reaches the real end of the clip has the extra frames that straddle that end.
     pub fn section(&self, frames: Range<Frames>) -> MelSection<'_> {
-        if frames.end == self.audio_frames {
+        if frames.end == self.audio_frames() {
             self.after(frames.start)
         } else {
             self.rows(frames)
@@ -140,8 +140,8 @@ impl MelSection<'_> {
     }
 }
 
-/// A clip as the window loop takes it: its spectrogram, what that took, and its samples, which
-/// recovery listens to.
+/// The window loop uses the spectrogram for encoding and the samples for finding pauses
+/// when planning the last windows and when recovering missed speech.
 pub(crate) struct Input<'a> {
     pub samples: &'a [f32],
     pub mel: Mel,

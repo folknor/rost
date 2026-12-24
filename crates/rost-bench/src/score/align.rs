@@ -97,6 +97,20 @@ impl Reference {
         })
     }
 
+    /// The answer for clips played one after another. A word one of them ignores is ignored in all.
+    pub(super) fn joined<'a>(clips: impl IntoIterator<Item = &'a Clip>) -> Result<Self> {
+        let mut all = Self {
+            groups: Vec::new(),
+            ignored: Vec::new(),
+        };
+        for clip in clips {
+            let one = Self::new(clip)?;
+            all.groups.extend(one.groups);
+            all.ignored.extend(one.ignored);
+        }
+        Ok(all)
+    }
+
     pub(super) fn score(&self, transcript: &str) -> Counts {
         let mut heard = words(transcript);
         heard.retain(|word| !self.ignored.contains(word));

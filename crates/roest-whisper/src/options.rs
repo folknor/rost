@@ -118,9 +118,11 @@ impl Prompt {
 /// and end token. The model's text context always limits decoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Timing {
-    /// Time the text and retry windows that may have missed speech.
+    /// Time the text and retry windows that may have missed speech. With Full or Fit context,
+    /// look for a pause to avoid a short last window. Without a suitable pause the short
+    /// window remains. See [`crate::Engine::transcribe`].
     Recover,
-    /// Time the text without recovery.
+    /// Time the text without moving window boundaries to pauses or retrying in halves.
     Timed { max_tokens: Option<NonZeroUsize> },
     /// One segment per window.
     Untimed { max_tokens: Option<NonZeroUsize> },
@@ -233,7 +235,8 @@ impl Default for TemperatureLadder {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AudioContext {
     Full,
-    /// Audio left plus a margin, bounded by the full window.
+    /// Audio up to the clip end or an earlier planned cut, plus a margin and bounded
+    /// by the full window.
     Fit {
         margin: Positions,
         minimum: Option<ContextLength>,
@@ -243,7 +246,7 @@ pub enum AudioContext {
 }
 
 impl AudioContext {
-    /// What to encode with this much of the clip left.
+    /// What to encode for this much audio up to the clip end or an earlier planned cut.
     pub fn length(self, remaining: Frames) -> ContextLength {
         match self {
             Self::Full => ContextLength::FULL,

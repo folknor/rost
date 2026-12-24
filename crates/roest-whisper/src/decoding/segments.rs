@@ -11,7 +11,7 @@ use crate::vocab::Vocab;
 ///
 /// A segment that was begun after a finished one, but not finished itself, is left out: the next
 /// window starts where the finished one ends, and decodes it again. There is always enough audio
-/// left for that, since a timestamp close to the end of the clip ends the text. If that timestamp
+/// left for that, since a timestamp close to the clip end or planned cut ends the text. If it
 /// starts a segment, there is nothing to decode again, and the whole window is done.
 pub(super) fn cut(
     tokens: &[u32],

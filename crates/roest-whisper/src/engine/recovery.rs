@@ -4,11 +4,12 @@
 
 use std::ops::Range;
 
+use super::pause::Power;
 use crate::decoding::{DecodedWindow, Window};
 use crate::error::{Error, Result};
 use crate::report::WindowSegment;
 use crate::transcript::{fits_speech_rate, join, letters};
-use crate::{FRAMES_PER_SECOND, Frames, Recovery, SAMPLES_PER_FRAME};
+use crate::{Frames, Recovery};
 
 #[cfg(test)]
 mod tests;
@@ -16,11 +17,6 @@ mod tests;
 const GAP: Frames = Frames::from_secs(3);
 const SHORTEST_WINDOW: Frames = Frames::from_secs(9);
 const TIMING_SLACK: Frames = Frames::from_secs(1);
-/// In frames: 100 ms.
-const PAUSE_HALF_WIDTH: usize = FRAMES_PER_SECOND / 10;
-const MIN_ACTIVITY_CONTRAST: f32 = 16.0;
-const MAX_ACTIVITY_ATTENUATION: f32 = 100.0;
-const MIN_PAUSE_ATTENUATION: f32 = 10.0;
 const MIN_LOGPROB: f32 = -0.5;
 const MIN_ADDED_WORDS: usize = 3;
 const MAX_MISSING_WORDS: usize = 2;
@@ -51,7 +47,12 @@ impl Split {
             return None;
         }
         let heard = &samples[window.start.samples()..][..frames.samples()];
-        let left = pause(heard, end)?;
+        let power = Power::new(heard);
+        if !power.active_from(end + TIMING_SLACK) {
+            return None;
+        }
+        let n = frames.get();
+        let left = power.quietest(n / 3..2 * n / 3, false)?;
         Some(Self {
             left,
             right: frames - left,
@@ -99,49 +100,6 @@ impl Split {
         }
         outcome
     }
-}
-
-/// Look for modulated sound well past the timestamp, allowing a second for timing error.
-/// Compare powers within this window so microphone gain does not decide. A steady fan can
-/// be loud and a quiet room can have variation. Require both level and contrast.
-fn pause(samples: &[f32], end: Frames) -> Option<Frames> {
-    // At most one 30 s window (3000 powers). Sort each range for its own percentiles
-    // and sum each candidate afresh so rounding in a running sum cannot move the cut.
-    let power: Vec<f32> = samples
-        .as_chunks::<SAMPLES_PER_FRAME>()
-        .0
-        .iter()
-        .map(|row| row.iter().filter(|x| x.is_finite()).map(|x| x * x).sum())
-        .collect();
-    let frames = power.len();
-    let loud = levels(&power).1;
-    let active = |part: &[f32]| {
-        let (low, high) = levels(part);
-        high > low * MIN_ACTIVITY_CONTRAST && high * MAX_ACTIVITY_ATTENUATION >= loud
-    };
-    if !active(&power[(end + TIMING_SLACK).get()..]) {
-        return None;
-    }
-
-    // Quietest 200 ms in the middle third. Both pieces must contain activity and the
-    // pause must be at least 10 dB down from the louder frames.
-    let energy = |i: usize| {
-        power[i - PAUSE_HALF_WIDTH..i + PAUSE_HALF_WIDTH]
-            .iter()
-            .sum::<f32>()
-    };
-    let cut = (frames / 3..2 * frames / 3).min_by_key(|&i| energy(i).to_bits())?;
-    (energy(cut) / (2 * PAUSE_HALF_WIDTH) as f32 <= loud / MIN_PAUSE_ATTENUATION
-        && active(&power[..cut])
-        && active(&power[cut..]))
-    .then_some(Frames::new(cut))
-}
-
-/// Tenth and ninetieth percentiles, insensitive to an isolated click.
-fn levels(power: &[f32]) -> (f32, f32) {
-    let mut sorted = power.to_vec();
-    sorted.sort_unstable_by(f32::total_cmp);
-    (sorted[power.len() / 10], sorted[9 * power.len() / 10])
 }
 
 /// A speculative replacement needs two complete, confident pieces. Even a confident loop

@@ -189,6 +189,34 @@ positions regardless of the fitted margin. Sharing encoder products
 across recovery halves would only help when a split actually runs and
 would still require separate attention for each half.
 
+## When a scrap is left at the end
+
+A clip just longer than a whole number of windows can leave a last window with a fraction of a second,
+often only the quiet after the last word. The model then writes words nobody said. Eight dictations
+of 60 s, synthetic Norwegian speech cut to 60.256 s, all did so with medium q5_0 and beam 5: the
+third window held 0.25 s, and in seven of them the last retry, at temperature 1.0, won.
+
+With `Timing::Recover` and a fitted or full context, `engine/windows.rs` therefore plans ahead. If a
+full window would leave 11 to 99 frames, it ends at the quietest 200 ms between 20 and 26 s, under
+the same tests for a pause and activity as recovery's. The last window then has at least 4 s. Without
+such a pause nothing changes. Ten frames or fewer never get a window. All eight endings were gone.
+
+On a Ryzen 5900X, medium q5_0, beam 5, cleaned text, score 31 keyed recordings (the five in
+`brokkr.d/speech`, the user's 22 and four in dialect) joined with
+`rost-bench score --clean --join 30.25 --join 60.25 --tail off --tail 1s`. Eleven joins fit:
+
+| Last window | Wrong | Missing | Invented |
+|---|---:|---:|---:|
+| As it falls | 36 | 57 | 81 |
+| Ended early at a pause | 39 | 60 | 54 |
+
+The joins share clips and have digital silence between them, which makes pauses easy to find.
+
+The known cost: one join lost four words, the opening of a sentence well before the cut. Two of the
+eight synthetic dictations also lost a phrase at the start of the shortened window, and three got
+words back. A shorter window is a different context, and nothing compares the words afterwards as
+recovery does. `roest::live::Dictation` never gets here, since its pieces are at most 28 s.
+
 ## Controls
 
 On the eight complete FLEURS recordings, greedy decoding with the fitted

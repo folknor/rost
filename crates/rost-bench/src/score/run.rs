@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::ValueEnum;
@@ -7,12 +8,13 @@ use roest::live::{Decoders, Dictation, Settings, Source, Update};
 use roest::transcribe::{Cleaner, policy};
 use roest::vad::Silero;
 use roest_whisper::{
-    BeamWidth, Cancel, Engine, EngineOptions, Language, Positions, Prompt, TranscribeOptions,
+    BeamWidth, Cancel, Engine, EngineOptions, Language, Positions, Prompt, SAMPLE_RATE,
+    TranscribeOptions,
 };
 
 use super::align::{Counts, Reference};
-use crate::cli::{Cache, Switch};
-use crate::corpus;
+use crate::cli::{Cache, Switch, Tail};
+use crate::corpus::{self, Clip};
 use crate::live::complete_text;
 use crate::report;
 
@@ -49,6 +51,103 @@ pub struct Args {
     /// The storage of the audio's keys and values
     #[arg(long, default_value = "f32")]
     audio_cache: Cache,
+    /// Score clips joined to exactly this many seconds, in place of the clips by themselves. Repeat
+    /// for more lengths. One joined clip starts at each clip that has an answer, and digital silence
+    /// between the clips, a second at most, makes up the length
+    #[arg(long)]
+    join: Vec<f64>,
+    /// When a full window ends early, so as not to leave a short remainder. Repeat to compare on one
+    /// loaded model. None given means the engine's default
+    #[arg(long)]
+    tail: Vec<Tail>,
+}
+
+/// Something to transcribe, and what is right for it.
+struct Item {
+    name: String,
+    answer: String,
+    samples: Vec<f32>,
+    reference: Reference,
+}
+
+/// Clips in the order of the key, starting at each in turn and going round, as many as fit in
+/// `length` samples. A start whose clips would need longer silences is left out.
+fn joined(clips: &[(&Clip, Vec<f32>)], length: usize) -> Result<Vec<Item>> {
+    let mut items = Vec::new();
+    for first in 0..clips.len() {
+        let mut left = length;
+        let chosen: Vec<_> = clips
+            .iter()
+            .cycle()
+            .skip(first)
+            .take(clips.len())
+            .map_while(|clip| {
+                left = left.checked_sub(clip.1.len())?;
+                Some(clip)
+            })
+            .collect();
+        let gaps = chosen.len().saturating_sub(1);
+        if gaps == 0 || left > gaps * SAMPLE_RATE {
+            continue;
+        }
+        let mut samples = Vec::with_capacity(length);
+        for (i, (_, clip)) in chosen.iter().enumerate() {
+            if i > 0 {
+                // The first gaps take what does not divide evenly.
+                let gap = left / gaps + usize::from(i <= left % gaps);
+                samples.resize(samples.len() + gap, 0.0);
+            }
+            samples.extend_from_slice(clip);
+        }
+        let texts: Vec<_> = chosen.iter().map(|(clip, _)| clip.text.as_str()).collect();
+        items.push(Item {
+            name: format!(
+                "{} and {gaps} more, {:.2} s",
+                chosen[0].0.file,
+                samples.len() as f64 / SAMPLE_RATE as f64
+            ),
+            answer: texts.join(" "),
+            samples,
+            reference: Reference::joined(chosen.iter().map(|(clip, _)| *clip))?,
+        });
+    }
+    Ok(items)
+}
+
+/// Every clip by itself, or joined with `--join`.
+fn items(args: &Args, clips: &[Clip]) -> Result<Vec<Item>> {
+    let clips = clips
+        .iter()
+        .map(|clip| {
+            let samples = corpus::load_clip(&args.folder, clip)?;
+            let reference = Reference::new(clip)
+                .with_context(|| format!("invalid answer for {}", clip.file))?;
+            Ok((clip, samples, reference))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if args.join.is_empty() {
+        return Ok(clips
+            .into_iter()
+            .map(|(clip, samples, reference)| Item {
+                name: clip.file.to_string(),
+                answer: clip.text.clone(),
+                samples,
+                reference,
+            })
+            .collect());
+    }
+    let spoken: Vec<_> = clips
+        .into_iter()
+        .filter(|(clip, ..)| !clip.text.is_empty())
+        .map(|(clip, samples, _)| (clip, samples))
+        .collect();
+    let mut items = Vec::new();
+    for &seconds in &args.join {
+        let time = Duration::try_from_secs_f64(seconds)?;
+        let length = usize::try_from(time.as_millis())? * SAMPLE_RATE / 1000;
+        items.extend(joined(&spoken, length)?);
+    }
+    Ok(items)
 }
 
 fn name(value: &impl ValueEnum) -> String {
@@ -89,16 +188,12 @@ pub fn run(args: &Args) -> Result<()> {
         args.margin
     );
     // Verify once and reuse the decoded corpus across every model and prompt.
-    let clips = key
-        .clips
-        .iter()
-        .map(|clip| {
-            let samples = corpus::load_clip(&args.folder, clip)?;
-            let reference = Reference::new(clip)
-                .with_context(|| format!("invalid answer for {}", clip.file))?;
-            Ok((clip, samples, reference))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let clips = items(args, &key.clips)?;
+    let tails: Vec<_> = if args.tail.is_empty() {
+        vec![None]
+    } else {
+        args.tail.iter().copied().map(Some).collect()
+    };
 
     let silero = args.live.as_deref().map(Silero::load).transpose()?;
     // An empty prompt is a run of its own, without one.
@@ -109,7 +204,7 @@ pub fn run(args: &Args) -> Result<()> {
     };
     for model in &args.model {
         println!("\nModel: {}", model.display());
-        let engine = if clips.is_empty() {
+        let mut engine = if clips.is_empty() {
             None
         } else {
             let options = EngineOptions {
@@ -120,8 +215,16 @@ pub fn run(args: &Args) -> Result<()> {
             println!("Whisper compute {}", report::compute(&loaded));
             Some(Arc::new(loaded))
         };
-        for prompt in &prompts {
+        for (prompt, tail) in prompts
+            .iter()
+            .flat_map(|prompt| tails.iter().map(move |tail| (prompt, tail)))
+        {
             println!("\nPrompt: {:?}", prompt.as_ref().map_or("", Prompt::as_str));
+            if let (Some(tail), Some(engine)) = (tail, &mut engine) {
+                // The decoders of the run before are gone, and with them the other owners.
+                tail.set(Arc::get_mut(engine).context("the engine is still in use")?);
+                println!("Tail: {}", name(tail));
+            }
             let mut total = Counts::default();
             let Some(engine) = &engine else {
                 total.print("Total (0 clips)");
@@ -136,14 +239,14 @@ pub fn run(args: &Args) -> Result<()> {
                 None if args.clean => How::Clean(Cleaner::new(engine, raw)?),
                 None => How::Raw(engine.prepare_options(raw)?),
             };
-            for (clip, samples, reference) in &clips {
-                let transcript = transcribe(engine, &how, samples)
-                    .with_context(|| format!("cannot transcribe {}", clip.file))?;
-                let counts = reference.score(&transcript);
-                counts.print(&clip.file.to_string());
+            for item in &clips {
+                let transcript = transcribe(engine, &how, &item.samples)
+                    .with_context(|| format!("cannot transcribe {}", item.name))?;
+                let counts = item.reference.score(&transcript);
+                counts.print(&item.name);
                 println!(
                     "  Answer:     {:?}\n  Transcript: {transcript:?}",
-                    clip.text
+                    item.answer
                 );
                 total += counts;
             }

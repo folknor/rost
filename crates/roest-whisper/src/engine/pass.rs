@@ -78,7 +78,10 @@ impl Pass<'_> {
             decoder,
             right,
         } = workspace;
-        let mel = self.input.mel.after(window.start);
+        // A planned end can come before the clip ends. Fill its context margin with
+        // silence, keeping the same scale as the other windows of the clip.
+        let end = window.start + window.longest_advance();
+        let mel = self.input.mel.section(window.start..end);
         let mut stream = self.stream(decoder, audio, mel, window.length)?;
         let hint = draft.as_deref().cloned().unwrap_or_default();
         let mut decoded = decode_one(&mut stream, vocab, self.plan, window, &hint, self.cancel)?;

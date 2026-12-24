@@ -12,6 +12,7 @@ Paths in the table are relative to `crates/roest-whisper/src`.
 | Minimum window | 10 frames or fewer produce no text | `token_model/window.rs`, `TOO_SHORT` |
 | Draft verification | Up to 32 candidate tokens per pass | `decoding/draft.rs`, `DRAFT_TOKENS` |
 | Omission recovery | Enabled by default. The selection constants and their rationale are in [Omissions](whisper-omissions.md) | `options.rs`, `Timing::Recover`, and `engine/recovery.rs` |
+| Short last window | With `Timing::Recover` and no fixed context, a window that would leave 11 to 99 frames ends at a pause 20 to 26 s in, if there is one. See [Omissions](whisper-omissions.md) | `engine/windows.rs`, `TailPolicy`, and `engine/pause.rs` |
 | Mel scheduling | 16 frames per task, 3000 per batch | `mel.rs`, `TASK_FRAMES` and `BATCH_FRAMES` |
 | Pool waits | 2 ms idle spin before sleep, 50 us before yielding or waiting on a condition variable, 4096 spins before yielding to a peer within a region | `pool.rs`, `SPIN` and `SPIN_HARD`, and `pool/region.rs`, `YIELD_AFTER_SPINS` |
 

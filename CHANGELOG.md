@@ -2,6 +2,14 @@
 
 The three crates share one version. Before 1.0 the API can change in any release.
 
+## Unreleased
+
+### roest-whisper
+
+- A clip just longer than 30 s, or a multiple of it, often ended in made-up words. When the last window
+  would hold less than a second, the one before now ends earlier, at a pause. This can change other words in
+  that window. `Timing::Timed`, `Timing::Untimed`, fixed contexts and previews are as before.
+
 ## 0.1.0 - 2026-12-22
 
 Initial release.
