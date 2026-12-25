@@ -151,6 +151,10 @@ gives NaN. `flash_matches_scalar_across_tiles` uses tiny values.
 partial sum, independent of thread placement. Test 64/65 and 256/257 on each ISA, a later higher maximum, and both
 schedules.
 
+The hygiene hunt (encoder) adds a second case in the same loops: if every score in the first tile or piece is negative
+infinity and a later one is finite, the rescaling subtracts infinity from infinity and gives NaN. The scalar version
+handles it. Encoder keys are not normally masked, so this needs exceptional scores.
+
 ## ENG-007 - Layer normalization makes a strong signal from a flat row
 
 Reported by encoder.
@@ -184,6 +188,9 @@ keys become zero and the values their biases.
 
 **Direction.** Preserve the failure through every quantizing path: scalar, vector, mixed stacks and GELU to blocks. Test
 the model above and a good short window straight after in the same workspace.
+
+The hygiene hunt (encoder) adds that the bf16 cache rounds the largest finite values to infinity, which a test expects. Refuse
+or report that before the window is handed over.
 
 ## ENG-009 - Rewind can restore replaced tokens as if they were the prompt
 

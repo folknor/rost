@@ -52,7 +52,7 @@ dictations after the flag. A worker panic can lose the same race and escape `Wor
 The program's typist checks shutdown separately, but library clients have no such protection.
 
 Let shutdown take part in the same ending decision as cancellation, check it between frames and before publishing, and
-stop scheduling. Test drop and worker panic while the owner is in a callback. See BUG-002 in `notes/bugs.md` for cancel.
+stop scheduling. Test drop and worker panic while the owner is in a callback. The same race for cancel is in `notes/bugs.md`.
 
 ## DICT-003 - A second cut blanks the text held over the first
 

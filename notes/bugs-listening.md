@@ -143,6 +143,9 @@ An operational observation. The two-second wait applies only to failed opens. A 
 gives an endless loop of open, success line, interruption and reopen. Count a reopen as successful once audio arrives, and slow
 down after repeated empty sessions.
 
+The hygiene hunt adds a host without `CLOCK_BOOTTIME`: opening succeeds, the reading thread fails, and the same loop follows.
+Check the clock at startup.
+
 ## LIS-012 - Slow logging, dump or screen can hold back capture
 
 The program writes the WAV dump inside the receive, before the audio is passed on, live-test draws on the same thread, and

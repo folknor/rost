@@ -14,8 +14,8 @@
    inline instead.
 
 Found while reading the code for performance, and extended by the defect hunt where it found the same problem. None was
-reproduced. Each entry names the scopes that reported it. The rest of the defect hunt is in `notes/bugs-engine.md`,
-`notes/bugs-dictation.md` and `notes/bugs-listening.md`.
+reproduced. The later entries come from the hygiene hunt. Each entry names the scopes that reported it. The rest of the
+defect hunt is in `notes/bugs-engine.md`, `notes/bugs-dictation.md` and `notes/bugs-listening.md`.
 
 ## BUG-001 - A preview that fails can be retried forever on the same audio
 
@@ -192,3 +192,178 @@ Defect hunt, live, medium: 875 speech frames with a single lowest score at index
 empty text with no failure or gap. A recording of one to three frames alone does the same. The exact lower limit is 1760
 samples. Either give short audible finals a defined path in the engine, or report them as too short. Test the window count of
 the last job: the scripted jobs return text for ranges that the engine cannot decode.
+
+## BUG-012 - After an internal failure, the first Ctrl+C counts as the second
+
+Hygiene hunt: live, always-on, program.
+
+`set_ctrlc_handler` in `crates/roest-dictation/src/lib.rs` takes an already set shutdown flag to mean a second Ctrl+C and exits with
+130. The microphone's stopped path, the driver's drop, its owner and a panicking worker set the same flag. The user's first Ctrl+C
+during a failure can thus skip all cleanup, such as finishing a dump, and leave child processes. `eprintln!` comes before the exit
+and can block. Proposed: count signals in the handler alone. Test a fault followed by one signal, and two signals.
+
+## BUG-013 - Joining the driver, or only setting its shutdown flag, can wait forever
+
+Hygiene hunt: live, threads, program.
+
+The owner and worker both hold a sender to the mailbox. `Dictation::join` before `end_of_input` waits without closing the input.
+Setting `Settings::shutdown` does not wake an idle owner, even if it was set before the start. Drop does wake it, as the
+documentation of the flag says. Proposed: a finishing call that closes the input itself, and a stop handle that wakes. Test idle, already stopped and busy.
+
+## BUG-014 - Too few threads on the machine is a panic, not an error
+
+Hygiene hunt: live, threads, always-on, program, files, tooling.
+
+`Dictation::start_with` and `Owner::run` expect both threads to start, the second after `start` may already have returned.
+`run_file` in `stt.rs` and `transcribe` in the bench's `score/run.rs` start theirs with `scope.spawn`, which also panics. The
+engine's pool, capture and output return errors. In `output.rs`, if the second thread fails to start, the first is not joined.
+Proposed: fallible start with the role and the system's reason, a ready signal, and cleanup of a partial start. Test a failure at each.
+
+## BUG-015 - live-test can remove the wrong dictation from the screen
+
+Hygiene hunt: live, program.
+
+`Screen` keeps one display without a number. `Text` and `Cut` ignore the number, and `Ended` and `Abandoned` take whatever is
+shown. If an older dictation is abandoned after a newer one has started, the newer text is cleared. The driver abandons older ones
+first. Proposed: remember which one is active. Test started A, ended A, started B, abandoned A, text B.
+
+## BUG-016 - The roest readme's examples do not build with only the live feature
+
+Hygiene hunt: live, files, tooling.
+
+`lib.rs` in `roest` includes the whole readme as doctests when `live` is on, but two examples use `roest::wav`, which `live` does
+not bring. Links in the crate documentation also point to features that are off. CI runs doctests only with all features. Proposed:
+gate each example by what it uses, and run docs and doctests per feature.
+
+The same examples (live, files, program): the file example ignores `Abandoned`, and the microphone example discards the display
+thread's failure.
+
+## BUG-017 - Odd requests from the sound server can break playback
+
+Hygiene hunt: always-on, program. Needs unusual server data.
+
+`send_and_drain` in `pulse/play.rs` adds every requested byte count without a limit, also after the sound is finished. On 32-bit
+that can overflow. A request that is not a multiple of four splits a sample. A sample rate of zero would panic in
+`Duration::from_secs_f64`, though the decoder prevents that today. Proposed: count whole samples, capped by what is left, and a nonzero
+rate type. Test zero, odd, huge, repeated and late requests.
+
+## BUG-018 - probe-vad understates volume and mean on long files
+
+Hygiene hunt: program, files.
+
+`run_probe_vad` sums squares and probabilities in `f32`. At full scale the sum stops growing after 2^24 samples, about 17.5
+minutes, so RMS is too low. Sum in `f64`, and compare with an exact answer.
+
+## BUG-019 - Probes can report success when every inference failed
+
+Hygiene hunt: always-on, program.
+
+`probe-wakeword` drops the failure totals from `WakeDiag`, and `observe_scores` leaves failures out, so a failing model looks like zero confidence. The
+VAD summary prints nothing when all frames in a window failed. `notes/todo.md` had noted that `probe-wakeword` does not say
+how many inferences failed, as `rost` does. Proposed: print failures with the result, and fail if nothing succeeded.
+
+## BUG-020 - transcribe succeeds when nothing was transcribed
+
+Hygiene hunt: live, program, tooling.
+
+`commands/transcribe.rs` fails only on `Abandoned`. If every piece failed, or `Done` never came, it exits with success. Failures go
+to the log, which may be off. Proposed: a result with separate empty, partial and failed outcomes. Keep useful partial text. Test output,
+log and exit status together.
+
+## BUG-021 - The WAV writer can hide why a write failed
+
+Hygiene hunt: files, always-on, program.
+
+`write_samples` in `crates/roest/src/wav/writer.rs` runs `finalize(true)?` before it returns the original error, so a failed repair
+replaces it. `finalize` removes the writer first, so a later write or finish after a failure can return success. Dropping ignores
+errors. A file opened for appending gets a second header at the end, and a cursor that is not at the start gives a damaged file. In the program, a
+failed dump is only a warning. Proposed: explicit open, full and failed states, both errors kept, and an exclusive new file. Test failing
+write, flush, truncate, seek and header.
+
+## BUG-022 - The general WAV header function overflows and accepts nonsense
+
+Hygiene hunt: files, always-on, program.
+
+The public `pcm16_header` multiplies any rate and channel count. The largest rate, or 32768 channels, panics with overflow checks and
+wraps without. Zero rate and zero channels pass, and too many samples are cut silently. The program uses fixed safe values. Its only other caller is a test. Return an
+error, or keep it for tests.
+
+`parse` in the same module (files, program): byte rate and block alignment are ignored, so a header that claims one byte per frame is
+read in pairs, and nothing after the first data chunk is checked, although `Truncated` promises more.
+
+## BUG-023 - A dump can replace a file before the program has checked anything
+
+Hygiene hunt: files, always-on, program.
+
+`ROST_DUMP_WAV` is opened after capture starts and replaces whatever is at that path, such as a recording, config or model, before
+models and settings are loaded. A failed start leaves an almost empty file. A test expects the replacement. It then records everything heard,
+cancelled speech included, across gaps. Proposed: refuse existing files unless told otherwise, check against the inputs, and start after
+everything else is ready.
+
+## BUG-024 - A recording that never had enough speech can be kept
+
+Hygiene hunt: always-on, program.
+
+With a shortest speech longer than the longest recording, which the config accepts, `Limit` keeps the recording without the
+speech check. So does a submit word at any setting. Faults and a lost microphone do check it. Refuse contradictory settings, and
+decide what submit should do. Test limit, submit, cancel and loss on the same frame.
+
+## BUG-025 - ydotool could write the dictation to røst's own output
+
+Hygiene hunt: program, tooling.
+
+`Typist::run` lets the child inherit both output streams, although a comment says its output goes to the log. A program named `ydotool`
+that echoes its input would put the dictation in the terminal or journal. The hunters have no evidence that any real version does.
+Discard the output, or read it with a limit and without the text. Test a child that echoes.
+
+## BUG-026 - An error in the config can print the word list
+
+Hygiene hunt: program, files.
+
+`toml::from_str` puts the offending source line in its error, and `main` prints the error whatever the log level. A mistake in the vocabulary
+line prints the user's names and words. Show the key, position and reason only. Test with a made-up private word.
+
+## BUG-027 - Turning on previews can refuse settings that work for finals
+
+Hygiene hunt: files.
+
+The prompt has different room with and without timestamps: `prompt` in `decoding/plan.rs` allows it to fill the context, and
+`check_contexts` in the loader wants a free place. With a context of six and a two-token text, the timed prefix fits exactly and
+the untimed one fails. `Decoders::new` prepares previews first. Real models have far more room. Compute the capacity in one place,
+and name the mode in the error.
+
+## BUG-028 - Bench times are cut to milliseconds and can overflow
+
+Hygiene hunt: live, search, files, tooling.
+
+`items` in the bench's `score/run.rs` and `at` in `windows.rs` turn seconds into whole milliseconds, though the help says exact
+seconds, and multiply by the sample rate in `usize`. On 32-bit that overflows after about 268 seconds. `windows` also adds before it
+limits. Convert once with wide arithmetic. Test one sample, 300 s and very large values.
+
+## BUG-029 - score can compare nothing, or the same thing twice, without saying so
+
+Hygiene hunt: tooling, live, search.
+
+- An empty answer key gives zero errors and never opens a model. A join length that fits no clips disappears.
+- `--tail` with `--live` changes nothing, since pieces are at most 28 s. `reference/whisper-omissions.md` says so. In `windows`, the
+  pieces run under the last tail setting only.
+- A word ignored in one clip and required in another is removed from a correct joined text. The present key has no ignored words.
+- `--clean` and live runs hide that a retry failed.
+
+Refuse or label such runs, and print coverage. Test a correct text scored against itself.
+
+## BUG-030 - The encode bench can time quantized work when f32 was asked for
+
+Hygiene hunt: encoder.
+
+The final audio projection follows the decoder's weight format, and `encode` includes it, but the bench sets only the encoder's
+format. `--encoder-weights f32` on a q5_0 model thus still times a quantized projection, and the report names neither. Set or name
+both, and test the report.
+
+## BUG-031 - A diagnostic window is not the length it says
+
+Hygiene hunt: always-on, program.
+
+The three-second summaries in `vad.rs` and `wakeword.rs` always report 48000 samples. Whole frames straddle that, so the first covers
+48128. Partial windows vanish at a reset or the end. A maximum of zero can also mean that nothing was classified. Report what was
+covered, tried and failed.

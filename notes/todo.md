@@ -1,6 +1,6 @@
 # To do
 
-Findings from the hunts are in `performance.md`, `bugs.md` and the `bugs-` files, each problem in one place. Everything
+Findings from the hunts are in `performance.md`, `hygiene.md`, `bugs.md` and the `bugs-` files, each problem in one place. Everything
 else is here. Remove an item when it is done. If something is left alone on purpose, say why in a comment
 in the code and remove it here.
 
@@ -35,4 +35,3 @@ in the code and remove it here.
 - Ideas from other engines: a token limit from the length of the clip, phrase boosting, showing live words
   only once the beams agree.
 - Keep the text of a dictation that could not be typed. Today only the journal says that it failed.
-- `probe-wakeword` does not say how many inferences failed, as `rost` does.
