@@ -15,11 +15,13 @@
 //! copyright notice, and has to go along with every copy.
 
 mod graph;
+mod interface;
 pub(crate) mod recognize;
 mod tensor;
 mod wire;
 
 pub use graph::{Graph, Model, Node, Value};
+pub use interface::ValueInfo;
 pub use tensor::{Data, Tensor, data_type};
 
 use std::fmt;

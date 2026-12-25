@@ -3,12 +3,54 @@
 //!
 //! Each part is a module behind a Cargo feature of the same name, all on by default:
 //!
-//! - [`vad`]: finds speech in audio with Silero VAD. Start with [`vad::Silero`].
-//! - [`wake`]: hears words with openWakeWord models.
-//! - [`listen`]: wake, submit and cancel words, plus the listener when `live` is enabled.
-//! - [`transcribe`]: transcription settings and cleaned text. Start with [`transcribe::Cleaner`].
-//! - [`live`]: from audio to text while someone speaks. Start with [`live::Dictation`].
-//! - [`wav`]: reads and writes 16 kHz mono PCM-16 WAV files.
+#![cfg_attr(
+    feature = "vad",
+    doc = "- [`vad`]: finds speech in audio with Silero VAD. Start with [`vad::Silero`]."
+)]
+#![cfg_attr(
+    not(feature = "vad"),
+    doc = "- `vad`: finds speech in audio with Silero VAD. Start with `vad::Silero`."
+)]
+#![cfg_attr(
+    feature = "wake",
+    doc = "- [`wake`]: hears words with openWakeWord models."
+)]
+#![cfg_attr(
+    not(feature = "wake"),
+    doc = "- `wake`: hears words with openWakeWord models."
+)]
+#![cfg_attr(
+    feature = "listen",
+    doc = "- [`listen`]: wake, submit and cancel words, plus the listener when `live` is enabled."
+)]
+#![cfg_attr(
+    not(feature = "listen"),
+    doc = "- `listen`: wake, submit and cancel words, plus the listener when `live` is enabled."
+)]
+#![cfg_attr(
+    feature = "transcribe",
+    doc = "- [`transcribe`]: transcription settings and cleaned text. Start with [`transcribe::Cleaner`]."
+)]
+#![cfg_attr(
+    not(feature = "transcribe"),
+    doc = "- `transcribe`: transcription settings and cleaned text. Start with `transcribe::Cleaner`."
+)]
+#![cfg_attr(
+    feature = "live",
+    doc = "- [`live`]: from audio to text while someone speaks. Start with [`live::Dictation`]."
+)]
+#![cfg_attr(
+    not(feature = "live"),
+    doc = "- `live`: from audio to text while someone speaks. Start with `live::Dictation`."
+)]
+#![cfg_attr(
+    feature = "wav",
+    doc = "- [`wav`]: reads and writes 16 kHz mono PCM-16 WAV files."
+)]
+#![cfg_attr(
+    not(feature = "wav"),
+    doc = "- `wav`: reads and writes 16 kHz mono PCM-16 WAV files."
+)]
 //!
 //! [`audio`] says what audio they all take, 16 kHz mono, and is there with any of them. The crate
 //! opens no microphone and has no models in it. The [readme](https://crates.io/crates/roest) says
@@ -20,8 +62,9 @@
 //! Some parts are adapted from other projects. `THIRD-PARTY-NOTICES.md` in this crate lists them with
 //! their copyright notices, and has to go along with every copy.
 
-/// The examples in the crate's readme, compiled as doctests.
-#[cfg(all(doctest, feature = "live"))]
+/// The examples in the crate's readme, compiled as doctests where every feature they use is on.
+/// Gating each example instead would show, since crates.io does not hide a doctest's hidden lines.
+#[cfg(all(doctest, feature = "live", feature = "wav"))]
 #[doc = include_str!("../README.md")]
 struct Readme;
 

@@ -93,6 +93,13 @@ impl SpecialTokens {
             .chain((!timestamps).then_some(self.no_timestamps)))
     }
 
+    /// Reserve the longer prefix so the same text works with and without timestamps.
+    pub(crate) fn prefix_len(&self) -> usize {
+        self.transcription_prompt(Language::ENGLISH, false)
+            .expect("all supported vocabularies accept English")
+            .count()
+    }
+
     /// English-only models take no language and no task token in their prompt.
     pub fn is_multilingual(&self) -> bool {
         self.languages > 0
@@ -233,8 +240,8 @@ impl Vocab {
         }
     }
 
-    /// The tokens of `text`, as OpenAI's tokenizer gives them: the text is split into words, numbers,
-    /// other characters and blanks as GPT-2 splits it, and the bytes of each part are joined by
+    /// Approximate OpenAI's tokenizer. Rust Alphabetic includes marks such as U+05B0 that GPT-2's
+    /// letter category excludes, so merges can cross those boundaries. Each part is encoded by
     /// byte-pair merges. Whisper's tokens are numbered in the order of their merges, so the id is the
     /// rank of a merge, and the file needs no list of merges. Special tokens are never produced:
     /// text that looks like one is encoded as ordinary text.
@@ -333,10 +340,11 @@ enum Class {
 }
 
 fn class(c: char) -> Class {
-    if c.is_alphabetic() {
-        Class::Letter
-    } else if c.is_numeric() {
+    // Letter numbers also satisfy Alphabetic. GPT-2 groups them with digits.
+    if c.is_numeric() {
         Class::Number
+    } else if c.is_alphabetic() {
+        Class::Letter
     } else if c.is_whitespace() {
         Class::Blank
     } else {
@@ -344,7 +352,7 @@ fn class(c: char) -> Class {
     }
 }
 
-/// The parts of `text`, as GPT-2's pattern splits it, which is OpenAI's, see
+/// Approximate GPT-2's split, see
 /// `THIRD-PARTY-NOTICES.md`:
 /// `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`.
 fn split(text: &str) -> Vec<&str> {
@@ -399,8 +407,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn text_is_split_as_gpt2_splits_it() {
-        let cases: [(&str, &[&str]); 6] = [
+    fn text_is_split_at_prompt_boundaries() {
+        let cases: [(&str, &[&str]); 8] = [
+            (" A\u{2160}B", &[" A", "\u{2160}", "B"]),
+            ("A\u{05b0}B", &["A\u{05b0}B"]),
             (
                 " Horpestad, Pollestad.",
                 &[" Horpestad", ",", " Pollestad", "."],

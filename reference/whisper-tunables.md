@@ -1,5 +1,9 @@
 # Whisper quality and execution limits
 
+Both short-tail planning and recovery choose the quietest qualifying 200 ms
+in their search range, earliest on ties. A quieter centre that fails the
+activity check on either side leaves other centres eligible.
+
 Paths in the table are relative to `crates/roest-whisper/src`.
 
 | Setting | Default or limit | Source |

@@ -35,15 +35,35 @@ impl Format {
         bits: 16,
     };
 
-    fn from_chunk(chunk: &[u8]) -> Option<Self> {
-        // The two fields between the rate and the bits follow from the others.
-        let &[e0, e1, c0, c1, r0, r1, r2, r3, _, _, _, _, _, _, b0, b1] = chunk.first_chunk()?;
-        Some(Self {
-            encoding: u16::from_le_bytes([e0, e1]),
-            channels: u16::from_le_bytes([c0, c1]),
-            sample_rate: u32::from_le_bytes([r0, r1, r2, r3]),
-            bits: u16::from_le_bytes([b0, b1]),
-        })
+    fn from_chunk(chunk: &[u8]) -> Option<(Self, u32, u16)> {
+        let &[
+            e0,
+            e1,
+            c0,
+            c1,
+            r0,
+            r1,
+            r2,
+            r3,
+            v0,
+            v1,
+            v2,
+            v3,
+            a0,
+            a1,
+            b0,
+            b1,
+        ] = chunk.first_chunk()?;
+        Some((
+            Self {
+                encoding: u16::from_le_bytes([e0, e1]),
+                channels: u16::from_le_bytes([c0, c1]),
+                sample_rate: u32::from_le_bytes([r0, r1, r2, r3]),
+                bits: u16::from_le_bytes([b0, b1]),
+            },
+            u32::from_le_bytes([v0, v1, v2, v3]),
+            u16::from_le_bytes([a0, a1]),
+        ))
     }
 }
 
@@ -90,17 +110,21 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<f32>, WavError> {
         .and_then(|size| payload.get(..size as usize))
         .ok_or(WavError::Truncated)?;
     let mut format = None;
+    let mut data = None;
     while let Some((&[a, b, c, d, size @ ..], body)) = rest.split_first_chunk::<8>() {
         let size = u32::from_le_bytes(size) as usize;
         let chunk = body.get(..size).ok_or(WavError::Truncated)?;
         match &[a, b, c, d] {
             b"fmt " => format = Format::from_chunk(chunk),
-            b"data" => {
-                let format = format.ok_or(WavError::NoFormat)?;
+            b"data" if data.is_none() => {
+                let (format, rate, align) = format.ok_or(WavError::NoFormat)?;
                 if format != Format::SUPPORTED {
                     return Err(WavError::UnsupportedFormat(format));
                 }
-                return samples(chunk);
+                if rate != HEADER_RATE * 2 || align != 2 {
+                    return Err(WavError::InvalidHeader);
+                }
+                data = Some(chunk);
             }
             _ => {}
         }
@@ -108,11 +132,10 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<f32>, WavError> {
         rest = body.get(size + size % 2..).unwrap_or_default();
     }
     // Part of a chunk header can be left over.
-    Err(if rest.is_empty() {
-        WavError::NoData
-    } else {
-        WavError::Truncated
-    })
+    if !rest.is_empty() {
+        return Err(WavError::Truncated);
+    }
+    samples(data.ok_or(WavError::NoData)?)
 }
 
 fn samples(data: &[u8]) -> Result<Vec<f32>, WavError> {
@@ -130,16 +153,54 @@ fn samples(data: &[u8]) -> Result<Vec<f32>, WavError> {
 }
 
 /// Builds the header for a recording in the format accepted by the reader.
+/// A count above [`MAX_MONO_SAMPLES`] gives the header of a full file, which is
+/// where [`Writer`] stops. [`pcm16_header`] refuses such a count instead.
 pub fn wav_header(num_samples: u32) -> [u8; 44] {
-    pcm16_header(num_samples, HEADER_RATE, 1)
+    header(
+        num_samples.min(MAX_MONO_SAMPLES),
+        HEADER_RATE,
+        1,
+        HEADER_RATE * 2,
+        2,
+    )
 }
 
 /// Builds a PCM-16 header. The sample count includes all channels.
-pub fn pcm16_header(num_samples: u32, sample_rate: u32, channels: u16) -> [u8; 44] {
+/// Rejects zero rates and channels, incomplete frames and sizes that cannot fit.
+pub fn pcm16_header(
+    num_samples: u32,
+    sample_rate: u32,
+    channels: u16,
+) -> Result<[u8; 44], WavError> {
+    if channels == 0
+        || sample_rate == 0
+        || num_samples > MAX_MONO_SAMPLES
+        || !num_samples.is_multiple_of(u32::from(channels))
+    {
+        return Err(WavError::InvalidHeader);
+    }
+    let block_align = channels.checked_mul(2).ok_or(WavError::InvalidHeader)?;
+    let byte_rate = sample_rate
+        .checked_mul(u32::from(block_align))
+        .ok_or(WavError::InvalidHeader)?;
+    Ok(header(
+        num_samples,
+        sample_rate,
+        channels,
+        byte_rate,
+        block_align,
+    ))
+}
+
+fn header(
+    num_samples: u32,
+    sample_rate: u32,
+    channels: u16,
+    byte_rate: u32,
+    block_align: u16,
+) -> [u8; 44] {
     let bits: u16 = 16;
-    let byte_rate = sample_rate * u32::from(channels) * 2;
-    let block_align = channels * 2;
-    let data_size = num_samples.min(MAX_MONO_SAMPLES) * 2;
+    let data_size = num_samples * 2;
     let riff_size = 36 + data_size;
 
     let mut h = [0u8; 44];
@@ -163,8 +224,8 @@ pub fn pcm16_header(num_samples: u32, sample_rate: u32, channels: u16) -> [u8; 4
 mod tests {
     use super::*;
 
-    const MONO: &[u8] = &[1, 0, 1, 0, 0x80, 0x3e, 0, 0, 0, 0, 0, 0, 2, 0, 16, 0];
-    const STEREO: &[u8] = &[1, 0, 2, 0, 0x44, 0xac, 0, 0, 0, 0, 0, 0, 4, 0, 16, 0];
+    const MONO: &[u8] = &[1, 0, 1, 0, 0x80, 0x3e, 0, 0, 0, 0x7d, 0, 0, 2, 0, 16, 0];
+    const STEREO: &[u8] = &[1, 0, 2, 0, 0x44, 0xac, 0, 0, 0x10, 0xb1, 2, 0, 4, 0, 16, 0];
     /// The highest and the lowest value.
     const DATA: &[u8] = &[0xff, 0x7f, 0x00, 0x80];
 
@@ -289,5 +350,47 @@ mod tests {
         assert_eq!(other.to_string(), format!("cannot use {}", path.display()));
         let cause = other.source().expect("why");
         assert_eq!(cause.downcast_ref(), Some(&WavError::NotWav));
+    }
+}
+
+#[cfg(test)]
+mod validation {
+    use super::*;
+
+    #[test]
+    fn header_limits() {
+        for (count, rate, channels) in [
+            (0, 0, 1),
+            (0, 1, 0),
+            (0, u32::MAX, 1),
+            (0, 1, 32768),
+            (1, 1, 2),
+            (MAX_MONO_SAMPLES + 1, 1, 1),
+        ] {
+            assert_eq!(
+                pcm16_header(count, rate, channels),
+                Err(WavError::InvalidHeader)
+            );
+        }
+        assert_eq!(
+            pcm16_header(MAX_MONO_SAMPLES, HEADER_RATE, 1),
+            Ok(wav_header(MAX_MONO_SAMPLES))
+        );
+    }
+
+    #[test]
+    fn check_layout_and_trailing_chunks() {
+        let mut bytes = wav_header(1).to_vec();
+        bytes.extend([0, 0]);
+        for offset in [28, 32] {
+            bytes[offset] ^= 1;
+            assert_eq!(parse(&bytes), Err(WavError::InvalidHeader));
+            bytes[offset] ^= 1;
+        }
+        bytes.extend(b"JUNK\x02\0\0\0xy");
+        for end in 47..=56 {
+            bytes[4..8].copy_from_slice(&(end - 8u32).to_le_bytes());
+            assert_eq!(parse(&bytes[..end as usize]).is_ok(), end == 56);
+        }
     }
 }

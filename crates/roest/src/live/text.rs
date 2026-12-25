@@ -5,7 +5,7 @@ use super::Snapshot;
 use super::inputs::Inputs;
 use super::job::{Job, Reply};
 use super::piece::Piece;
-use super::preview::{Preview, Shown};
+use super::preview::Preview;
 use crate::segmentation::{Boundary, Seal, Sealed};
 use crate::transcribe::{FinalText, PieceText, join};
 use crate::vad::Frames;
@@ -16,8 +16,6 @@ pub(super) struct TextState {
     inputs: Inputs,
     pieces: Vec<Piece>,
     preview: Preview,
-    /// Leave the last visible text on screen while replacing it at a cut.
-    held: Option<Shown>,
     /// A possible upcoming cut or submit boundary, never published on a guess.
     candidate: Option<Piece>,
     submit: bool,
@@ -31,7 +29,6 @@ impl TextState {
             inputs: Inputs::default(),
             pieces: Vec::new(),
             preview: Preview::default(),
-            held: None,
             candidate: None,
             submit,
             preview_wait,
@@ -54,25 +51,10 @@ impl TextState {
         FinalText { pieces }
     }
 
-    // A forced boundary can split a word. The final contract calls for
-    // independent non-overlapping pieces even when a whole long decode
-    // would choose other words. On npsc-long at beam 5, small had 16
-    // word errors either way and medium had 15 whole, 17 in pieces.
-    // One clip cannot justify changing the cut or stitching the texts.
-    /// A full piece was cut off the boundary.
-    fn cut(&mut self, piece: Sealed) {
-        self.held = self
-            .preview
-            .shown(piece.range.start)
-            .filter(|shown| shown.range.end > piece.range.end);
-        self.preview = Preview::default();
-        self.seal(piece);
-    }
-
     /// Apply the cut before considering candidates in the remaining audio.
     pub fn continued(&mut self, boundary: &Boundary, cut: Option<Sealed>) {
         if let Some(piece) = cut {
-            self.cut(piece);
+            self.seal(piece);
         }
         let range = boundary.candidate(self.submit);
         if self.candidate.as_ref().map(|p| &p.range) != range.as_ref() {
@@ -84,7 +66,13 @@ impl TextState {
         }
     }
 
+    // A forced boundary can split a word. The final contract calls for
+    // independent non-overlapping pieces even when a whole long decode
+    // would choose other words. On npsc-long at beam 5, small had 16
+    // word errors either way and medium had 15 whole, 17 in pieces.
+    // One clip cannot justify changing the cut or stitching the texts.
     fn seal(&mut self, Sealed { range, kind }: Sealed) {
+        self.preview = Preview::default();
         // Dropping a discarded candidate revokes its request.
         let candidate = self.candidate.take();
         if kind == Seal::Quiet {
@@ -100,8 +88,6 @@ impl TextState {
     /// The recording ended with `piece`. Nothing is shown from here on but
     /// the final text. The driver has kept what it showed last.
     pub fn end(&mut self, piece: Sealed) {
-        self.held = None;
-        self.preview = Preview::default();
         self.seal(piece);
     }
 
@@ -146,59 +132,42 @@ impl TextState {
     }
 
     /// What to show while the recording goes on.
-    pub fn snapshot(&self, boundary: &Boundary) -> Snapshot {
+    pub fn snapshot(&self, boundary: &Boundary, previous: Option<&Snapshot>) -> Snapshot {
         debug_assert!(!boundary.ended());
-        let mut committed = String::new();
-        let mut committed_range = None;
-        let mut gaps = Vec::new();
-        let mut pending = None;
-        // A quiet cut has no stored piece. Its preview still covers
-        // speech in the open piece until the replacement catches up.
-        let held = self
-            .held
-            .as_ref()
-            .filter(|held| self.preview.missing(held.range.end, boundary));
+        // Several cuts can pass before the worker catches up. Only the
+        // published snapshot tells us what needs replacing. A quiet cut
+        // leaves no piece, but can still reset the preview over speech.
+        let held = previous.and_then(|view| Some((view, view.tentative_range.as_ref()?.end)));
+        if let Some((view, end)) = held
+            && self.preview.missing(end, boundary)
+        {
+            return view.clone();
+        }
+        let mut next = Snapshot::default();
         for piece in &self.pieces {
-            // Publish a cut together with its replacement preview.
-            if held.is_some_and(|held| held.piece_start == piece.range.start) {
-                pending = Some(piece.range.start);
-                break;
-            }
             match piece.result() {
                 None => {
-                    pending = Some(piece.range.start);
-                    break;
+                    if let Some((view, end)) = held
+                        && piece.range.start < end
+                    {
+                        return view.clone();
+                    }
+                    return next;
                 }
                 Some(PieceText::Text(text)) => {
                     if !text.is_empty() {
-                        join(&mut committed, text);
-                        committed_range = Some(piece.range.clone());
+                        join(&mut next.committed, text);
+                        next.committed_range = Some(piece.range.clone());
                     }
                 }
-                Some(PieceText::Failed(_)) => gaps.push(committed.len()),
+                Some(PieceText::Failed(_)) => next.gaps.push(next.committed.len()),
             }
         }
-        let shown = match pending {
-            Some(start) => self
-                .held
-                .as_ref()
-                .filter(|held| held.piece_start == start)
-                .cloned(),
-            None => held
-                .cloned()
-                .or_else(|| self.preview.shown(boundary.open())),
-        };
-        let (tentative_range, tentative) = match shown {
-            Some(shown) => (Some(shown.range), shown.text),
-            None => (None, String::new()),
-        };
-        Snapshot {
-            committed,
-            committed_range,
-            gaps,
-            tentative,
-            tentative_range,
+        if let Some((range, text)) = self.preview.shown() {
+            next.tentative_range = Some(range);
+            next.tentative = text;
         }
+        next
     }
 
     #[cfg(test)]

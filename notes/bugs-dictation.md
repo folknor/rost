@@ -54,35 +54,22 @@ The program's typist checks shutdown separately, but library clients have no suc
 Let shutdown take part in the same ending decision as cancellation, check it between frames and before publishing, and
 stop scheduling. Test drop and worker panic while the owner is in a callback. The same race for cancel is in `notes/bugs.md`.
 
-## DICT-003 - A second cut blanks the text held over the first
-
-Reported by live. High.
-
-`live/mod.rs` says that text crossing a cut stays until it has been replaced or the recording ends. `TextState::cut` has
-one `held` slot and always overwrites it from the current preview, even one that was never shown.
-
-With a whole file of equal speech scores, preview through frame 800 and then stop completing jobs. The cut at 875 frames
-falls at 313 and holds the text. At 1188 frames a second cut falls at 626, still inside the text on screen, and the empty
-new preview overwrites the slot. The screen goes blank with nothing answered. A partial replacement can likewise put in
-text that never reached the screen. Fast file input can do it on a fast CPU.
-
-Keep the last published text and its coverage apart from the rolling preview. Test two or more cuts with a blocked worker,
-the updates and `Done.shown`, and a quiet cut.
-
 ## DICT-004 - A failed piece can be invisible, and live-test misreports what was shown
 
 Reported by live and always-on. Both: medium. Failures in the final itself are reported correctly.
 
 - *Driver.* If the first sealed final fails, the snapshot has a gap and no text. `Owner::publish` suppresses the first
   view when both strings are empty, so the gap stays invisible until a word succeeds or `Done`. `Done.shown` can be `None`.
-- *live-test.* `Display::show` compares and draws only the strings, ignoring gaps, so a change only in gaps is not drawn.
-  At the end `Screen::handle` rebuilds the earlier display with `committed_with(GAP_MARK)`, and can claim that the reader
-  saw a mark, or hide a real difference. If every piece fails it prints the marks, while `output.rs` and
-  `probe-dictation` check `has_text()` and type nothing. The microphone example in the library readme also prints raw
-  committed text.
+- *Readme.* The microphone example in the library readme prints raw committed text, without a mark for a gap. live-test
+  now draws gaps whenever it gets an update.
 
 Use one visible representation to decide on publishing, drawing and comparing. Test failures first, between, consecutive,
 last and alone.
+
+## DICT-016 - Words from a preview that was passed over are missing without a mark
+
+When a preview that is catching up fails, its stretch of audio is passed over so that later speech still shows. The live text
+then lacks those words until the final, and nothing shows that something is missing. The final text is not affected.
 
 ## DICT-005 - Text can be shown before any speech was detected
 
@@ -93,38 +80,6 @@ cut accepts any frame that is not quiet, unsure and failed ones included. 875 un
 text from it is published as committed, with or without previews. A wake listener with a long onset timeout can show text
 and then abandon the recording for lack of speech. A high configured threshold does it with real speech. Gate the display
 separately from the decision to decode, or limit the promise to previews. Keep the final either way.
-
-## DICT-006 - Røst keeps listening after the output or typing thread has died
-
-Reported by live (medium) and always-on (high impact, only if a thread fails). Moved here from `notes/todo.md`: røst can
-keep listening and discard the text until shutdown.
-
-`output.rs` logs that the text was queued and then calls `typing.send(...).ok()`. If the typist panics, queued entries
-vanish and every later send is ignored, while the success line continues. The join is checked only when updates end. If
-the output thread itself dies, `Owner::send` treats the lost receiver as an intentional hangup, and `commands/run.rs`
-waits for the microphone to stop before it looks. The panic hook can print once, but later lost dictations are not
-reported.
-
-Extend the shared shutdown and wakeup to these threads, treat a lost receiver as a failure, and check each handoff before
-logging success. Never retype text whose typing may have begun.
-
-## DICT-007 - Ctrl+C can be followed by a new ydotool
-
-Reported by live (medium) and always-on.
-
-The program readme excepts only a ydotool that has already started. `output::typist` checks shutdown before
-`Typist::type_text`, which then logs, checks a reaper, fills a memory file, clones its descriptor and starts the process.
-Ctrl+C in between still starts it, and `output.join` waits for the whole typing. Move the decision next to the start of the
-process, define its order against shutdown, and document it. Test with a pause before the start.
-
-## DICT-008 - Two short labels erase the words between them
-
-Reported by live. Medium.
-
-`reference/dictation-filtering.md` drops segments that are entirely in brackets. `is_short_sound_label` in
-`transcribe/filter.rs` checks only length and the first and last characters, so `[a] keep me [b]` and `(a) keep me (b)`
-disappear whole, in finals and previews. Three separate segments keep the words. Require the outer pair to enclose the
-whole segment. Test early closing, nested and ordinary labels.
 
 ## DICT-009 - A rolling preview fixes a correction nobody confirmed
 
@@ -157,24 +112,10 @@ until the next frame or the end of input, or state the exception. Test the range
 Related, documentation (live): `reference/whisper-omissions.md` and the comment at `PIECE_FRAMES` say that a partial frame
 can eat into the margin. An open piece has at most 447,999 samples, so it cannot.
 
-## DICT-012 - The warm-up does not try previews
-
-Reported by live and search. `stt.rs::decoders` says that it tries finals and the requested previews on silence. It
-prepares both but transcribes only with the final options. No preview, draft check or growing clip is tried, so a good
-start says nothing about them.
-
 ## DICT-013 - The live line can leave or erase text when redrawn
 
-Reported by live. `Display::show` promises to redraw in place even after wrapping, but counts Unicode scalar values.
-Combining marks, double-width characters, newlines and resizing break the count, so the next redraw can leave old text or
-clear earlier output.
-
-## DICT-014 - The loop filter does more than its comment says
-
-Reported by live. The comment says that shorter phrases are left alone. Nine equal one-word tokens form three equal
-trigrams and collapse to three words. An eleven-word phrase repeated three times passes the ten-word cap. Once a loop is
-removed, `result_words.join(" ")` normalizes spaces in the whole piece, where the documented spacing rule stops at the
-loop. Document the bounds if intended.
+Reported by live. What remains concerns resizing: a terminal that reflows the live line when it is made narrower can leave a
+fragment above the cursor.
 
 ## DICT-015 - Guides that promise more than the program does
 

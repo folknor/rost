@@ -14,11 +14,18 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use roest_whisper::bench::FirstWindow;
-use roest_whisper::{BeamWidth, Engine, EngineOptions, Positions};
+use roest_whisper::{BeamWidth, Engine, EngineOptions, Positions, WeightFormat};
 
 use crate::cli::{Cache, Weights, Window};
 use crate::report::micros;
 use crate::wav;
+
+fn weight_name(format: WeightFormat) -> &'static str {
+    match format {
+        WeightFormat::AsStored => "as-stored",
+        WeightFormat::F32 => "f32",
+    }
+}
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -40,6 +47,7 @@ pub struct Args {
     /// Positions of silence after the audio with `--context fit`
     #[arg(long)]
     margin: Positions,
+    /// Only encoder matrices. The audio projection uses decoder weights
     #[arg(long)]
     encoder_weights: Weights,
     /// The storage of the audio's keys and values
@@ -72,6 +80,8 @@ pub fn run(args: &Args) -> Result<()> {
     let report = crate::report::Encode {
         report_schema: crate::report::SPEECH_SCHEMA,
         build: crate::report::build(&engine),
+        encoder_weights: Some(weight_name(options.encoder_weights)),
+        decoder_weights: Some(weight_name(options.decoder_weights)),
         threads_requested: usize::from(args.threads.get()),
         threads_used: engine.threads(),
         positions: length.positions().get(),

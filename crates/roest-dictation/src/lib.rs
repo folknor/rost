@@ -162,17 +162,96 @@ pub fn run() -> Result<()> {
     }
 }
 
-/// The first Ctrl+C asks the main loop to stop, waking it if it is parked. The
-/// second exits at once, for when the sound system hangs in a call.
-fn set_ctrlc_handler(shutdown: Arc<AtomicBool>, main_thread: Thread) -> Result<()> {
+/// Asks the main loop to stop, waking it if it is parked. A worker thread keeps
+/// one while it runs, so that a panic there also stops røst from listening to
+/// dictations that nobody would show or type.
+#[derive(Clone)]
+struct Stop {
+    shutdown: Arc<AtomicBool>,
+    main: Thread,
+}
+
+impl Stop {
+    /// Call it on the thread that runs the main loop.
+    fn new(shutdown: Arc<AtomicBool>) -> Self {
+        Self {
+            shutdown,
+            main: std::thread::current(),
+        }
+    }
+
+    fn request(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.main.unpark();
+    }
+}
+
+impl Drop for Stop {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.request();
+        }
+    }
+}
+
+/// The first Ctrl+C asks the main loop to stop. The second exits at once, for
+/// when the sound system hangs in a call.
+fn set_ctrlc_handler(stop: Stop) -> Result<()> {
+    let mut interrupt = interrupt_handler(stop);
     ctrlc::set_handler(move || {
-        if shutdown.swap(true, Ordering::SeqCst) {
+        if interrupt().is_break() {
             const EXIT_INTERRUPTED: i32 = 130;
-            eprintln!("Second Ctrl+C received, exiting immediately. A WAV dump may be incomplete.");
             #[allow(clippy::disallowed_methods)]
             std::process::exit(EXIT_INTERRUPTED);
         }
-        main_thread.unpark();
     })
     .context("Failed to set Ctrl+C handler")
+}
+
+fn interrupt_handler(stop: Stop) -> impl FnMut() -> std::ops::ControlFlow<()> {
+    use std::ops::ControlFlow;
+
+    // Internal failures also request shutdown. Only this closure counts signals.
+    let mut interrupted = false;
+    move || {
+        if interrupted {
+            return ControlFlow::Break(());
+        }
+        interrupted = true;
+        stop.request();
+        ControlFlow::Continue(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_second_interrupt_forces_exit() {
+        for failed in [false, true] {
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let mut interrupt = interrupt_handler(Stop::new(Arc::clone(&shutdown)));
+            shutdown.store(failed, Ordering::SeqCst);
+            assert!(interrupt().is_continue());
+            assert!(shutdown.load(Ordering::SeqCst));
+            assert!(interrupt().is_break());
+        }
+    }
+
+    #[test]
+    fn a_worker_panic_stops_listening_before_it_is_joined() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Stop::new(Arc::clone(&shutdown));
+        let worker = std::thread::spawn(move || {
+            let _stop = stop;
+            panic!("worker failed");
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !shutdown.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::park_timeout(std::time::Duration::from_millis(100));
+        }
+        assert!(shutdown.load(Ordering::SeqCst));
+        assert!(worker.join().is_err());
+    }
 }

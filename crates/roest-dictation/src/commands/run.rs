@@ -2,9 +2,11 @@ use std::sync::{Arc, atomic::AtomicBool};
 
 use anyhow::{Context, Result};
 use roest::live::{Dictation, Source};
-use tracing::{info, warn};
+use tracing::info;
 
-use crate::{audio, config, env, listener, microphone, output, playback, set_ctrlc_handler, stt};
+use crate::{
+    Stop, audio, config, env, listener, microphone, output, playback, set_ctrlc_handler, stt,
+};
 
 pub(crate) fn run(config: &config::Config) -> Result<()> {
     let audio = config.audio()?;
@@ -31,21 +33,22 @@ pub(crate) fn run(config: &config::Config) -> Result<()> {
         decoders,
         stt::settings(Arc::clone(&shutdown)),
     );
-    let output = output::spawn(updates, wake_sound, Arc::clone(&shutdown))?;
+    let stop = Stop::new(Arc::clone(&shutdown));
+    let output = output::spawn(updates, wake_sound, stop.clone())?;
 
-    set_ctrlc_handler(Arc::clone(&shutdown), std::thread::current())?;
+    set_ctrlc_handler(stop)?;
 
     info!("Listening for wake word...");
     info!("Press Ctrl+C to exit");
 
-    microphone::listen(&mut audio_stream, &mut dictation, &shutdown, || {});
+    microphone::listen(&mut audio_stream, &mut dictation, &shutdown);
 
     audio_stream.stop();
-    // Every dictation not typed yet is abandoned, and the output stops.
+    // Every dictation not dispatched yet is abandoned, and the output stops.
     drop(dictation);
-    if output.join().is_err() {
-        warn!("The output thread panicked");
-    }
+    output
+        .join()
+        .map_err(|_| anyhow::anyhow!("The output thread panicked"))??;
     info!("Røst stopped.");
     Ok(())
 }

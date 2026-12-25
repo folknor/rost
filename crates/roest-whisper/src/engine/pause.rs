@@ -54,14 +54,19 @@ impl Power {
             .then(|| 10. * (self.loud.log10() - mean.log10()))
     }
 
-    /// First centre with the quietest 200 ms. Sum each candidate afresh so rounding in a
-    /// running sum cannot move the cut. Unless forced, require activity on both sides and
-    /// a pause at least 10 dB down from the louder frames.
+    /// First centre with the quietest 200 ms among those that qualify. Sum each candidate
+    /// afresh so rounding in a running sum cannot move the cut. Unless forced, require
+    /// activity on both sides and a pause at least 10 dB down from the louder frames.
     pub fn quietest(&self, centres: impl Iterator<Item = usize>, force: bool) -> Option<Frames> {
-        let cut = centres.min_by_key(|&i| self.energy(i).to_bits())?;
-        let quiet = self.mean_power(cut) <= self.loud / MIN_PAUSE_ATTENUATION;
-        (force || quiet && self.active(&self.frames[..cut]) && self.active(&self.frames[cut..]))
-            .then_some(Frames::new(cut))
+        let mut candidates: Vec<_> = centres
+            .filter(|&i| force || self.mean_power(i) <= self.loud / MIN_PAUSE_ATTENUATION)
+            .map(|i| (self.energy(i).to_bits(), i))
+            .collect();
+        candidates.sort_unstable();
+        candidates.into_iter().find_map(|(_, cut)| {
+            (force || self.active(&self.frames[..cut]) && self.active(&self.frames[cut..]))
+                .then_some(Frames::new(cut))
+        })
     }
 }
 

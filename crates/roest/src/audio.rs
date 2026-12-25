@@ -20,7 +20,7 @@ const _: () = assert!(SAMPLE_NANOS * SAMPLE_RATE as u64 == 1_000_000_000);
 
 /// How long this many samples last, exactly.
 pub const fn duration(samples: usize) -> Duration {
-    Duration::from_nanos(samples as u64 * SAMPLE_NANOS)
+    StreamPosition::new(samples as u64).time()
 }
 
 /// What a sample of 1.0 is in 16-bit PCM. The magnitude of `i16::MIN`, not `i16::MAX`: it is what
@@ -62,7 +62,10 @@ impl StreamPosition {
 
     /// How long the stream had lasted.
     pub const fn time(self) -> Duration {
-        Duration::from_nanos(self.0 * SAMPLE_NANOS)
+        let rate = SAMPLE_RATE as u64;
+        #[allow(clippy::cast_possible_truncation)]
+        let nanos = ((self.0 % rate) * SAMPLE_NANOS) as u32;
+        Duration::new(self.0 / rate, nanos)
     }
 
     /// The position this many samples earlier.
@@ -107,6 +110,13 @@ mod tests {
         assert_eq!(to_pcm16(1.0), i16::MAX);
         assert_eq!(to_pcm16(-1.5), i16::MIN);
         assert_eq!(to_pcm16(0.6 / 32768.0), 1);
+    }
+
+    #[test]
+    fn the_last_stream_position_keeps_its_fractional_second() {
+        let expected = u128::from(u64::MAX) * u128::from(SAMPLE_NANOS);
+        assert_eq!(StreamPosition::new(u64::MAX).time().as_nanos(), expected);
+        assert_eq!(duration(usize::MAX).as_nanos(), usize::MAX as u128 * 62_500);
     }
 
     #[test]

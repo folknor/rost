@@ -119,9 +119,9 @@ impl LiveListener {
         self.sessions.finished.len() != before
     }
 
-    pub fn snapshot(&self) -> Option<Snapshot> {
+    pub fn snapshot(&self, previous: Option<&Snapshot>) -> Option<Snapshot> {
         let (text, boundary) = self.listener.recording()?;
-        Some(text.snapshot(boundary))
+        Some(text.snapshot(boundary, previous))
     }
 
     pub fn job(&mut self) -> Option<Job> {

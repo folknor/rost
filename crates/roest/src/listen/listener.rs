@@ -38,6 +38,8 @@ type Observer = dyn FnMut(StreamPosition, Observation<'_>) + Send;
 type Frame = [f32; FRAME_SAMPLES];
 
 trait FrameSource: Send {
+    fn words(&mut self, audio: &[f32], at: StreamPosition, observe: &mut Observer) -> Heard;
+
     fn frame(
         &mut self,
         frame: &Frame,
@@ -54,6 +56,14 @@ struct Models {
 }
 
 impl FrameSource for Models {
+    fn words(&mut self, audio: &[f32], at: StreamPosition, observe: &mut Observer) -> Heard {
+        self.words.as_mut().map_or_else(Heard::default, |words| {
+            words.hear(audio, at, |pos, words| {
+                observe(pos, Observation::Words(words));
+            })
+        })
+    }
+
     fn frame(
         &mut self,
         frame: &Frame,
@@ -62,11 +72,7 @@ impl FrameSource for Models {
         observe: &mut Observer,
     ) -> (Heard, Score) {
         // Feed every word in both states to keep its window warm.
-        let heard = self.words.as_mut().map_or_else(Heard::default, |words| {
-            words.hear(frame, at, |pos, words| {
-                observe(pos, Observation::Words(words));
-            })
-        });
+        let heard = self.words(frame, at, observe);
         let Some(id) = recording else {
             if heard.wake {
                 self.vad.reset();
@@ -96,12 +102,14 @@ enum Mode {
 ///
 /// When audio is lost, what comes next does not follow what came before:
 ///
-/// - The words start over at once, with a [`WordObservation::Reset`]. A word
-///   is not heard until new audio has filled its window, which typically takes
-///   about two seconds.
-/// - A recording under way ends. It is kept if it had enough speech in its
+/// - The words hear the unfinished frame before [`WordObservation::Reset`].
+///   A final wake is reported but starts nothing since no audio follows it
+///   before the gap. Cancel and submit still end an active recording, in
+///   that order of priority. After reset each word needs fresh audio to
+///   fill its window, which typically takes about two seconds.
+/// - Otherwise a recording is kept if it had enough speech in its
 ///   whole frames, and then ends with the samples of the unfinished frame,
-///   which are not judged. An unfinished frame never continues after the gap.
+///   which the VAD never judges. An unfinished frame never continues after the gap.
 /// - The VAD keeps its state until the next wake word resets it. Until then it
 ///   gets no audio.
 /// - Positions and dictation IDs go on. A position counts every sample
@@ -173,6 +181,11 @@ impl Listener {
 
 #[cfg(test)]
 impl<F: FnMut() -> (Heard, Score) + Send> FrameSource for F {
+    // These scripts supply one result per whole frame only.
+    fn words(&mut self, _: &[f32], _: StreamPosition, _: &mut Observer) -> Heard {
+        Heard::default()
+    }
+
     fn frame(
         &mut self,
         _: &Frame,
@@ -306,18 +319,28 @@ impl<T> Listening<T> {
     /// End at a gap in the audio. [`Listener`] says what survives it.
     pub fn lost(&mut self, reason: Lost, hook: &mut impl RecordingHook<State = T>) {
         let whole = matches!(self.listener.mode, Mode::Whole(_));
+        let partial = std::mem::take(&mut self.partial);
+        let tail = partial.tail();
+        let mut heard = Heard::default();
         if !whole {
+            if !tail.is_empty() {
+                heard =
+                    self.listener
+                        .source
+                        .words(tail, self.position, &mut *self.listener.observer);
+            }
             self.listener.source.reset();
             (self.listener.observer)(self.position, Observation::Words(WordObservation::Reset));
         }
-        let tail = std::mem::take(&mut self.partial);
-        if let Some(active) = self.active.take() {
-            let outcome = if whole || active.recording.qualified() {
+        if let Some(mut active) = self.active.take() {
+            let outcome = if let Some(command) = active.recording.command(heard) {
+                command
+            } else if whole || active.recording.qualified() {
                 Ok(Kept::AudioLost(reason))
             } else {
                 Err(Dropped::AudioLost(reason))
             };
-            self.end(active, self.position, tail.tail(), outcome, hook);
+            self.end(active, self.position, tail, outcome, hook);
         }
     }
 
@@ -338,6 +361,11 @@ impl<T> Listening<T> {
         );
         match outcome {
             Ok(reason) => {
+                // A removed submit word includes everything after its start.
+                let tail: &[f32] = match reason {
+                    Kept::SubmitWord { removed: true } => &[],
+                    _ => tail,
+                };
                 let (boundary, rest) = active.recording.finish(tail);
                 hook.finished(active.id, active.state, boundary, rest, reason);
             }

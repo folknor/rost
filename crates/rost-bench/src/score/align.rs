@@ -97,7 +97,7 @@ impl Reference {
         })
     }
 
-    /// The answer for clips played one after another. A word one of them ignores is ignored in all.
+    /// The answer for clips played one after another. Only ignore words absent from every form.
     pub(super) fn joined<'a>(clips: impl IntoIterator<Item = &'a Clip>) -> Result<Self> {
         let mut all = Self {
             groups: Vec::new(),
@@ -108,6 +108,13 @@ impl Reference {
             all.groups.extend(one.groups);
             all.ignored.extend(one.ignored);
         }
+        // A joined transcript has no clip boundaries. Preserve every possible answer.
+        all.ignored.retain(|word| {
+            !all.groups.iter().any(|group| {
+                group.written.contains(word)
+                    || group.accepted.iter().any(|form| form.contains(word))
+            })
+        });
         Ok(all)
     }
 
@@ -194,6 +201,16 @@ mod tests {
         Reference::new(&clip(answer))
             .expect("valid spans")
             .score(transcript)
+    }
+
+    #[test]
+    fn joined_answers_keep_words_ignored_elsewhere() {
+        let first = clip(r#""text":"a","accept":[],"ignore":["B","c","eh"]"#);
+        let second = clip(r#""text":"b","accept":[{"span":"b","forms":["c"]}],"ignore":[]"#);
+        let reference = Reference::joined([&first, &second]).expect("valid join");
+        let answer = format!("{} {}", first.text, second.text);
+        assert_eq!(reference.score(&answer), Counts::default());
+        assert_eq!(reference.score("a eh c"), Counts::default());
     }
 
     #[test]

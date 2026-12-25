@@ -17,8 +17,14 @@ The other clips here (`short`, `window`, `long`, `counting`) are synthetic Engli
 
 `rost-bench score --folder brokkr.d/speech` reads the language and clip list
 from `fasit.json`. Each clip's `digest` is the 16-digit lowercase hexadecimal
-FNV-1a 64-bit hash of the complete WAV file. Update it when replacing a
-recording. Scoring stops before loading a model if any listed file is missing,
+FNV-1a 64-bit hash of the complete WAV file. Give changed bytes a new filename and digest in the
+score list and a new name in bench.toml where used. Scoring stops before loading a model if any listed file is missing,
 differs from its digest, or cannot be decoded. Supply `--model` for each model
 to score, and `--clean --live` with a Silero model to score through the live
 pipeline. A clip with a piece that fails to transcribe stops the scoring.
+
+Both scripts leave candidates in a unique ignored directory here and compare
+them with the committed inputs. Review any difference and check the source
+against the corpus before accepting it. List approved paths in .gitignore and
+their SHA-256 sums in audio.sha256. Run bash .github/audio.sh from the root
+after staging to check the index. Review transcripts separately for privacy.

@@ -23,7 +23,8 @@ pub struct ClipOptions {
     /// are often below the threshold.
     pub padding: Duration,
     /// The longest range, padding included. One that would be longer is divided,
-    /// at a pause if there is one, into parts of at least a third of this.
+    /// at a pause if there is one, into parts of at least a third of the maximum
+    /// frame count, rounded down to whole frames.
     pub max: Duration,
 }
 
@@ -114,9 +115,11 @@ pub(in crate::vad) fn scored_ranges(
         };
         let mut start = stretch.start - before;
         let end = stretch.end + after;
+        // A partial last frame counts against the maximum but cannot supply
+        // a whole frame toward the minimum left after a cut.
+        let whole_end = end.min(Frames::whole_in(samples).get());
         while end - start > longest {
-            // Leaves enough for another part.
-            let latest = start + longest.min(end - start - shortest);
+            let latest = (start + longest).min(whole_end - shortest);
             let cut = cut_point(
                 &scores[start..latest],
                 options.threshold,
@@ -129,8 +132,9 @@ pub(in crate::vad) fn scored_ranges(
         }
         ranges.push(start..end);
     }
-    let in_samples =
-        |range: Range<usize>| range.start * FRAME_SAMPLES..(range.end * FRAME_SAMPLES).min(samples);
+    let in_samples = |range: Range<usize>| {
+        range.start * FRAME_SAMPLES..Frames::new(range.end).samples().min(samples)
+    };
     Ok(ranges.into_iter().map(in_samples).collect())
 }
 
@@ -317,6 +321,16 @@ mod tests {
             assert!(found.iter().all(|r| (33..=99).contains(&(r.1 - r.0))));
         }
         assert_eq!(ranges(&[(SPEECH, 99)]), [(0, 99)]);
+    }
+
+    #[test]
+    fn a_split_leaves_whole_frames_before_a_partial_tail() {
+        let options = ClipOptions::new(Duration::from_millis(96));
+        for tail in [1, FRAME_SAMPLES - 1] {
+            let samples = 3 * FRAME_SAMPLES + tail;
+            let found = speech_ranges(&[SPEECH, SPEECH, 0.8, SPEECH], samples, &options);
+            assert_eq!(found.expect("ranges"), [0..1024, 1024..samples]);
+        }
     }
 
     #[test]

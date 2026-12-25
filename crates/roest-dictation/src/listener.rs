@@ -43,6 +43,9 @@ impl ListenerDiag {
     }
 
     fn observe(&mut self, observation: Observation<'_>) {
+        if matches!(observation, Observation::RecordingEnded { .. }) {
+            self.vad.flush();
+        }
         match observation {
             Observation::RecordingStarted { .. } => {
                 self.vad = VadDiag::default();
@@ -85,14 +88,7 @@ impl ListenerDiag {
             Observation::RecordingEnded { .. } => {}
             Observation::Words(observation) => {
                 if let Some(faults) = self.words.observe(observation) {
-                    warn!(
-                        front_end_failures = faults.front_end,
-                        wake_failures = faults.words.wake,
-                        submit_failures = faults.words.submit,
-                        cancel_failures = faults.words.cancel,
-                        window_samples = crate::DiagWindow::SAMPLES,
-                        "Wake word inference failures in diagnostic window"
-                    );
+                    faults.log();
                 }
             }
         }

@@ -35,3 +35,12 @@ in the code and remove it here.
 - Ideas from other engines: a token limit from the length of the clip, phrase boosting, showing live words
   only once the beams agree.
 - Keep the text of a dictation that could not be typed. Today only the journal says that it failed.
+- Diagnostics that tell useful work from wasted work: predictions that were discarded, audio repeated across
+  previews, partial work before a cancellation, and notes from the cleaner about text that never became final.
+- A plain mode for `live-test`, without colours, bells and redrawing, for redirected output and simple terminals.
+- Let a caller of the engine choose the random numbers used in retries, with today's fixed ones as the default.
+- An estimate of the engine's memory before loading, a budget, and a limit on concurrent transcriptions. Audio
+  caches reserve the model's whole context even for short clips, and each concurrent call can add a workspace.
+- A setting for the number of threads in the program, and fuller CPU detection: the count with its source and
+  reason, cache groups, core kinds and NUMA, and thread names that tell engines apart.
+- Check at startup that `ydotool` exists, which version it is, and that its daemon can be reached.

@@ -7,6 +7,9 @@ use super::Format;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WavError {
     NotWav,
+    /// The byte rate or block alignment does not match the format, or no header can hold the
+    /// rate, channels and sample count asked for.
+    InvalidHeader,
     /// The file, a chunk or the header of a chunk is shorter than it should be.
     Truncated,
     /// The last fmt chunk before the samples is too short to describe them, or there is none.
@@ -25,6 +28,7 @@ impl fmt::Display for WavError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::NotWav => "not a WAV file",
+            Self::InvalidHeader => "invalid WAV rate, channels, block alignment or sample count",
             Self::Truncated => "the file is cut off",
             Self::NoFormat => "missing or incomplete fmt chunk before the samples",
             Self::UnsupportedFormat(found) => {

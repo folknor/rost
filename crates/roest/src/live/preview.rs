@@ -6,14 +6,6 @@ use crate::segmentation::Boundary;
 use crate::transcribe::join;
 use crate::vad::Frames;
 
-/// What is on screen, and the piece that will replace it at a cut.
-#[derive(Clone)]
-pub(super) struct Shown {
-    pub piece_start: usize,
-    pub range: Range<usize>,
-    pub text: String,
-}
-
 /// Consecutive, disjoint previews of a single growing piece. Keep the text
 /// before the window for display only. Scheduling follows the latest
 /// decode, even while the reader still sees an earlier version.
@@ -26,7 +18,11 @@ pub(super) struct Preview {
     // Coverage includes decodes that returned no text.
     visible_end: usize,
     range: Range<usize>,
+    /// Where scheduling goes on from: `range`, or a later window that was
+    /// passed over because it failed.
+    from: Range<usize>,
     pending: Option<Pending>,
+    failed: Option<Range<usize>>,
 }
 
 impl Preview {
@@ -36,7 +32,7 @@ impl Preview {
         boundary.has_speech(&(self.visible_end..through))
     }
 
-    pub fn shown(&self, piece_start: usize) -> Option<Shown> {
+    pub fn shown(&self) -> Option<(Range<usize>, String)> {
         if self.prefix.is_empty() && self.visible.is_empty() {
             return None;
         }
@@ -50,11 +46,7 @@ impl Preview {
             }
             range.end = self.visible_end;
         }
-        Some(Shown {
-            piece_start,
-            range,
-            text,
-        })
+        Some((range, text))
     }
 
     pub fn revoke(&mut self) {
@@ -69,10 +61,13 @@ impl Preview {
         if let Some(mut pending) = self.pending.take() {
             pending.complete();
         }
-        // A failed preview leaves the window eligible for another search.
+        // Keep the last successful window for display. The owner asks for work
+        // immediately, even without more audio, so remember what not to repeat.
         let Some(text) = text else {
+            self.failed = Some(range);
             return;
         };
+        self.failed = None;
         let roll = range.start >= self.range.end;
         if roll && !self.tail.is_empty() {
             if self.prefix.is_empty() {
@@ -97,6 +92,7 @@ impl Preview {
             self.visible_end = self.range.end;
         }
         self.tail = text;
+        self.from = range.clone();
         self.range = range;
     }
 
@@ -104,7 +100,15 @@ impl Preview {
         if self.pending.is_some() {
             return None;
         }
-        let range = boundary.preview(&self.range)?;
+        let mut range = boundary.preview(&self.from)?;
+        if self.failed.as_ref() == Some(&range) {
+            // The same audio would fail the same way. A window that ends with
+            // the audio grows with the next frame. One that was cut short to
+            // catch up never changes, so go on after it: its words are missing
+            // until the final, but the speaker sees the ones that follow.
+            let after = boundary.preview(&range)?;
+            self.from = std::mem::replace(&mut range, after);
+        }
         let clip = inputs.preview(boundary, &range);
         let (pending, request) = Request::new(range, clip);
         self.pending = Some(pending);

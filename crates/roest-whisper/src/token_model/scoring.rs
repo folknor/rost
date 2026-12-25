@@ -101,7 +101,8 @@ impl Groups {
 
 impl RankRequest<'_> {
     fn count(&self) -> usize {
-        // A beam needs an extra candidate in case one ends the text.
+        // Even a tile of words can lose one candidate to repetition.
+        // See the bound beside LONGEST_PHRASE in decoding/search.rs.
         if self.beam == BeamWidth::GREEDY {
             1
         } else {
@@ -121,15 +122,25 @@ impl RankRequest<'_> {
         suffix: &mut [f32],
         prefix: impl Iterator<Item = (f32, u32)>,
     ) -> Ranked {
-        if self.beam != BeamWidth::GREEDY {
-            self.rules.merge_endings(offset, suffix, &self.progress);
-        }
         let count = self.count();
-        let mut best = Vec::with_capacity(count + 1);
+        let endings = if self.beam == BeamWidth::GREEDY {
+            0
+        } else {
+            self.rules.merge_endings(offset, suffix, &self.progress)
+        };
+        let mut best = Vec::with_capacity(count + endings + 1);
+        // Apply the same cutoff to all words, even when the whole row is one tile.
+        let end = self.rules.end_token(offset);
+        let (words, rest) = suffix.split_at(end);
         if !distribution.timestamps_only {
             extend_best(&mut best, count, prefix);
+            extend_best(&mut best, count, words.iter().copied().zip(ids(offset)));
         }
-        extend_best(&mut best, count, suffix.iter().copied().zip(ids(offset)));
+        extend_best(
+            &mut best,
+            count + endings,
+            rest.iter().copied().zip(ids(offset + end)),
+        );
         Ranked {
             total: distribution.total,
             best,

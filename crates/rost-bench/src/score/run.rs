@@ -1,8 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 use roest::live::{Decoders, Dictation, Settings, Source, Update};
 use roest::transcribe::{Cleaner, policy};
@@ -13,7 +12,7 @@ use roest_whisper::{
 };
 
 use super::align::{Counts, Reference};
-use crate::cli::{Cache, Switch, Tail};
+use crate::cli::{self, Cache, Switch, Tail};
 use crate::corpus::{self, Clip};
 use crate::live::complete_text;
 use crate::report;
@@ -33,7 +32,7 @@ pub struct Args {
     /// A Silero VAD model. With it each clip is one dictation through `roest::live::Dictation`,
     /// the driver røst runs: in its pieces, without the parts it leaves out, cleaned as røst types
     /// it. Needs --clean, since røst types nothing else
-    #[arg(long, requires = "clean")]
+    #[arg(long, requires = "clean", conflicts_with = "tail")]
     live: Option<PathBuf>,
     /// Score the text røst types: without known hallucinations and repetition loops, and
     /// decoded again with full context where there is more text than fits in the audio
@@ -87,7 +86,7 @@ fn joined(clips: &[(&Clip, Vec<f32>)], length: usize) -> Result<Vec<Item>> {
             })
             .collect();
         let gaps = chosen.len().saturating_sub(1);
-        if gaps == 0 || left > gaps * SAMPLE_RATE {
+        if gaps == 0 || left > gaps.saturating_mul(SAMPLE_RATE) {
             continue;
         }
         let mut samples = Vec::with_capacity(length);
@@ -102,9 +101,9 @@ fn joined(clips: &[(&Clip, Vec<f32>)], length: usize) -> Result<Vec<Item>> {
         let texts: Vec<_> = chosen.iter().map(|(clip, _)| clip.text.as_str()).collect();
         items.push(Item {
             name: format!(
-                "{} and {gaps} more, {:.2} s",
+                "{} and {gaps} more, {} samples",
                 chosen[0].0.file,
-                samples.len() as f64 / SAMPLE_RATE as f64
+                samples.len()
             ),
             answer: texts.join(" "),
             samples,
@@ -116,6 +115,7 @@ fn joined(clips: &[(&Clip, Vec<f32>)], length: usize) -> Result<Vec<Item>> {
 
 /// Every clip by itself, or joined with `--join`.
 fn items(args: &Args, clips: &[Clip]) -> Result<Vec<Item>> {
+    ensure!(!clips.is_empty(), "fasit.json contains no clips");
     let clips = clips
         .iter()
         .map(|clip| {
@@ -143,9 +143,15 @@ fn items(args: &Args, clips: &[Clip]) -> Result<Vec<Item>> {
         .collect();
     let mut items = Vec::new();
     for &seconds in &args.join {
-        let time = Duration::try_from_secs_f64(seconds)?;
-        let length = usize::try_from(time.as_millis())? * SAMPLE_RATE / 1000;
-        items.extend(joined(&spoken, length)?);
+        let length = cli::sample_count(seconds)?;
+        let matching = joined(&spoken, length)?;
+        println!(
+            "Join {seconds} s ({length} samples): {} of {} starts fit",
+            matching.len(),
+            spoken.len()
+        );
+        ensure!(!matching.is_empty(), "no joins fit {seconds} s");
+        items.extend(matching);
     }
     Ok(items)
 }
@@ -204,32 +210,24 @@ pub fn run(args: &Args) -> Result<()> {
     };
     for model in &args.model {
         println!("\nModel: {}", model.display());
-        let mut engine = if clips.is_empty() {
-            None
-        } else {
-            let options = EngineOptions {
-                audio_cache: args.audio_cache.into(),
-                ..EngineOptions::default()
-            };
-            let loaded = Engine::load(model, &options)?;
-            println!("Whisper compute {}", report::compute(&loaded));
-            Some(Arc::new(loaded))
+        let options = EngineOptions {
+            audio_cache: args.audio_cache.into(),
+            ..EngineOptions::default()
         };
+        let mut engine = Arc::new(Engine::load(model, &options)?);
+        println!("Whisper compute {}", report::compute(&engine));
         for (prompt, tail) in prompts
             .iter()
             .flat_map(|prompt| tails.iter().map(move |tail| (prompt, tail)))
         {
             println!("\nPrompt: {:?}", prompt.as_ref().map_or("", Prompt::as_str));
-            if let (Some(tail), Some(engine)) = (tail, &mut engine) {
+            if let Some(tail) = tail {
                 // The decoders of the run before are gone, and with them the other owners.
-                tail.set(Arc::get_mut(engine).context("the engine is still in use")?);
+                tail.set(Arc::get_mut(&mut engine).context("the engine is still in use")?);
                 println!("Tail: {}", name(tail));
             }
             let mut total = Counts::default();
-            let Some(engine) = &engine else {
-                total.print("Total (0 clips)");
-                continue;
-            };
+            let engine = &engine;
             let raw = run_options(args, prompt.clone(), key.language);
             let how = match &silero {
                 Some(silero) => How::Live(
@@ -274,14 +272,22 @@ fn transcribe(engine: &Engine, how: &How<'_>, samples: &[f32]) -> Result<String>
             .transcribe(samples, options, never)?
             .transcript
             .text(),
-        How::Clean(cleaner) => cleaner.transcribe(engine, samples, never, &mut |_| {})?,
+        How::Clean(cleaner) => {
+            cleaner.transcribe(engine, samples, never, &mut cli::report_retry)?
+        }
         How::Live(silero, decoders) => {
             let source = Source::Whole {
                 vad: silero.stream(),
                 threshold: roest::vad::Threshold::default(),
             };
-            let (mut dictation, updates) =
-                Dictation::start(source, Arc::clone(decoders), Settings::default());
+            let (mut dictation, updates) = Dictation::start(
+                source,
+                Arc::clone(decoders),
+                Settings {
+                    notes: cli::report_retry,
+                    ..Settings::default()
+                },
+            );
             // Read the updates while the clip goes in, so that they never pile up.
             let mut text = None;
             let mut abandoned = None;
@@ -313,6 +319,18 @@ fn transcribe(engine: &Engine, how: &How<'_>, samples: &[f32]) -> Result<String>
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn refuses_empty_comparisons() {
+        let base = ["rost-bench", "score", "--folder", ".", "--model", "model"];
+        let parse = |extra: &[&str]| crate::Cli::try_parse_from(base.iter().chain(extra));
+        assert!(parse(&["--clean", "--live", "vad", "--tail", "off"]).is_err());
+        let cli = parse(&[]).expect("valid arguments");
+        let crate::Command::Score(args) = cli.command else {
+            panic!("expected score");
+        };
+        assert!(items(&args, &[]).is_err());
+    }
 
     #[test]
     fn score_fits_each_window_with_the_requested_margin() {

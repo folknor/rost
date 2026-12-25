@@ -9,6 +9,10 @@ thread_local! {
     static OWNER: Cell<*const Pool> = const { Cell::new(std::ptr::null()) };
 }
 
+pub(super) fn owned() -> bool {
+    !OWNER.get().is_null()
+}
+
 #[repr(align(64))]
 struct Signal(AtomicUsize);
 
@@ -28,7 +32,7 @@ impl Pool {
     }
 
     pub(crate) fn region<R>(&self, body: impl FnOnce() -> R) -> R {
-        if self.workers.is_empty() || IN_TASK.get() || !OWNER.get().is_null() {
+        if self.workers.is_empty() || IN_TASK.get() || owned() {
             return body();
         }
         let region = &self.region;
@@ -43,13 +47,17 @@ impl Pool {
 }
 
 impl Region {
-    pub(super) fn new(workers: usize) -> Self {
+    pub(super) fn new() -> Self {
         Self {
             start: Signal(AtomicUsize::new(0)),
             job: Published::default(),
-            done: (0..workers).map(|_| Signal(AtomicUsize::new(0))).collect(),
+            done: Vec::new(),
             panic: PanicSlot::default(),
         }
+    }
+
+    pub(super) fn add_worker(&mut self) {
+        self.done.push(Signal(AtomicUsize::new(0)));
     }
 
     pub(super) fn reset(&self) {
@@ -91,9 +99,6 @@ impl Region {
 
     pub(super) fn phase(&self, count: usize, task: &Task<'_>) {
         let _task = enter_task();
-        if count <= 1 {
-            return (0..count).for_each(task);
-        }
         let last = self.start.0.load(Ordering::Relaxed);
         let result = self.job.publish(
             count,

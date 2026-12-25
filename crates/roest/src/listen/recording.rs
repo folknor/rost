@@ -39,6 +39,19 @@ impl Recording {
         self.endpointer.as_ref().is_some_and(Endpointer::qualified)
     }
 
+    /// Cancel wins even when both words rise on the same embedding.
+    pub(super) fn command(&mut self, heard: Heard) -> Option<Result<Kept, Dropped>> {
+        if heard.cancel {
+            Some(Err(Dropped::CancelWord))
+        } else if heard.submit {
+            Some(Ok(Kept::SubmitWord {
+                removed: self.boundary.remove_last_word(),
+            }))
+        } else {
+            None
+        }
+    }
+
     /// Decide the fate of this frame before sealing a full piece. A word
     /// wins over the endpoint, even on the frame that fills the piece.
     pub(crate) fn push(
@@ -49,22 +62,16 @@ impl Recording {
     ) -> Progress {
         self.boundary.push_frame(frame, score);
         let end = self.endpointer.as_mut().and_then(|e| e.push(score));
-        // Cancel wins even when both words rise on the same embedding.
-        let outcome = if heard.cancel {
-            Err(Dropped::CancelWord)
-        } else if heard.submit {
-            Ok(Kept::SubmitWord {
-                removed: self.boundary.remove_last_word(),
-            })
-        } else {
-            match end {
-                None => return Progress::Continued(self.boundary.cut()),
-                Some(End::Silence) => Ok(Kept::Silence),
-                Some(End::Limit) => Ok(Kept::Limit),
-                Some(End::Fault) if self.qualified() => Ok(Kept::VadFault),
-                Some(End::Fault) => Err(Dropped::VadFault),
-                Some(End::NoSpeech) => Err(Dropped::NoSpeech),
-            }
+        if let Some(command) = self.command(heard) {
+            return Progress::Ended(command);
+        }
+        let outcome = match end {
+            None => return Progress::Continued(self.boundary.cut()),
+            Some(End::Silence) => Ok(Kept::Silence),
+            Some(End::Limit) => Ok(Kept::Limit),
+            Some(End::Fault) if self.qualified() => Ok(Kept::VadFault),
+            Some(End::Fault) => Err(Dropped::VadFault),
+            Some(End::NoSpeech) => Err(Dropped::NoSpeech),
         };
         Progress::Ended(outcome)
     }

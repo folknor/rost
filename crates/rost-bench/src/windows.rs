@@ -11,7 +11,7 @@ use std::num::{NonZeroU16, NonZeroUsize};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::ValueEnum;
@@ -47,7 +47,7 @@ pub struct Args {
     /// When the whole call ends a full window early, so as not to leave a short remainder
     #[arg(long, required = true)]
     tail: Vec<Tail>,
-    /// Also transcribe in pieces, through the driver
+    /// Also transcribe in pieces once with tail off, through the driver
     #[arg(long)]
     pieces: bool,
 }
@@ -69,15 +69,11 @@ pub fn run(args: &Args) -> Result<()> {
         report::compute(&engine)
     );
     let mut parts = Vec::new();
-    // To the nearest millisecond below, and refused if negative or not a number.
-    let at = |seconds: f64| -> Result<usize> {
-        let time = Duration::try_from_secs_f64(seconds)?;
-        Ok(usize::try_from(time.as_millis())? * SAMPLE_RATE / 1000)
-    };
+    let length = cli::sample_count(args.length)?;
     for &start in &args.start {
-        let from = at(start)?;
+        let from = cli::sample_count(start)?;
         ensure!(from < samples.len(), "{start} s is past the recording");
-        let to = (from + at(args.length)?).min(samples.len());
+        let to = from + length.min(samples.len() - from);
         let Speech { kept, heard } = speech(&silero, &samples[from..to])?;
         let seconds = |samples: usize| samples as f64 / SAMPLE_RATE as f64;
         println!(
@@ -113,9 +109,10 @@ pub fn run(args: &Args) -> Result<()> {
     }
     if args.pieces {
         bench::observe_windows(&mut engine, None);
+        Tail::Off.set(&mut engine);
         let decoders = Arc::new(Decoders::new(Arc::new(engine), cli::live_options(), None)?);
         for (start, part) in &parts {
-            println!("\n=== {start} s, pieces");
+            println!("\n=== {start} s, pieces (tail off, independent of --tail)");
             pieces(&decoders, &silero, part)?;
         }
     }
@@ -176,6 +173,7 @@ fn cleaned(engine: &Engine, cleaner: &Cleaner, samples: &[f32]) -> Result<()> {
     let mut retried = false;
     let text = cleaner.transcribe(engine, samples, Cancel::never(), &mut |note| {
         retried |= matches!(note, Note::TooLong);
+        cli::report_retry(note);
     })?;
     println!(
         "whole, cleaned: {:.2} s, second try at the full context {retried}\n  {text:?}",
@@ -190,8 +188,14 @@ fn pieces(decoders: &Arc<Decoders>, silero: &Silero, samples: &[f32]) -> Result<
         vad: silero.stream(),
         threshold: Threshold::default(),
     };
-    let (mut dictation, updates) =
-        Dictation::start(source, Arc::clone(decoders), Settings::default());
+    let (mut dictation, updates) = Dictation::start(
+        source,
+        Arc::clone(decoders),
+        Settings {
+            notes: cli::report_retry,
+            ..Settings::default()
+        },
+    );
     dictation.feed(samples);
     dictation.end_of_input();
     let seconds = |samples: usize| samples as f64 / SAMPLE_RATE as f64;

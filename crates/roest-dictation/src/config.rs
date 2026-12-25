@@ -36,6 +36,7 @@ impl Config {
         let installed = installed.map(|path| path.join("rost/config.toml"));
         let (file, contents) = Self::read(explicit, installed.as_deref())?;
         let mut config: Self = toml::from_str(&contents)
+            .map_err(|error| config_error(&contents, error))
             .with_context(|| format!("Failed to parse {}", file.display()))?;
         let base = file.parent().expect("absolute config file has a parent");
         if let Some(words) = &mut config.words {
@@ -118,6 +119,25 @@ impl Config {
             words: self.words()?,
         })
     }
+}
+
+// Drop the original error before anyhow can print its source excerpt. Even the
+// reason can quote a string when serde expected a different type.
+fn config_error(contents: &str, mut error: toml::de::Error) -> anyhow::Error {
+    let position = error.span().map_or_else(String::new, |span| {
+        let prefix = &contents[..contents.floor_char_boundary(span.start)];
+        let line = prefix.bytes().filter(|&byte| byte == b'\n').count() + 1;
+        let current = prefix.rsplit('\n').next().unwrap_or_default();
+        let column = current.chars().count() + 1;
+        format!(" at line {line}, column {column}")
+    });
+    error.set_input(None);
+    if error.message().starts_with("invalid type: string") {
+        let key = error.to_string();
+        let path = key.strip_prefix(error.message()).unwrap_or_default();
+        return anyhow::anyhow!("Unexpected string{position}{path}");
+    }
+    anyhow::anyhow!("Configuration error{position}: {error}")
 }
 
 #[derive(Debug, Deserialize)]
@@ -312,6 +332,28 @@ fn vocabulary<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_errors_keep_the_location_without_the_word_list() -> Result<()> {
+        let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let file = folder.path().join("custom.toml");
+        for value in [
+            "['PrivateOrchid', ' ']",
+            "'PrivateOrchid'",
+            "['PrivateOrchid' 1]",
+        ] {
+            let input = format!("[stt]\nmodel_path = 'model'\nvocabulary = {value}");
+            std::fs::write(&file, input)?;
+            let error = Config::load(Some(&file)).expect_err("invalid vocabulary");
+            let report = format!("{error:?}");
+            assert!(report.contains("line 3, column"), "{report}");
+            assert!(!report.contains("PrivateOrchid"), "{report}");
+            if value.contains("' '") {
+                assert!(report.contains("vocabulary entry 2"), "{report}");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn shipped_config_parses() {

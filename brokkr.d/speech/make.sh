@@ -5,10 +5,10 @@
 # change is a new recording with a new name in bench.toml.
 set -eu
 cd "$(dirname "$0")"
+. ./stage.sh
 
 say() {
-    ffmpeg -hide_banner -loglevel error -y -f lavfi -i "flite=voice=slt:text='$2'" \
-        -ar 16000 -ac 1 -c:a pcm_s16le -map_metadata -1 -fflags +bitexact -flags:a +bitexact "$1.wav"
+    render "$1" -f lavfi -i "flite=voice=slt:text='$2'"
 }
 
 say short 'Send a message to Anna and tell her that I will be home at six tonight.'
@@ -33,3 +33,4 @@ hoped for, and one of the boats had lost its radio. In the evening everyone met 
 water. They talked about the weather, about the new rules for the fishing grounds in the north, and \
 about the young woman from the city who wanted to buy the empty warehouse and turn it into a \
 school for boat builders. Nobody knew whether she would really do it.'
+verify

@@ -110,6 +110,11 @@ impl Decoders {
     pub fn previews(&self) -> Option<PreviewPolicy> {
         self.preview.as_ref().map(|(policy, _)| *policy)
     }
+
+    /// The prepared options of the previews, if there are any.
+    pub fn preview_options(&self) -> Option<&PreparedPreview> {
+        self.preview.as_ref().map(|(_, options)| options)
+    }
 }
 
 /// Where dictations come from.
@@ -631,11 +636,14 @@ impl Owner {
 
     /// Give the text of the dictation going on if it changed.
     fn publish(&mut self) {
-        let (Some(id), Some(view)) = (self.live.active(), self.live.snapshot()) else {
+        let Some(id) = self.live.active() else {
             return;
         };
         let shown = self.open.get_mut(&id).expect("started dictation");
         let previous = shown.as_ref();
+        let Some(view) = self.live.snapshot(previous) else {
+            return;
+        };
         let changed = previous.is_none_or(|shown| {
             shown.committed != view.committed
                 || shown.tentative != view.tentative

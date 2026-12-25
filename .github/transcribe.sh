@@ -3,32 +3,30 @@
 # kernels named by the first argument: scalar, avx or avx2. A runner set for the target, such as
 # an emulator, applies to `cargo run` as it does to `cargo test`.
 #
-# The phrase shows that the whole way from a WAV file to text works. It says little about how good
-# the text is, which `rost-bench score` measures.
+# The sentence shows that the whole way from a WAV file to text works. It says little about how good
+# the text is in general, which `rost-bench score` measures.
 set -euo pipefail
 
 level=$1
 mkdir -p target
-text=target/transcription.txt
-log=target/transcription-log.txt
+scratch=$(mktemp -d target/smoke.XXXXXXXX)
+trap 'rm -rf "$scratch"' EXIT
+text=$scratch/text
+log=$scratch/log
 # -p keeps rost-bench out, which would turn on the engine's feature `bench`.
 rost=(--locked --release -p roest-dictation --bin rost)
 
-# Apart from the run, whose output is only shown at the end.
+# Apart from the run, whose log is only shown if something is wrong.
 cargo build "${rost[@]}"
 status=0
 NO_COLOR=1 RUST_LOG=info cargo run "${rost[@]}" -- \
   --config config.toml transcribe brokkr.d/speech/npsc-short.wav >"$text" 2>"$log" || status=$?
-cat "$log" "$text"
-if [ "$status" != 0 ]; then
+if (( status )); then
+  cat "$log" >&2
   echo "::error::rost ended with status $status"
   exit 1
 fi
-if ! grep -qF "kernels=\"$level\"" "$log"; then
-  echo "::error::rost did not use the $level kernels"
-  exit 1
-fi
-if ! grep -qiF "arktiske samarbeidet" "$text"; then
-  echo "::error::The text lacks 'arktiske samarbeidet'"
+if ! bash .github/check-transcription.sh "$level" "$log" "$text"; then
+  cat "$log" >&2
   exit 1
 fi

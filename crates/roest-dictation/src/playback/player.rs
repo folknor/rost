@@ -30,6 +30,21 @@ struct PlaybackStop {
     socket: Option<UnixStream>,
 }
 
+impl PlaybackStop {
+    fn finish(stop: &Mutex<Self>, report: impl FnOnce()) {
+        let stopping = {
+            let mut state = stop
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.socket = None;
+            state.stopping
+        };
+        if !stopping {
+            report();
+        }
+    }
+}
+
 impl AudioPlayer {
     pub fn new(clip: &SoundClip, output: DeviceChoice, volume: f32) -> Self {
         info!(?output, volume, "Audio playback ready");
@@ -76,19 +91,14 @@ impl AudioPlayer {
                     let sink = devices::choose(&mut connection, Direction::Playback, &output, previous.name())?;
                     connection.play(selected.insert(sink), &audio, rate, &mut routed_sink)
                 });
-                let mut stop = stop
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                stop.socket = None;
-                if let Err(e) = result
-                    && !stop.stopping
-                {
+                PlaybackStop::finish(&stop, || {
+                    let Err(e) = result else { return };
                     if let Some(sink) = routed_sink.map(Target::Named).as_ref().or(selected.as_ref()) {
                         warn!(%sink, error = %format_args!("{e:#}"), "Could not play the sound");
                     } else {
                         warn!(?output, error = %format_args!("{e:#}"), "Could not select a speaker");
                     }
-                }
+                });
                 selected.unwrap_or(previous)
             });
         match spawned {
@@ -126,6 +136,34 @@ impl Drop for AudioPlayer {
 mod tests {
     use super::*;
     use anyhow::Result;
+
+    #[test]
+    fn blocked_log_writer_leaves_stop_available() {
+        let stop = Mutex::new(PlaybackStop::default());
+        let (entered, writing) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let blocked = Mutex::new(blocked);
+        std::thread::scope(|scope| {
+            let state = &stop;
+            scope.spawn(move || {
+                let subscriber = tracing_subscriber::fmt()
+                    .with_writer(move || {
+                        entered.send(()).expect("test is waiting");
+                        let blocked = blocked.lock().expect("one writer");
+                        blocked.recv().expect("release");
+                        std::io::sink()
+                    })
+                    .finish();
+                tracing::subscriber::with_default(subscriber, || {
+                    PlaybackStop::finish(state, || warn!("Playback failed"));
+                });
+            });
+            writing.recv().expect("log writer");
+            let available = stop.try_lock().is_ok();
+            release.send(()).expect("writer is waiting");
+            assert!(available);
+        });
+    }
 
     /// Against a real sound server, like the one in `audio::tests`.
     #[test]

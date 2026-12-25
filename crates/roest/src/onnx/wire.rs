@@ -37,7 +37,7 @@ impl<'a> Fields<'a> {
             error.offset = Some(self.start);
             error
         })?;
-        let field = self.read_value(key & 7).map_err(|mut error| {
+        let field = self.read_value(key).map_err(|mut error| {
             error.offset = Some(self.start);
             error.field_path.push(key >> 3);
             error
@@ -64,8 +64,12 @@ impl<'a> Fields<'a> {
         })
     }
 
-    fn read_value(&mut self, wire_type: u64) -> Result<Field<'a>> {
-        let field = match wire_type {
+    fn read_value(&mut self, key: u64) -> Result<Field<'a>> {
+        let number = key >> 3;
+        if !(1..(1 << 29)).contains(&number) {
+            return error(format!("invalid protobuf field number {number}"));
+        }
+        let field = match key & 7 {
             0 => Field::Varint(varint(&mut self.rest)?),
             1 => Field::Fixed64(self.array()?),
             2 => {
@@ -179,6 +183,26 @@ mod tests {
             found.push(field);
         }
         Ok(found)
+    }
+
+    #[test]
+    fn field_numbers_have_29_bits_and_start_at_one() {
+        let legal = [0x08, 0, 0xf8, 0xff, 0xff, 0xff, 0x0f, 0];
+        assert_eq!(
+            all(&legal),
+            Ok(vec![
+                (1, Field::Varint(0)),
+                ((1 << 29) - 1, Field::Varint(0))
+            ])
+        );
+        for (key, number) in [
+            (&[0, 0][..], 0),
+            (&[0x80, 0x80, 0x80, 0x80, 0x10, 0][..], 1 << 29),
+        ] {
+            let error = all(&[&legal[..], key].concat()).expect_err("invalid number");
+            assert_eq!(error.offset, Some(legal.len()));
+            assert_eq!(error.field_path, [number]);
+        }
     }
 
     #[test]

@@ -7,6 +7,8 @@ return {
     encode = {
         best_pass_us = true,
         build = true,
+        decoder_weights = false,
+        encoder_weights = false,
         frames = true,
         load_us = true,
         mel_us = true,

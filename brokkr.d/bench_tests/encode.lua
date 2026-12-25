@@ -36,6 +36,16 @@ test("the defaults reach the harness on warm files, and there is no verdict", fu
     assert(r.record.positions == 1447 and r.record.pass_us[2] == 502, "wrong record")
 end)
 
+test("the record keeps separate encoder and projection settings", function()
+    local result = report(130)
+    result.encoder_weights = "f32"
+    result.decoder_weights = "as-stored"
+    local r = run { bench = "encode", params = { "--encoder-weights", "f32" },
+        calls = { { stdout = json.encode(result) } } }
+    assert(r.outcome == "completed", r.reason)
+    assert(r.record.encoder_weights == "f32" and r.record.decoder_weights == "as-stored")
+end)
+
 test("a harness that leaves something out or runs too few passes fails the run", function()
     local cut = report(130)
     cut.mel_us = nil

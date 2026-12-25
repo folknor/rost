@@ -30,7 +30,7 @@ pub(super) fn connected<T: Send + 'static>(
     Ok((connection, thread))
 }
 
-pub(super) fn finish<T>(thread: JoinHandle<Result<T>>) -> Result<T> {
+pub fn finish<T>(thread: JoinHandle<Result<T>>) -> Result<T> {
     thread
         .join()
         .map_err(|_| anyhow::anyhow!("The fake server panicked"))?
@@ -174,13 +174,22 @@ pub(super) const MONITOR: (&str, &str, bool) =
 
 /// A connection that records from a microphone, and the server behind it.
 pub fn recording() -> Result<(Recording, FakeServer)> {
-    let (connection, server) = connected(|mut fake| {
-        fake.answer_record(&[MIC], Some(MIC.0), None)?;
-        fake.expect(Command::CorkRecordStream, |w| w)?;
-        Ok(fake)
-    })?;
+    let (connection, server) = recording_server(|_| Ok(()))?;
     let (recording, _) = connection.record(&named(MIC.0))?;
     Ok((recording, finish(server)?))
+}
+
+/// Let the server send early audio before acknowledging the uncork.
+pub fn recording_server(
+    before_reply: impl FnOnce(&mut FakeServer) -> Result<()> + Send + 'static,
+) -> Result<(Connection, JoinHandle<Result<FakeServer>>)> {
+    connected(move |mut fake| {
+        fake.answer_record(&[MIC], Some(MIC.0), None)?;
+        let (sequence, _) = fake.read_command(Command::CorkRecordStream)?;
+        before_reply(&mut fake)?;
+        fake.send(Writer::new(Command::Reply, sequence))?;
+        Ok(fake)
+    })
 }
 
 pub(super) fn named(name: &str) -> Target {

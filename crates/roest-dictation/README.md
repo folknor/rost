@@ -143,8 +143,12 @@ last one is typed. They are typed in order.
 If part of a dictation could not be transcribed, røst types `[...]` in its place and logs why. If the
 microphone disappears, røst types what it heard until then and keeps trying to open it again.
 
-Ctrl+C stops røst and drops what is not typed yet. If `ydotool` has already begun, it can go on typing after
-røst has stopped.
+Ctrl+C stops røst and drops what is not typed yet. røst checks for it right before it starts `ydotool`. Once
+it has passed that check, `ydotool` can go on typing after røst has stopped. If the part of røst that types
+or shows the text fails, røst stops listening too.
+
+røst discards what `ydotool` prints, to keep dictated text out of the log. If the log says that `ydotool`
+failed, `ydotool type hello` shows why.
 
 ## Configuration
 

@@ -18,12 +18,14 @@ struct Script {
     recording: Recording,
     partial: FrameBuffer,
     text: TextState,
+    shown: Option<Snapshot>,
 }
 
 fn live() -> Script {
     Script {
         recording: Recording::open_ended(Threshold::default()),
         partial: FrameBuffer::default(),
+        shown: None,
         text: TextState::new(false, Some(PreviewPolicy::default().agreement)),
     }
 }
@@ -81,8 +83,12 @@ impl Script {
         self.text.job(self.recording.boundary())
     }
 
-    fn snapshot(&self) -> Snapshot {
-        self.text.snapshot(self.recording.boundary())
+    fn snapshot(&mut self) -> Snapshot {
+        let view = self
+            .text
+            .snapshot(self.recording.boundary(), self.shown.as_ref());
+        self.shown = Some(view.clone());
+        view
     }
 
     fn apply(&mut self, job: &Job, transcript: &Transcript) {
@@ -294,14 +300,16 @@ fn previews_cover_speech_in_order_with_bounded_work() {
     let job = live.job().expect("next preview");
     assert!(job.range().start > 0 && job.range().end == 785 * FRAME_SAMPLES);
     live.fail(&job);
-    let retry = live.job().expect("retry");
+    assert!(live.job().is_none());
+    live.push_frames(&[SPEECH]);
+    let retry = live.job().expect("longer preview");
     live.apply(&job, &said(&job.range()));
     assert_eq!(live.snapshot().tentative, snapshot.tentative);
     live.apply(&retry, &said(&retry.range()));
     assert_eq!(retry.range().start, 780 * FRAME_SAMPLES);
     assert_ne!(live.snapshot().tentative, snapshot.tentative);
     live.end();
-    let whole = 0..785 * FRAME_SAMPLES;
+    let whole = 0..786 * FRAME_SAMPLES;
     assert_eq!(run_all(&mut live), [whole]);
 }
 
@@ -656,4 +664,77 @@ fn completing_a_request_does_not_revoke_it() {
     drop(live);
     assert!(!preview.cancelled());
     assert!(!piece.cancelled());
+}
+
+#[test]
+fn a_second_cut_cannot_publish_a_partial_replacement() {
+    let mut live = live();
+    live.push_frames(&[SPEECH; 800]);
+    run_all(&mut live);
+    let published = live.snapshot();
+    assert_eq!(published.tentative_range, Some(0..800 * FRAME_SAMPLES));
+
+    live.push_frames(&[SPEECH; PIECE_FRAMES - 800]);
+    let first = live.job().expect("first cut");
+    live.apply(&first, &said(&first.range()));
+    let partial = live.job().expect("part of the remaining speech");
+    assert!(partial.is_preview());
+    assert!(partial.range().end < 800 * FRAME_SAMPLES);
+    live.apply(&partial, &said(&partial.range()));
+    assert_eq!(live.snapshot(), published);
+
+    live.push_frames(&vec![SPEECH; first.range().len() / FRAME_SAMPLES]);
+    let second = live.job().expect("second cut");
+    assert!(!second.is_preview());
+    assert_eq!(live.snapshot(), published);
+    live.apply(&second, &said(&second.range()));
+    assert_eq!(live.snapshot(), published);
+    run_all(&mut live);
+    let replacement = live.snapshot();
+    assert_eq!(replacement.committed_range, Some(second.range()));
+    let range = replacement.tentative_range.expect("remaining speech");
+    assert_eq!(range.start, second.range().end);
+}
+
+#[test]
+fn a_failed_catch_up_window_is_passed_over_and_never_repeated() {
+    let mut live = live();
+    live.push_frames(&[SPEECH; 500]);
+    let preview = live.job().expect("bounded preview");
+    live.push_frames(&[SPEECH; 10]);
+    live.fail(&preview);
+    let next = live.job().expect("the speech after it");
+    assert_eq!(next.range(), preview.range().end..510 * FRAME_SAMPLES);
+    // This one ends with the audio, so it waits for more. Neither comes back.
+    live.fail(&next);
+    assert!(live.job().is_none());
+    live.push_frames(&[SPEECH]);
+    let longer = live.job().expect("a longer window");
+    assert_eq!(longer.range(), next.range().start..511 * FRAME_SAMPLES);
+    live.apply(&longer, &said(&longer.range()));
+    let shown = live.snapshot();
+    assert_eq!(shown.tentative, said(&longer.range()).text());
+    assert_eq!(shown.tentative_range, Some(longer.range()));
+    live.push_frames(&[SPEECH; PIECE_FRAMES - 511]);
+    let cut = live.job().expect("cut takes priority");
+    assert!(!cut.is_preview());
+    live.apply(&cut, &said(&cut.range()));
+    assert!(live.job().expect("new piece").is_preview());
+}
+
+#[test]
+fn two_quiet_cuts_keep_the_published_speech_without_any_final_jobs() {
+    let mut live = live();
+    live.push_frames(&[QUIET; 640]);
+    live.push_frames(&[SPEECH; PIECE_FRAMES - 641]);
+    run_all(&mut live);
+    let published = live.snapshot();
+    assert!(!published.tentative.is_empty());
+
+    live.push_frames(&[SPEECH; 321]);
+    assert_eq!(live.recording.boundary().open(), 633 * FRAME_SAMPLES);
+    assert!(live.text.pieces().next().is_none());
+    assert_eq!(live.snapshot(), published);
+    run_all(&mut live);
+    assert_ne!(live.snapshot(), published);
 }

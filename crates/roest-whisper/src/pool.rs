@@ -32,8 +32,8 @@ const SPIN_HARD: Duration = Duration::from_micros(50);
 type Task<'a> = dyn Fn(usize) + Sync + 'a;
 
 /// The state of the current loop in one word, so that joining it and finding it open is one step:
-/// the loop's number in the upper half, then a bit that is set while workers may join, then how many
-/// are inside.
+/// the loop number in the upper half, the open and region bits, then the
+/// number of workers inside. Only workers join, so Pool::new bounds that count.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Word(u64);
 
@@ -71,7 +71,7 @@ struct Shared {
     job: Published,
     /// The next index of the loop to hand out.
     next: AtomicUsize,
-    /// What the first task to panic panicked with.
+    /// The first worker panic, used only if the caller did not panic.
     panic: PanicSlot,
     /// For the caller, to wait until the workers inside have left. Parking it instead would swallow
     /// wakeups that the program around it sends to its thread.
@@ -98,8 +98,8 @@ impl Shared {
         Word(self.word.load(order))
     }
 
-    /// Runs tasks until none are left. A panic is kept for the caller and ends the loop early.
-    fn work(&self, count: usize, task: &Task<'_>) {
+    /// Runs tasks until none are left. A panic ends the loop early.
+    fn work(&self, count: usize, task: &Task<'_>) -> thread::Result<()> {
         let _task = enter_task();
         let result = catch_unwind(AssertUnwindSafe(|| {
             loop {
@@ -110,10 +110,10 @@ impl Shared {
                 task(index);
             }
         }));
-        if let Err(payload) = result {
+        if result.is_err() {
             self.next.store(count, Ordering::Relaxed);
-            self.panic.record(payload);
         }
+        result
     }
 
     /// Joins the loop of `word` if it is still open, and helps to finish it.
@@ -128,7 +128,10 @@ impl Shared {
         }
         // SAFETY: the acquire above joined the loop. `close` waits until
         // we leave below before the caller can end the publication.
-        unsafe { self.job.with_job(|count, task| self.work(count, task)) };
+        let result = unsafe { self.job.with_job(|count, task| self.work(count, task)) };
+        if let Err(payload) = result {
+            self.panic.record(payload);
+        }
         let before = Word(self.word.fetch_sub(1, Ordering::AcqRel));
         if !before.is_open() && before.inside() == 1 {
             // The caller may be waiting for exactly this. If it has not seen it yet, it holds this
@@ -226,6 +229,17 @@ pub struct Pool {
 impl Pool {
     /// A pool of `threads` threads, the caller of each loop counted as one.
     pub fn new(threads: NonZeroUsize) -> Result<Self> {
+        let requested = threads.get();
+        if (requested - 1) as u64 > Word::INSIDE {
+            return Err(Error::Threads {
+                requested,
+                worker: 0,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("the pool supports at most {} workers", Word::INSIDE),
+                ),
+            });
+        }
         let shared = Arc::new(Shared {
             word: AtomicU64::new(0),
             job: Published::default(),
@@ -240,21 +254,22 @@ impl Pool {
         });
         let mut pool = Self {
             shared,
-            workers: Vec::with_capacity(threads.get() - 1),
+            workers: Vec::new(),
             turn: Mutex::new(()),
-            region: Region::new(threads.get() - 1),
+            region: Region::new(),
         };
-        for i in 1..threads.get() {
+        for i in 1..requested {
             let shared = Arc::clone(&pool.shared);
             let worker = thread::Builder::new()
                 .name(format!("whisper-{i}"))
                 .spawn(move || shared.worker())
                 .map_err(|source| Error::Threads {
-                    requested: threads.get(),
+                    requested,
                     worker: i,
                     source,
                 })?;
             pool.workers.push(worker);
+            pool.region.add_worker();
         }
         Ok(pool)
     }
@@ -267,9 +282,16 @@ impl Pool {
     /// calls have.
     ///
     /// If a task panics, the caller resumes the panic once all borrows have
-    /// returned. Inside a task, a nested loop runs on the current thread.
+    /// returned. The caller's panic wins over any worker panic. Inside a
+    /// task, a nested loop runs on the current thread.
     pub fn run(&self, count: usize, task: &Task<'_>) {
-        if self.workers.is_empty() || IN_TASK.get() || (count <= 1 && !self.in_region()) {
+        // Between phases a callback may enter another pool whose owner is
+        // in turn calling us. Never wait for a second turn while holding one.
+        if count <= 1
+            || self.workers.is_empty()
+            || IN_TASK.get()
+            || (region::owned() && !self.in_region())
+        {
             let _task = enter_task();
             (0..count).for_each(task);
             return;
@@ -280,7 +302,11 @@ impl Pool {
             self.region.phase(count, task);
             return;
         }
-        self.dispatch(count, task, false, || self.shared.work(count, task));
+        self.dispatch(count, task, false, || {
+            if let Err(payload) = self.shared.work(count, task) {
+                resume_unwind(payload);
+            }
+        });
     }
 
     fn dispatch<R>(
@@ -444,6 +470,19 @@ mod tests {
     }
 
     #[test]
+    fn too_many_workers_are_rejected_before_starting_any() {
+        let overflow = usize::try_from(Word::INSIDE).expect("30 bits") + 2;
+        for count in [overflow, usize::MAX] {
+            let threads = NonZeroUsize::new(count).expect("positive");
+            assert!(matches!(
+                Pool::new(threads),
+                Err(Error::Threads { requested, worker: 0, source })
+                    if requested == count && source.kind() == std::io::ErrorKind::InvalidInput
+            ));
+        }
+    }
+
+    #[test]
     fn every_index_runs_once() {
         for threads in [1, 2, 5] {
             let pool = pool(threads);
@@ -528,6 +567,56 @@ mod tests {
             std::mem::forget(payload);
             check(&pool, 100);
         }
+    }
+
+    #[test]
+    fn the_callers_panic_wins_even_when_the_worker_panics_first() {
+        let pool = pool(2);
+        let caller = thread::current().id();
+        let barrier = std::sync::Barrier::new(2);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            pool.run(2, &|_| {
+                barrier.wait();
+                if thread::current().id() != caller {
+                    panic!("worker");
+                }
+                // The worker records its panic before leaving the loop.
+                while pool.shared.word(Ordering::Acquire).inside() != 0 {
+                    thread::yield_now();
+                }
+                panic!("caller");
+            });
+        }));
+        let payload = result.expect_err("both panicked");
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"caller"));
+        check(&pool, 10);
+    }
+
+    #[test]
+    fn region_owners_run_each_others_loops_inline() {
+        let a = pool(2);
+        let b = pool(2);
+        let ready = std::sync::Barrier::new(2);
+        let run = |outer: &Pool, inner: &Pool| {
+            outer.region(|| {
+                let here = thread::current().id();
+                ready.wait();
+                inner.region(|| {
+                    let mut data = [0; 2];
+                    inner.for_each_chunk(&mut data, 1, &|i, chunk| {
+                        assert_eq!(thread::current().id(), here);
+                        assert!(IN_TASK.get());
+                        chunk[0] = i + 1;
+                    });
+                    assert_eq!(data, [1, 2]);
+                });
+                check(outer, 10);
+            });
+        };
+        thread::scope(|scope| {
+            scope.spawn(|| run(&a, &b));
+            run(&b, &a);
+        });
     }
 
     #[test]

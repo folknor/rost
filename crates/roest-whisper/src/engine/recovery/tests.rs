@@ -54,6 +54,40 @@ const HALVES: Split = Split {
 };
 
 #[test]
+fn a_quieter_dip_without_activity_on_the_left_cannot_hide_a_pause() {
+    for (length, first, second) in [(3025_usize, 2020, 2500), (1200, 410, 700)] {
+        let samples: Vec<f32> = (0..length)
+            .flat_map(|i| {
+                let level = if (first - 10..first + 10).contains(&i) {
+                    0.0
+                } else if (second - 10..second + 10).contains(&i) {
+                    0.001
+                } else if i < first || i.is_multiple_of(2) {
+                    1.0
+                } else {
+                    0.01
+                };
+                [level; SAMPLES_PER_FRAME]
+            })
+            .collect();
+        let power = Power::new(&samples);
+        assert_eq!(
+            power.quietest(first..=second, true),
+            Some(Frames::new(first))
+        );
+        if length == 3025 {
+            assert_eq!(
+                power.quietest(2000..=2600, false),
+                Some(Frames::new(second))
+            );
+        } else {
+            let split = Split::find(&original(300, " test"), window(0), &samples);
+            assert_eq!(split.map(|s| s.left), Some(Frames::new(second)));
+        }
+    }
+}
+
+#[test]
 fn a_split_covers_what_was_heard_on_the_clock_of_the_clip() {
     let decoded = original(300, " one two");
     let samples = [vec![0.0; 70 * SAMPLES_PER_FRAME], audio()].concat();

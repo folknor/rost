@@ -18,30 +18,6 @@ the released models produce the extreme values. Each entry names the scopes that
 are relative to `crates/roest-whisper/src`. T40 is the timestamp at 40 frames of 10 ms, EOT the end token. More engine
 findings are in `notes/bugs.md`.
 
-## ENG-001 - A beam can drop a better live text because endings take its candidate slots
-
-Reported by search. The performance hunt had noted the same shortage.
-
-**Claim.** `BeamWidth` promises the likeliest continuations, and `decoding/search.rs` separates finished texts from the
-width of live ones.
-
-**Failure.** `RankRequest::count` in `token_model/scoring.rs` takes width plus one candidates per parent, assuming one
-can end. `Rules::merge_endings` deliberately keeps two endings after words that follow a finished segment: EOT discards
-the unfinished suffix and advances to the previous close, while a closing timestamp at the clip end keeps it. Both take
-slots, and `Attempt::pick` separates endings from survivors only after the list is cut. Raw and tiled paths both do
-this, and the tiled one also truncates each prefix tile before the merge.
-
-**Witness.** Width 3, a 100-frame window, fallback off. Live prefixes `A T40 T40 D`, `B T40 T40 D`, `C T40 T40 D` have
-probabilities 0.98, 0.015 and 0.005. The first parent gives EOT 0.30, T92 0.25, X 0.20, Y 0.15, Z 0.10. Only the first
-four reach the search, so it continues with X, Y and a child of B, losing Z with joint probability 0.098 against at
-most 0.015. Let X and Y lead to diffuse rows and Z continue nearly certainly: a Z path of 12 tokens averages about
--0.194, better than the first EOT at -0.245, and is never scored. The test
-`an_ending_that_finishes_the_segment_stays_next_to_one_that_does_not` checks the endings alone.
-
-**Direction.** Supply enough candidates for the wanted number of survivors, by lazy refill or separate lists with an
-ordered merge. Repetition can stop a word candidate too, so budgeting for two endings is another assumption. Compare
-both paths with an exhaustive single step, including a parent that loses its place.
-
 ## ENG-002 - Recovery can replace a complete text with a half stopped by a loop
 
 Reported by search.
@@ -131,29 +107,8 @@ gain, a single bias of 1 and those values in the matching embedding column.
 parent, use the same form for `probability()` and for group comparisons, and test invariance to a common offset on both
 paths. It can share an implementation with ENG-004.
 
-## ENG-006 - Vector attention overflows on finite values
-
-Reported by encoder and decoder step.
-
-**Claim.** `window_attention` and `attention` compute scaled dot-product attention, with the scalar version as the
-reference.
-
-**Failure.** The scalar version normalizes first. The vector versions sum unnormalized values and divide last. In the
-encoder that starts above 64 positions, in `flash_body` and `sum_values`. In the decoder it starts above 256, in the
-three pieces from `Split::of` and `merge_body`. A constant value of 1e37 with zero queries and keys passes the f32 limit
-on the 35th addition: infinity at 65 encoder positions, or 257 decoder positions, where the answer is 1e37. With 2e36
-only the decoder's merge overflows. It does not depend on threads.
-
-**Reach.** Finite float weights can produce it: zero QKV weights and a value bias of 1e37. A zero output projection then
-gives NaN. `flash_matches_scalar_across_tiles` uses tiny values.
-
-**Direction.** Keep the fast path, and recompute affected heads with wider or normalized accumulation on a nonfinite
-partial sum, independent of thread placement. Test 64/65 and 256/257 on each ISA, a later higher maximum, and both
-schedules.
-
-The hygiene hunt (encoder) adds a second case in the same loops: if every score in the first tile or piece is negative
-infinity and a later one is finite, the rescaling subtracts infinity from infinity and gives NaN. The scalar version
-handles it. Encoder keys are not normally masked, so this needs exceptional scores.
+Seen later in `decoding/search.rs`: candidate sums are computed as `parent + score - total`, which can erase the parent's
+score. A parent at -10 with score and total both at `f32::MAX` becomes zero. `parent + (score - total)` keeps it.
 
 ## ENG-007 - Layer normalization makes a strong signal from a flat row
 
@@ -202,38 +157,6 @@ than A, B. Rewinding beyond the prompt can also succeed after greedy steps and f
 prefill length that only shrinks, or keep the prompt immutable and branch from it. Test a second rewind after regrowth,
 also after beams collapse.
 
-## ENG-010 - A suitable pause is missed when a quieter one does not qualify
-
-Reported by search.
-
-**Claim.** `reference/whisper-tunables.md`, the crate readme and `Timing::Recover` say that a window that would leave 11
-to 99 frames ends at a pause between 20 and 26 s if there is a suitable one.
-
-**Failure.** `Power::quietest` in `engine/pause.rs` takes one global minimum, earliest on ties, and only then checks
-activity on both sides. A failure discards the whole range.
-
-**Witness.** 3025 frames, full context: amplitude 1 up to 2010, zero for 20 frames, then alternating 1 and 0.01 with 20
-zero frames centered on 2500. The first minimum, 2020, fails on its left side. 2500 passes everything but is never
-tried, leaving a 25-frame tail instead of 525. The middle-third search in `Split::find` has the same order.
-
-**Direction.** Try centers by rising energy, then time, until one qualifies. If the veto is intended, document it.
-
-## ENG-011 - A very large thread count panics instead of returning an error
-
-Reported by encoder, search and threads.
-
-`EngineOptions::threads` takes any `NonZeroUsize`, and `Error::Threads` is for failure to start the pool. With the
-maximum, `Vec::with_capacity(threads.get() - 1)` in `Pool::new` panics on capacity before any thread starts, also
-through the bench feature's `Compute::with_level`. `Region::new` allocates a signal per requested worker up front. An
-ordinary spawn failure is handled correctly.
-
-Related (threads): `Word::INSIDE` has 30 bits and nothing checks that the workers fit. At 2^30 the count would read zero,
-which is what lets `close` retire a borrowed job, so the bound is missing from the unsafe argument. The comment on
-`Word` also omits the REGION bit.
-
-Validate the count against the representation, return an error, and reserve fallibly or in proportion to threads
-started.
-
 ## ENG-012 - The default thread count reads the wrong thread's CPU mask
 
 Reported by threads.
@@ -256,38 +179,13 @@ one failure and zero halves, the same as a failure before either ran. The number
 benchmark report. The kept text is correct. `work_adds_up_the_windows_and_the_spectrogram` encodes the pair convention.
 Either record completed work per half, or document the number as halves of pairs that both decoded.
 
-## ENG-014 - The speech rate check overflows
-
-Reported by search and live.
-
-`transcript::fits_speech_rate` multiplies in `usize` and promises that text without letters always fits.
-`fits_speech_rate("", usize::MAX)` panics with overflow checks. On 32-bit targets, 214,748,365 samples, about 3 h 44 min,
-wrap to 4, so one letter fails, and 268,436 letters wrap to 8704 and fit in one second. Ordinary pieces on our machines
-are far below. Use wider arithmetic for both products and test each at its limit.
-
-## ENG-015 - Converting a large frame count to a duration overflows
-
-Reported by search. `Frames::duration` multiplies by 10 in u64 first. `Frames::new(1usize << 63)` gives zero or panics,
-though the duration fits. It concerns values a caller makes, not real clips. Use quotient and remainder.
-
-## ENG-016 - Sampling at an extreme temperature loses a valid choice
-
-Reported by search. `TemperatureLadder::new` accepts any finite positive temperature. In `draw`, scores of f32::MAX and
--f32::MAX at temperature f32::MAX should differ by -2, but the f32 subtraction gives negative infinity and mass zero
-rather than about 0.119. Widen before subtracting.
-
 ## ENG-017 - The prompt is split differently from the tokenizer it names
 
 Reported by search.
 
-`vocab.rs::split` gives the exact GPT-2 pattern with Unicode categories L and N, but `class` uses Rust's broader
-alphabetic property first. U+2160, category Nl, and U+05B0, outside L, are treated as letters. Space, A, U+2160, B should
-be three parts and becomes one, so merges can cross and the token count, and thus the length check, can change. Which
-merges exist in the installed models was not checked. Match the tables or document the approximation, and test the
-boundaries.
-
-Cost, separate: the length check runs after full tokenization, and `merge` is quadratic on a very long repeated letter. A
-bound from the longest piece can reject hopeless prompts early.
+The difference is now smaller and documented. What remains is cost: the length check runs after full tokenization, and
+`merge` in `vocab.rs` is quadratic on a very long repeated letter. A bound from the longest piece can reject hopeless
+prompts early, but on its own loses the exact count that the `PromptLength` error reports.
 
 ## ENG-018 - A preview without a window throws away the remembered words
 
@@ -307,14 +205,6 @@ Reported by encoder and decoder step. No caller does this today.
 three-row input, `slice(0, 1).slice(0, 2)` succeeds and returns the discarded second row. The type separates streams, so
 check the count against the parent view.
 
-## ENG-020 - Which panic wins depends on the kind of parallel loop
-
-Reported by threads. No lost notification and no escaped borrow.
-
-`Published::publish` says that a caller panic takes precedence. In an ordinary loop, caller and worker both store into
-one slot and the first wins, as `Shared::panic` describes. In a region the caller's panic wins. Both paths deliberately
-forget the losing payload, which leaks what it owns. Document the choice, or separate the caller's outcome in both.
-
 ## ENG-021 - Some supported tensor formats cannot be combined, and the public docs do not say so
 
 Reported by encoder.
@@ -330,6 +220,12 @@ a new stack, but only the quantized flag is compared.
 Reported by threads as a qualification. The readme says other architectures use plain Rust kernels. `pool.rs` uses
 `AtomicU64` unconditionally, so targets without it cannot compile the crate, even for one thread. The aarch64 check does
 not cover this. Our x86_64 machines are unaffected.
+
+## ENG-024 - More unit conversions overflow on extreme values
+
+Found while fixing `Frames::duration`. In `units.rs`, `Frames::from_secs`, `Frames::samples`, `Positions::frames` and
+`Positions::samples` can overflow for values a caller makes. Their return types cannot hold every result, so it takes
+checked conversions or documented limits.
 
 ## ENG-023 - Comments and documents that do not match the engine
 

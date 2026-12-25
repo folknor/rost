@@ -15,10 +15,14 @@
 set -eu
 sitting=$(realpath "$1")
 cd "$(dirname "$0")"
+. ./stage.sh
+
+test "${sitting##*/}" = 20170110-095504.wav
+ffprobe -v error -show_entries stream=codec_name,sample_rate,channels -of csv=p=0 "$sitting" |
+    grep -Fx "pcm_s16le,48000,2"
 
 cut() {
-    ffmpeg -hide_banner -loglevel error -y -ss "$2" -to "$3" -i "$sitting" \
-        -ar 16000 -ac 1 -c:a pcm_s16le -map_metadata -1 -fflags +bitexact -flags:a +bitexact "$1.wav"
+    render "$1" -ss "$2" -to "$3" -i "$sitting"
 }
 
 # Margunn Ebbesen, Northern Norway, one sentence.
@@ -31,3 +35,4 @@ cut npsc-short-east 10716.627 10719.714
 cut npsc-window 11082.322 11107.752
 # Jorodd Asphjell, Trøndelag, six sentences: needs at least two windows.
 cut npsc-long 9686.454 9731.760
+verify

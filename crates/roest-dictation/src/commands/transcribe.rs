@@ -21,14 +21,53 @@ pub(crate) fn run_transcribe(path: &std::path::Path, config: &config::Config) ->
         threshold: vad_config.speech_threshold,
     };
     let decoders = stt::decoders(config.stt()?, false)?;
-    let mut abandoned = None;
+    let mut result = Err(anyhow::anyhow!("The transcription ended without a result"));
     stt::run_file(source, decoders, &samples, |update| match update {
-        Update::Done { text, .. } => report::line(format_args!("{}", text.render(stt::GAP_MARK))),
-        Update::Abandoned { reason, .. } => abandoned = Some(reason),
+        Update::Done { text, .. } => {
+            result = finish(&text, |line| report::line(format_args!("{line}")));
+        }
+        Update::Abandoned { reason, .. } => {
+            result = Err(anyhow::anyhow!("The transcription was abandoned: {reason}"));
+        }
         _ => {}
     });
-    match abandoned {
-        Some(reason) => anyhow::bail!("The transcription was abandoned: {reason}"),
-        None => Ok(()),
+    result
+}
+
+fn finish(text: &roest::transcribe::FinalText, print: impl FnOnce(&str)) -> Result<()> {
+    print(&text.render(stt::GAP_MARK));
+    if let Some((piece, error)) = text.failures().next() {
+        if text.has_text() {
+            anyhow::bail!("Partial transcription, piece {piece} failed: {error}");
+        }
+        anyhow::bail!("No text recovered, piece {piece} failed: {error}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use roest::transcribe::{FinalText, PieceText};
+    use roest_whisper::{Error, Frames};
+    use std::sync::Arc;
+
+    #[test]
+    fn gaps_survive_even_when_the_command_fails() {
+        let failure = PieceText::Failed(Arc::new(Error::Scores {
+            window_start: Frames::ZERO,
+            step: 7,
+            row: 2,
+        }));
+        let mut text = FinalText::default();
+        finish(&text, |line| assert_eq!(line, "")).expect("silence");
+        text.pieces.push(failure);
+        let error = finish(&text, |line| assert_eq!(line, "[...]")).expect_err("failed");
+        assert!(error.to_string().contains("No text recovered"));
+        text.pieces.push(PieceText::Text("Hei".into()));
+        let error = finish(&text, |line| assert_eq!(line, "[...] Hei")).expect_err("partial");
+        assert!(error.to_string().contains("Partial transcription"));
+        text.pieces.remove(0);
+        finish(&text, |line| assert_eq!(line, "Hei")).expect("complete");
     }
 }

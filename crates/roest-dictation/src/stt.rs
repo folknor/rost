@@ -3,7 +3,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use roest::live::{Decoders, Dictation, PreviewPolicy, Settings, Source, Update};
 use roest::transcribe::{FinalText, Note, policy};
-use roest_whisper::{Cancel, Engine, EngineOptions, Prompt, TranscribeOptions};
+use roest_whisper::{Cancel, Engine, EngineOptions, GrowingClip, Prompt, TranscribeOptions};
 use tracing::{debug, info, warn};
 
 use crate::config::SttConfig;
@@ -15,9 +15,7 @@ pub const GAP_MARK: &str = "[...]";
 /// Load a GGML whisper model, prepare the finals and, with `previews`, the
 /// previews, and try them on a second of silence.
 ///
-/// That runs the same code with the same settings as a short dictation. If
-/// it fails, the command does not start, and the first dictation does not wait
-/// for anything that is only set up once.
+/// A failed decode stops startup. Silence may leave no draft to verify.
 pub fn decoders(config: &SttConfig, previews: bool) -> Result<Arc<Decoders>> {
     let model_path = &config.model_path;
     info!(path = %model_path.display(), "Loading whisper model");
@@ -33,14 +31,25 @@ pub fn decoders(config: &SttConfig, previews: bool) -> Result<Arc<Decoders>> {
         .context("Cannot prepare whisper options")?;
 
     info!("Warming up whisper model with 1s of silence");
+    let silence = [0.0; crate::SAMPLE_RATE];
+    if let Some(options) = decoders.preview_options() {
+        // Twice on one clip, as when it grows.
+        let mut clip = GrowingClip::default();
+        for chunk in silence.chunks(crate::SAMPLE_RATE / 2) {
+            clip.append(chunk);
+            let preview = decoders
+                .engine()
+                .preview(&clip, 0..clip.samples().len(), options, Cancel::never())
+                .context("The whisper preview failed")?;
+            for window in &preview.windows {
+                log(Note::Window(window));
+            }
+        }
+    }
     // One decode, without the retry, as a short dictation's first decode.
     let report = decoders
         .engine()
-        .transcribe(
-            &[0.0; crate::SAMPLE_RATE],
-            decoders.final_options(),
-            Cancel::never(),
-        )
+        .transcribe(&silence, decoders.final_options(), Cancel::never())
         .context("The whisper model does not work")?;
     for window in &report.windows {
         log(Note::Window(window));

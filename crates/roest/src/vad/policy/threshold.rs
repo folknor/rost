@@ -33,7 +33,7 @@ impl Threshold {
         // so even a low speech threshold admits quiet.
         if probability.get() >= self.0 {
             Verdict::Speech
-        } else if probability.get() < (self.0 - 0.15).max(self.0 / 2.0) {
+        } else if probability.get() < self.0 - 0.15 || 2.0 * probability.get() < self.0 {
             Verdict::Quiet
         } else {
             Verdict::Unsure
@@ -63,6 +63,12 @@ mod tests {
         let low = Threshold::new(0.1).expect("a threshold");
         assert_eq!(low.verdict(Score::heard(0.049)), Verdict::Quiet);
         assert_eq!(low.verdict(Score::heard(0.05)), Verdict::Unsure);
+    }
+
+    #[test]
+    fn zero_is_quiet_even_at_the_smallest_threshold() {
+        let tiny = Threshold::new(f32::from_bits(1)).expect("a threshold");
+        assert_eq!(tiny.verdict(Score::heard(0.0)), Verdict::Quiet);
     }
 
     #[test]

@@ -8,7 +8,8 @@ use crate::config::VadConfig;
 pub struct VadDiag {
     max_prob: f32,
     min_prob: f32,
-    frames: u32,
+    frames: usize,
+    failures: usize,
     window: crate::DiagWindow,
 }
 
@@ -18,6 +19,7 @@ impl Default for VadDiag {
             max_prob: 0.0,
             min_prob: 1.0,
             frames: 0,
+            failures: 0,
             window: crate::DiagWindow::default(),
         }
     }
@@ -30,19 +32,38 @@ impl VadDiag {
             self.frames += 1;
             self.max_prob = self.max_prob.max(prob);
             self.min_prob = self.min_prob.min(prob);
+        } else {
+            self.failures += 1;
         }
-        if self.window.advance(FRAME_SAMPLES) && self.frames != 0 {
-            info!(
-                max_prob = self.max_prob,
-                min_prob = self.min_prob,
-                frames = self.frames,
-                window_samples = crate::DiagWindow::SAMPLES,
-                "VAD diag"
-            );
-            self.max_prob = 0.0;
-            self.min_prob = 1.0;
-            self.frames = 0;
+        if self.window.advance(FRAME_SAMPLES) {
+            self.flush();
         }
+    }
+
+    pub fn flush(&mut self) {
+        let attempts = self.frames + self.failures;
+        if attempts == 0 {
+            return;
+        }
+        info!(
+            max_prob = (self.frames > 0).then_some(self.max_prob),
+            min_prob = (self.frames > 0).then_some(self.min_prob),
+            frames = self.frames,
+            attempts,
+            failed_frames = self.failures,
+            window_samples = attempts * FRAME_SAMPLES,
+            "VAD diag"
+        );
+        self.max_prob = 0.0;
+        self.min_prob = 1.0;
+        self.frames = 0;
+        self.failures = 0;
+    }
+}
+
+impl Drop for VadDiag {
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 
@@ -77,4 +98,23 @@ pub fn synthetic_probe(silero: &Silero) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_windows_close_and_partial_frames_are_counted_once() {
+        let mut diag = VadDiag::default();
+        for _ in 0..93 {
+            diag.frame(None);
+        }
+        assert_eq!(diag.failures, 93);
+        diag.frame(None);
+        assert_eq!(diag.failures, 0);
+        diag.frame(Some(0.5));
+        diag.flush();
+        assert_eq!(diag.frames, 0);
+    }
 }

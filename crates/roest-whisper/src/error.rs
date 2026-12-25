@@ -27,6 +27,7 @@ pub enum Error {
     /// The threads of the pool could not be started.
     Threads {
         requested: usize,
+        /// One-based worker number, or zero if the count itself was rejected.
         worker: usize,
         source: std::io::Error,
     },
@@ -49,6 +50,11 @@ impl fmt::Display for Error {
             Self::ModelFile { path, .. } => write!(f, "unusable model {}", path.display()),
             Self::UnknownLanguage(code) => write!(f, "unknown language code {code:?}"),
             Self::Options(what) => write!(f, "invalid option: {what}"),
+            Self::Threads {
+                requested,
+                worker: 0,
+                ..
+            } => write!(f, "cannot create a pool of {requested} threads"),
             Self::Threads {
                 requested, worker, ..
             } => write!(
@@ -157,7 +163,7 @@ impl fmt::Display for OptionError {
                 available,
             } => write!(
                 f,
-                "starting text needs {required} tokens, but the model text context holds {available}"
+                "the prompt and what starts a text without timestamps take {required} tokens, but the model text context holds {available}"
             ),
             Self::WrongEngine => f.write_str("options belong to another engine"),
         }
@@ -433,6 +439,18 @@ mod tests {
         assert_eq!(
             chain(&threads),
             ["cannot start worker 2 for a pool of 4 threads", "the cause"]
+        );
+        let rejected = Error::Threads {
+            requested: usize::MAX,
+            worker: 0,
+            source: cause(),
+        };
+        assert_eq!(
+            chain(&rejected),
+            [
+                format!("cannot create a pool of {} threads", usize::MAX),
+                "the cause".to_owned(),
+            ]
         );
         let io = Error::Io {
             operation: "open".into(),

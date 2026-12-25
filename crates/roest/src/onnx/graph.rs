@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use crate::fnv1a;
+use crate::onnx::interface::ValueInfo;
 use crate::onnx::tensor::Tensor;
 use crate::onnx::wire::Fields;
 use crate::onnx::{Data, Result, error};
@@ -35,8 +36,8 @@ pub struct Graph<'a> {
     /// Constants, under their own names.
     pub initializers: Vec<Tensor<'a>>,
     /// Older files list the initializers here too.
-    pub inputs: Vec<&'a str>,
-    pub outputs: Vec<&'a str>,
+    pub inputs: Vec<ValueInfo<'a>>,
+    pub outputs: Vec<ValueInfo<'a>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -167,8 +168,8 @@ impl<'a> Graph<'a> {
                 match number {
                     1 => graph.nodes.push(Node::read(field.bytes()?, depth)?),
                     5 => graph.initializers.push(Tensor::read(field.bytes()?)?),
-                    11 => graph.inputs.push(value_name(field.bytes()?)?),
-                    12 => graph.outputs.push(value_name(field.bytes()?)?),
+                    11 => graph.inputs.push(ValueInfo::read(field.bytes()?)?),
+                    12 => graph.outputs.push(ValueInfo::read(field.bytes()?)?),
                     _ => {}
                 }
                 Ok(())
@@ -293,21 +294,6 @@ impl<'a> Attribute<'a> {
     }
 }
 
-/// The name in the description of an input or output.
-fn value_name(message: &[u8]) -> Result<&str> {
-    let mut name = "";
-    let mut fields = Fields::of(message);
-    while let Some((number, field)) = fields.next()? {
-        fields.read(number, field, || {
-            if number == 1 {
-                name = field.text()?;
-            }
-            Ok(())
-        })?;
-    }
-    Ok(name)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,6 +308,21 @@ mod tests {
         bytes.push(u8::try_from(len).expect("small"));
         bytes.extend(content);
         bytes
+    }
+
+    #[test]
+    fn unknown_fields_are_skipped_only_with_legal_numbers() {
+        let mut file = field(7, &[0xf8, 0xff, 0xff, 0xff, 0x0f, 0]);
+        assert!(Model::read(&file).is_ok());
+        file.extend([0, 0]);
+        let error = Model::read(&file).expect_err("zero after graph");
+        assert_eq!(error.offset, Some(8));
+        assert_eq!(error.field_path, [0]);
+
+        let file = field(7, &field(1, &[0, 0]));
+        let error = Model::read(&file).expect_err("zero inside node");
+        assert_eq!(error.offset, Some(4));
+        assert_eq!(error.field_path, [7, 1, 0]);
     }
 
     #[test]
@@ -379,10 +380,8 @@ mod tests {
         assert_eq!(model.opsets, [opset]);
         let graphs = model.graph.all();
         assert_eq!(graphs.len(), 2);
-        assert_eq!(
-            (&graphs[0].inputs[..], &graphs[0].outputs[..]),
-            (&["x"][..], &["y"][..])
-        );
+        assert_eq!(graphs[0].inputs[0].name, "x");
+        assert_eq!(graphs[0].outputs[0].name, "y");
         let clip = &model.graph.nodes[0];
         assert_eq!(clip.inputs, ["x", "", "weight"]);
         assert_eq!(clip.attribute("axes"), Some(&Value::Ints(vec![3, 4])));

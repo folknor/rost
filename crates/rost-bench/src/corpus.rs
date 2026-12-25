@@ -14,6 +14,8 @@ use crate::wav;
 pub struct Key {
     #[serde(deserialize_with = "language")]
     pub language: Language,
+    // We size the corpus ourselves. Keeping clips and joins in memory across
+    // models and prompts costs little on our runs and avoids repeated reads.
     pub clips: Vec<Clip>,
 }
 

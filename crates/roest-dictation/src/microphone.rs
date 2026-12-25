@@ -14,35 +14,30 @@ pub(crate) fn listen(
     audio_stream: &mut audio::AudioStream,
     dictation: &mut Dictation,
     shutdown: &AtomicBool,
-    mut refresh: impl FnMut(),
 ) {
     receive_until_shutdown(
         audio_stream,
         shutdown,
         audio::AudioStream::recv,
-        |audio_stream, received| {
-            match received {
-                Ok(chunk) => match dictation.push(&chunk) {
-                    Ok(()) => {}
-                    Err(PushError::Overflow) => warn!(
+        |audio_stream, received| match received {
+            Ok(chunk) => match dictation.push(&chunk) {
+                Ok(()) => {}
+                Err(PushError::Overflow) => {
+                    warn!(
                         "Audio comes faster than it is handled. The dictation going on is cut short"
-                    ),
-                    Err(PushError::Stopped) => shutdown.store(true, Ordering::SeqCst),
-                },
-                Err(e) => {
-                    warn!(microphone = %audio_stream.device_name(), error = %format_args!("{e:#}"), "Audio interrupted. Opening the microphone again");
-                    dictation.lost();
-                    reopen_until_shutdown(
-                        shutdown,
-                        || audio_stream.reopen(),
-                        || {
-                            refresh();
-                            std::thread::park_timeout(REOPEN_INTERVAL);
-                        },
                     );
                 }
+                Err(PushError::Stopped) => shutdown.store(true, Ordering::SeqCst),
+            },
+            Err(e) => {
+                warn!(microphone = %audio_stream.device_name(), error = %format_args!("{e:#}"), "Audio interrupted. Opening the microphone again");
+                dictation.lost();
+                reopen_until_shutdown(
+                    shutdown,
+                    || audio_stream.reopen(),
+                    || std::thread::park_timeout(REOPEN_INTERVAL),
+                );
             }
-            refresh();
         },
     );
     info!("Stopping microphone capture");

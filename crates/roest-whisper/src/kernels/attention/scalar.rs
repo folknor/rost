@@ -25,6 +25,14 @@ pub(super) fn attention(pool: &Pool, queries: Rows<'_>, runs: &[Run<'_>], out: &
                     *out += score * value;
                 }
             }
+            if out.iter().any(|x| !x.is_finite()) {
+                let mut mean = super::wide::Mean::new(run.shape);
+                for at in 0..seen {
+                    let (key, value) = row(head, at);
+                    mean.add(dot(query, key), value);
+                }
+                mean.finish(out);
+            }
         }
     });
 }

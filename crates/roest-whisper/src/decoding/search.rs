@@ -30,6 +30,11 @@ const TAIL: usize = 32;
 /// has an entropy of at most ln 8 = 2.08, so the default threshold always rejects such a text.
 const LONGEST_PHRASE: usize = 8;
 
+// Ranking reserves one slot per parent for repetition. If the previous TAIL - 1 tokens
+// have periods p and q, both predict the same next token: the tokens p and q places
+// back each equal the one p + q places back (by periods q and p respectively).
+const _: () = assert!(2 * LONGEST_PHRASE < TAIL);
+
 /// A completed text, materialized only for ranking and output.
 #[derive(Default)]
 pub(super) struct Text {
@@ -167,7 +172,7 @@ pub(super) struct Attempt {
     live: Vec<Path>,
     // At most one beam width of survivors per depth, plus endings. Fewer than a
     // beam width have ended before the last step, which can end every candidate
-    // (up to width + 1 per parent). The text context bounds the depth.
+    // (including EOT, a clip ending and a repetition). The text context bounds the depth.
     arena: Vec<Node>,
     depth: usize,
     ended: Vec<Text>,
@@ -369,10 +374,14 @@ fn draw(
     random: &mut Random,
 ) -> std::result::Result<u32, InvalidScores> {
     let highest = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    // The difference first, so that a low temperature cannot overflow the highest score.
+    // Subtract before scaling for cold draws. Opposite finite extremes can overflow
+    // the difference in f32 even when a hot draw gives both tokens appreciable mass.
+    let highest = f64::from(highest);
+    let temperature = f64::from(temperature);
+    #[allow(clippy::cast_possible_truncation)]
     let mut weights: Vec<f32> = scores
         .iter()
-        .map(|score| (score - highest) / temperature)
+        .map(|&score| ((f64::from(score) - highest) / temperature) as f32)
         .collect();
     isa.softmax(&mut weights);
     let mut left = random.next() * weights.iter().map(|&w| f64::from(w)).sum::<f64>();
@@ -421,6 +430,109 @@ impl Random {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernels::tests::compute;
+    use crate::kernels::{Linear, Rows};
+    use crate::token_model::Window;
+    use crate::token_model::scoring::{Output, Tiles};
+    use crate::vocab::{SpecialTokens, Vocab};
+    use crate::{Frames, Language, Positions, TranscribeOptions};
+
+    #[test]
+    fn raw_and_tiled_beams_match_an_exhaustive_step_past_three_stops() {
+        let size = 51865;
+        let special = SpecialTokens::for_vocab_size(size).expect("vocab");
+        let vocab = Vocab::scripted(Vec::new(), special);
+        let window = Window {
+            start: Frames::ZERO,
+            length: Positions::new(50).try_into().expect("context"),
+            remaining: Frames::new(100),
+        };
+        let beam = BeamWidth::new(4).expect("width");
+        let mut options = TranscribeOptions::new(Language::NORWEGIAN);
+        options.beam = beam;
+        let plan = Plan::new(&vocab, options, 448).expect("plan");
+        // All finite tokens are legal, in descending score order. Token 1 completes a
+        // repetition. All five word candidates share a prefix tile.
+        let ids = [
+            special.end_of_text,
+            special.timestamp_begin + 46,
+            1,
+            2,
+            3,
+            4,
+            5,
+        ];
+        let best: Vec<_> = (1u8..=7).rev().map(f32::from).zip(ids).collect();
+        let mut scores = vec![f32::NEG_INFINITY; size];
+        for &(score, id) in &best {
+            scores[index(id)] = score;
+        }
+        for reductions in Isa::all() {
+            let search = Search {
+                reductions,
+                rules: Rules::new(&vocab, window, true, false),
+                plan: &plan,
+            };
+            let run = |ranked: Option<&std::result::Result<Ranked, InvalidScores>>| {
+                let mut attempt = Attempt::new(Choice::Likeliest(beam));
+                attempt.live.clear();
+                for first in 6..10 {
+                    let mut path = Path {
+                        sum: if first == 6 { -0.01 } else { -10.0 },
+                        ..Path::default()
+                    };
+                    let time = special.timestamp_begin + 20;
+                    for token in [first, time, time].into_iter().chain([1; TAIL - 1]) {
+                        path.progress.push(special.classify(token));
+                        attempt.arena.push(Node {
+                            parent: path.last,
+                            token,
+                        });
+                        path.last = Some(attempt.arena.len() - 1);
+                    }
+                    attempt.live.push(path);
+                }
+                attempt.depth = TAIL + 2;
+                let row = |_| ranked.map_or(Scored::Raw(&scores), Scored::Ranked);
+                let mut step = Step::default();
+                let result = attempt.pick(&search, 0, row, &mut Vec::new(), &mut step);
+                assert!(result.expect("scores").is_none());
+                assert_eq!(attempt.ended.len(), 3);
+                (step.parents, step.tokens)
+            };
+            let exhaustive = Ok(Ranked {
+                total: reductions.log_sum_exp(&scores),
+                best: best.clone(),
+            });
+            let expected = run(Some(&exhaustive));
+            assert_eq!(expected, (vec![0; 4], vec![2, 3, 4, 5]));
+            assert_eq!(run(None), expected);
+            if let Isa::Vector(_) = reductions {
+                let c = compute(reductions, 1);
+                let layer = Linear {
+                    weight: c.matrix_f32(size, 1, &vec![0.; size]).expect("matrix"),
+                    bias: Some(scores.clone()),
+                };
+                let request = Selection::Rank(RankRequest {
+                    rules: &search.rules,
+                    progress: Progress {
+                        last: Last::Words,
+                        time: Positions::new(20),
+                        finished: Some(Positions::new(20)),
+                    },
+                    beam,
+                });
+                let product = c.vector_product(&layer).expect("vector kernel");
+                let answers = Tiles::default()
+                    .score(product, Rows::dense(&[1.], 1), &[request])
+                    .expect("rank");
+                let Output::Ranked(answer) = &answers[0] else {
+                    panic!("expected ranked scores");
+                };
+                assert_eq!(run(Some(answer)), expected);
+            }
+        }
+    }
 
     #[test]
     fn each_temperature_has_its_own_context_of_draws() {
@@ -431,6 +543,23 @@ mod tests {
                 assert_eq!(attempt.next().to_bits(), sequence.next().to_bits());
             }
         }
+    }
+
+    #[test]
+    fn opposite_extremes_keep_their_mass_at_maximum_temperature() {
+        let isa = Isa::detect();
+        let mut random = Random::new(1);
+        let scores = [f32::MAX, f32::NEG_INFINITY, -f32::MAX];
+        let mut low = 0;
+        for _ in 0..4000 {
+            match draw(isa, &scores, f32::MAX, &mut random).expect("positive weights") {
+                0 => (),
+                2 => low += 1,
+                _ => panic!("masked token"),
+            }
+        }
+        // 1 / (1 + exp(2)) gives about 477 draws.
+        assert!((390..570).contains(&low), "{low}");
     }
 
     #[test]

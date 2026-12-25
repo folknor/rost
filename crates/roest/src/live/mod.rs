@@ -37,6 +37,8 @@
 //!   After 8 s it starts fresh even without a pause. A worker catching up decodes at most
 //!   10 s per preview. Fast guesses may wait for a second reading, by default up to
 //!   the first result covering another eight frames. See [`PreviewPolicy`].
+//!   A preview that fails is not repeated on the same audio. The next one covers more, or
+//!   goes on after it if the worker is catching up. Its words are then missing until the piece is final.
 //!   All of it can change at the final decode.
 //!   When a cut falls inside that text, the display holds it until the cut and the
 //!   remaining speech have replacement text or the recording ends.

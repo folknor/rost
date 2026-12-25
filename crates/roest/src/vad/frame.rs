@@ -45,12 +45,19 @@ impl Frames {
         self.0
     }
 
+    /// The sample count, capped at `usize::MAX`.
     pub const fn samples(self) -> usize {
-        self.0 * FRAME_SAMPLES
+        self.0.saturating_mul(FRAME_SAMPLES)
     }
 
     pub const fn duration(self) -> Duration {
-        crate::audio::duration(self.samples())
+        let nanos = self.0 as u128 * FRAME.as_nanos();
+        // Even u64::MAX frames take fewer than u64::MAX seconds.
+        #[allow(clippy::cast_possible_truncation)]
+        Duration::new(
+            (nanos / 1_000_000_000) as u64,
+            (nanos % 1_000_000_000) as u32,
+        )
     }
 }
 
@@ -131,6 +138,18 @@ impl FrameBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_time_survives_overflow_of_the_sample_count() {
+        let frames = Frames::new(usize::MAX);
+        assert_eq!(frames.samples(), usize::MAX);
+        assert_eq!(
+            frames.duration().as_nanos(),
+            usize::MAX as u128 * 32_000_000
+        );
+        let hours = Duration::from_secs(75 * 3600);
+        assert_eq!(Frames::floor(hours).duration(), hours);
+    }
 
     #[test]
     fn durations_become_frames_with_the_rounding_asked_for() {

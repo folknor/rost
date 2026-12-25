@@ -22,7 +22,7 @@ pub fn letters(text: &str) -> usize {
 /// Whether a text is short enough to have been said in this many samples of audio. Repetition loops
 /// often are not. A text without letters always fits.
 pub fn fits_speech_rate(text: &str, samples: usize) -> bool {
-    letters(text) * SAMPLE_RATE <= MAX_LETTERS_PER_SECOND * samples
+    letters(text) as u128 * SAMPLE_RATE as u128 <= MAX_LETTERS_PER_SECOND as u128 * samples as u128
 }
 
 #[cfg(test)]
@@ -35,6 +35,13 @@ mod tests {
             join([" På arbeids", "plassen", ".  Ja. "]),
             "På arbeidsplassen.  Ja."
         );
+    }
+
+    #[test]
+    fn speech_rate_products_can_exceed_the_sample_count_type() {
+        assert!(fits_speech_rate("", usize::MAX));
+        assert!(fits_speech_rate("a", 214_748_365));
+        assert!(!fits_speech_rate(&"a".repeat(268_436), SAMPLE_RATE));
     }
 
     #[test]

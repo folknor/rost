@@ -4,7 +4,7 @@
 
 use anyhow::Result;
 use roest::Probability;
-use roest::listen::{Classification, Roles, Score, WakeWords, Word, WordObservation, Words};
+use roest::listen::{Classification, Roles, WakeWords, Word, WordObservation, Words};
 use roest::wake::{Classifier, FrontEnd, ThresholdSource};
 use serde::{Deserialize, Deserializer};
 use tracing::{debug, info, warn};
@@ -70,48 +70,68 @@ fn manifest_cutoff(bytes: &[u8]) -> serde_json::Result<Option<Probability>> {
     Ok(serde_json::from_slice::<Manifest>(bytes)?.probability_cutoff)
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct Stats {
     pub classifications: usize,
     pub rises: usize,
     pub max: f32,
+    pub failures: usize,
 }
 
 impl Stats {
-    pub fn add(&mut self, score: Score) {
-        self.classifications += 1;
-        self.rises += usize::from(score.rose);
-        self.max = self.max.max(score.confidence.get());
+    /// Count one attempt to classify, whether it gave a score or failed.
+    pub fn count(&mut self, classification: &Classification) {
+        match &classification.result {
+            Ok(score) => {
+                self.classifications += 1;
+                self.rises += usize::from(score.rose);
+                self.max = self.max.max(score.confidence.get());
+            }
+            Err(_) => self.failures += 1,
+        }
+    }
+}
+
+impl std::fmt::Display for Stats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} classifications, {} failures, {} rises",
+            self.classifications, self.failures, self.rises
+        )?;
+        if self.classifications > 0 {
+            write!(f, ", max confidence {:.4}", self.max)?;
+        }
+        Ok(())
     }
 }
 
 /// Inference failures in one diagnostic window.
 pub struct WakeFaults {
-    pub front_end: u32,
-    pub words: Roles<u32>,
+    pub window_samples: usize,
+    pub front_end: usize,
+    pub words: Roles<usize>,
 }
 
 struct WordDiag {
     model: String,
     threshold: Probability,
     stats: Stats,
-    failures: u32,
     failed: bool,
 }
 
 impl WordDiag {
     fn observe(&mut self, classification: &Classification) {
         let role = classification.role.as_str();
+        self.stats.count(classification);
         match &classification.result {
             Ok(score) => {
                 self.failed = false;
-                self.stats.add(*score);
                 if score.rose {
                     debug!(role, model = %self.model, confidence = score.confidence.get(), "Score rose across threshold");
                 }
             }
             Err(error) => {
-                self.failures += 1;
                 if !std::mem::replace(&mut self.failed, true) {
                     warn!(role, model = %self.model, error = %format_args!("{error:#}"), "Classifier error");
                 }
@@ -119,19 +139,20 @@ impl WordDiag {
         }
     }
 
-    fn log(&mut self, role: &str, peak: f32) -> u32 {
+    fn log(&mut self, role: &str, peak: f32, window_samples: usize) -> usize {
         debug!(
             role,
             model = %self.model,
-            max_confidence = self.stats.max,
+            max_confidence = (self.stats.classifications > 0).then_some(self.stats.max),
+            attempts = self.stats.classifications + self.stats.failures,
+            failures = self.stats.failures,
             max_audio_peak = peak,
             classifications = self.stats.classifications,
             threshold = self.threshold.get(),
-            window_samples = crate::DiagWindow::SAMPLES,
+            window_samples,
             "Wake word diag"
         );
-        self.stats = Stats::default();
-        std::mem::take(&mut self.failures)
+        std::mem::take(&mut self.stats).failures
     }
 }
 
@@ -142,7 +163,9 @@ pub struct WakeDiag {
     window: crate::DiagWindow,
     peak: f32,
     front_end_failed: bool,
-    front_end_failures: u32,
+    front_end_failures: usize,
+    chunks: usize,
+    window_samples: usize,
 }
 
 impl WakeDiag {
@@ -152,10 +175,16 @@ impl WakeDiag {
                 model: word.name().to_owned(),
                 threshold: word.threshold(),
                 stats: Stats::default(),
-                failures: 0,
                 failed: false,
             }),
-            ..Self::default()
+            // All of them by name: nothing can be moved out of a default that
+            // logs when it is dropped.
+            window: crate::DiagWindow::default(),
+            peak: 0.0,
+            front_end_failed: false,
+            front_end_failures: 0,
+            chunks: 0,
+            window_samples: 0,
         }
     }
 
@@ -163,8 +192,9 @@ impl WakeDiag {
     pub fn observe(&mut self, observation: WordObservation<'_>) -> Option<WakeFaults> {
         let (samples, peak, classifications) = match observation {
             WordObservation::Reset => {
+                let faults = self.flush();
                 self.reset();
-                return None;
+                return faults;
             }
             WordObservation::Chunk {
                 samples,
@@ -172,6 +202,8 @@ impl WakeDiag {
                 classifications,
             } => (samples, peak, classifications),
         };
+        self.chunks += 1;
+        self.window_samples += samples;
         match classifications {
             Err(e) => {
                 self.front_end_failures += 1;
@@ -192,28 +224,63 @@ impl WakeDiag {
         if !self.window.advance(samples) {
             return None;
         }
+        self.flush()
+    }
+
+    fn flush(&mut self) -> Option<WakeFaults> {
+        if self.chunks == 0 {
+            return None;
+        }
+        let window_samples = std::mem::take(&mut self.window_samples);
+        let chunks = std::mem::take(&mut self.chunks);
+        debug!(
+            window_samples,
+            chunks,
+            front_end_failures = self.front_end_failures,
+            "Wake word front end diag"
+        );
         let peak = std::mem::take(&mut self.peak);
         let words = self.words.each_mut().map(|role, word| {
             word.as_mut()
-                .map_or(0, |word| word.log(role.as_str(), peak))
+                .map_or(0, |word| word.log(role.as_str(), peak, window_samples))
         });
         let front_end = std::mem::take(&mut self.front_end_failures);
-        (front_end > 0 || words.into_iter().any(|(_, n)| n > 0))
-            .then_some(WakeFaults { front_end, words })
+        (front_end > 0 || words.into_iter().any(|(_, n)| n > 0)).then_some(WakeFaults {
+            window_samples,
+            front_end,
+            words,
+        })
     }
 
     fn reset(&mut self) {
         self.window = crate::DiagWindow::default();
-        self.peak = 0.0;
         self.front_end_failed = false;
-        self.front_end_failures = 0;
         for (_, word) in self.words.each_mut() {
             if let Some(word) = word {
-                word.stats = Stats::default();
-                word.failures = 0;
                 word.failed = false;
             }
         }
+    }
+}
+
+impl Drop for WakeDiag {
+    fn drop(&mut self) {
+        if let Some(faults) = self.flush() {
+            faults.log();
+        }
+    }
+}
+
+impl WakeFaults {
+    pub fn log(self) {
+        warn!(
+            front_end_failures = self.front_end,
+            wake_failures = self.words.wake,
+            submit_failures = self.words.submit,
+            cancel_failures = self.words.cancel,
+            window_samples = self.window_samples,
+            "Wake word inference failures in diagnostic window"
+        );
     }
 }
 
@@ -230,7 +297,6 @@ mod tests {
             model: "cancel".into(),
             threshold: ThresholdSource::Default.value(),
             stats: Stats::default(),
-            failures: 0,
             failed: false,
         });
         let error = || roest::wake::Error::from(std::io::Error::other("model"));
@@ -263,8 +329,18 @@ mod tests {
                 ..Roles::default()
             }
         );
-        diag.observe(WordObservation::Reset);
-        assert!(!diag.words.cancel.expect("cancel").failed);
+        diag.observe(WordObservation::Chunk {
+            samples: 128,
+            peak: 0.0,
+            classifications: Err(&error()),
+        });
+        let tail = diag
+            .observe(WordObservation::Reset)
+            .expect("partial window");
+        assert_eq!(tail.window_samples, 128);
+        assert_eq!(tail.front_end, 1);
+        assert!(diag.flush().is_none());
+        assert!(!diag.words.cancel.as_ref().expect("cancel").failed);
     }
 
     #[test]

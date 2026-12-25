@@ -147,7 +147,7 @@ pub(super) fn compute(
                 for (i, part) in parts.chunks_exact_mut(size).enumerate() {
                     batch.part(isa, col / width, i, part);
                 }
-                batch.finish(isa, parts, out);
+                batch.finish(isa, col / width, parts, out);
             });
         });
     } else {
@@ -158,7 +158,7 @@ pub(super) fn compute(
             });
             pool.for_each_tile(out, queries.width(), tile, &|_, col, out| {
                 let first = col / width * pieces * size;
-                batch.finish(isa, &parts[first..][..pieces * size], out);
+                batch.finish(isa, col / width, &parts[first..][..pieces * size], out);
             });
         });
     }
@@ -191,7 +191,7 @@ impl Batch<'_> {
         }
     }
 
-    fn finish(&self, isa: VectorIsa, parts: &[[f32; LINE]], out: &mut Tile<'_, f32>) {
+    fn finish(&self, isa: VectorIsa, head: usize, parts: &[[f32; LINE]], out: &mut Tile<'_, f32>) {
         let stride = self.queries.count() * self.lines;
         for &Group { first, run, split } in self.groups {
             let count = run.queries;
@@ -210,6 +210,10 @@ impl Batch<'_> {
                             std::array::from_fn(|piece| &parts[piece * stride..][..stride][at..]);
                         merge(isa, pieces, count, row);
                     }
+                }
+                if row.iter().any(|x| !x.is_finite()) {
+                    let query = &self.queries.row(first + i)[head * self.width..][..self.width];
+                    wide::retry(isa, run, i, head, query, row);
                 }
             }
         }

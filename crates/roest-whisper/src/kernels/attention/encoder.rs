@@ -71,6 +71,9 @@ pub(in crate::kernels) fn heads<T: Send>(
                     {
                         to.copy_from_slice(&from[..to.len()]);
                     }
+                    if row.iter().any(|x| !x.is_finite()) {
+                        wide::retry(isa, source.all(n), i, head, q.row(i), row);
+                    }
                     emit(row, dst);
                 }
             });

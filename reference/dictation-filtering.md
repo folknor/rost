@@ -8,7 +8,9 @@ Whisper can discard a window based on its silence and text confidence scores.
 Decoder non-speech suppression masks specific tokens. `roest::transcribe::Cleaner`
 examines each complete rendered segment as well. It drops known hallucination phrases
 using ASCII case-insensitive matching and drops fully bracketed or
-parenthesized segments shorter than 30 bytes. It joins the surviving segments with
+parenthesized segments shorter than 30 bytes after trimming. The opening
+delimiter must first balance at the end, counting nested pairs of the same
+kind. Thus `[a [b]]` drops out and `[a] keep me [b]` survives. It joins the surviving segments with
 `roest_whisper::transcript::join`, may retry implausibly fast text with full audio
 context, and removes consecutive word loops before returning the piece.
 
@@ -19,6 +21,13 @@ ends of the whole, so that a word split over two segments stays one word. The fi
 never adds or removes a space between segments: where it leaves nothing out, a piece
 has the engine's own text until loops are removed.
 
+Finals and previews scan left to right for the shortest group of 3 to 10
+whitespace-separated words repeated at least three times consecutively.
+Words match exactly, including case and punctuation. Nine identical words
+collapse to three. An eleven-word group of distinct words repeated three
+times survives. The filter keeps the first copy and cuts from its last
+word's end through the last repeated word, preserving all other spacing.
+
 A dictation's final text comes as `roest::transcribe::FinalText`, the text of each
 piece or its failure. `FinalText::failures` gives the zero-based piece index and
 the Whisper error for each gap. The program warns for each of these at `Done`.
@@ -27,4 +36,6 @@ A failed prediction that succeeds once the cut is known leaves no gap.
 leaving out empty ones, and puts a mark (`[...]` in `rost`) where a piece
 failed. `FinalText::has_text` is false when every piece is empty or failed, and
 then `rost` types nothing. `live-test` and `transcribe` show the gap marks
-even when there is nothing to type.
+even when there is nothing to type. `transcribe` prints the text it has, and
+then exits with an error if any piece failed, so that a script never takes a
+text with a gap for a whole one.

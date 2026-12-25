@@ -59,7 +59,7 @@ jobs:
               "$3" > "$RUNNER_TEMP/control.c"
             gcc -o "$RUNNER_TEMP/control" "$RUNNER_TEMP/control.c"
             status=0
-            qemu-x86_64 -cpu SandyBridge "$RUNNER_TEMP/control" || status=$?
+            $CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER "$RUNNER_TEMP/control" || status=$?
             echo "$2: status $status"
             if [ "$status" != "$1" ]; then
               echo "::error::$2 ended with status $status instead of $1"

@@ -110,6 +110,20 @@ pub fn live_options() -> TranscribeOptions {
     policy::Policy::default().options()
 }
 
+/// Round a CLI time to the nearest sample, with ties rounded up.
+pub fn sample_count(seconds: f64) -> anyhow::Result<usize> {
+    let time = std::time::Duration::try_from_secs_f64(seconds)?;
+    let samples = time.as_nanos() * roest_whisper::SAMPLE_RATE as u128;
+    Ok(usize::try_from((samples + 500_000_000) / 1_000_000_000)?)
+}
+
+#[allow(clippy::needless_pass_by_value)] // The observer's signature takes the note by value.
+pub fn report_retry(note: roest::transcribe::Note<'_>) {
+    if let roest::transcribe::Note::RetryFailed(error) = note {
+        eprintln!("Full-context retry failed: {error}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -118,6 +132,15 @@ mod tests {
     use roest_whisper::SAMPLE_RATE;
 
     use super::*;
+
+    #[test]
+    fn times_round_to_samples_without_intermediate_overflow() {
+        assert_eq!(sample_count(1.0 / SAMPLE_RATE as f64).expect("a sample"), 1);
+        assert_eq!(sample_count(300.0).expect("five minutes"), 4_800_000);
+        for invalid in [-1.0, f64::NAN, 1e18, f64::MAX] {
+            assert!(sample_count(invalid).is_err());
+        }
+    }
 
     #[test]
     fn fixed_context_counts_only_complete_frames() {

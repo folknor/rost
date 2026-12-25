@@ -205,23 +205,43 @@ fn is_hallucination(text: &str) -> bool {
 
 // Decoder suppression masks specific tokens. This checks complete rendered segments.
 fn is_short_sound_label(text: &str) -> bool {
-    text.len() < BRACKETED_SEGMENT_LIMIT_BYTES
-        && ((text.starts_with('[') && text.ends_with(']'))
-            || (text.starts_with('(') && text.ends_with(')')))
+    if text.len() >= BRACKETED_SEGMENT_LIMIT_BYTES {
+        return false;
+    }
+    let (open, close) = match text.as_bytes().first() {
+        Some(b'[') => (b'[', b']'),
+        Some(b'(') => (b'(', b')'),
+        _ => return false,
+    };
+    let mut depth = 0;
+    for (index, byte) in text.bytes().enumerate() {
+        if byte == open {
+            depth += 1;
+        } else if byte == close {
+            depth -= 1;
+            if depth == 0 {
+                return index + 1 == text.len();
+            }
+        }
+    }
+    false
 }
 
 /// Detect and remove repetition loops in transcribed text.
 ///
-/// Finds 3+ consecutive identical N-gram sequences and keeps only the first occurrence.
-/// Works with word-level N-grams of size `NGRAM_SIZE` and up. Shorter phrases and
-/// fewer repeats are often really said, so they are left alone.
+/// Keep the shortest matching group of 3 to 10 words repeated at least
+/// three times once. Nine identical words count as three equal trigrams.
+/// Only the duplicate spans are cut.
 fn remove_repetition_loops(text: &str, observe: &mut dyn FnMut(Note<'_>)) -> String {
     let words: Vec<&str> = text.split_whitespace().collect();
     if words.len() < NGRAM_SIZE * MAX_REPETITIONS {
         return text.to_string();
     }
 
-    let mut result_words: Vec<&str> = Vec::with_capacity(words.len());
+    let mut result = String::new();
+    let mut kept_from = 0;
+    // Each word is a slice of text, so its address gives its byte offset.
+    let end = |word: &str| word.as_ptr() as usize - text.as_ptr() as usize + word.len();
     let mut i = 0;
 
     while i < words.len() {
@@ -247,7 +267,8 @@ fn remove_repetition_loops(text: &str, observe: &mut dyn FnMut(Note<'_>)) -> Str
                     words: n,
                     repetitions: reps,
                 });
-                result_words.extend_from_slice(ngram);
+                result.push_str(&text[kept_from..end(words[i + n - 1])]);
+                kept_from = end(words[j - 1]);
                 i = j; // skip past all repetitions
                 found_loop = true;
                 break;
@@ -255,16 +276,12 @@ fn remove_repetition_loops(text: &str, observe: &mut dyn FnMut(Note<'_>)) -> Str
         }
 
         if !found_loop {
-            result_words.push(words[i]);
             i += 1;
         }
     }
 
-    if result_words.len() == words.len() {
-        text.to_owned()
-    } else {
-        result_words.join(" ")
-    }
+    result.push_str(&text[kept_from..]);
+    result
 }
 
 #[cfg(test)]
@@ -381,6 +398,38 @@ mod tests {
         // Text shorter than threshold should pass through unchanged
         let input = "hello world";
         assert_eq!(loops(input), input);
+    }
+
+    #[test]
+    fn sound_label_must_enclose_the_whole_segment() {
+        for text in [
+            "[a] keep me [b]",
+            "(a) keep me (b)",
+            "[a][b]",
+            "((a)",
+            "[a]]",
+        ] {
+            assert!(!is_hallucination(text));
+        }
+        for text in ["[a [b] c]", "(a (b) c)", " [music] "] {
+            assert!(is_hallucination(text));
+        }
+        assert!(is_hallucination(&format!("[{}]", "a".repeat(27))));
+        assert!(!is_hallucination(&format!("[{}]", "a".repeat(28))));
+    }
+
+    #[test]
+    fn loop_bounds_and_spacing() {
+        assert_eq!(loops(&"a ".repeat(8)), "a ".repeat(8));
+        assert_eq!(loops(&"a ".repeat(9)), "a a a ");
+        let ten = "a b c d e f g h i j ";
+        assert_eq!(loops(&ten.repeat(3)), ten);
+        let eleven = "a b c d e f g h i j k ".repeat(3);
+        assert_eq!(loops(&eleven), eleven);
+        assert_eq!(
+            loops("x  y\na  b c a b c a b c\tø å z ø å z ø å z  end"),
+            "x  y\na  b c\tø å z  end"
+        );
     }
 
     #[test]

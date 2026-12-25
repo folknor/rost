@@ -18,9 +18,6 @@ models
 
 # Audio recordings
 *.mp3
-*.wav
-# Made-up speech that the benches transcribe: their input must be in git.
-!/brokkr.d/speech/*.wav
 *.m4a
 *.webm
 recordings
@@ -30,3 +27,41 @@ enrollments
 scripts
 *.log
 research
+
+# Recordings and transcripts. Review provenance even for files with other suffixes.
+*.[wW][aA][vV]
+*.flac
+*.ogg
+*.opus
+*.aac
+*.aiff
+*.mka
+*.mp4
+*.wma
+*.pcm
+*.raw
+*.txt
+*.srt
+*.vtt
+*.jsonl
+*.transcript
+/brokkr.d/speech/.candidates.*
+/brokkr.d/speech/*.json
+!/brokkr.d/speech/fasit.json
+!/crates/roest/src/vad/golden.txt
+!/crates/roest/src/wake/golden.txt
+!/brokkr.d/speech/counting.wav
+!/brokkr.d/speech/long.wav
+!/brokkr.d/speech/npsc-long.wav
+!/brokkr.d/speech/npsc-short-east.wav
+!/brokkr.d/speech/npsc-short-south.wav
+!/brokkr.d/speech/npsc-short.wav
+!/brokkr.d/speech/npsc-window.wav
+!/brokkr.d/speech/short.wav
+!/brokkr.d/speech/window.wav
+!/crates/roest-dictation/src/playback/clip/tone.flac
+!/crates/roest-dictation/src/playback/clip/tone.wav
+!/crates/roest-dictation/src/playback/clip/tone.aac
+!/crates/roest-dictation/src/playback/clip/tone.m4a
+!/crates/roest-dictation/src/playback/clip/tone.mp3
+!/crates/roest-dictation/src/playback/clip/tone.ogg

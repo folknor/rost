@@ -6,82 +6,134 @@ use crate::audio::to_pcm16;
 
 /// A 16 kHz mono PCM-16 recording. Finalizes the header on drop, on a write
 /// failure or at the RIFF size limit. Call `finish` to check for errors.
-pub struct Writer {
-    writer: Option<BufWriter<File>>,
+pub struct Writer(Recording<File>);
+
+struct Recording<F: RecordingFile> {
+    state: State<F>,
     samples_written: u32,
+}
+
+enum State<F: Write> {
+    Open(BufWriter<F>),
+    Full,
+    Failed(io::Error),
+}
+
+trait RecordingFile: Write + Seek {
+    fn truncate(&mut self, len: u64) -> io::Result<()>;
+}
+
+impl RecordingFile for File {
+    fn truncate(&mut self, len: u64) -> io::Result<()> {
+        self.set_len(len)
+    }
 }
 
 impl Writer {
     /// Start a new recording in an empty file.
     pub fn new(mut file: File) -> io::Result<Self> {
+        if file.metadata()?.len() != 0 || file.stream_position()? != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected an empty file at offset zero",
+            ));
+        }
+        // Write it twice. A file opened for appending puts the second after the first,
+        // and could never get its real header at the end.
         file.write_all(&wav_header(0))?;
-        Ok(Self {
-            writer: Some(BufWriter::new(file)),
+        file.rewind()?;
+        file.write_all(&wav_header(0))?;
+        if file.stream_position()? != 44 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot overwrite WAV header",
+            ));
+        }
+        Ok(Self(Recording {
+            state: State::Open(BufWriter::new(file)),
             samples_written: 0,
-        })
+        }))
     }
 
     /// Append up to the RIFF limit and return the total sample count. At
     /// `MAX_MONO_SAMPLES` the file is closed and further samples are ignored.
     pub fn write_samples(&mut self, samples: &[f32]) -> io::Result<u32> {
-        let Some(writer) = &mut self.writer else {
-            return Ok(self.samples_written);
+        self.0.write_samples(samples)
+    }
+
+    /// Close the recording and return the number of complete samples.
+    pub fn finish(mut self) -> io::Result<u32> {
+        self.0.finalize(None)?;
+        Ok(self.0.samples_written)
+    }
+}
+
+impl<F: RecordingFile> Recording<F> {
+    fn write_samples(&mut self, samples: &[f32]) -> io::Result<u32> {
+        let writer = match &mut self.state {
+            State::Open(writer) => writer,
+            State::Full => return Ok(self.samples_written),
+            State::Failed(error) => return Err(io::Error::new(error.kind(), error.to_string())),
         };
         let remaining = (MAX_MONO_SAMPLES - self.samples_written) as usize;
         let count = remaining.min(samples.len());
         for &s in &samples[..count] {
             if let Err(e) = writer.write_all(&to_pcm16(s).to_le_bytes()) {
-                self.finalize(true)?;
-                return Err(e);
+                return self.finalize(Some(e)).map(|()| self.samples_written);
             }
         }
         self.samples_written += u32::try_from(count).map_err(io::Error::other)?;
         if self.samples_written == MAX_MONO_SAMPLES {
-            self.finalize(false)?;
+            self.finalize(None)?;
         }
         Ok(self.samples_written)
     }
 
-    /// Close the recording and return the number of complete samples.
-    pub fn finish(mut self) -> io::Result<u32> {
-        self.finalize(false)?;
-        Ok(self.samples_written)
-    }
-
-    fn finalize(&mut self, write_failed: bool) -> io::Result<()> {
-        let Some(mut writer) = self.writer.take() else {
-            return Ok(());
+    fn finalize(&mut self, failure: Option<io::Error>) -> io::Result<()> {
+        let mut writer = match std::mem::replace(&mut self.state, State::Full) {
+            State::Open(writer) => writer,
+            State::Full => return Ok(()),
+            State::Failed(error) => return self.failed(error),
         };
-        let flushed = if write_failed { Ok(()) } else { writer.flush() };
-        // Discard buffered PCM after a failure. A retry could add samples
-        // after the header has been sized to what actually reached disk.
+        let failure = failure.or_else(|| writer.flush().err());
+        // Never retry buffered bytes after sizing the header to the file.
         let (mut file, _) = writer.into_parts();
-        if write_failed || flushed.is_err() {
-            self.recover(&mut file)?;
-        } else {
-            self.write_header(&mut file)?;
+        if let Some(error) = failure {
+            return match self.recover(&mut file) {
+                Ok(()) => self.failed(error),
+                Err(repair) => self.failed(io::Error::new(
+                    error.kind(),
+                    format!("{error} (WAV repair also failed: {repair})"),
+                )),
+            };
         }
-        flushed
+        self.write_header(&mut file)
+            .or_else(|error| self.failed(error))
     }
 
-    fn recover(&mut self, file: &mut File) -> std::io::Result<()> {
+    fn failed(&mut self, error: io::Error) -> io::Result<()> {
+        self.state = State::Failed(io::Error::new(error.kind(), error.to_string()));
+        Err(error)
+    }
+
+    fn recover(&mut self, file: &mut F) -> io::Result<()> {
         let header_len = wav_header(0).len() as u64;
-        let samples = file.metadata()?.len().saturating_sub(header_len) / 2;
+        let samples = file.seek(io::SeekFrom::End(0))?.saturating_sub(header_len) / 2;
         self.samples_written = u32::try_from(samples.min(u64::from(MAX_MONO_SAMPLES)))
             .map_err(std::io::Error::other)?;
-        file.set_len(header_len + 2 * u64::from(self.samples_written))?;
+        file.truncate(header_len + 2 * u64::from(self.samples_written))?;
         self.write_header(file)
     }
 
-    fn write_header(&self, file: &mut File) -> std::io::Result<()> {
+    fn write_header(&self, file: &mut F) -> std::io::Result<()> {
         file.rewind()?;
         file.write_all(&wav_header(self.samples_written))
     }
 }
 
-impl Drop for Writer {
+impl<F: RecordingFile> Drop for Recording<F> {
     fn drop(&mut self) {
-        self.finalize(false).ok();
+        self.finalize(None).ok();
     }
 }
 
@@ -108,9 +160,9 @@ mod tests {
     fn dump_finalizes_at_the_riff_limit() -> io::Result<()> {
         let (path, mut dump) = recording("limit")?;
         // Simulate the preceding samples without writing a multi-gigabyte fixture.
-        dump.samples_written = MAX_MONO_SAMPLES - 1;
+        dump.0.samples_written = MAX_MONO_SAMPLES - 1;
         dump.write_samples(&[1.0, -1.0])?;
-        assert!(dump.writer.is_none());
+        assert!(matches!(dump.0.state, State::Full));
         dump.write_samples(&[0.0])?;
         let bytes = std::fs::read(&path.0)?;
         assert_eq!(bytes.len(), 46);
@@ -123,15 +175,94 @@ mod tests {
     #[test]
     fn dump_recovers_complete_samples_after_a_partial_write() -> io::Result<()> {
         let (path, mut dump) = recording("partial")?;
-        let writer = dump.writer.as_mut().expect("dump is open");
+        let State::Open(writer) = &mut dump.0.state else {
+            return Err(io::Error::other("expected open dump"));
+        };
         writer.get_mut().write_all(&[0xff, 0x7f, 0xaa])?;
         dump.write_samples(&[-1.0])?;
-        dump.finalize(true)?;
+        assert!(dump.0.finalize(Some(io::Error::other("write"))).is_err());
+        assert!(dump.write_samples(&[]).is_err());
+        assert!(dump.finish().is_err());
 
         let bytes = std::fs::read(&path.0)?;
         assert_eq!(bytes.len(), 46);
         assert_eq!(bytes[..44], wav_header(1));
         assert_eq!(bytes[44..], i16::MAX.to_le_bytes());
         Ok(())
+    }
+
+    #[test]
+    fn reject_append_and_displaced_cursor() -> io::Result<()> {
+        let (path, writer) = recording("position")?;
+        writer.finish()?;
+        assert!(Writer::new(File::options().write(true).open(&path.0)?).is_err());
+        let mut file = File::create(&path.0)?;
+        file.seek(io::SeekFrom::Start(1))?;
+        assert!(Writer::new(file).is_err());
+        assert!(Writer::new(File::options().append(true).open(&path.0)?).is_err());
+        Ok(())
+    }
+
+    struct Fault(&'static str);
+
+    impl Write for Fault {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes.len() == 44 {
+                Err(io::Error::other("header"))
+            } else {
+                Err(io::Error::other("write"))
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("flush"))
+        }
+    }
+
+    impl Seek for Fault {
+        fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+            if self.0 == "seek" {
+                return Err(io::Error::other("seek"));
+            }
+            Ok(if pos == io::SeekFrom::End(0) { 47 } else { 0 })
+        }
+    }
+
+    impl RecordingFile for Fault {
+        fn truncate(&mut self, len: u64) -> io::Result<()> {
+            assert_eq!(len, 46);
+            if self.0 == "truncate" {
+                return Err(io::Error::other("truncate"));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn failures_survive_repair_and_later_calls() {
+        for repair in ["seek", "truncate", "header"] {
+            for primary in ["write", "flush"] {
+                let mut dump = Recording {
+                    state: State::Open(BufWriter::with_capacity(1, Fault(repair))),
+                    samples_written: 0,
+                };
+                let first = if primary == "write" {
+                    dump.write_samples(&[0.0]).map(drop)
+                } else {
+                    dump.finalize(None)
+                };
+                let message = first.expect_err("injected failure").to_string();
+                assert!(message.starts_with(primary));
+                assert!(message.contains(repair));
+                assert_eq!(
+                    dump.write_samples(&[]).expect_err("failed").to_string(),
+                    message
+                );
+                assert_eq!(
+                    dump.finalize(None).expect_err("failed").to_string(),
+                    message
+                );
+            }
+        }
     }
 }

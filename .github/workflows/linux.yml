@@ -37,6 +37,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libopenblas-pthread-dev libclang-dev
 
+      - name: Check tracked audio and concurrent smoke checks
+        run: |
+          bash .github/audio.sh
+          bash .github/parallel.sh
+
       - name: Test the workspace
         run: cargo test --locked --workspace --all-features
 
@@ -61,3 +66,10 @@ jobs:
 
       - name: Transcribe with the program
         run: bash .github/transcribe.sh avx2
+
+      # Resolve dependencies as an ordinary install does, after the locked checks.
+      - name: Install from a clean dependency resolution
+        run: |
+          rm Cargo.lock
+          cargo install --path crates/roest-dictation --root "$RUNNER_TEMP/fresh"
+          "$RUNNER_TEMP/fresh/bin/rost" --help

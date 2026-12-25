@@ -126,9 +126,16 @@ pub(super) fn prompt(
     }
     let start = prompt.len();
     prompt.extend(special.transcription_prompt(options.language, options.timing.timestamps())?);
-    if prompt.len() > limit {
+    // Loaded models already fit either bare prefix. Keep scripted models able to
+    // exercise the last position with just the transcript start.
+    let required = if start == 0 {
+        prompt.len()
+    } else {
+        start + special.prefix_len()
+    };
+    if required > limit {
         return Err(Error::Options(OptionError::TextContext {
-            required: prompt.len(),
+            required,
             available: limit,
         }));
     }
@@ -136,4 +143,28 @@ pub(super) fn prompt(
         tokens: prompt,
         start,
     })
+}
+
+#[test]
+fn caller_text_must_fit_with_either_timing() {
+    use crate::vocab::SpecialTokens;
+    use crate::{Language, Prompt};
+
+    let special = SpecialTokens::for_vocab_size(51_865).expect("a Whisper size");
+    let bytes = (0..=u8::MAX).map(|b| vec![b]).collect();
+    let vocab = Vocab::new(bytes, special).expect("a piece for every byte");
+    for timing in [Timing::Recover, Timing::Untimed { max_tokens: None }] {
+        let mut options = TranscribeOptions::new(Language::ENGLISH);
+        options.timing = timing;
+        options.prompt = Prompt::new("a");
+        assert!(matches!(
+            prompt(&vocab, &options, 6),
+            Err(Error::Options(OptionError::TextContext {
+                required: 7,
+                available: 6,
+            }))
+        ));
+        let prefix = prompt(&vocab, &options, 7).expect("both modes fit");
+        assert_eq!(prefix.tokens.len(), 7 - usize::from(timing.timestamps()));
+    }
 }

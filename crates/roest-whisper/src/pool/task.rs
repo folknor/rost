@@ -42,6 +42,8 @@ impl Published {
             if result.is_ok() {
                 return Err(panic);
             }
+            // A losing payload may itself panic on drop. Leak it to keep
+            // the original caller panic, as for competing worker panics.
             std::mem::forget(panic);
         }
         result

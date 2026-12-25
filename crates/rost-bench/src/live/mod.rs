@@ -69,6 +69,8 @@ pub struct Args {
 /// One replay of a recording.
 struct Replay {
     length: ClockTime,
+    // Keep every change for gap and age statistics after replay. We choose the
+    // recordings and pass counts ourselves, so the memory cost is small on our runs.
     changes: Vec<Change>,
     /// When the final text was there.
     done: ClockTime,

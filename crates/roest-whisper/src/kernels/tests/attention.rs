@@ -393,3 +393,104 @@ fn causal_tiles_follow_each_query_across_partition_boundaries() {
         }
     }
 }
+
+#[test]
+fn attention_keeps_finite_means_across_tiles_and_pieces() {
+    // Head 0 overflows inside a tile or piece, head 1 only in the decoder
+    // merge. Head 2 gets a new maximum after overflow, head 3 its first
+    // finite score after a stretch of negative infinities.
+    let queries = Rows::dense(&[0.0, 0.0, 1.0, 2.0], 4);
+    for isa in Isa::all() {
+        let serial = compute(isa, 1);
+        let parallel = compute(isa, 3);
+        for len in [10, 64, 65, 256, 257] {
+            let shape = CacheShape {
+                heads: 4,
+                state: 4,
+                capacity: len,
+            };
+            let large = if len == 10 { f32::MAX } else { 1e37 };
+            let mut data = vec![[0., 0., 0., f32::MIN, large, -2e36, 1e37, 1.]; len];
+            data[len - 1] = [0., 0., 120., 0., large, -2e36, -3., 7.];
+            let rows = Rows::dense(data.as_flattened(), 8);
+            let mut window = serial.window_cache(shape);
+            window.store(&serial, rows);
+            let mut text = serial.text_cache(shape);
+            text.store(0, rows);
+            let run = |team: &Compute| {
+                let mut out = [0.; 8];
+                team.window_attention(queries, &window, &mut out[..4]);
+                team.attention(queries, &[text.first(len, 1)], &mut out[4..]);
+                out
+            };
+            let got = run(&serial);
+            assert_eq!(bits(&got), bits(&run(&parallel)));
+            for head in got.as_chunks::<4>().0 {
+                assert_close(&[head[0] / large, head[1] / -2e36], &[1., 1.], 1e-5);
+                assert_close(&head[2..], &[-3., 7.], 1e-5);
+            }
+        }
+    }
+}
+
+#[test]
+fn wide_attention_reads_the_last_strip_and_only_visible_positions() {
+    let shape = CacheShape {
+        heads: 1,
+        state: 19,
+        capacity: 258,
+    };
+    let mut data = vec![[0.; 38]; 258];
+    let large = 2.0_f32.powi(123);
+    for row in &mut data[..257] {
+        row[19] = 3.;
+        row[37] = large;
+    }
+    data[257].fill(f32::NAN);
+    let queries = Rows::dense(&[0.; 19], 19);
+    for isa in vectors() {
+        let team = compute(isa, 3);
+        let mut audio = team.audio_cache(shape, CacheFormat::Bf16);
+        audio.store(0, Rows::dense(data[..257].as_flattened(), 38));
+        let mut text = team.text_cache(shape);
+        text.store(0, Rows::dense(data.as_flattened(), 38));
+        for run in [audio.all(1), text.causal(256, 1)] {
+            let mut out = [0.; 19];
+            team.attention(queries, &[run], &mut out);
+            assert_eq!(bits(&out), bits(&data[0][19..]));
+        }
+    }
+}
+
+#[test]
+fn wide_attention_follows_each_beam_through_panels_and_recent_rows() {
+    for isa in vectors() {
+        let team = compute(isa, 3);
+        let mut beams = team.beam_cache(
+            2,
+            1,
+            CacheShape {
+                heads: 1,
+                state: 1,
+                capacity: 257,
+            },
+        );
+        beams.reset();
+        let prefix = [[0., 1e37]; 240];
+        beams.layer(0, Rows::dense(prefix.as_flattened(), 2));
+        beams.commit(240);
+        // The prefix overflows. The next 16 positions share the maximum
+        // with the newest row, but their values follow different parents.
+        for i in 0..16 {
+            beams.begin(if i == 0 { &[0, 0] } else { &[0, 1] });
+            beams.layer(0, Rows::dense(&[120., 1., 120., -1.], 2));
+            beams.commit(1);
+        }
+        beams.begin(&[1, 0]);
+        let run = beams.layer(0, Rows::dense(&[120., 33., 120., 18.], 2));
+        let mut out = [0.; 2];
+        team.attention(Rows::dense(&[1.; 2], 1), &[run], &mut out);
+        assert_close(&out, &[1., 2.], 1e-6);
+        beams.commit(1);
+    }
+}

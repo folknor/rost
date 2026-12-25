@@ -60,6 +60,8 @@ pub struct Work {
 
 #[derive(Default, serde::Serialize)]
 pub struct Encode {
+    pub encoder_weights: Option<&'static str>,
+    pub decoder_weights: Option<&'static str>,
     pub report_schema: u32,
     pub build: String,
     pub threads_requested: usize,

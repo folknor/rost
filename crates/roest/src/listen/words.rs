@@ -20,7 +20,7 @@ pub type Heard = Roles<bool>;
 pub struct WakeWords {
     pub(super) detectors: Detectors,
     /// The standalone stream's clock. A listener takes just the detectors
-    /// since its input also includes partial frames discarded at gaps.
+    /// and supplies its own input clock.
     fed: StreamPosition,
 }
 
@@ -288,7 +288,7 @@ mod tests {
         );
 
         // The listener reports a loss immediately. Its clock also counts
-        // any partial frame discarded at the gap.
+        // the partial frame fed just before the reset.
         let mut detectors = words.detectors;
         detectors.reset();
         let mut at = StreamPosition::new(123);

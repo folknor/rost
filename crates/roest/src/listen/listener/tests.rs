@@ -147,3 +147,113 @@ fn whole_input_starts_on_the_first_sample_and_keeps_a_partial_frame_once() {
     assert_eq!(log.kept_samples, [5]);
     assert_eq!(log.ends, [(1, Ok(Kept::AudioLost(Lost::EndOfInput)))]);
 }
+
+/// The sixteenth embedding ends 224 samples into a VAD frame.
+const RISE: usize = crate::wake::FrontEnd::FIRST_EMBEDDING_SAMPLES + 15 * crate::wake::HOP;
+
+/// A wake one embedding earlier leaves a recording of two whole frames.
+const JUST_BEFORE_RISE: usize = RISE - crate::wake::HOP;
+
+struct LastWord {
+    wake_at: Option<usize>,
+    word: Heard,
+    samples: usize,
+    expected: usize,
+}
+
+impl FrameSource for LastWord {
+    fn words(&mut self, audio: &[f32], at: StreamPosition, _: &mut Observer) -> Heard {
+        assert!(!audio.is_empty());
+        assert!(audio.iter().all(|s| s.to_bits() == 0.5_f32.to_bits()));
+        let start = self.samples;
+        self.samples += audio.len();
+        assert_eq!(at, StreamPosition::START + self.samples);
+        let span = start + 1..=self.samples;
+        // The word rises on the last embedding of the whole stream.
+        let rise = self.expected - (self.expected - RISE) % crate::wake::HOP;
+        if span.contains(&rise) {
+            self.word
+        } else if self.wake_at.is_some_and(|at| span.contains(&at)) {
+            WAKE
+        } else {
+            Heard::default()
+        }
+    }
+
+    fn frame(
+        &mut self,
+        frame: &Frame,
+        at: StreamPosition,
+        _: Option<DictationId>,
+        observe: &mut Observer,
+    ) -> (Heard, Score) {
+        (self.words(frame, at, observe), SPEECH)
+    }
+
+    fn reset(&mut self) {
+        assert_eq!(self.samples, self.expected);
+    }
+}
+
+fn last_word(wake_at: Option<usize>, word: Heard, samples: usize, reason: Lost) -> Log {
+    let source = LastWord {
+        wake_at,
+        word,
+        samples: 0,
+        expected: samples,
+    };
+    let listener = Listener::from_source(Mode::Wake(endpoint()), source, true);
+    let mut listening = Listening::new(listener);
+    let mut log = Log::default();
+    for chunk in vec![0.5; samples].chunks(160) {
+        listening.process(chunk, &mut log);
+    }
+    if samples.is_multiple_of(FRAME_SAMPLES) {
+        assert_eq!(log.ends.len(), 1);
+    }
+    listening.lost(reason, &mut log);
+    assert!(listening.active().is_none());
+    log
+}
+
+#[test]
+fn cancel_in_the_last_embedding_wins_with_or_without_a_full_frame() {
+    let both = Heard {
+        cancel: true,
+        submit: true,
+        ..WAKE
+    };
+    for reason in [Lost::EndOfInput, Lost::Interrupted, Lost::Overflow] {
+        for samples in [RISE, RISE.next_multiple_of(FRAME_SAMPLES)] {
+            let log = last_word(Some(JUST_BEFORE_RISE), both, samples, reason);
+            assert_eq!(log.ends, [(1, Err(Dropped::CancelWord))]);
+            assert!(log.kept_samples.is_empty());
+        }
+    }
+}
+
+#[test]
+fn submit_in_the_tail_keeps_the_tail_only_if_the_word_stays() {
+    let submit = Heard {
+        submit: true,
+        ..Heard::default()
+    };
+    // Short speech can be the entire word. Long uninterrupted speech stays.
+    // One embedding after RISE there is more than a submit word may remove.
+    let long = RISE + crate::wake::HOP;
+    for (wake, samples, removed, kept) in [
+        (JUST_BEFORE_RISE, RISE, true, 0),
+        (FRAME_SAMPLES, long, false, long - FRAME_SAMPLES),
+    ] {
+        let log = last_word(Some(wake), submit, samples, Lost::EndOfInput);
+        assert_eq!(log.ends, [(1, Ok(Kept::SubmitWord { removed }))]);
+        assert_eq!(log.kept_samples, [kept]);
+    }
+}
+
+#[test]
+fn a_wake_in_the_tail_does_not_start_an_empty_recording() {
+    let log = last_word(None, WAKE, RISE, Lost::Interrupted);
+    assert!(log.starts.is_empty());
+    assert!(log.ends.is_empty());
+}

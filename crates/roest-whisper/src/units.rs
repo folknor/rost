@@ -11,7 +11,7 @@ use std::time::Duration;
 use crate::error::{Error, OptionError, Result};
 use crate::{FRAMES_PER_POSITION, FRAMES_PER_SECOND, SAMPLES_PER_FRAME};
 
-const FRAME_MILLIS: u64 = 1_000 / FRAMES_PER_SECOND as u64;
+const FRAME_NANOS: usize = 1_000_000_000 / FRAMES_PER_SECOND;
 
 /// Mel frames of 10 ms: a length of audio, or a distance from where a clip or window starts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -42,7 +42,11 @@ impl Frames {
     }
 
     pub const fn duration(self) -> Duration {
-        Duration::from_millis(self.0 as u64 * FRAME_MILLIS)
+        let seconds = self.0 / FRAMES_PER_SECOND;
+        let remainder = self.0 % FRAMES_PER_SECOND;
+        // Less than a second in nanoseconds.
+        #[allow(clippy::cast_possible_truncation)]
+        Duration::new(seconds as u64, (remainder * FRAME_NANOS) as u32)
     }
 
     #[must_use]
@@ -180,6 +184,12 @@ impl TryFrom<usize> for ContextLength {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_largest_frame_count_keeps_its_fractional_second() {
+        let duration = Frames::new(usize::MAX).duration();
+        assert_eq!(duration.as_millis(), usize::MAX as u128 * 10);
+    }
 
     #[test]
     fn each_conversion_rounds_the_way_it_says() {

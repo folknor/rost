@@ -65,6 +65,8 @@ under CC BY-NC-SA 4.0, which does not allow commercial use.
 
 ## Finding speech in a clip
 
+Requires `vad` and `wav`.
+
 ```rust,no_run
 use std::time::Duration;
 
@@ -86,6 +88,8 @@ For audio that is still arriving, feed `Silero::stream` and let an `Endpointer` 
 speaker is done.
 
 ## A file to text
+
+Requires `live` and `wav`.
 
 `Source::Whole` makes everything you feed it one dictation, with no wake word. It can be longer than
 the 30 seconds Whisper hears at a time: it is cut into pieces, at pauses where there are any.
@@ -113,8 +117,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     dictation.feed(&roest::wav::read("recording.wav".as_ref())?);
     dictation.end_of_input();
     for update in &updates {
-        if let Update::Done { text, .. } = update {
-            println!("{}", text.render("[...]"));
+        match update {
+            Update::Done { text, .. } => println!("{}", text.render("[...]")),
+            Update::Abandoned { reason, .. } => return Err(format!("no text: {reason}").into()),
+            _ => {}
         }
     }
     dictation.join();
@@ -123,6 +129,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 ## Dictation from a microphone
+
+Requires `live`.
 
 `listener` waits for "Hey Jarvis" and follows what is said after it. `dictate` shows the text while
 someone speaks, and prints the final text when they stop.
@@ -200,7 +208,7 @@ fn dictate(microphone: impl Iterator<Item = Vec<f32>>) -> Result<()> {
     }
     dictation.end_of_input();
     dictation.join();
-    shown.join().ok();
+    shown.join().expect("display thread panicked");
     Ok(())
 }
 ```

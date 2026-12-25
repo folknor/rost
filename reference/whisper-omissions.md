@@ -197,7 +197,7 @@ of 60 s, synthetic Norwegian speech cut to 60.256 s, all did so with medium q5_0
 third window held 0.25 s, and in seven of them the last retry, at temperature 1.0, won.
 
 With `Timing::Recover` and a fitted or full context, `engine/windows.rs` therefore plans ahead. If a
-full window would leave 11 to 99 frames, it ends at the quietest 200 ms between 20 and 26 s, under
+full window would leave 11 to 99 frames, it ends at the quietest 200 ms between 20 and 26 s that pass
 the same tests for a pause and activity as recovery's. The last window then has at least 4 s. Without
 such a pause nothing changes. Ten frames or fewer never get a window. All eight endings were gone.
 
@@ -271,8 +271,8 @@ and ninetieth percentiles of power in 10 ms frames. Require a factor of
 This rejects steady noise and faint room sound without assuming a mic gain.
 It is a conservative test for activity. Other varying sounds can pass.
 
-Split at the quietest 200 ms in the middle third, at least 10 dB down,
-with activity on both sides. Retry the two parts independently using
+Split at the quietest 200 ms in the middle third that are at least 10 dB
+down with activity on both sides. Retry the two parts independently using
 the original mel scale and the caller's context policy. No overlap,
 recursion or change of advance. Each part must finish its window, leave
 less than three seconds, score at least -0.5 and have at most 20 letters

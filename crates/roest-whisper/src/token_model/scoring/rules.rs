@@ -143,27 +143,34 @@ impl<'a> Rules<'a> {
 
     /// Of the tokens that would end the text with the same words and the same advance, leaves only
     /// the likeliest. Otherwise they fill a beam with copies of one text, and end its search.
-    pub fn merge_endings(&self, offset: usize, scores: &mut [f32], progress: &Progress) {
+    /// Returns the number of distinct endings still competing for beam slots.
+    pub fn merge_endings(&self, offset: usize, scores: &mut [f32], progress: &Progress) -> usize {
         let clip_end = self.window.first_clip_end().get();
         let first = (self.timestamps(offset) + clip_end).min(scores.len());
         let end = self.end_token(offset);
-        let end = match progress.last {
-            Last::Nothing | Last::Opening => return,
+        let eot = usize::from(scores[end].is_finite());
+        let merge_eot = match progress.last {
+            // An initial timestamp never stops the text. After an opening only words or EOT fit.
+            Last::Nothing | Last::Opening => return eot,
             // After a finished segment the end token is another matter: it leaves this one to the
             // next window.
-            Last::Words => progress.finished.is_none().then_some(end),
-            Last::Closing => Some(end),
+            Last::Words => progress.finished.is_none(),
+            Last::Closing => true,
         };
-        let endings = end.into_iter().chain(first..scores.len());
+        let endings = merge_eot
+            .then_some(end)
+            .into_iter()
+            .chain(first..scores.len());
         let Some(best) = endings.reduce(|a, b| if scores[b] > scores[a] { b } else { a }) else {
-            return;
+            return eot;
         };
         let kept = scores[best];
-        if let Some(end) = end {
+        if merge_eot {
             scores[end] = f32::NEG_INFINITY;
         }
         scores[first..].fill(f32::NEG_INFINITY);
         scores[best] = kept;
+        usize::from(kept.is_finite()) + if merge_eot { 0 } else { eot }
     }
 }
 

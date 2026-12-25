@@ -9,6 +9,36 @@ The three crates share one version. Before 1.0 the API can change in any release
 - A clip just longer than 30 s, or a multiple of it, often ended in made-up words. When the last window
   would hold less than a second, the one before now ends earlier, at a pause. This can change other words in
   that window. `Timing::Timed`, `Timing::Untimed`, fixed contexts and previews are as before.
+- Beam search keeps its full number of live texts when some of the likeliest tokens end a text. A pause to cut
+  at is also found when a quieter place does not qualify. Both can change words.
+- Attention over finite values no longer overflows to infinity.
+- Two engines whose cancellation checks use each other no longer wait for each other forever.
+- A prompt gets the same room with and without timestamps, so previews no longer refuse one that finals take.
+- More threads than the pool can count is `Error::Threads` with `worker: 0`, no longer a panic.
+
+### roest
+
+- `wav::pcm16_header` returns a `Result`, and refuses rates, channels and counts that no header can hold.
+  `WavError` has the new variant `InvalidHeader`, which the reader also gives for a byte rate or block
+  alignment that does not match the format. A file cut off after its samples is refused as `Truncated`.
+- `wav::Writer::new` refuses a file that is not empty. A failed write stays an error for every later call.
+- Submit and cancel words are also heard in the last part of a frame before the audio ends.
+- Live text stays on screen across several cuts until it has been replaced. A preview that fails is not
+  repeated on the same audio.
+- A segment that only starts and ends with a bracket, such as `[a] keep me [b]`, is no longer left out.
+  Removing a repetition loop keeps the spacing of the rest of the text.
+- Wake word classifiers are checked more closely, and files that are built differently are refused.
+- `live::Decoders::preview_options` gives the prepared options of the previews.
+
+### roest-dictation
+
+- `transcribe` prints the text it has and then fails if a part could not be transcribed. `probe-wakeword`
+  fails if a configured word never got a score.
+- A suspend ends the recording, however short it is, and what comes after it is not joined to it.
+- røst stops if the part that types fails, instead of listening on without typing.
+- What `ydotool` prints is discarded, since it could contain dictated text. Errors in the config file no longer
+  quote the file.
+- `live-test` shows the text as it comes also while the microphone is silent or gone.
 
 ## 0.1.0 - 2026-12-22
 

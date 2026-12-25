@@ -93,7 +93,8 @@ fn parameters(options: &TranscribeOptions, threads: i32) -> Result<FullParams<'s
         *timing == Timing::Recover && *stop_on_repetition,
         "whisper.cpp comparison requires the default recovery and repetition policies"
     );
-    // Whisper.cpp adds a fixed increment up to temperature 1.0.
+    // Whisper.cpp takes only a fixed increment up to 1.0. Spell out the ladder it
+    // reproduces so changes to the Rust defaults cannot silently time different retries.
     let increment = match fallback.as_slice() {
         [] => 0.0,
         [a, b, c, d, e]

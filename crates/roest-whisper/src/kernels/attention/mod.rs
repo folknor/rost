@@ -3,6 +3,7 @@
 mod decoder;
 mod encoder;
 mod scalar;
+mod wide;
 
 use super::buffer::{self, LINE};
 use super::key_values::{Seen, Shape, Source};

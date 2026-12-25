@@ -157,7 +157,9 @@ params.prompt = { from = "data.prompts", default = "none", help = "text the mode
 
 # The engine from a recording to the moment it could decode the first token of the first window: the
 # spectrogram, the encoder, and the audio's keys and values for every decoder layer. Nothing is
-# decoded. Where the encoder ends and the decoder begins may move; the work stays the same as long as
+# decoded. The record names encoder_weights and decoder_weights. The latter governs the audio
+# projection and stays as-stored even with --encoder-weights f32. Older reports omit both fields.
+# Where the encoder ends and the decoder begins may move; the work stays the same as long as
 # the next step could be the first token. Before and after a change:
 #
 #   brokkr bench --rounds 6 --commit OLD --commit NEW encode --recording short,window

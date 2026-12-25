@@ -274,10 +274,7 @@ fn check_contexts(dims: &Dims, special: &SpecialTokens) -> std::result::Result<(
             expected: full,
         });
     }
-    let prompt = special
-        .transcription_prompt(crate::Language::ENGLISH, false)
-        .expect("all supported vocabularies accept English")
-        .count();
+    let prompt = special.prefix_len();
     if dims.text_context <= prompt {
         return Err(ModelError::TextContext {
             available: dims.text_context,

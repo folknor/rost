@@ -71,7 +71,8 @@ All scopes. `reference/tunables.md` and `reference/whisper-tunables.md` are the 
 - Program: diagnostic window, probe cutoffs, synthetic probe, playback limits, fallback screen width.
 - Bench: anything beyond `bench.toml`. Experiments in `B/cli.rs`, `B/score/run.rs` and `B/windows.rs` have no list.
 
-The tables also have a wrong name, `LATEST_FIRST_STEP`, already filed. Separate format facts, resource limits and quality choices.
+The tables also have a wrong name, `LATEST_FIRST_STEP`, already filed, and `reference/tunables.md` points to `cli/stt.rs` for the gap mark, which
+is set in `crates/roest-dictation/src/stt.rs`. Separate format facts, resource limits and quality choices.
 *Hold it with* a test that compares names and values in the tables to the code, or generates them. No check can tell whether a new literal is a
 policy or a rationale still holds.
 
@@ -151,12 +152,6 @@ Search, program, files, tooling. `A/config.rs` trims and checks entries, and `A/
 own ending gets two. `Prompt::new` trims a raw text, and `prompt` in `W/decoding/plan.rs` adds a space. The bench passes raw text, and its `words` prompt
 has no final period. The readme's account of a list that does not fit is not what the refusal does. The limit is checked only after the whole text
 is tokenized. Expose one tested conversion, and bound the bytes first. *Hold it with* a test on the resulting tokens for each entry point.
-
-## HYG-013 - The retry temperatures are copied into the whisper.cpp adapter
-
-Search, files, tooling. That interface takes a start and an increment, so `B/engine/whisper_cpp.rs` spells the five values, their count, the 0.2 step and the
-range in its message. The copy has a reason. Tests check acceptance and refusal, not the increment passed. *Hold it with* a mapping test and one source
-for increment and message.
 
 ## HYG-014 - Model files: names, places, versions and hashes
 
@@ -262,14 +257,7 @@ Whether a line is useful needs a person.
 
 Always-on, program, files, tooling. VAD prints above a bare 0.05 whatever the configured threshold, wake above a named 0.01. The synthetic probe says 30 in two
 places while `AGENTS.md` says three frames, and turns a missing result into zero. Its results go to the log, the rest to stdout. Times are
-frame start, embedding end or relative to the recording, unlabeled. The rolling rise count is never read. Use one accumulator with real
-span, successes and failures. *Hold it with* snapshots of probe output with logging off.
-
-## HYG-027 - live-test assumes one kind of terminal
-
-Program, always-on, live. It always writes ANSI codes and bells, assumes 80 columns if asking fails, and counts characters as columns. Redirected output
-gets the codes. Log lines share the cursor. Model text can contain control characters. Add a plain mode and escape the text. *Hold it with* recorded
-screens at several widths. The redraw errors are filed as a bug.
+frame start, embedding end or relative to the recording, unlabeled. Word scores and failures now have one accumulator. *Hold it with* snapshots of probe output with logging off.
 
 ## HYG-028 - The reason for a failure is lost on the way
 
@@ -296,7 +284,7 @@ expose only prepared operations. *Hold it with* negative tests through the publi
 
 ## HYG-031 - Exit status is nobody's decision
 
-Program. 0, 1 and 2 come from anyhow and the argument parser, 130 from the second Ctrl+C. A panicked output thread is a warning and status 0. Ctrl+C is handled
+Program. 0, 1 and 2 come from anyhow and the argument parser, 130 from the second Ctrl+C. Ctrl+C is handled
 only after loading, SIGTERM never, and file commands have no handler. Define the outcomes and map them in one place. *Hold it with* subprocess tests.
 
 # Policies made up at each site
@@ -367,12 +355,6 @@ needs `CLOCK_BOOTTIME`, and finds out only after opening. The pool's waits canno
 it reads them. The bench replay can block its own observer in `feed`, waits forever at the end, and accepts a slowdown that overflows. Pass a clock and
 wait policy. *Hold it with* a text rule on `Instant::now` and `sleep` outside named files.
 
-## HYG-041 - The random numbers in retries have no caller
-
-Search, threads. `Random::for_attempt` is fixed and does not depend on threads, which is documented and good. Every window, clip, half and full retry gets the same draws, and
-no caller can choose others. Tests compare the generator to itself. Make the stream an explicit choice with today's as default. *Hold it with* a
-test of fixed output bits.
-
 # Shared state and order of calls
 
 ## HYG-042 - A caller's code runs while the pool is held
@@ -417,14 +399,9 @@ audio heads can differ. Pass one checked layout with the model. *Hold it with* p
 
 ## HYG-047 - The shutdown flag has many writers
 
-Live, always-on, program, threads. The caller, the driver's drop, its owner, a panicking worker and the microphone all set it, and setting it wakes nobody. Sharing it between drivers lets one stop
-the other. Its bad effects are filed as bugs. Separate the count of signals, the reason and a stop handle that wakes. *Hold it with* a type
-whose only operation sets and wakes.
-
-## HYG-048 - Logging while holding the playback lock
-
-Always-on, program, tooling. `AudioPlayer` holds the `PlaybackStop` lock while it formats and logs, and drop needs that lock to stop the sound. A blocked log blocks the stop. Take what is
-needed out first. *Hold it with* a test with a blocked writer. No lint covers this.
+Live, always-on, program, threads. The program now has one stop handle that sets the flag and wakes its main thread. The flag in the library still has many writers: the caller, the
+driver's drop, its owner and a panicking worker, and setting it wakes nobody. Sharing it between drivers lets one stop the other. Separate the reason from a stop handle that
+wakes. *Hold it with* a type whose only operation sets and wakes.
 
 ## HYG-049 - Detectors and numbers carry over between sessions
 
@@ -439,18 +416,6 @@ in another. A successful empty chunk clears the front end's error mark. Require 
 Live, always-on, program, search, encoder, threads, files. The typing queue is unbounded: behind a slow ydotool, text waits and can be typed much later, into another window. Lost, cancel and
 end messages to the driver are not counted, nor are many one-sample pushes. (Kept audio and unread updates are in `notes/performance.md`.) Bound bytes,
 count and age, join repeated losses, and report what was not typed. *Hold it with* a stalled typist in tests and a text rule on unbounded channels.
-
-## HYG-051 - Nobody adds up the engine's memory
-
-Encoder, decoder step, threads, files, search. Caches reserve the model's whole context even for short clips, about 111 MB of audio per stream on small, and recovery keeps a second. Each concurrent
-call can create a workspace, and only the idle one is limited to one. Scratch stays per thread after the engine is gone. Clips, reports and temperature ladders have no
-limit. Reservation cannot fail politely, and the comment that untouched memory is free depends on the host. bf16 saves nothing on scalar.
-Give an estimate, a budget and admission. *Hold it with* a planner tested on small budgets. No test guarantees the host's memory.
-
-## HYG-052 - The benchmark keeps everything
-
-Tooling, live, files. Every clip, join, pass and screen change is held until the end, joins grow with the square of the corpus, and 65536 diagnostics can overflow with no count. Validate the
-size of a run before loading models. *Hold it with* tests at the largest accepted values.
 
 # Personal data
 
@@ -494,16 +459,6 @@ cookie path and older Silero networks. *Hold it with* dead-code checks across fe
 
 # What it assumes about the machine
 
-## HYG-057 - Core count and thread budget
-
-All scopes but always-on. Any missing or odd file in `/proc` or `/sys` silently gives logical CPUs, or one. Sibling lists are compared as text, reversed ranges count as nothing, and
-large ones are expanded. No cache groups, core kinds, NUMA or later changes are seen. The program has no thread setting, and logs no reason. Several engines
-each take a full team. Workers are named `whisper-1` for every engine, feeders have no name, and stack and priority are the host's. (Reading the wrong
-thread's mask and the panic on huge counts are filed as bugs.) The bench uses six, one or automatic by command, and reports the team, not who worked.
-
-Return the count with its source and reason, inject the files in tests, and add an optional setting. *Hold it with* table tests of the probe. The best number needs
-measurement.
-
 ## HYG-058 - Cache, vector and floating-point assumptions
 
 Encoder, threads, decoder step. Block sizes assume a given first-level cache, four chunks at once assume eight ways, and 64 bytes is taken as a line. Elsewhere it is slower, not wrong. Quantizing uses the
@@ -513,10 +468,10 @@ and a known subnormal in a test.
 
 ## HYG-059 - ydotool and its host
 
-Program, tooling. Each dictation finds `ydotool` in `PATH` again, with the current folder and environment. No check for program, version, daemon or access before listening. Success means that the child
+Program, tooling. Each dictation finds `ydotool` in `PATH` again, with the current folder and environment. Success means that the child
 read the bytes, not that the letters arrived. `memfd_create` is needed. The time limit grows without a ceiling, 410 s for 5000 bytes, and Ctrl+C can wait for it. Only
 the child is killed. If the wait thread cannot start, every later text is refused as "yet". The readme's udev command overwrites a rule file that may exist, and
-its test does not use the options røst uses. Probe at startup and model the states. *Hold it with* a fake child and clock. No check can prove what the window
+its test does not use the options røst uses. Correct the instructions and messages, and bound the waits. *Hold it with* a fake child and clock. No check can prove what the window
 received.
 
 ## HYG-060 - Linux sound servers only, unspoken details
@@ -582,12 +537,10 @@ resolved tree, each feature's docs and tests, and archive contents. *Hold it wit
 
 ## HYG-069 - Workflows and release
 
-Tooling, threads. The smoke test greps log text and two words of a phrase, and prints both files before deciding. The emulator is named twice and its instruction list checks only some. Release does not run text rules,
-Lua tests or a dry run, nor tie the result to the published commit: those are manual steps. Installing takes fresh dependencies, while CI tests the locked ones. Use a
-structured compute line and a checklist by commit. *Hold it with* a parallel run test and a fresh install.
+Tooling, threads. The checker of the smoke test still depends on the plain text of the log. A structured compute event needs a change in `A/stt.rs`. Its parallel test uses
+made-up logs, so whole runs side by side are untested. Text rules, Lua tests and the dry run stay manual, since CI cannot install brokkr. `AGENTS.md` should say, under
+"Before a release": "Complete .github/release.md for the exact commit to publish."
 
 ## HYG-070 - Speech files and what git accepts
 
-Tooling. `make.sh` and `npsc.sh` overwrite committed clips one by one, repeat the format and do not check the source. `NPSC.md` says to update the digest, `bench.toml` to use a new name.
-No test checks that all nine files are present. `.gitignore` allows any WAV in that folder, and texts or other formats elsewhere. Stage and verify new clips, and list what is
-allowed. *Hold it with* a build check of tracked audio. No rule can tell whether a recording is private.
+Tooling. What remains is the source: `npsc.sh` checks the name and format of the original sitting, but there is no trusted digest to check its contents against.

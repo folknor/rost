@@ -40,7 +40,8 @@ pub struct EngineOptions {
     pub level: Option<KernelLevel>,
     /// Threads that compute, the calling one included. By default one per physical core when known,
     /// otherwise one per logical CPU. A second thread on a core adds nothing to kernels that
-    /// keep its arithmetic units busy.
+    /// keep its arithmetic units busy. Loading returns [`Error::Threads`] if the pool
+    /// cannot represent the count or start all the requested workers.
     pub threads: Option<NonZeroUsize>,
     /// Defaults to the stored format on every CPU. Expanding q5_0 also skips
     /// activation quantization and can change the text.

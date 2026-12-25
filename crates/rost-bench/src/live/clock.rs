@@ -11,7 +11,8 @@ use roest::vad::{Silero, Threshold};
 use super::screen::observe;
 use super::{Replay, complete_text};
 
-/// Room for the diagnostics of a replay. One that finds none fails the replay.
+/// Drain after timing to keep collection off the replay path. Our recordings fit
+/// comfortably here, and the replay fails if join reports any dropped diagnostics.
 const DIAGNOSTICS: usize = 1 << 16;
 
 /// A time on the clock of a replay, or between two of them, in seconds. The audio arrives in real
