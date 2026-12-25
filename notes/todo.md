@@ -1,6 +1,6 @@
 # To do
 
-Findings from the performance hunt are in `performance.md` and `bugs.md`, each problem in one place. Everything
+Findings from the hunts are in `performance.md`, `bugs.md` and the `bugs-` files, each problem in one place. Everything
 else is here. Remove an item when it is done. If something is left alone on purpose, say why in a comment
 in the code and remove it here.
 
@@ -21,7 +21,6 @@ in the code and remove it here.
 
 ## Maybe later
 
-- If the output or typing thread panics, røst can keep listening and discard the text until shutdown.
 - Measure words lost to the speech detection, with silence, noise and low volume added to the NPSC clips and
   the user's recordings. As they are, the user's recordings lose no more words through the live driver than as
   whole clips. `.plans/score/rescore.py`, on bygg only, scores them.
@@ -33,7 +32,6 @@ in the code and remove it here.
 - Ending a window early to avoid a scrap can lose words at its start. Decoding it as before first, and
   keeping the earlier end only if no words are lost, would catch that. See "When a scrap is left at the end"
   in `reference/whisper-omissions.md`.
-- Characters: the model can write U+FFFD itself, and a segment that ends inside a character gets one too.
 - Ideas from other engines: a token limit from the length of the clip, phrase boosting, showing live words
   only once the beams agree.
 - Keep the text of a dictation that could not be typed. Today only the journal says that it failed.

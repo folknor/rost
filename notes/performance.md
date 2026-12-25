@@ -729,6 +729,12 @@ inference backlog is unbounded.
 **Already on our list.** From `notes/todo.md`: an open-ended dictation keeps all its audio, about 230 MB an hour, a
 WAV file is loaded whole, and finished dictations can pile up if the engine falls behind.
 
+**From the defect hunt (live, a resource risk).** The documented 30 s bounds only the mailbox, and the 8 MiB only
+`Update::Text`. Each `Finished` keeps its whole `Boundary` in an unbounded queue, however promptly updates are read. `Done`
+events, with their texts, can queue without limit at no charge. Dropping the receiver after a charge leaves the charge, and
+failed sends still add to it. Count audio until its last needed decode, release settled audio, reserve room for endings,
+and report overload or a lost consumer.
+
 **Redesign.** Immutable sample blocks with absolute offsets and cheap frozen views, and a producer that publishes
 complete raw spectrogram tiles with peaks. Release blocks when lookback, seams, jobs and repairs no longer need them.
 Bound inference backlog separately: hold back file input, report loss for live input, never block the microphone.
@@ -765,7 +771,8 @@ Reported by live and always-on. Local change, mostly for long dictations.
 the pieces and clones tentative text, then compares and clones again, even when no text changed. røst's own output
 thread ignores `Update::Text`. Keep a dirty flag, append committed text and gap offsets incrementally, let a
 subscriber that only wants finals skip it, and keep an index of the first unfinished piece. Keep completion
-processing independent of audio.
+processing independent of audio. The defect hunt adds that the program sends whole files one 32 ms frame at a time, so
+the copying grows with the square of the length.
 
 # Threads
 
@@ -791,7 +798,8 @@ for all decoding would be a poor bet.
 possible polling per burst at 16 threads. Inside a region they yield every 4096 spins and never park, even while the
 owner allocates, runs a callback or is descheduled. Spin briefly only when dependent work is imminent, park on an
 explicit end or exclusion, keep a bounded warm wait between tokens, and wake only the assigned workers. Use a
-separate condition variable so callers' park tokens survive.
+separate condition variable so callers' park tokens survive. The defect hunt adds that a yield does not guarantee that a
+lower-priority thread runs: a caller raised to real-time priority on the same CPU as its worker can wait forever for it.
 
 **Admission.** `turn` serializes a whole `Decoder::advance` but only one ordinary encoder operation, with no
 cancellation and no fairness, so a cancelled waiter can be stuck behind a long prefill. Offer priority, fair service,
