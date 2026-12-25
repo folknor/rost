@@ -103,7 +103,8 @@ clip uses 250 positions. A 28 s clip still gets the whole margin.
 The loader enforces the full window size exported by `roest-whisper`.
 `roest::transcribe::policy` reserves the margin and `Boundary` takes as many whole
 detector frames as fit in the remaining positions. Live can append a final
-partial frame, using a little of the margin. Whole-recording scoring with
+partial frame, but only to a piece with room for another whole frame, so it
+never takes from the margin. Whole-recording scoring with
 `--live` runs only final jobs and applies the requested margin to each
 decode. Streaming previews fit their own audio independently. The default
 in `roest::live::PreviewPolicy` is also 100 positions. Vary it with
@@ -274,11 +275,19 @@ It is a conservative test for activity. Other varying sounds can pass.
 Split at the quietest 200 ms in the middle third that are at least 10 dB
 down with activity on both sides. Retry the two parts independently using
 the original mel scale and the caller's context policy. No overlap,
-recursion or change of advance. Each part must finish its window, leave
-less than three seconds, score at least -0.5 and have at most 20 letters
-and digits per second. These are selection rules for an optional retry.
-If the paired decode errors, keep the original and increment
-`Work::recovery_failures`. Cancellation still stops the transcription.
+recursion or change of advance. Each part must advance its whole window
+and stop on the end token or a timestamp at the clip end. Trust the end
+token even without a closing timestamp. Reject repetition and token or
+context limits, even if the last token was a timestamp. An unclosed first
+segment gets the whole span regardless of why the search stopped.
+The last segment must leave less than three seconds. Require a score of
+at least -0.5 and at most 20 letters and digits per second.
+
+Count two `Work::recovery_halves` when both parts decode, even if the
+replacement is rejected. If the paired decode errors, keep the original
+and increment `Work::recovery_failures`. Neither half nor its fallback
+searches count in that case, even if one finished. Cancellation still
+stops the transcription.
 
 Require at least three additional words and reject a repeated passage
 of eight words or more. Keep at least half of the original words in order

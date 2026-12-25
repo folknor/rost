@@ -6,7 +6,7 @@ use crate::onnx::{Tensor, data_type};
 use crate::vad::network::{BASIS, Network, WEIGHTS};
 use crate::vad::{Fingerprint, KnownNetwork, ModelError};
 
-/// The fingerprints of the files whose network is the one in [`crate::vad::network`].
+/// Export fingerprints for [`crate::vad::network`], excluding selected raw weights.
 ///
 /// Before one is added, its probabilities and states have to be compared with ONNX Runtime's, frame
 /// by frame, over recordings and signals at many levels. These have been. The test
@@ -18,7 +18,7 @@ pub(super) const KNOWN: [KnownNetwork; 4] = [
     KnownNetwork::new(0x9e10_29bf_5210_1007, "6.3 (silero_vad_16k_op15.onnx)"),
 ];
 
-/// Reads a network whose file has one of the fingerprints in `known`.
+/// Reads a network whose export has one of the fingerprints in `known`.
 pub fn read(file: &[u8], known: &[KnownNetwork]) -> Result<(Network, Fingerprint), ModelError> {
     let (model, found) = Recognize {
         network: "Silero VAD",
@@ -49,6 +49,7 @@ mod tests {
     use crate::onnx::Model;
     use crate::vad::FRAME_SAMPLES;
     use crate::vad::network::State;
+    use crate::vad::silero::FileFingerprint;
 
     fn low_byte(value: u64) -> u8 {
         value.to_le_bytes()[0]
@@ -113,6 +114,7 @@ mod tests {
             .expect("a model")
             .fingerprint(true, blank)
             .expect("a fingerprint")
+            .0
     }
 
     #[test]
@@ -123,6 +125,10 @@ mod tests {
             KnownNetwork::new(fingerprint_of(&original), "test model"),
         ];
         let trained = file("reflect", BRANCHES, 0.001);
+        assert_ne!(
+            FileFingerprint::of(&original),
+            FileFingerprint::of(&trained)
+        );
         let [before, after] = [&original, &trained].map(|file| {
             let mut state = State::START;
             let (network, fingerprint) = read(file, &known).expect("the same network");
@@ -140,7 +146,7 @@ mod tests {
         ] {
             let error = read(&other, &known).err().expect("unknown").to_string();
             assert!(
-                error.contains("Supported versions: unused (0x0000000000000001), test model"),
+                error.contains("Supported versions: unused (0000000000000001), test model"),
                 "{error}"
             );
         }

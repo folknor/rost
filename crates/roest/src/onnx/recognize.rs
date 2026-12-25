@@ -11,6 +11,12 @@ use super::{Model, Tensor};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fingerprint(pub u64);
 
+impl fmt::Display for Fingerprint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:016x}", self.0)
+    }
+}
+
 /// A network export accepted by a native implementation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KnownNetwork {
@@ -57,18 +63,18 @@ impl fmt::Display for ModelError {
             Self::Damaged(why) => write!(f, "damaged ONNX model: {why}"),
             Self::UnknownNetwork {
                 network,
-                fingerprint: Fingerprint(fingerprint),
+                fingerprint,
                 supported,
             } => {
                 write!(
                     f,
-                    "unsupported {network} network (found {fingerprint:#018x}). Supported versions: "
+                    "unsupported {network} network (found {fingerprint}). Supported versions: "
                 )?;
                 for (index, known) in supported.iter().enumerate() {
                     if index > 0 {
                         f.write_str(", ")?;
                     }
-                    write!(f, "{} ({:#018x})", known.label, known.fingerprint.0)?;
+                    write!(f, "{} ({})", known.label, known.fingerprint)?;
                 }
                 Ok(())
             }
@@ -103,7 +109,6 @@ impl Recognize<'_> {
         let fingerprint = model
             .fingerprint(self.nested, self.blank)
             .map_err(ModelError::Damaged)?;
-        let fingerprint = Fingerprint(fingerprint);
         if self
             .known
             .iter()

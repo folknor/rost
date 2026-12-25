@@ -39,8 +39,9 @@ pub struct EngineOptions {
     /// the requested instructions. This does not change the compiler target.
     pub level: Option<KernelLevel>,
     /// Threads that compute, the calling one included. By default one per physical core when known,
-    /// otherwise one per logical CPU. A second thread on a core adds nothing to kernels that
-    /// keep its arithmetic units busy. Loading returns [`Error::Threads`] if the pool
+    /// otherwise one per logical CPU. Linux uses the loading thread's affinity mask and
+    /// caps the count at available parallelism, which can reflect a CPU quota.
+    /// Loading returns [`Error::Threads`] if the pool
     /// cannot represent the count or start all the requested workers.
     pub threads: Option<NonZeroUsize>,
     /// Defaults to the stored format on every CPU. Expanding q5_0 also skips
@@ -84,6 +85,11 @@ pub struct PreparedPreview(PreparedOptions);
 impl Engine {
     /// Loads a Whisper model in whisper.cpp's legacy GGML format, not GGUF. Its tensors can be `f32`
     /// or `f16`, and its matrices also q5_0. Other quantizations, such as q5_1 and q8_0, are refused.
+    ///
+    /// In each self-attention block the query, key and value weight matrices must all be
+    /// q5_0 or all floating point (f16 and f32 may mix). The same rule applies to each
+    /// decoder cross-attention key and value pair. Groups may differ across layers.
+    /// The loader checks these groups before expanding weights with [`WeightFormat::F32`].
     ///
     /// A damaged or unsupported file is an [`Error::ModelFile`], whose
     /// [`source`](std::error::Error::source) says what is wrong.

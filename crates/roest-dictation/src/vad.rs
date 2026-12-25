@@ -72,8 +72,7 @@ pub fn load(config: &VadConfig) -> Result<Silero> {
     let model_path = &config.model_path;
     info!(path = %model_path.display(), "Loading Silero VAD model");
     let silero = Silero::load(model_path)?;
-    let file_fingerprint = silero.file_fingerprint();
-    info!(file_fingerprint = %format_args!("{file_fingerprint:016x}"), "Silero VAD loaded");
+    info!(file_fingerprint = %silero.file_fingerprint(), "Silero VAD loaded");
     Ok(silero)
 }
 

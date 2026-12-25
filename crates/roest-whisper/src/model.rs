@@ -107,8 +107,8 @@ pub struct EncoderLayer {
 pub struct AudioProjection {
     pub norm: LayerNorm,
     /// Normally one matrix `[layers * 2 * state][state]`, K then V per
-    /// layer, with zero key biases. A change of tensor format between
-    /// layers starts a new stack.
+    /// layer, with zero key biases. A switch between q5_0 and floating-point
+    /// tensors starts a new stack. Layers of f16 and f32 share one.
     pub stacks: Vec<Linear>,
 }
 

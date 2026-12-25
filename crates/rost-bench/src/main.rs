@@ -14,6 +14,8 @@ mod encode;
 mod engine;
 mod kernel;
 mod live;
+#[cfg(test)]
+mod release;
 mod report;
 mod score;
 mod transcribe;

@@ -61,6 +61,8 @@ impl WakeWords {
     /// Feed audio samples (16kHz mono f32) to every detector, and report
     /// each score and failure to `observe`, with the samples fed so far.
     ///
+    /// Each nonempty call is split at hop ends and invalid samples. The
+    /// next sample after a front end failure starts a fresh front end window.
     /// A classifier error clears its window. A front end error clears all
     /// windows. Each word keeps its last successful threshold state, so a
     /// held word cannot fire again just because inference resumed.
@@ -107,6 +109,25 @@ impl Detectors {
         }
     }
 
+    fn classify(
+        &mut self,
+        at: StreamPosition,
+        embedding: &crate::wake::Embedding,
+        heard: &mut Heard,
+    ) {
+        for (role, detector) in self.words.each_mut() {
+            let Some(detector) = detector else { continue };
+            let Some(result) = detector.push(embedding).transpose() else {
+                continue;
+            };
+            if let Ok(score) = &result {
+                *heard.get_mut(role) |= score.rose;
+            }
+            self.classifications
+                .push(Classification { at, role, result });
+        }
+    }
+
     pub(super) fn hear(
         &mut self,
         audio: &[f32],
@@ -117,45 +138,36 @@ impl Detectors {
         if std::mem::take(&mut self.pending_reset) {
             observe(start, WordObservation::Reset);
         }
-        self.classifications.clear();
         let mut heard = Heard::default();
-        let results = self.front_end.process(audio);
-        let classifications = match &results {
-            Ok(embeddings) => {
-                for (end, embedding) in embeddings {
-                    for (role, detector) in self.words.each_mut() {
-                        let Some(detector) = detector else { continue };
-                        let result = match detector.push(embedding) {
-                            Ok(None) => continue,
-                            Ok(Some(score)) => {
-                                *heard.get_mut(role) |= score.rose;
-                                Ok(score)
-                            }
-                            Err(error) => Err(error),
-                        };
-                        self.classifications.push(Classification {
-                            at: start + *end,
-                            role,
-                            result,
-                        });
+        let mut offset = 0;
+        while offset < audio.len() {
+            let (used, result) = self.front_end.next_hop(&audio[offset..]);
+            let chunk = &audio[offset..offset + used];
+            offset += used;
+            let end = start + offset;
+            self.classifications.clear();
+            let classifications = match result {
+                Ok(embedding) => {
+                    if let Some(embedding) = embedding {
+                        self.classify(end, &embedding, &mut heard);
                     }
+                    Ok(self.classifications.as_slice())
                 }
-                Ok(self.classifications.as_slice())
-            }
-            Err(error) => {
-                self.for_each_detector(Detector::clear_window);
-                Err(error)
-            }
-        };
-        let peak = audio.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
-        observe(
-            at,
-            WordObservation::Chunk {
-                samples: audio.len(),
-                peak,
-                classifications,
-            },
-        );
+                Err(ref error) => {
+                    self.for_each_detector(Detector::clear_window);
+                    Err(error)
+                }
+            };
+            let peak = chunk.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+            observe(
+                end,
+                WordObservation::Chunk {
+                    samples: used,
+                    peak,
+                    classifications,
+                },
+            );
+        }
         heard
     }
 }
@@ -207,6 +219,54 @@ mod tests {
 
         words.reset();
         assert!(words.process(&audio, |_, _| {}).wake);
+    }
+
+    #[test]
+    #[ignore = "requires the openWakeWord v0.5.1 files"]
+    fn word_faults_preserve_both_sides_of_a_gap() {
+        let Some((mut words, first)) = jarvis() else {
+            return;
+        };
+        let mut audio = vec![0.0; first * 2 + 1];
+        audio[first] = f32::NAN;
+        let mut base = StreamPosition::START;
+        for size in [audio.len(), first, 512] {
+            words.reset();
+            let mut events = Vec::new();
+            let mut fed = 0;
+            let mut rose = false;
+            for chunk in audio.chunks(size) {
+                let heard = words.process(chunk, |at, event| {
+                    let WordObservation::Chunk {
+                        samples,
+                        classifications,
+                        ..
+                    } = event
+                    else {
+                        return;
+                    };
+                    fed += samples;
+                    assert_eq!(at, base + fed);
+                    if classifications.is_err() {
+                        events.push((fed, "failure"));
+                    }
+                    for (_, _, score) in event.scores() {
+                        events.push((fed, if score.rose { "rise" } else { "held" }));
+                    }
+                });
+                rose |= heard.wake;
+            }
+            base += audio.len();
+            assert!(rose);
+            assert_eq!(
+                events,
+                [
+                    (first, "rise"),
+                    (first + 1, "failure"),
+                    (audio.len(), "held")
+                ]
+            );
+        }
     }
 
     #[test]
@@ -272,7 +332,9 @@ mod tests {
                     assert_eq!(role, Role::Wake);
                     events.push((pos, if score.rose { "rise" } else { "held" }));
                 }
-                events.push((at, "fed"));
+                if at == StreamPosition::START + (7 + audio.len()) {
+                    events.push((at, "fed"));
+                }
             }
         });
         assert!(heard.wake);
@@ -296,7 +358,7 @@ mod tests {
         for chunk in audio.chunks(crate::vad::FRAME_SAMPLES) {
             at += chunk.len();
             detectors.hear(chunk, at, |position, event| {
-                assert_eq!(position, at);
+                assert!(position <= at);
                 scores.extend(event.scores().map(|(pos, _, _)| pos));
             });
         }

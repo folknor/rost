@@ -6,14 +6,16 @@
 use std::ops::Range;
 use std::time::Duration;
 
-use crate::transcribe::policy::LONGEST_CLIP;
+use crate::transcribe::policy::{LONGEST_CLIP, SHORTEST_CLIP};
 use crate::vad::{Cut, FRAME_SAMPLES, Frames, Score, Threshold, Verdict, cut_point};
 
 /// The whole detector frames that leave the default margin of silence in
-/// Whisper's window. A final partial frame can use a little of the margin.
+/// Whisper's window. A partial tail only follows a piece below this limit.
 pub(crate) const PIECE_FRAMES: Frames = Frames::whole_in(LONGEST_CLIP);
 
-const _: () = assert!(MIN_PIECE_FRAMES.get() <= PIECE_FRAMES.get());
+/// Leave enough whole frames for a window even if input stops at the cut.
+const MIN_WINDOW: Frames = Frames::new(SHORTEST_CLIP.div_ceil(FRAME_SAMPLES));
+const _: () = assert!(MIN_PIECE_FRAMES.get() + MIN_WINDOW.get() <= PIECE_FRAMES.get());
 
 /// No cut comes earlier than this in a piece, since whisper does better
 /// with more to go on.
@@ -64,6 +66,7 @@ impl Sealed {
 /// and the sample ranges eligible for a preview or a speculative final.
 pub(crate) struct Boundary {
     threshold: Threshold,
+    heard_speech: bool,
     scores: Vec<Score>,
     audio: Vec<f32>,
     // Start of the scored frames in audio, in samples. Live keeps the prefix for pending jobs.
@@ -87,6 +90,7 @@ impl Boundary {
     pub(crate) fn new(threshold: Threshold) -> Self {
         Self {
             threshold,
+            heard_speech: false,
             scores: Vec::new(),
             audio: Vec::new(),
             open: 0,
@@ -103,8 +107,14 @@ impl Boundary {
     /// Add one 16 kHz mono frame.
     pub(crate) fn push_frame(&mut self, frame: &[f32; FRAME_SAMPLES], score: Score) {
         self.append(frame);
+        self.heard_speech |= self.threshold.verdict(score) == Verdict::Speech;
         self.scores.push(score);
         self.check_alignment();
+    }
+
+    /// Speech anywhere in the recording, including pieces already cut.
+    pub(crate) fn heard_speech(&self) -> bool {
+        self.heard_speech
     }
 
     /// Whole frames in the growing piece.
@@ -167,7 +177,18 @@ impl Boundary {
     }
 
     fn proposed_cut(&self) -> Cut {
-        cut_point(&self.scores, self.threshold, MIN_PIECE_FRAMES)
+        let latest = PIECE_FRAMES - MIN_WINDOW;
+        let cut = cut_point(&self.scores, self.threshold, MIN_PIECE_FRAMES);
+        if cut.at <= latest {
+            return cut;
+        }
+        // Keep the full extent of pauses when their midpoint fits. Otherwise
+        // search again among eligible frames so the next piece can stand alone.
+        cut_point(
+            self.scores(Frames::ZERO..latest),
+            self.threshold,
+            MIN_PIECE_FRAMES,
+        )
     }
 
     /// Only speculate on an end already in the audio. Ordinary trailing
@@ -198,7 +219,6 @@ impl Boundary {
         const LIMIT: Frames = Frames::floor(Duration::from_secs(10));
         const PAUSE: Frames = Frames::new(3);
         const LEAD_IN: Frames = Frames::floor(Duration::from_millis(320));
-        const MINIMUM: Frames = Frames::new(4);
 
         let through = self.frame_of(previous.end.max(self.open));
         if through == self.frames() {
@@ -220,7 +240,7 @@ impl Boundary {
             end = start + cut_point(window, self.threshold, ROLL).at;
         }
         // Below the minimum the engine has too little audio to give text.
-        (end > through && end - start >= MINIMUM)
+        (end > through && end - start >= MIN_WINDOW)
             .then(|| self.sample_of(start)..self.sample_of(end))
     }
 

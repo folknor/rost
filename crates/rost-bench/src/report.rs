@@ -8,7 +8,7 @@ use roest_whisper::{Engine, KernelLevel};
 use crate::digest::Digest;
 
 /// The version of [`Encode`], [`Transcribe`] and [`Live`].
-pub const SPEECH_SCHEMA: u32 = 2;
+pub const SPEECH_SCHEMA: u32 = 3;
 /// The version of [`Kernel`]. It has its own, so that a change to the speech reports leaves the
 /// kernels of older commits measurable. `brokkr.d/kernel.lua` also reads version 1.
 pub const KERNEL_SCHEMA: u32 = 2;
@@ -60,8 +60,12 @@ pub struct Work {
 
 #[derive(Default, serde::Serialize)]
 pub struct Encode {
-    pub encoder_weights: Option<&'static str>,
-    pub decoder_weights: Option<&'static str>,
+    pub encoder_weights: &'static str,
+    pub decoder_weights: &'static str,
+    pub audio_cache: &'static str,
+    pub context: &'static str,
+    pub margin: usize,
+    pub beam: u8,
     pub report_schema: u32,
     pub build: String,
     pub threads_requested: usize,
@@ -79,6 +83,9 @@ pub struct Encode {
 pub struct Transcribe {
     pub report_schema: u32,
     pub engine: String,
+    pub context: &'static str,
+    pub margin: usize,
+    pub encoder_weights: Option<&'static str>,
     pub build: String,
     pub audio_cache: Option<String>,
     pub threads_requested: usize,
@@ -101,6 +108,8 @@ pub struct Live {
     pub threads_requested: usize,
     pub threads_used: usize,
     pub slowdown: f64,
+    pub preview_margin: u16,
+    pub preview_wait: u16,
     pub samples: usize,
     pub passes: Vec<LivePass>,
     pub text: Verdict,
@@ -219,6 +228,29 @@ mod tests {
         let json = |text| serde_json::to_string(&Verdict::of(text)).expect("a verdict");
         assert_eq!(json(""), r#""no text""#);
         assert_eq!(json("foobar"), r#""85944171f73967e8""#);
+    }
+
+    #[test]
+    fn the_record_counts_every_field_of_both_calls() {
+        let call = roest_whisper::Work {
+            windows: 1,
+            overlap_frames: 2,
+            fallbacks: 3,
+            recovery_halves: 4,
+            recovery_failures: 5,
+            reused_frames: 6,
+            computed_frames: 7,
+        };
+        let mut total = call;
+        total += call;
+        let work = super::Work::from(total);
+        assert_eq!(work.windows, 2);
+        assert_eq!(work.overlap_frames, 4);
+        assert_eq!(work.fallbacks, 6);
+        assert_eq!(work.recovery_halves, 8);
+        assert_eq!(work.recovery_failures, 10);
+        assert_eq!(work.reused_frames, 12);
+        assert_eq!(work.computed_frames, 14);
     }
 
     #[test]

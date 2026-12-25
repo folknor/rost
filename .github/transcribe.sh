@@ -19,14 +19,22 @@ rost=(--locked --release -p roest-dictation --bin rost)
 # Apart from the run, whose log is only shown if something is wrong.
 cargo build "${rost[@]}"
 status=0
-NO_COLOR=1 RUST_LOG=info cargo run "${rost[@]}" -- \
+ROST_COMPUTE_EVENT="$scratch/event" NO_COLOR=1 RUST_LOG=info cargo run "${rost[@]}" -- \
   --config config.toml transcribe brokkr.d/speech/npsc-short.wav >"$text" 2>"$log" || status=$?
 if (( status )); then
   cat "$log" >&2
   echo "::error::rost ended with status $status"
   exit 1
 fi
-if ! bash .github/check-transcription.sh "$level" "$log" "$text"; then
+if ! bash .github/check-transcription.sh "$level" "$scratch/event" "$text"; then
   cat "$log" >&2
   exit 1
 fi
+# The same event must fail for a different kernel level.
+wrong=scalar
+if [[ $level == scalar ]]; then wrong=avx2; fi
+if bash .github/check-transcription.sh "$wrong" "$scratch/event" "$text" > "$scratch/failure"; then
+  echo "::error::Accepted the wrong kernel level"
+  exit 1
+fi
+grep -q '^::error::Expected one Whisper compute event' "$scratch/failure"

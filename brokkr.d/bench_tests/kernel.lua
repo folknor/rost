@@ -2,7 +2,7 @@ local function kernel(response, params)
     return run { bench = "kernel", params = params, calls = { response } }
 end
 
-local report = { report_schema = 2, isa = "avx", threads_requested = 2, threads_used = 1, count = 9,
+local report = { report_schema = 2, isa = "avx", threads_requested = 2, threads_used = 1, count = 2500000,
     setup_us = 5, kernel_us = 80, output = "00112233445566ff" }
 
 test("the kernel's name and count, the instructions and the threads reach the harness", function()
@@ -17,6 +17,17 @@ test("the kernel's name and count, the instructions and the threads reach the ha
     assert(r.verdict == report.output, r.verdict)
     assert(r.record.kernel_us == 80 and r.record.output == nil, "wrong record")
     assert(r.record.threads_requested == 2 and r.record.threads_used == 1, "wrong threads")
+end)
+
+test("count, threads and instructions must match the request", function()
+    local params = { "--kernel", "softmax", "--isa", "avx", "--threads", "2" }
+    for field, bad in pairs({ count = 9, threads_used = 2, threads_requested = 1,
+        isa = "avx2", output = "SPEECH_MARKER", kernel_us = -1 }) do
+        local copy = {}
+        for key, value in pairs(report) do copy[key] = value end
+        copy[field] = bad
+        assert(kernel({ stdout = json.encode(copy) }, params).outcome == "failed", field)
+    end
 end)
 
 test("a harness from before version 2 still gives a whole record", function()

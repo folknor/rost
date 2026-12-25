@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use super::recognize::Fingerprint;
 use crate::fnv1a;
 use crate::onnx::interface::ValueInfo;
 use crate::onnx::tensor::Tensor;
@@ -111,7 +112,7 @@ impl Model<'_> {
         &self,
         nested: bool,
         mut blank: impl FnMut(&str, &Tensor<'_>) -> bool,
-    ) -> Result<u64> {
+    ) -> Result<Fingerprint> {
         let graphs = if nested {
             self.graph.all()
         } else {
@@ -134,7 +135,7 @@ impl Model<'_> {
                 payload.fill(0);
             }
         }
-        Ok(fnv1a(bytes))
+        Ok(Fingerprint(fnv1a(bytes)))
     }
 }
 
@@ -401,10 +402,13 @@ mod tests {
         let len = blank.len();
         blank[len - 4..].fill(0);
 
-        assert_eq!(model.fingerprint(false, |_, _| true), Ok(fnv1a(blank)));
+        assert_eq!(
+            model.fingerprint(false, |_, _| true),
+            Ok(Fingerprint(fnv1a(blank)))
+        );
         assert_eq!(
             model.fingerprint(false, |_, _| false),
-            Ok(fnv1a(file.iter().copied()))
+            Ok(Fingerprint(fnv1a(file.iter().copied())))
         );
 
         let other = file.clone();

@@ -20,7 +20,7 @@ use crate::cli::{Cache, Weights, Window};
 use crate::report::micros;
 use crate::wav;
 
-fn weight_name(format: WeightFormat) -> &'static str {
+pub fn weight_name(format: WeightFormat) -> &'static str {
     match format {
         WeightFormat::AsStored => "as-stored",
         WeightFormat::F32 => "f32",
@@ -80,8 +80,18 @@ pub fn run(args: &Args) -> Result<()> {
     let report = crate::report::Encode {
         report_schema: crate::report::SPEECH_SCHEMA,
         build: crate::report::build(&engine),
-        encoder_weights: Some(weight_name(options.encoder_weights)),
-        decoder_weights: Some(weight_name(options.decoder_weights)),
+        encoder_weights: weight_name(options.encoder_weights),
+        decoder_weights: weight_name(options.decoder_weights),
+        audio_cache: match args.audio_cache {
+            Cache::F32 => "f32",
+            Cache::Bf16 => "bf16",
+        },
+        context: match args.context {
+            Window::Fit => "fit",
+            Window::Full => "full",
+        },
+        margin: args.margin.get(),
+        beam: args.beam.get(),
         threads_requested: usize::from(args.threads.get()),
         threads_used: engine.threads(),
         positions: length.positions().get(),

@@ -18,29 +18,6 @@ the released models produce the extreme values. Each entry names the scopes that
 are relative to `crates/roest-whisper/src`. T40 is the timestamp at 40 frames of 10 ms, EOT the end token. More engine
 findings are in `notes/bugs.md`.
 
-## ENG-002 - Recovery can replace a complete text with a half stopped by a loop
-
-Reported by search.
-
-**Claim.** `reference/whisper-omissions.md` requires each part to finish its window and leave less than three seconds.
-`engine/recovery.rs` describes two complete, confident pieces.
-
-**Failure.** `credible` takes full advance and the last rendered end as proof of completion. Without a closing timestamp
-`decoding/segments.rs::cut` gives remaining words the whole span and sets full advance, also on
-`StopReason::Repetition` and `ContextLimit`. Both coverage tests then pass by construction. `Session::next` takes the
-last attempt even if it loops, and `credible` never checks the stop reason. The eight-word check cannot catch a loop
-inside a word.
-
-**Witness.** A 12 s window splits at 6 s, original text `a b` closed at 3 s. The left half says `a b c d`. The right
-opens at zero and repeats one letter token without a leading space 32 times. With confident rows and retries off,
-token 33 stops on repetition: one 32-letter word, end and advance 600 frames, under the letter ceiling, average above
--0.5. `Split::replace` accepts it, and the repetition stop disappears from the window report. The same works if the last
-fallback repeats it.
-
-**Direction.** Keep evidence of completion apart from presentation times and scheduling. Reject a half interrupted by a
-limit or periodic stop before completing its segment, and decide how to treat an ordinary EOT without a close. Test
-with real cuts from tokens: the current partial-piece test shortens the advance by hand.
-
 ## ENG-003 - Cutting a text into segments changes its words and bytes
 
 Reported by search and decoder step. Moved here from `notes/todo.md`: the model can write U+FFFD itself, and a segment
@@ -63,52 +40,6 @@ that ends inside a character gets one too.
 **Direction.** Keep byte ranges and times through segmentation and decode the whole stream, with a rule for who owns a
 character across a boundary. Attach interior whitespace to a neighbor. Trim only bytes identified as incomplete, before
 lossy conversion. Test both endings on the same bytes and the final joined text.
-
-## ENG-004 - Many small probabilities vanish from the sum and can turn a decision
-
-Reported by decoder step.
-
-**Claim.** `Segment::no_speech_prob`, the thresholds that drop a window, and the rule that timestamps compete as a
-group.
-
-**Failure.** `log_sum_exp` in `kernels/scalar.rs` adds in f32 in token order. `VectorIsa::log_sum` and `add_powers` do
-so in eight f32 lanes. Thousands of small terms can each round away against a large partial sum, and the raw and tiled
-routes give the same wrong answer.
-
-**Witness, silence.** A 51,865-entry start row: every logit -100, id 2 at -0.4055351, ids 2 + 8*j for j from 1 to 6250
-at -18, no-speech id 50362 at 0. All are in one lane, whose first term is about 0.6666200, and each following
-1.523e-8 is under half the spacing. True probability 0.59998253, computed about 0.6000168, across the 0.6 threshold.
-For a non-looping text averaging -1.2, `Session::next` can skip fallback and `Session::finish` drops all segments,
-reported as silence.
-
-**Witness, timestamps.** Full timed window, `Last::Words` at time zero, greedy. One word at 0.000003, timestamp 1 at 0,
-timestamps 1 + 8*j for j from 1 to 187 at -17, all else -100. Their log mass is about 0.00000774, above the word, but
-is computed as zero, so the word wins where a timestamp should be forced. This hits `Rules::restrict` and
-`Tiles::score` alike, so comparing the two passes.
-
-**Direction.** A fixed, more accurate reduction, such as f64 lanes, with lane order kept over tiles. Test decisions
-against independently summed probabilities, including permutations.
-
-## ENG-005 - A large common offset in the scores destroys the probabilities
-
-Reported by encoder, decoder step and search. Separate from the summation above: an exact sum in f32 still fails.
-
-**Claim.** `kernels/log_sum.rs` says that subtracting its result gives log probabilities. `Ranked::total`,
-`Segment::avg_logprob` and the no-speech decision rely on it.
-
-**Failure.** The absolute log total is stored in f32, and `Attempt::pick` widens it only after the correction is lost.
-Three words at 2^24 each get -2 rather than -1.099. Two tied there each get probability one. Four tied at 2^26, or four
-at 100000000, get 0 rather than -1.386, enough to skip a warranted fallback. No-speech tied with one token reports 1
-rather than 0.5, crosses 0.6 and can drop a suspect text. Two timestamps at 2^24 weigh more than one word at the same
-score, but `self.times > self.max` is false. Decoder step shows a finite model that gives such a row: zero final norm
-gain, a single bias of 1 and those values in the matching embedding column.
-
-**Direction.** Carry the maximum and a relative log mass. Compute (score - maximum) - relative mass before adding the
-parent, use the same form for `probability()` and for group comparisons, and test invariance to a common offset on both
-paths. It can share an implementation with ENG-004.
-
-Seen later in `decoding/search.rs`: candidate sums are computed as `parent + score - total`, which can erase the parent's
-score. A parent at -10 with score and total both at `f32::MAX` becomes zero. `parent + (score - total)` keeps it.
 
 ## ENG-007 - Layer normalization makes a strong signal from a flat row
 
@@ -157,36 +88,6 @@ than A, B. Rewinding beyond the prompt can also succeed after greedy steps and f
 prefill length that only shrinks, or keep the prompt immutable and branch from it. Test a second rewind after regrowth,
 also after beams collapse.
 
-## ENG-012 - The default thread count reads the wrong thread's CPU mask
-
-Reported by threads.
-
-`physical_cores` reads `/proc/self/status`, which is the main thread's mask, while affinity is per thread and workers
-inherit from the thread that loads the engine. If the main thread is pinned to one CPU and the loading thread may use
-four cores, the engine runs on one thread. If the main thread has four cores and the loader two siblings of one core, it
-starts two threads on that core. `available_parallelism` cannot repair that. An explicit thread count bypasses it. Read
-`/proc/thread-self/status`, keep the quota cap, and test differing masks. The readme should mention the quota cap.
-
-Note: `notes/fylgja-long-dictations.md` suggests setting affinity before the engine is loaded.
-
-## ENG-013 - A completed recovery half is counted as no work
-
-Reported by search and decoder step.
-
-`Work` says it counts discarded attempts, and `recovery_halves` includes discarded pairs. In `decode_pair` one half can
-finish while the other fails. The pair returns one error, `Split::settle` records `DecodeFailed`, and the report shows
-one failure and zero halves, the same as a failure before either ran. The number travels into `Cleaner` and the
-benchmark report. The kept text is correct. `work_adds_up_the_windows_and_the_spectrogram` encodes the pair convention.
-Either record completed work per half, or document the number as halves of pairs that both decoded.
-
-## ENG-017 - The prompt is split differently from the tokenizer it names
-
-Reported by search.
-
-The difference is now smaller and documented. What remains is cost: the length check runs after full tokenization, and
-`merge` in `vocab.rs` is quadratic on a very long repeated letter. A bound from the longest piece can reject hopeless
-prompts early, but on its own loses the exact count that the `PromptLength` error reports.
-
 ## ENG-018 - A preview without a window throws away the remembered words
 
 Reported by search and live. Affects reuse only, never the text.
@@ -204,28 +105,6 @@ Reported by encoder and decoder step. No caller does this today.
 `Rows::slice` checks the first row against the view but the count only against the backing storage. For a dense
 three-row input, `slice(0, 1).slice(0, 2)` succeeds and returns the discarded second row. The type separates streams, so
 check the count against the parent view.
-
-## ENG-021 - Some supported tensor formats cannot be combined, and the public docs do not say so
-
-Reported by encoder.
-
-`Engine::load` lists f32, f16 and q5_0 matrices, and `WeightFormat::F32` promises expansion. In a q5_0 file with an f32
-self-attention query beside q5_0 keys and values, `Weights::matrix` returns `MixedMatrixFormats`, before looking at the
-requested format. The same holds for one decoder layer's cross-attention keys and values. Layers may differ, and f16 with
-f32 is accepted. Document the rule on the public entry point. `AudioProjection::stacks` also says a format change starts
-a new stack, but only the quantized flag is compared.
-
-## ENG-022 - The scalar engine does not build without 64-bit atomics
-
-Reported by threads as a qualification. The readme says other architectures use plain Rust kernels. `pool.rs` uses
-`AtomicU64` unconditionally, so targets without it cannot compile the crate, even for one thread. The aarch64 check does
-not cover this. Our x86_64 machines are unaffected.
-
-## ENG-024 - More unit conversions overflow on extreme values
-
-Found while fixing `Frames::duration`. In `units.rs`, `Frames::from_secs`, `Frames::samples`, `Positions::frames` and
-`Positions::samples` can overflow for values a caller makes. Their return types cannot hold every result, so it takes
-checked conversions or documented limits.
 
 ## ENG-023 - Comments and documents that do not match the engine
 

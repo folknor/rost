@@ -1,0 +1,44 @@
+name: Libraries
+
+on:
+  workflow_call:
+    inputs:
+      runners:
+        type: string
+        required: true
+      minutes:
+        type: number
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  RUSTFLAGS: -Dwarnings
+  RUSTDOCFLAGS: -Dwarnings
+  # As brokkr runs them. Some tests measure time.
+  RUST_TEST_THREADS: 1
+
+jobs:
+  libraries:
+    name: ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ inputs.minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.runners) }}
+    env:
+      ROST_TEST_KERNEL_LEVEL: ${{ matrix.kernels }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust
+      - uses: ./.github/actions/download
+
+      - name: Test the libraries
+        run: cargo test --locked -p roest-whisper -p roest --all-features
+
+      - name: Compare VAD and wake words with ONNX Runtime
+        run: cargo test --locked -p roest --all-features --lib -- --ignored

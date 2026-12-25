@@ -7,7 +7,7 @@ use std::thread::JoinHandle;
 
 use anyhow::{Context, Result};
 use crossbeam_channel::Receiver;
-use roest::live::{DictationId, Dropped, Update, Updates};
+use roest::live::{DictationId, Update, Updates};
 use tracing::{debug, error, info};
 
 use crate::Stop;
@@ -52,18 +52,14 @@ pub fn spawn(
                         );
                     }
                     Update::Text { .. } => {}
+                    // An ending can come from a lost microphone and a late
+                    // abandonment can belong to a previous dictation. Neither
+                    // says that the wake detector is ready.
                     Update::Ended { id, reason } => {
                         info!(dictation_id = id.get(), %reason, "Dictation finished");
-                        info!("Listening for wake word...");
                     }
                     Update::Abandoned { id, reason } => {
                         info!(dictation_id = id.get(), %reason, "Dictation abandoned");
-                        if !matches!(
-                            reason,
-                            Dropped::Shutdown | Dropped::OwnerDied | Dropped::WorkerDied
-                        ) {
-                            info!("Listening for wake word...");
-                        }
                     }
                     Update::Done { id, text, .. } => {
                         let failed = crate::stt::log_failures(id.get(), &text);

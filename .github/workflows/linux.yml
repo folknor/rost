@@ -37,10 +37,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libopenblas-pthread-dev libclang-dev
 
-      - name: Check tracked audio and concurrent smoke checks
-        run: |
-          bash .github/audio.sh
-          bash .github/parallel.sh
+      - name: Check tracked audio
+        run: bash .github/audio.sh
 
       - name: Test the workspace
         run: cargo test --locked --workspace --all-features
@@ -54,6 +52,7 @@ jobs:
           for feature in "" vad wake listen transcribe live wav; do
             echo "::group::${feature:-no features}"
             cargo check --locked -p roest --no-default-features --features "$feature"
+            cargo doc --no-deps --locked -p roest --no-default-features --features "$feature"
             echo "::endgroup::"
           done
 
@@ -65,7 +64,7 @@ jobs:
         run: cargo package --locked -p roest-whisper -p roest -p roest-dictation
 
       - name: Transcribe with the program
-        run: bash .github/transcribe.sh avx2
+        run: bash .github/parallel.sh avx2
 
       # Resolve dependencies as an ordinary install does, after the locked checks.
       - name: Install from a clean dependency resolution

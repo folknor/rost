@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::error::{Context, Result};
 use crate::Probability;
@@ -14,11 +14,12 @@ pub enum ThresholdSource {
 impl ThresholdSource {
     /// Read the optional JSON sidecar next to the classifier. The caller
     /// decodes its probability_cutoff field so wake needs no JSON dependency.
+    /// Returns the winning source and the path checked, even if absent.
     pub fn load<E: std::error::Error + Send + Sync + 'static>(
         classifier: &Path,
         configured: Option<Probability>,
         parse: impl FnOnce(&[u8]) -> Result<Option<Probability>, E>,
-    ) -> Result<Self> {
+    ) -> Result<(Self, PathBuf)> {
         let path = classifier.with_extension("json");
         let cutoff = match std::fs::read(&path) {
             Ok(bytes) => {
@@ -27,7 +28,7 @@ impl ThresholdSource {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e).with_context(|| format!("Cannot read {}", path.display())),
         };
-        Ok(Self::resolve(cutoff, configured))
+        Ok((Self::resolve(cutoff, configured), path))
     }
 
     /// An explicit sidecar cutoff takes precedence over local settings.

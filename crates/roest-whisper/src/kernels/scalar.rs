@@ -1,6 +1,5 @@
 //! The kernels in plain Rust. They favour being obviously right over being fast.
 
-use super::log_sum::log_sum_unit;
 use super::matrix::{Block, Matrix, Plain, ScalarProduct};
 use super::q5_0::BLOCK;
 use super::{Epilogue, LayerNorm, Rows};
@@ -130,11 +129,6 @@ pub(super) fn softmax(x: &mut [f32]) {
     for x in x {
         *x /= sum;
     }
-}
-
-pub(super) fn log_sum_exp(x: &[f32]) -> f32 {
-    let unit = log_sum_unit(x.iter().copied().fold(f32::NEG_INFINITY, f32::max));
-    x.iter().map(|x| (x - unit).exp()).sum::<f32>().ln() + unit
 }
 
 /// The error function from formula 7.1.26 of Abramowitz and Stegun, which is off by at most 1.5e-7. It

@@ -48,8 +48,8 @@ fn finish(text: &roest::transcribe::FinalText, print: impl FnOnce(&str)) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use roest::roest_whisper::{Error, Frames};
     use roest::transcribe::{FinalText, PieceText};
-    use roest_whisper::{Error, Frames};
     use std::sync::Arc;
 
     #[test]

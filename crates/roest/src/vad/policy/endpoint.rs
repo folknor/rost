@@ -31,7 +31,9 @@ pub struct EndpointOptions {
     pub silence: Duration,
     /// Less speech than this in one attempt does not count as speech.
     pub min_speech: Duration,
-    /// The recording ends when no speech has begun after this long.
+    /// An attempt can start on the last allowed frame. End on that frame if
+    /// there is no attempt, or as soon as it lapses without qualifying.
+    /// A simultaneous fault wins over this timeout, which wins over the cap.
     pub no_speech_timeout: Duration,
     /// The recording ends here whatever is in it.
     /// This cap can end a recording before the no-speech timeout.
@@ -111,14 +113,6 @@ impl Endpointer {
     }
 
     fn advance(&mut self, score: Score) -> Option<End> {
-        // Before the frame is counted, so that an attempt already under way at
-        // the timeout may finish, but no new one can start.
-        if !self.qualified
-            && self.attempt.speech() == Frames::ZERO
-            && self.frames >= self.onset_limit
-        {
-            return Some(End::NoSpeech);
-        }
         self.frames += Frames::ONE;
 
         let verdict = self.threshold.verdict(score);
@@ -137,6 +131,11 @@ impl Endpointer {
             Some(End::Fault)
         } else if self.qualified && self.silence >= self.silence_limit {
             Some(End::Silence)
+        } else if !self.qualified
+            && self.frames >= self.onset_limit
+            && self.attempt.speech() == Frames::ZERO
+        {
+            Some(End::NoSpeech)
         } else if self.frames >= self.max {
             Some(End::Limit)
         } else {
@@ -204,13 +203,22 @@ mod tests {
 
     #[test]
     fn it_gives_up_when_nobody_speaks() {
-        assert_eq!(run(frames(&[(QUIET, 999)])), Some((End::NoSpeech, 157)));
+        assert_eq!(run(frames(&[(QUIET, 999)])), Some((End::NoSpeech, 156)));
         // The tail of the wake word is too short to count as speech.
         let tail = frames(&[(SPEECH, 6), (QUIET, 999)]);
-        assert_eq!(run(tail), Some((End::NoSpeech, 157)));
+        assert_eq!(run(tail), Some((End::NoSpeech, 156)));
         // Clicks do not add up, and do not postpone the end.
         let clicks = frames(&[(SPEECH, 1), (QUIET, 40)]).repeat(99);
         assert_eq!(run(clicks).map(|(end, _)| end), Some(End::NoSpeech));
+    }
+
+    #[test]
+    fn one_frame_timeout_decides_on_the_first_frame() {
+        let mut policy = options();
+        policy.no_speech_timeout = Duration::from_millis(32);
+        policy.max = policy.no_speech_timeout;
+        assert_eq!(Endpointer::new(&policy).push(QUIET), Some(End::NoSpeech));
+        assert_eq!(Endpointer::new(&policy).push(SPEECH), Some(End::Limit));
     }
 
     #[test]
@@ -218,9 +226,9 @@ mod tests {
         let under_way = frames(&[(QUIET, 155), (SPEECH, 7), (QUIET, 99)]);
         assert_eq!(run(under_way), Some((End::Silence, 155 + 7 + 62)));
         let too_late = frames(&[(QUIET, 156), (SPEECH, 99)]);
-        assert_eq!(run(too_late), Some((End::NoSpeech, 157)));
+        assert_eq!(run(too_late), Some((End::NoSpeech, 156)));
         let lapsed = frames(&[(QUIET, 155), (SPEECH, 3), (QUIET, 11), (SPEECH, 99)]);
-        assert_eq!(run(lapsed), Some((End::NoSpeech, 155 + 3 + 11 + 1)));
+        assert_eq!(run(lapsed), Some((End::NoSpeech, 155 + 3 + 11)));
     }
 
     #[test]

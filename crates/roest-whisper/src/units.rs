@@ -2,6 +2,9 @@
 //!
 //! A bare `usize` offset into audio is always samples, the index of a slice of them. Frames and
 //! positions are types, and what turns one unit into another is a method here.
+//!
+//! A result that does not fit panics, also in a release build. A capped count would be no whole
+//! number of the other unit, and would point at the wrong audio. No real clip comes near.
 
 use std::fmt;
 use std::ops::{Add, AddAssign, Sub};
@@ -29,16 +32,26 @@ impl Frames {
         Self(samples / SAMPLES_PER_FRAME)
     }
 
+    /// # Panics
+    /// Panics if the frame count exceeds `usize::MAX`.
     pub const fn from_secs(seconds: usize) -> Self {
-        Self(seconds * FRAMES_PER_SECOND)
+        Self(
+            seconds
+                .checked_mul(FRAMES_PER_SECOND)
+                .expect("too many frames"),
+        )
     }
 
     pub const fn get(self) -> usize {
         self.0
     }
 
+    /// # Panics
+    /// Panics if the sample count exceeds `usize::MAX`.
     pub const fn samples(self) -> usize {
-        self.0 * SAMPLES_PER_FRAME
+        self.0
+            .checked_mul(SAMPLES_PER_FRAME)
+            .expect("too many samples")
     }
 
     pub const fn duration(self) -> Duration {
@@ -75,10 +88,18 @@ impl Positions {
         self.0
     }
 
+    /// # Panics
+    /// Panics if the frame count exceeds `usize::MAX`.
     pub const fn frames(self) -> Frames {
-        Frames(self.0 * FRAMES_PER_POSITION)
+        Frames(
+            self.0
+                .checked_mul(FRAMES_PER_POSITION)
+                .expect("too many frames"),
+        )
     }
 
+    /// # Panics
+    /// Panics if the sample count exceeds `usize::MAX`.
     pub const fn samples(self) -> usize {
         self.frames().samples()
     }
@@ -100,13 +121,13 @@ macro_rules! arithmetic {
             type Output = Self;
 
             fn add(self, other: Self) -> Self {
-                Self(self.0 + other.0)
+                Self(self.0.checked_add(other.0).expect("the sum does not fit"))
             }
         }
 
         impl AddAssign for $unit {
             fn add_assign(&mut self, other: Self) {
-                self.0 += other.0;
+                *self = *self + other;
             }
         }
 
@@ -114,7 +135,11 @@ macro_rules! arithmetic {
             type Output = Self;
 
             fn sub(self, other: Self) -> Self {
-                Self(self.0 - other.0)
+                Self(
+                    self.0
+                        .checked_sub(other.0)
+                        .expect("the difference is negative"),
+                )
             }
         }
 
@@ -184,6 +209,33 @@ impl TryFrom<usize> for ContextLength {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conversions_accept_the_last_representable_input_and_reject_the_next() {
+        let check = |scale: usize, convert: fn(usize) -> usize| {
+            let last = usize::MAX / scale;
+            assert_eq!(convert(last), last * scale);
+            assert!(std::panic::catch_unwind(|| convert(last + 1)).is_err());
+        };
+        check(FRAMES_PER_SECOND, |n| Frames::from_secs(n).get());
+        check(SAMPLES_PER_FRAME, |n| Frames(n).samples());
+        check(FRAMES_PER_POSITION, |n| Positions(n).frames().get());
+        check(FRAMES_PER_POSITION * SAMPLES_PER_FRAME, |n| {
+            Positions(n).samples()
+        });
+    }
+
+    #[test]
+    fn sums_and_differences_never_wrap() {
+        let refused = |work: fn() -> Frames| std::panic::catch_unwind(work).is_err();
+        assert!(refused(|| Frames(usize::MAX) + Frames(1)));
+        assert!(refused(|| Frames(1) - Frames(2)));
+        assert!(refused(|| {
+            let mut sum = Frames(usize::MAX);
+            sum += Frames(1);
+            sum
+        }));
+    }
 
     #[test]
     fn the_largest_frame_count_keeps_its_fractional_second() {

@@ -20,7 +20,8 @@ local function report(passes)
     local list = {}
     for i = 1, passes do list[i] = replay() end
     return {
-        report_schema = 2,
+        report_schema = 3,
+        preview_margin = 100, preview_wait = 8,
         build = "rost-whisper, Avx2", threads_requested = 6, threads_used = 6, slowdown = 1, samples = 430960,
         passes = list, text = "00112233445566ff",
     }
@@ -45,7 +46,10 @@ test("the replays reach the harness with the detector, and the verdict is the di
 end)
 
 test("preview overrides reach the harness including a zero wait", function()
-    local r = live({ stdout = json.encode(report(2)) },
+    local result = report(2)
+    result.preview_margin = 50
+    result.preview_wait = 0
+    local r = live({ stdout = json.encode(result) },
         { "--preview-margin", "50", "--preview-wait", "0" })
     assert(r.outcome == "completed", r.reason)
     local argv = " " .. table.concat(r.calls[1].argv, " ") .. " "
@@ -114,4 +118,16 @@ test("zero and one update can leave timings null", function()
     assert(r.record.passes[1].first_update_us == json.null)
     assert(r.record.passes[2].gap_median_us == json.null)
     assert(r.record.passes[2].age_median_us == all.passes[2].age_median_us)
+end)
+
+test("preview settings, timing types and thread counts must match", function()
+    for field, value in pairs({ preview_margin = 0, preview_wait = 0, threads_used = 5,
+        slowdown = 2, build = "SPEECH_MARKER" }) do
+        local bad = report(2)
+        bad[field] = value
+        assert(live({ stdout = json.encode(bad) }).outcome == "failed", field)
+    end
+    local bad = report(2)
+    bad.passes[2].busy_us = "SPEECH_MARKER"
+    assert(live({ stdout = json.encode(bad) }).outcome == "failed")
 end)

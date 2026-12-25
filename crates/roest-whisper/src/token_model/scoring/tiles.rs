@@ -141,7 +141,7 @@ fn finish(
             };
             let parts = words.iter().map(|tile| &tile.scores[i * WORDS..][..WORDS]);
             let sum = isa.log_sum(groups.max, parts.chain([&*end]));
-            let distribution = groups.normalise(Isa::Vector(isa), sum, end);
+            let distribution = groups.normalise(sum, end);
             let best = prefix.flat_map(|row| row.best.iter().copied());
             *out = Output::Ranked(distribution.map(|d| rank.finish(d, offset, tail, best)));
         });
@@ -153,8 +153,8 @@ mod tests {
     use super::*;
     use crate::kernels::tests::{bits, compute, floats};
     use crate::kernels::{Epilogue, Linear};
-    use crate::token_model::Window;
     use crate::token_model::scoring::{Last, Progress, RankRequest, Rules};
+    use crate::token_model::{Ranked, Window};
     use crate::vocab::{SpecialTokens, Vocab};
     use crate::{BeamWidth, ContextLength, Frames};
 
@@ -163,6 +163,71 @@ mod tests {
             start: Frames::ZERO,
             length: ContextLength::FULL,
             remaining: Frames::new(3000),
+        }
+    }
+
+    #[test]
+    fn timestamp_mass_beats_the_best_word_on_raw_and_tiled_rows() {
+        let size = 51_865;
+        let special = SpecialTokens::for_vocab_size(size).expect("vocab");
+        let vocab = Vocab::scripted(Vec::new(), special);
+        let rules = Rules::new(&vocab, full_window(), true, false);
+        let request = RankRequest {
+            rules: &rules,
+            progress: Progress {
+                last: Last::Words,
+                ..Progress::default()
+            },
+            beam: BeamWidth::GREEDY,
+        };
+        let first = rules.timestamps(0) + 1;
+        for isa in Isa::all() {
+            let compute = compute(isa, 2);
+            let check = |mut scores: Vec<f32>, winner: usize, expected: f64| {
+                let verify = |ranked: &Ranked| {
+                    let (score, token) = ranked.best[0];
+                    assert_eq!(token, u32::try_from(winner).expect("id"));
+                    assert!((ranked.total.log_probability(score) - expected).abs() < 1e-7);
+                };
+                if let Isa::Vector(_) = isa {
+                    let layer = Linear {
+                        weight: compute
+                            .matrix_f32(size, 1, &vec![0.; size])
+                            .expect("matrix"),
+                        bias: Some(scores.clone()),
+                    };
+                    let product = compute.vector_product(&layer).expect("vector kernel");
+                    let input = Rows::dense(&[1.0], 1);
+                    let answers = Tiles::default()
+                        .score(product, input, &[Selection::Rank(request)])
+                        .expect("rank");
+                    let Output::Ranked(answer) = &answers[0] else {
+                        panic!("expected ranked scores");
+                    };
+                    verify(answer.as_ref().expect("valid"));
+                }
+                verify(&request.raw(isa, &mut scores).expect("valid"));
+            };
+
+            let mut scores = vec![-100.0_f32; size];
+            scores[1] = 0.000_003;
+            let times = 1.0 + 187.0 * (-17.0_f64).exp();
+            let word = f64::from(scores[1]).exp();
+            assert!(times > word);
+            for j in 0..=187 {
+                scores[first + 8 * j] = -17.0;
+            }
+            for winner in [first, first + 8 * 187] {
+                scores[winner] = 0.0;
+                check(scores.clone(), winner, -(word + times).ln());
+                scores[winner] = -17.0;
+            }
+            for offset in [0.0, 16_777_216.0, f32::MAX, f32::MIN] {
+                let mut scores = vec![f32::NEG_INFINITY; size];
+                scores[1] = offset;
+                scores[first..=first + 1].fill(offset);
+                check(scores, first, -3.0_f64.ln());
+            }
         }
     }
 

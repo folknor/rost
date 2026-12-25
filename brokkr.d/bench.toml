@@ -29,8 +29,10 @@
 bench_scripts = "."
 bench_tests = "bench_tests"
 
-# OpenBLAS and ggml read these, and they change how fast whisper.cpp is.
-capture_env = ["OPENBLAS*", "GGML*", "WHISPER*"]
+# The threads of OpenBLAS and ggml, and the CPU whose kernels OpenBLAS is told to use, which change
+# how fast whisper.cpp is. Use exact names since brokkr stores their values.
+# The stored run also identifies the input files by digest and the build by commit.
+capture_env = ["OPENBLAS_NUM_THREADS", "OPENBLAS_CORETYPE", "OMP_NUM_THREADS", "GOTO_NUM_THREADS", "GGML_BLAS_N_THREADS"]
 
 # The choices below repeat what rost-bench takes, on purpose: brokkr checks values and prints help
 # before it builds anything, and with --commit it runs the programs of several commits. A test in
@@ -124,6 +126,8 @@ vad = { from = "data.vad", default_only = true, help = "the speech detector" }
 # the same, so on a clip it decodes in more than one window its text may differ from the verdict's.
 # With `--clean` it scores the text rost types instead of Whisper's own: without known
 # hallucinations and repetition loops, and decoded again where there is more text than fits.
+# It prints counts only. `--show-text` adds the prompt, the answer and the transcript of each clip.
+# The command `windows`, which shows a text window by window, runs only with `--show-text`.
 # Two engines heard the same if all their runs in the table of
 # `brokkr results` have the same verdict. whisper.cpp's beam search and its retries at higher
 # temperatures draw at random, so ask that question with `--beam 1 --fallback off`. To read the

@@ -14,6 +14,23 @@ use crate::vad::{
 /// overflow. Loud audio in whole numbers of 16 bits, not scaled down, also ends up here.
 const MAX_SAMPLE: f32 = 100.0;
 
+/// FNV-1a over every byte of an ONNX file, including the trained weights.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileFingerprint(pub u64);
+
+impl FileFingerprint {
+    pub(super) fn of(bytes: &[u8]) -> Self {
+        Self(crate::fnv1a(bytes.iter().copied()))
+    }
+}
+
+/// Written as [`Fingerprint`] is.
+impl fmt::Display for FileFingerprint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:016x}", self.0)
+    }
+}
+
 /// A loaded Silero VAD network. Clones share its weights.
 ///
 /// The golden test `silero_gives_what_onnx_runtime_gave` checks numerical
@@ -22,7 +39,7 @@ const MAX_SAMPLE: f32 = 100.0;
 pub struct Silero {
     network: Arc<Network>,
     network_fingerprint: Fingerprint,
-    file_fingerprint: u64,
+    file_fingerprint: FileFingerprint,
 }
 
 impl Silero {
@@ -46,7 +63,7 @@ impl Silero {
         let silero = Self {
             network: Arc::new(network),
             network_fingerprint,
-            file_fingerprint: crate::fnv1a(bytes.iter().copied()),
+            file_fingerprint: FileFingerprint::of(bytes),
         };
         // Twice, so that the second frame follows another.
         let mut stream = silero.stream();
@@ -59,7 +76,7 @@ impl Silero {
     }
 
     /// Digest of the complete file, including the trained weights.
-    pub fn file_fingerprint(&self) -> u64 {
+    pub fn file_fingerprint(&self) -> FileFingerprint {
         self.file_fingerprint
     }
 
@@ -258,8 +275,8 @@ mod tests {
         let Some(bytes) = model() else { return };
         let silero = Silero::from_bytes(&bytes).expect("a supported Silero model");
         assert_eq!(
-            silero.network_fingerprint(),
-            Fingerprint(0xf1f5_d315_aa77_10fb),
+            silero.file_fingerprint(),
+            FileFingerprint(0x8b52_97d0_7884_c62c),
             "golden.txt requires the Silero VAD 6.2.1 export in ROST_TEST_VAD_MODEL_DIR"
         );
         let mut golden = include_str!("golden.txt").lines();
@@ -314,7 +331,7 @@ mod tests {
         );
         assert_eq!(
             silero.file_fingerprint(),
-            crate::fnv1a(bytes.iter().copied())
+            FileFingerprint(crate::fnv1a(bytes.iter().copied()))
         );
         let (mut one, mut two) = (silero.stream(), silero.stream());
         for (i, frame) in signal.as_chunks().0.iter().enumerate() {

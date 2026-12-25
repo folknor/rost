@@ -237,7 +237,7 @@ impl Attempt {
             candidates.extend(ranked.best.iter().map(|&(score, token)| Candidate {
                 parent,
                 token,
-                sum: text.sum + f64::from(score) - f64::from(ranked.total),
+                sum: text.sum + ranked.total.log_probability(score),
             }));
         }
         // Timestamps compete for places just like words. Even a near tie for the first
@@ -438,6 +438,38 @@ mod tests {
     use crate::{Frames, Language, Positions, TranscribeOptions};
 
     #[test]
+    fn a_large_offset_keeps_the_parent_and_the_cost_of_a_tie() {
+        let size = 51_865;
+        let special = SpecialTokens::for_vocab_size(size).expect("vocab");
+        let vocab = Vocab::scripted(Vec::new(), special);
+        let window = Window {
+            start: Frames::ZERO,
+            length: Positions::new(50).try_into().expect("context"),
+            remaining: Frames::new(100),
+        };
+        let options = TranscribeOptions::new(Language::NORWEGIAN);
+        let plan = Plan::new(&vocab, options, 448).expect("plan");
+        for reductions in Isa::all() {
+            let search = Search {
+                reductions,
+                rules: Rules::new(&vocab, window, false, false),
+                plan: &plan,
+            };
+            for offset in [0.0, 16_777_216.0, 100_000_000.0, f32::MAX, f32::MIN] {
+                let mut scores = vec![f32::NEG_INFINITY; size];
+                scores[1..=4].fill(offset);
+                let mut attempt = Attempt::new(Choice::Likeliest(BeamWidth::GREEDY));
+                attempt.live[0].sum = -10.0;
+                let row = |_| Scored::Raw(&scores);
+                let mut step = Step::default();
+                let result = attempt.pick(&search, 0, row, &mut Vec::new(), &mut step);
+                assert!(result.expect("valid").is_none());
+                assert!((attempt.live[0].sum + 10.0 + 4.0_f64.ln()).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
     fn raw_and_tiled_beams_match_an_exhaustive_step_past_three_stops() {
         let size = 51865;
         let special = SpecialTokens::for_vocab_size(size).expect("vocab");
@@ -501,7 +533,7 @@ mod tests {
                 (step.parents, step.tokens)
             };
             let exhaustive = Ok(Ranked {
-                total: reductions.log_sum_exp(&scores),
+                total: reductions.log_mass(&scores),
                 best: best.clone(),
             });
             let expected = run(Some(&exhaustive));

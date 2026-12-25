@@ -72,30 +72,6 @@ it routinely sends such frames. PipeWire's PulseAudio server skips to the latest
 sends ordinary audio, so the client cannot see that gap at all. The promise of continuity should be limited to losses that
 can be observed.
 
-## BUG-007 - Up to 511 accepted samples can vanish at an interruption
-
-Reported by always-on.
-
-At a gap `read_audio` sends the partial frame with `try_send(frames.tail().to_vec()).ok()`. If the channel is full the
-tail is dropped, and only the original interruption is reported, not the exact loss. Proposed: reserve storage for the
-tail and the reason independent of queue capacity. The listener already knows how to append an unjudged tail to a
-qualified recording.
-
-## BUG-008 - Capture starts before the models are loaded
-
-Reported by always-on.
-
-Both microphone commands start capture before they load the listener and decoders. If loading outlasts the 256-frame
-queue, 8.192 s, capture can have ended with `TooSlow` before the first receive. Below that limit, a wake word can be
-acted on well after it was spoken. Proposed: separate checking the device from starting the stream, or let a ready
-listener drain while the decoder loads.
-
-Defect hunt, always-on, medium: the program then says that it is listening although capture has already died, drains the old
-queue into the new driver, and only afterwards sees the error and reopens. Speech right after the message can be lost, and a
-dictation spoken while loading can be acted on after it. Even with a fast start, the first Jarvis score needs 32480 samples,
-2.03 s, so a very early wake word can go unscored. The overflow itself is reported. Tie the ready message to capture and
-detectors as they are now, also after a reopen. Test a delayed start with numbered frames on both sides of the message.
-
 ## BUG-010 - Merged endings can hide missed speech from recovery
 
 Reported by search as a blind spot worth a scripted test.
@@ -116,21 +92,6 @@ equals. Keep one per outcome, so that many timestamps cannot end a beam. Test 32
 That merged endings can also render differently is in `notes/bugs-engine.md`, with segment cutting. The search now supplies
 enough candidates for two distinct endings and one repetition stop per parent.
 
-## BUG-011 - A tiny audible remainder after a cut gets an empty transcript
-
-Reported by live.
-
-`Window::can_start` requires more than ten whole 10 ms frames. An audible remainder of one to three detector frames
-after a cut can get a successful empty transcript without any window being decoded. Proposed: keep enough uncommitted
-lookback to include the remainder in a real decode, particularly at end of input, interruption or limit, and do not
-silently declare it transcribed.
-
-Defect hunt, live, medium: 875 speech frames with a single lowest score at index 871 and no pause are cut at 872. The last
-1536 samples are sealed as audible but hold nine whole spectrogram frames, so no window runs, and `Piece::complete` records an
-empty text with no failure or gap. A recording of one to three frames alone does the same. The exact lower limit is 1760
-samples. Either give short audible finals a defined path in the engine, or report them as too short. Test the window count of
-the last job: the scripted jobs return text for ranges that the engine cannot decode.
-
 ## BUG-013 - Joining the driver, or only setting its shutdown flag, can wait forever
 
 Hygiene hunt: live, threads, program.
@@ -147,23 +108,6 @@ Hygiene hunt: live, threads, always-on, program, files, tooling.
 `run_file` in `stt.rs` and `transcribe` in the bench's `score/run.rs` start theirs with `scope.spawn`, which also panics. The
 engine's pool, capture and output return errors. In `output.rs`, if the second thread fails to start, the first is not joined.
 Proposed: fallible start with the role and the system's reason, a ready signal, and cleanup of a partial start. Test a failure at each.
-
-## BUG-016 - The roest readme's examples do not build with only the live feature
-
-Hygiene hunt: live, files, tooling.
-
-The readme's examples now run as doctests only when `live` and `wav` are both on, since gating each one would show in the published
-page. What remains is that CI builds the docs only with all features. In the feature loop of `.github/workflows/linux.yml`, after
-`cargo check`, add `cargo doc --locked -p roest --no-deps --no-default-features --features "$feature"`.
-
-## BUG-023 - A dump can replace a file before the program has checked anything
-
-Hygiene hunt: files, always-on, program.
-
-`ROST_DUMP_WAV` is opened after capture starts and replaces whatever is at that path, such as a recording, config or model, before
-models and settings are loaded. A failed start leaves an almost empty file. A test expects the replacement. It then records everything heard,
-cancelled speech included, across gaps. Proposed: refuse existing files unless told otherwise, check against the inputs, and start after
-everything else is ready.
 
 ## BUG-024 - A recording that never had enough speech can be kept
 

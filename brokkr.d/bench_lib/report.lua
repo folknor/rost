@@ -1,53 +1,169 @@
 local M = {}
--- The versions and fields come from the report structs in rost-bench, through its schema command.
--- They are independent of the benches' timing versions.
 local schema = require("report_schema")
 
--- These say what the harness computed, for the verdict and the script. The record does not get them.
-local UNRECORDED = { report_schema = true, text = true, output = true, passes = true }
-local LABELS = { text = "digest of the text", output = "digest of the output" }
+-- Never copy untrusted strings or nested objects into the record. Errors name
+-- the field alone, since even a timing or verdict can contain speech.
+local function uint(value)
+    return type(value) == "number" and value >= 0 and value <= 9007199254740991 and value % 1 == 0
+end
 
--- Reads a report of `family`, "speech" or "kernel". `older` can have a function for an older version,
--- which turns such a report into one of today's.
+local function digest(value)
+    return type(value) == "string" and #value == 16 and string.find(value, "^[0-9a-f]+$")
+end
+
+local function object(value)
+    return type(value) == "table" and value ~= json.null
+end
+
+local function array(value, check)
+    if not object(value) or #value == 0 then return false end
+    local entries = 0
+    for i, entry in pairs(value) do
+        entries = entries + 1
+        if not uint(i) or i < 1 or i > #value or not check(entry) then return false end
+    end
+    return entries == #value
+end
+
+local function build(value)
+    return type(value) == "string" and (value == "rost-whisper, Scalar"
+        or value == "rost-whisper, Avx" or value == "rost-whisper, Avx2")
+end
+
+local function time(value)
+    return type(value) == "number" and value >= 0 and value < 9007199254740992
+end
+
+local checks = {
+    busy_us = time,
+    first_update_us = time,
+    gap_median_us = time,
+    gap_max_us = time,
+    age_median_us = time,
+    age_max_us = time,
+    final_after_end_us = function(v) return type(v) == "number" and math.abs(v) < 9007199254740992 end,
+    text = function(v) return v == "no text" or digest(v) end,
+    output = digest,
+    pass_us = function(v) return array(v, uint) end,
+    mel_us = function(v) return array(v, uint) end,
+    passes = function(v) return array(v, object) end,
+    fallback = function(v) return type(v) == "boolean" end,
+    build = build,
+    audio_cache = { f32 = true, bf16 = true },
+    context = { fit = true, full = true, ["fit-then-full"] = true },
+    encoder_weights = { ["as-stored"] = true, f32 = true },
+    decoder_weights = { ["as-stored"] = true, f32 = true },
+    engine = { rost = true, ["whisper.cpp"] = true },
+    isa = { scalar = true, avx = true, avx2 = true },
+}
+local unrecorded = { report_schema = true, text = true, output = true, passes = true }
+local labels = { text = "digest of the text", output = "digest of the output" }
+
 function M.decode(stdout, family, older)
     local report = json.decode(stdout)
-    if type(report) ~= "table" or report == json.null then
-        fail("the harness did not report a JSON object")
-    end
+    if not object(report) then fail("the harness did not report a JSON object") end
     local expected, actual = schema.versions[family], report.report_schema
     if actual == expected then return report end
-    if type(actual) ~= "number" then
+    if not uint(actual) then
         actual = (actual == nil or actual == json.null) and "missing" or "invalid"
     elseif older and older[actual] then
+        if not uint(report.count) then fail("invalid count") end
         older[actual](report)
         return report
     end
     fail("incompatible harness report schema (expected " .. expected .. ", got " .. actual .. ")")
 end
 
-local function work(counts)
-    if counts == nil or counts == json.null then return nil end
-    if type(counts) ~= "table" then fail("the harness reported invalid work counts") end
-    local kept = {}
-    for field in pairs(schema.work) do
-        local count = counts[field]
-        if type(count) ~= "number" then fail("missing count for " .. field) end
-        kept[field] = count
-    end
-    return kept
+local function valid(field, value)
+    if field == "slowdown" then return time(value) and value >= 1 end
+    local check = checks[field] or uint
+    if type(check) == "table" then return check[value] == true end
+    return check(value)
 end
 
 function M.copy(source, target, bench)
+    if not object(source) then fail("invalid " .. bench) end
     for field, required in pairs(schema[bench]) do
         local value = source[field]
-        if required and (value == nil or value == json.null) then
-            fail("the harness reported no " .. (LABELS[field] or field))
-        end
-        if field == "work" then
-            target.work = work(value)
-        elseif not UNRECORDED[field] then
+        if value == nil or value == json.null then
+            if required then
+                if bench == "work" then fail("missing count for " .. field) end
+                fail("the harness reported no " .. (labels[field] or field))
+            end
+            target[field] = value
+        elseif field == "work" then
+            target.work = {}
+            M.copy(value, target.work, "work")
+            if target.work.recovery_halves % 2 ~= 0 then fail("incomplete recovery pair") end
+        elseif field == "build" and source.engine == "whisper.cpp" and bench == "transcribe" then
+            -- Native system info after the version is free text. Keep the name and the version,
+            -- which decides the times as much as our own commit does.
+            local build = type(value) == "string" and string.match(value, "^whisper%.cpp %d[%d.]*")
+            if not build then fail("invalid build") end
+            target.build = build
+        elseif field == "build" and bench == "transcribe" and source.engine ~= "rost" then
+            fail("invalid engine")
+        elseif not valid(field, value) then
+            fail("invalid " .. field)
+        elseif not unrecorded[field] then
             target[field] = value
         end
+    end
+end
+
+function M.expect(actual, expected)
+    for field, value in pairs(expected) do
+        if actual[field] ~= value then fail("the harness disagrees on " .. field) end
+    end
+end
+
+function M.speech(report, params, bench)
+    M.copy(report, record, bench)
+    -- Brokkr stores the build commit and the pinned input digests with the run.
+    -- Copy only the validated model digest here so exported records identify it too.
+    local model = params.model.xxhash
+    if type(model) ~= "string" or #model ~= 32 or not string.find(model, "^[0-9a-f]+$") then
+        fail("invalid model digest")
+    end
+    record.model_xxhash = model
+    local threads = tonumber(params.threads)
+    M.expect(record, { threads_requested = threads })
+    if params.engine == "whisper.cpp" then
+        for _, field in ipairs({ "threads_used", "work", "audio_cache", "encoder_weights" }) do
+            if record[field] ~= nil and record[field] ~= json.null then fail("unexpected rost settings") end
+        end
+    else
+        M.expect(record, { threads_used = threads })
+        if bench == "transcribe" and (not record.work or record.work == json.null) then fail("missing work") end
+    end
+    if record.samples == 0 then fail("empty recording") end
+    if bench == "live" then return end
+
+    local passes = params.recording.passes[bench]
+    if #record.pass_us ~= passes then
+        fail("the harness reported " .. #record.pass_us .. " passes, not " .. passes)
+    end
+    local best = record.pass_us[1]
+    for i, elapsed in ipairs(record.pass_us) do
+        best = math.min(best, elapsed)
+        if record.mel_us and (not record.mel_us[i] or record.mel_us[i] > elapsed) then
+            fail("invalid mel_us")
+        end
+    end
+    if record.mel_us and #record.mel_us ~= passes then fail("wrong mel_us length") end
+    local margin = tonumber(params.margin)
+    local positions = math.ceil(math.floor(record.samples / 160) / 2) + margin
+    if params.context == "full" then positions = 1500 end
+    positions = math.max(1, math.min(1500, positions))
+    M.expect(record, { best_pass_us = best, beam = tonumber(params.beam),
+        context = params.context, margin = margin })
+    if params.engine ~= "whisper.cpp" then
+        M.expect(record, { audio_cache = params["audio-cache"], encoder_weights = params["encoder-weights"] })
+    end
+    if bench == "encode" then
+        M.expect(record, { positions = positions, frames = positions * 2, decoder_weights = "as-stored" })
+    else
+        M.expect(record, { engine = params.engine, fallback = params.fallback == "on", audio_context = positions })
     end
 end
 

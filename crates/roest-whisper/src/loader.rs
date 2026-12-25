@@ -37,7 +37,8 @@ pub enum WeightFormat {
     /// As in the file, with half-precision floats widened to `f32`.
     #[default]
     AsStored,
-    /// Everything expanded to `f32`.
+    /// Everything expanded to `f32`. [`Engine::load`](crate::Engine::load) first checks which
+    /// stored formats may go together, so this does not make a refused mix of them load.
     F32,
 }
 

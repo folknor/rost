@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use super::error::{Context, Result, ensure};
+use super::error::{Context, Error, Result};
 use super::{Embedding, HOP, SAMPLES, embedding::Encoder, file, mel::Mel};
 use crate::audio::to_pcm16;
 
@@ -54,11 +54,16 @@ impl FrontEnd {
     /// On error the front end resets itself. Call [`super::Detector::clear_window`]
     /// on each detector so no window spans the gap.
     pub fn process(&mut self, audio: &[f32]) -> Result<Vec<(usize, Embedding)>> {
-        let result = self.extract(audio);
-        if result.is_err() {
-            self.reset();
+        let mut embeddings = Vec::new();
+        let mut end = 0;
+        while end < audio.len() {
+            let (used, result) = self.next_hop(&audio[end..]);
+            end += used;
+            if let Some(embedding) = result? {
+                embeddings.push((end, embedding));
+            }
         }
-        result
+        Ok(embeddings)
     }
 
     /// Forget the audio and encoder history at a discontinuity.
@@ -67,42 +72,42 @@ impl FrontEnd {
         self.encoder.reset();
     }
 
-    fn extract(&mut self, audio: &[f32]) -> Result<Vec<(usize, Embedding)>> {
-        ensure!(
-            audio.iter().all(|s| s.is_finite()),
-            "non-finite wake word audio"
-        );
-        // openWakeWord expects whole PCM-16 amplitudes. The sound server
-        // supplies normalized floats, including when its source uses s16.
-        let previous = self.audio.len();
-        self.audio
-            .extend(audio.iter().map(|&s| f32::from(to_pcm16(s))));
-        let mut embeddings = Vec::new();
-        consume_hops(&mut self.audio, |end, input| {
-            let frames = self.mel.compute(input)?;
-            if let Some(embedding) = self.encoder.push_hop(&frames)? {
-                // Hops end within the new audio, since the old was too short for one.
-                embeddings.push((end - previous, embedding));
+    /// Consume through one hop, one invalid sample or the end of the slice.
+    /// On failure the next sample starts a fresh window.
+    pub(crate) fn next_hop(&mut self, audio: &[f32]) -> (usize, Result<Option<Embedding>>) {
+        let (used, input) = fill(&mut self.audio, audio);
+        let result = input.and_then(|window| {
+            let Some(window) = window else {
+                return Ok(None);
+            };
+            let frames = self.mel.compute(window)?;
+            self.encoder.push_hop(&frames)
+        });
+        match &result {
+            Err(_) => self.reset(),
+            Ok(_) if self.audio.len() == SAMPLES => {
+                self.audio.drain(..HOP);
             }
-            Ok(())
-        })?;
-        Ok(embeddings)
+            Ok(_) => {}
+        }
+        (used, result)
     }
 }
 
-/// Consume only complete hops. Leave their overlap and any partial hop
-/// for the next chunk, however small it is. `process` also gets where each
-/// input ends in the buffer.
-fn consume_hops(
-    audio: &mut Vec<f32>,
-    mut process: impl FnMut(usize, &[f32; SAMPLES]) -> Result<()>,
-) -> Result<()> {
-    for (i, input) in audio.array_windows::<SAMPLES>().step_by(HOP).enumerate() {
-        process(i * HOP + SAMPLES, input)?;
+/// openWakeWord expects whole PCM-16 amplitudes. Stop at the first bad
+/// sample even when there is too little audio for a full window.
+fn fill<'a>(
+    buffer: &'a mut Vec<f32>,
+    audio: &[f32],
+) -> (usize, Result<Option<&'a [f32; SAMPLES]>>) {
+    let take = audio.len().min(SAMPLES - buffer.len());
+    for (i, &sample) in audio[..take].iter().enumerate() {
+        if !sample.is_finite() {
+            return (i + 1, Err(Error::msg("non-finite wake word audio")));
+        }
+        buffer.push(f32::from(to_pcm16(sample)));
     }
-    let used = audio.len().saturating_sub(HISTORY) / HOP * HOP;
-    audio.drain(..used);
-    Ok(())
+    (take, Ok(buffer.first_chunk()))
 }
 
 #[cfg(test)]
@@ -111,23 +116,24 @@ mod tests {
 
     #[test]
     fn mel_inputs_overlap_by_the_history_for_any_chunk_size() {
-        let audio: Vec<_> = (0..SAMPLES + 3 * HOP).map(|i| i as f32).collect();
+        let audio: Vec<_> = (0..SAMPLES + 3 * HOP).map(|i| i as f32 / 32768.0).collect();
+        let pcm: Vec<_> = audio.iter().map(|&s| f32::from(to_pcm16(s))).collect();
         for chunk_size in [1, 341, HOP, audio.len()] {
             let mut buffer = Vec::new();
             let mut start = 0;
-            for chunk in audio.chunks(chunk_size) {
-                buffer.extend_from_slice(chunk);
-                let before = start;
-                consume_hops(&mut buffer, |end, input| {
-                    assert_eq!(input[..], audio[start..start + SAMPLES]);
-                    assert_eq!(end, start - before + SAMPLES);
-                    start += HOP;
-                    Ok(())
-                })
-                .expect("hop");
+            for mut chunk in audio.chunks(chunk_size) {
+                while !chunk.is_empty() {
+                    let (used, input) = fill(&mut buffer, chunk);
+                    chunk = &chunk[used..];
+                    if let Some(input) = input.expect("finite") {
+                        assert_eq!(input[..], pcm[start..start + SAMPLES]);
+                        start += HOP;
+                        buffer.drain(..HOP);
+                    }
+                }
             }
             assert_eq!(start, 4 * HOP);
-            assert_eq!(buffer, audio[start..]);
+            assert_eq!(buffer, pcm[start..]);
         }
     }
 }

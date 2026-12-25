@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 
 use std::time::Duration;
 
+use roest::roest_whisper::{BeamWidth, Language};
 use roest::transcribe::policy;
 use roest::vad::{EndpointOptions, Threshold};
-use roest_whisper::{BeamWidth, Language};
 use serde::de::Error;
 use serde::{Deserialize, Deserializer};
 
@@ -26,6 +26,34 @@ pub(crate) struct ListenConfig<'a> {
 }
 
 impl Config {
+    /// Check that the sections this command needs are there. The program's readme
+    /// has the same table, and a test compares the two.
+    pub(crate) fn validate_for(&self, command: Option<&crate::Command>) -> Result<()> {
+        use crate::Command;
+        match command {
+            Some(Command::Devices) => {}
+            Some(Command::ProbeWakeword { .. }) => {
+                self.words()?;
+            }
+            Some(Command::ProbeVad { .. }) => {
+                self.vad()?;
+            }
+            Some(Command::Transcribe { .. }) => {
+                self.stt()?;
+            }
+            Some(Command::ProbeDictation { .. }) => {
+                self.listen()?;
+                self.stt()?;
+            }
+            Some(Command::LiveTest { .. }) | None => {
+                self.audio()?;
+                self.listen()?;
+                self.stt()?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn load(explicit: Option<&Path>) -> Result<Self> {
         let xdg = crate::env::var("XDG_CONFIG_HOME").map(PathBuf::from);
         let home = crate::env::var("HOME").map(PathBuf::from);
@@ -150,7 +178,7 @@ pub struct AudioConfig {
     /// Path to a WAV, MP3, Ogg, FLAC, MP4 or AAC sound played on wake word detection.
     pub wake_sound: Option<PathBuf>,
     /// Volume for sound effects (wake) (0.0-1.0)
-    #[serde(default = "default_volume", deserialize_with = "volume")]
+    #[serde(default = "default_volume", deserialize_with = "unit_interval")]
     pub sound_volume: f32,
 }
 
@@ -225,8 +253,19 @@ impl VadConfig {
     }
 }
 
+/// A number from 0 to 1. Checked before narrowing, so that a value just outside
+/// cannot round to one inside. The range excludes NaN too.
+pub(crate) fn unit_interval<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {
+    let value = f64::deserialize(deserializer)?;
+    if !(0.0..=1.0).contains(&value) {
+        return Err(D::Error::custom("expected a value between 0 and 1"));
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    Ok(value as f32)
+}
+
 fn threshold<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Threshold, D::Error> {
-    Threshold::new(f32::deserialize(deserializer)?).map_err(D::Error::custom)
+    Threshold::new(unit_interval(deserializer)?).map_err(D::Error::custom)
 }
 
 #[derive(Debug, Deserialize)]
@@ -278,7 +317,11 @@ impl From<String> for DeviceChoice {
 }
 
 fn device_choice<'de, D: Deserializer<'de>>(deserializer: D) -> Result<DeviceChoice, D::Error> {
-    String::deserialize(deserializer).map(DeviceChoice::from)
+    let name = String::deserialize(deserializer)?;
+    if name.is_empty() {
+        return Err(D::Error::custom("expected a device name or default"));
+    }
+    Ok(DeviceChoice::from(name))
 }
 
 fn default_models_dir() -> PathBuf {
@@ -289,16 +332,6 @@ fn default_language() -> Language {
 }
 fn default_beam_size() -> BeamWidth {
     policy::DEFAULT_BEAM
-}
-
-fn volume<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {
-    let volume = f32::deserialize(deserializer)?;
-    // The range excludes NaN too.
-    if (0.0..=1.0).contains(&volume) {
-        Ok(volume)
-    } else {
-        Err(D::Error::custom("expected a volume between 0 and 1"))
-    }
 }
 
 fn language<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Language, D::Error> {
@@ -475,9 +508,12 @@ mod tests {
     #[test]
     fn invalid_config_values_are_rejected() {
         for input in [
+            "input_device = ''",
+            "output_device = ''",
             "sound_volume = nan",
             "sound_volume = -1",
             "sound_volume = 1.1",
+            "sound_volume = 1.00000001",
         ] {
             assert!(toml::from_str::<AudioConfig>(input).is_err());
         }
@@ -486,6 +522,8 @@ mod tests {
             "silence_duration_ms = 0",
             "min_speech_duration_ms = 0",
             "no_speech_timeout_ms = 0",
+            "speech_threshold = 0",
+            "speech_threshold = 1.00000001",
         ] {
             assert!(toml::from_str::<VadConfig>(input).is_err());
         }
@@ -519,6 +557,58 @@ mod tests {
             let audio: AudioConfig = toml::from_str(&format!("sound_volume = {input}"))?;
             assert_eq!(audio.sound_volume.to_bits(), f32::to_bits(volume));
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod command_sections {
+    use super::*;
+    use crate::Command::*;
+
+    #[test]
+    fn guide_matches_section_requirements() -> Result<()> {
+        let path = PathBuf::new();
+        let commands = [
+            ("rost", None),
+            ("live-test", Some(LiveTest { quiet: false })),
+            (
+                "probe-dictation",
+                Some(ProbeDictation {
+                    path: path.clone(),
+                    show_text: false,
+                }),
+            ),
+            ("probe-wakeword", Some(ProbeWakeword { path: path.clone() })),
+            ("probe-vad", Some(ProbeVad { path: path.clone() })),
+            ("transcribe", Some(Transcribe { path })),
+            ("devices", Some(Devices)),
+        ];
+        let sections = [
+            "[audio]",
+            "[words.wake]\nmodel = 'word'",
+            "[vad]",
+            "[stt]\nmodel_path = 'model'",
+        ];
+        let mut table =
+            String::from("| Command | audio | words.wake | vad | stt |\n|---|---|---|---|---|");
+        for (name, command) in commands {
+            table.push_str(&format!("\n| {name} |"));
+            for omitted in 0..sections.len() {
+                let mut input = sections;
+                input[omitted] = "";
+                let config: Config = toml::from_str(&input.join("\n"))?;
+                let cell = if config.validate_for(command.as_ref()).is_err() {
+                    "required"
+                } else if matches!(command, Some(Transcribe { .. })) && omitted == 2 {
+                    "optional"
+                } else {
+                    "ignored"
+                };
+                table.push_str(&format!(" {cell} |"));
+            }
+        }
+        assert!(include_str!("../README.md").contains(&table), "{table}");
         Ok(())
     }
 }

@@ -16,7 +16,8 @@ pub struct Work {
     /// Fallback searches started, including speculative draws and recovery. Those of a recovery
     /// pair that failed are not known.
     pub fallbacks: usize,
-    /// Independent halves decoded, including discarded pairs.
+    /// Two halves per recovery pair that decoded successfully, even if its text was discarded.
+    /// A failed pair contributes zero, even if one half finished before the other failed.
     pub recovery_halves: usize,
     /// Recovery pairs abandoned after a decode error.
     pub recovery_failures: usize,
@@ -100,6 +101,7 @@ pub enum StopReason {
 pub enum Recovery {
     #[default]
     NotAttempted,
+    /// The pair returned an error. No individual results or fallback counts are available.
     DecodeFailed,
     UncredibleHalf,
     InsufficientNewWords,
@@ -120,7 +122,7 @@ pub struct WindowReport {
     pub stop: StopReason,
     /// Zero for the initial greedy or beam search.
     pub winning_temperature: f32,
-    /// Fallback searches started, also in the two halves of a recovery that did not fail.
+    /// Fallback searches started, including both halves if the recovery pair decoded successfully.
     pub fallbacks: usize,
     pub recovery: Recovery,
 }

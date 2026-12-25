@@ -2,6 +2,8 @@
 
 //! The configured words and their diagnostics.
 
+use std::collections::BTreeMap;
+
 use anyhow::Result;
 use roest::Probability;
 use roest::listen::{Classification, Roles, WakeWords, Word, WordObservation, Words};
@@ -26,13 +28,13 @@ pub fn load(config: &WordsConfig) -> Result<WakeWords> {
 fn load_classifier(config: &WordConfig, models_dir: &std::path::Path) -> Result<Word> {
     let path = config.path_in(models_dir);
     let classifier = Classifier::load(&path)?;
-    let source = ThresholdSource::load(&path, config.threshold, manifest_cutoff)?;
+    let (source, manifest) = ThresholdSource::load(&path, config.threshold, manifest_cutoff)?;
     if let ThresholdSource::Manifest(cutoff) = source
         && let Some(configured) = config.threshold
         && configured != cutoff
     {
         warn!(
-            manifest = %path.with_extension("json").display(),
+            manifest = %manifest.display(),
             configured_threshold = configured.get(),
             probability_cutoff = cutoff.get(),
             "Manifest cutoff overrides configured word threshold"
@@ -42,6 +44,12 @@ fn load_classifier(config: &WordConfig, models_dir: &std::path::Path) -> Result<
     info!(
         classifier_window = word.window(),
         threshold = word.threshold().get(),
+        threshold_source = match source {
+            ThresholdSource::Manifest(_) => "manifest",
+            ThresholdSource::Configured(_) => "config",
+            ThresholdSource::Default => "default",
+        },
+        manifest = %manifest.display(),
         model = &*config.model,
         path = %path.display(),
         "Wake word detector loaded"
@@ -52,22 +60,36 @@ fn load_classifier(config: &WordConfig, models_dir: &std::path::Path) -> Result<
 pub(crate) fn probability<'de, D: Deserializer<'de>>(
     d: D,
 ) -> Result<Option<Probability>, D::Error> {
-    Option::<f32>::deserialize(d)?
-        .map(|p| {
-            Probability::new(p)
-                .ok_or_else(|| serde::de::Error::custom("expected a value between 0 and 1"))
-        })
-        .transpose()
+    crate::config::unit_interval(d).map(Probability::new)
 }
 
+/// The cutoff at the top level of a classifier's JSON file.
+///
+/// Files published with community models hold other things too: author, model
+/// name, and the settings of a microWakeWord model of the same name, whose own
+/// cutoff is nested and does not apply to this classifier. All of that is
+/// ignored. A cutoff that is there but unusable is an error, and so is a field
+/// that looks like a misspelled one, or the configured threshold would be used
+/// without a word.
 fn manifest_cutoff(bytes: &[u8]) -> serde_json::Result<Option<Probability>> {
-    // Sidecars can also contain metadata unrelated to the cutoff.
     #[derive(Deserialize)]
     struct Manifest {
         #[serde(default, deserialize_with = "probability")]
         probability_cutoff: Option<Probability>,
+        #[serde(flatten)]
+        others: BTreeMap<String, serde::de::IgnoredAny>,
     }
-    Ok(serde_json::from_slice::<Manifest>(bytes)?.probability_cutoff)
+    let manifest: Manifest = serde_json::from_slice(bytes)?;
+    let misspelled = |name: &&String| {
+        let name = name.to_lowercase();
+        name.starts_with("prob") || name.contains("cutoff") || name.contains("cut_off")
+    };
+    if let Some(name) = manifest.others.keys().find(misspelled) {
+        return Err(serde::de::Error::custom(format!(
+            "unknown field {name:?}, expected \"probability_cutoff\""
+        )));
+    }
+    Ok(manifest.probability_cutoff)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -212,7 +234,11 @@ impl WakeDiag {
                 }
             }
             Ok(results) => {
-                self.front_end_failed = false;
+                // One call can give several observations. The sound between two bad
+                // samples is no recovery, only a window that filled up again is.
+                if !results.is_empty() {
+                    self.front_end_failed = false;
+                }
                 for result in results {
                     if let Some(word) = self.words.get_mut(result.role) {
                         word.observe(result);
@@ -308,6 +334,12 @@ mod tests {
             })
             .is_none()
         );
+        // Sound that gives no score yet does not end the run of failures.
+        diag.observe(WordObservation::Chunk {
+            samples: 0,
+            peak: 0.0,
+            classifications: Ok(&[]),
+        });
         assert!(diag.front_end_failed);
         let faults = diag
             .observe(WordObservation::Chunk {
@@ -344,11 +376,43 @@ mod tests {
     }
 
     #[test]
-    fn manifest_metadata_is_optional_and_cutoffs_are_checked() {
-        let p = manifest_cutoff(br#"{"probability_cutoff":0.65,"model_name":"word"}"#)
-            .expect("manifest");
-        assert_eq!(p, Probability::new(0.65));
-        assert_eq!(manifest_cutoff(b"{}").expect("empty manifest"), None);
-        assert!(manifest_cutoff(br#"{"probability_cutoff":1.01}"#).is_err());
+    fn sidecar_path_precedence_and_errors() -> Result<()> {
+        let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let model = folder.path().join("word.v2.onnx");
+        let path = folder.path().join("word.v2.json");
+        let configured = Probability::new(0.7).expect("configured");
+        let load = |setting| ThresholdSource::load(&model, setting, manifest_cutoff);
+        assert_eq!(load(None)?, (ThresholdSource::Default, path.clone()));
+        // The second is as community models have it. Its cutoff is for another model.
+        let community = r#"{"type": "micro", "wake_word": "word", "author": "someone",
+            "model": "./word.tflite", "version": 1,
+            "micro": {"probability_cutoff": 0.9, "sliding_window_average_size": 10}}"#;
+        for json in ["{}", community] {
+            std::fs::write(&path, json)?;
+            assert_eq!(
+                load(Some(configured))?,
+                (ThresholdSource::Configured(configured), path.clone())
+            );
+        }
+        for cutoff in [0.0, 0.65, 1.0] {
+            let json = serde_json::json!({"probability_cutoff": cutoff, "model_name": "word"});
+            std::fs::write(&path, json.to_string())?;
+            let expected = ThresholdSource::Manifest(Probability::new(cutoff).expect("cutoff"));
+            assert_eq!(load(Some(configured))?, (expected, path.clone()));
+        }
+        for invalid in [
+            "{",
+            r#"{"probabilty_cutoff":0.2}"#,
+            r#"{"Cutoff":0.2, "author":"someone"}"#,
+            r#"{"probability_cutoff":null}"#,
+            r#"{"probability_cutoff":1.00000001}"#,
+            r#"{"probability_cutoff":-1e-50}"#,
+            r#"{"probability_cutoff":0,"probability_cutoff":1}"#,
+        ] {
+            std::fs::write(&path, invalid)?;
+            let error = load(Some(configured)).expect_err(invalid);
+            assert!(error.to_string().contains("word.v2.json"));
+        }
+        Ok(())
     }
 }

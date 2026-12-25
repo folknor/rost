@@ -578,7 +578,6 @@ dependencies = [
  "ctrlc",
  "libc",
  "roest",
- "roest-whisper",
  "serde",
  "serde_json",
  "socket2",

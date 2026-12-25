@@ -56,8 +56,8 @@ symphonia = { version = "0.6", default-features = false, features = [
 
 # ML inference. Exact versions: the API may change in any 0.1.x, and `cargo install` takes the newest
 # that a requirement allows, so a later library release could break this one after it is published.
-roest = { version = "=0.1.0", path = "../roest" }
-roest-whisper = { version = "=0.1.0", path = "../roest-whisper" }
+# The engine comes with it, as roest::roest_whisper.
+roest.workspace = true
 
 # Stopping a process group, and telling the sound server who we are
 libc = "0.2.186"
@@ -66,17 +66,17 @@ libc = "0.2.186"
 crossbeam-channel = "0.5"
 
 # Config & serialization
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-toml = "1.1.2"
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
 
 # Error handling & logging
-anyhow = "1"
+anyhow.workspace = true
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Signal handling
 ctrlc = "3"
-clap = { version = "4.6.1", features = ["derive"] }
+clap.workspace = true
 
 tempfile = "3"

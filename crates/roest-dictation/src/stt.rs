@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use roest::live::{Decoders, Dictation, PreviewPolicy, Settings, Source, Update};
+use roest::roest_whisper::{Cancel, Engine, EngineOptions, GrowingClip, Prompt, TranscribeOptions};
 use roest::transcribe::{FinalText, Note, policy};
-use roest_whisper::{Cancel, Engine, EngineOptions, GrowingClip, Prompt, TranscribeOptions};
 use tracing::{debug, info, warn};
 
 use crate::config::SttConfig;
@@ -26,6 +26,19 @@ pub fn decoders(config: &SttConfig, previews: bool) -> Result<Arc<Decoders>> {
         threads = engine.threads(),
         "Whisper compute"
     );
+    // The release smoke check reads a separate JSON event, independent of log formatting.
+    if let Some(path) = crate::env::var("ROST_COMPUTE_EVENT") {
+        let event = serde_json::json!({
+            "kernels": engine.level().name(),
+            "threads": engine.threads(),
+        });
+        let mut file = std::fs::File::options()
+            .append(true)
+            .create(true)
+            .open(path)
+            .context("Cannot open the compute event file")?;
+        serde_json::to_writer(&mut file, &event).context("Cannot write the compute event")?;
+    }
     let previews = previews.then(PreviewPolicy::default);
     let decoders = Decoders::new(Arc::new(engine), options(config), previews)
         .context("Cannot prepare whisper options")?;
@@ -149,8 +162,8 @@ mod tests {
 
     #[test]
     fn only_failed_pieces_warn_with_their_cause() {
+        use roest::roest_whisper::{Error, Frames};
         use roest::transcribe::PieceText;
-        use roest_whisper::{Error, Frames};
 
         let (read, write) = std::io::pipe().expect("log pipe");
         let subscriber = tracing_subscriber::fmt()
@@ -199,8 +212,8 @@ mod tests {
     fn settings_override_the_policy() {
         assert_eq!(parse(""), policy::Policy::default().options());
         let policy = policy::Policy {
-            language: roest_whisper::Language::NYNORSK,
-            beam: roest_whisper::BeamWidth::GREEDY,
+            language: roest::roest_whisper::Language::NYNORSK,
+            beam: roest::roest_whisper::BeamWidth::GREEDY,
             ..Default::default()
         };
         assert_eq!(parse("language = 'nn'\nbeam_size = 1"), policy.options());

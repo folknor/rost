@@ -122,7 +122,7 @@ fn supported(level: KernelLevel) -> bool {
 pub fn physical_cores() -> NonZeroUsize {
     let logical = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
     #[cfg(target_os = "linux")]
-    if let Ok(status) = std::fs::read_to_string("/proc/self/status")
+    if let Ok(status) = std::fs::read_to_string("/proc/thread-self/status")
         && let Some(cores) = linux_cores(&status, |cpu| {
             std::fs::read_to_string(format!(
                 "/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
@@ -135,7 +135,7 @@ pub fn physical_cores() -> NonZeroUsize {
     logical
 }
 
-/// Cores behind the CPUs in this process's affinity mask. Adapted from
+/// Cores behind the CPUs in the loading thread's affinity mask. Adapted from
 /// oxinfer, see `THIRD-PARTY-NOTICES.md`.
 #[cfg(any(target_os = "linux", test))]
 fn linux_cores(status: &str, siblings: impl Fn(usize) -> Option<String>) -> Option<NonZeroUsize> {
@@ -197,6 +197,15 @@ mod tests {
             linux_cores(status, |cpu| Some(cpu.to_string())),
             NonZeroUsize::new(4)
         );
+    }
+
+    #[test]
+    fn siblings_in_the_loader_mask_can_share_one_of_the_main_threads_cores() {
+        let siblings = |cpu| Some(format!("{},{}", cpu % 4, cpu % 4 + 4));
+        let main = "Cpus_allowed_list:\t0-3";
+        let loader = "Cpus_allowed_list:\t1,5";
+        assert_eq!(linux_cores(main, siblings), NonZeroUsize::new(4));
+        assert_eq!(linux_cores(loader, siblings), NonZeroUsize::new(1));
     }
 
     #[test]

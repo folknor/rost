@@ -14,11 +14,18 @@ end
 
 local function report(changes)
     local all = {
-        report_schema = 2,
+        report_schema = 3,
+        context = "fit", margin = 100,
         engine = "whisper.cpp", build = "whisper.cpp 1", threads_requested = 6, beam = 5, fallback = true,
-        audio_context = 1447, samples = 430960, load_us = 100, best_pass_us = 900,
+        audio_context = 1447, samples = 430960, load_us = 100, best_pass_us = 1001,
         pass_us = pass_list(PASSES), text = "00112233445566ff",
     }
+    if changes and changes.engine == "rost" then
+        all.build = "rost-whisper, Avx2"
+        all.encoder_weights = "as-stored"
+        all.work = { windows = 1, overlap_frames = 0, recovery_halves = 0, recovery_failures = 0,
+            fallbacks = 0, computed_frames = 2894, reused_frames = 0 }
+    end
     for key, value in pairs(changes or {}) do all[key] = value end
     return all
 end
@@ -61,7 +68,8 @@ test("the benchmark defaults reach the harness, on warm files, and the process i
 end)
 
 test("params reach the harness, and the recording decides the passes", function()
-    local r = transcribe({ stdout = json.encode(report({ pass_us = pass_list(800) })) },
+    local r = transcribe({ stdout = json.encode(report({ pass_us = pass_list(800), threads_requested = 12,
+        beam = 1, fallback = false, context = "full", margin = 50, audio_context = 1500 })) },
         { "--threads", "12", "--beam", "1", "--fallback", "off", "--recording", "short",
           "--context", "full", "--margin", "50" })
     assert(r.outcome == "completed", r.reason)
@@ -72,7 +80,8 @@ test("params reach the harness, and the recording decides the passes", function(
 end)
 
 test("rost receives its prompt, weights, and cache format", function()
-    local r = transcribe({ stdout = json.encode(report({ engine = "rost", threads_used = 6, audio_cache = "bf16" })) },
+    local r = transcribe({ stdout = json.encode(report({ engine = "rost", threads_used = 6,
+        encoder_weights = "f32", audio_cache = "bf16" })) },
         { "--prompt", "words", "--encoder-weights", "f32", "--audio-cache", "bf16" }, "rost")
     assert(r.outcome == "completed", r.reason)
     local argv = r.calls[1].argv
@@ -131,13 +140,13 @@ test("files that cannot be kept in the page cache are refused before the build",
 end)
 
 test("rost work counts are stored without other fields", function()
-    local work = { windows = 2, overlap_frames = 7, recovery_halves = 1,
+    local work = { windows = 2, overlap_frames = 7, recovery_halves = 2,
         recovery_failures = 1,
         fallbacks = 4, computed_frames = 3001, reused_frames = 0, text = "secret" }
     local all = report({ engine = "rost", threads_used = 6, audio_cache = "f32", work = work })
     local r = transcribe({ stdout = json.encode(all) }, {}, "rost")
     assert(r.outcome == "completed", r.reason)
-    assert(r.record.work.overlap_frames == 7 and r.record.work.recovery_halves == 1)
+    assert(r.record.work.overlap_frames == 7 and r.record.work.recovery_halves == 2)
     assert(r.record.work.recovery_failures == 1)
     assert(r.record.work.text == nil)
     work.fallbacks = nil
@@ -149,8 +158,28 @@ test("historical harness reports must match the current schema", function()
     old.report_schema = nil
     old.work = { windows = 1 }
     expect_failure(transcribe({ stdout = json.encode(old) }),
-        "incompatible harness report schema (expected 2, got missing)")
+        "incompatible harness report schema (expected 3, got missing)")
     old.report_schema = 1
     expect_failure(transcribe({ stdout = json.encode(old) }),
-        "incompatible harness report schema (expected 2, got 1)")
+        "incompatible harness report schema (expected 3, got 1)")
+end)
+
+test("speech in a known field cannot reach the record or verdict", function()
+    for _, field in ipairs({ "text", "engine", "load_us", "pass_us", "fallback", "margin", "beam" }) do
+        local bad = report()
+        bad[field] = "SPEECH_MARKER"
+        local r = transcribe({ stdout = json.encode(bad) })
+        assert(r.outcome == "failed", field)
+        assert(not string.find(r.reason, "SPEECH_MARKER", 1, true), field)
+    end
+    -- The version is kept, and nothing that follows it.
+    for build, kept in pairs({ ["whisper.cpp 1 SPEECH_MARKER"] = "whisper.cpp 1",
+        ["whisper.cpp 1.8.3, AVX = 1 | SPEECH_MARKER"] = "whisper.cpp 1.8.3" }) do
+        local r = transcribe({ stdout = json.encode(report({ build = build })) })
+        assert(r.outcome == "completed", r.reason)
+        assert(r.record.build == kept, r.record.build)
+        assert(not string.find(json.encode(r.record), "SPEECH_MARKER", 1, true))
+    end
+    expect_failure(transcribe({ stdout = json.encode(report({ build = "whisper.cpp SPEECH_MARKER" })) }),
+        "invalid build")
 end)

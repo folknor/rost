@@ -75,10 +75,10 @@ fn a_log_sum_with_an_invalid_score_is_not_a_number() {
 fn masked_scores_at_the_end_do_not_change_a_log_sum() {
     for isa in Isa::all() {
         let mut x: Vec<f32> = noise(1019, 21).iter().map(|x| 9.0 * x).collect();
-        let expected = isa.log_sum_exp(&x);
+        let expected = isa.log_mass(&x);
         for len in [1023, 1024, 1025, 2049] {
             x.resize(len, f32::NEG_INFINITY);
-            assert_eq!(isa.log_sum_exp(&x).to_bits(), expected.to_bits());
+            assert_eq!(isa.log_mass(&x).to_bits(), expected.to_bits());
         }
     }
 }
@@ -95,8 +95,9 @@ fn a_log_sum_does_not_depend_on_how_the_row_is_cut() {
     let rows = [&even, &middle, &end];
     for (isa, x) in vector_levels().flat_map(|isa| rows.map(|x| (isa, x))) {
         let max = micro::highest(isa, x);
-        let expected = Isa::Vector(isa).log_sum_exp(x);
-        assert!((expected - Isa::Scalar.log_sum_exp(x)).abs() < 1e-5);
+        let expected = Isa::Vector(isa).log_mass(x);
+        let scalar = Isa::Scalar.log_mass(x);
+        assert!((expected.relative_to(max) - scalar.relative_to(max)).abs() < 1e-5);
         for size in [8, 1024, 1032, 4096, 5000] {
             assert_eq!(
                 isa.log_sum(max, x.chunks(size)).to_bits(),

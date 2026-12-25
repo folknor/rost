@@ -170,6 +170,71 @@ fn needs_a_long_gap_and_activity_after_the_last_segment() {
 }
 
 #[test]
+fn a_full_span_from_the_cut_does_not_prove_the_search_finished() {
+    use crate::vocab::{SpecialTokens, Vocab};
+
+    let special = SpecialTokens::for_vocab_size(51_865).expect("multilingual");
+    let vocab = Vocab::scripted(vec![b" x".to_vec(), b"x".to_vec()], special);
+    let window = Window::new(HALVES.left, crate::AudioContext::Full, HALVES.right);
+    let open = special.timestamp_begin;
+    let close = open + 300;
+    let mut repeated = vec![open];
+    repeated.extend([1; 32]);
+    let reject = Recovery::UncredibleHalf;
+    for (stop, mut tokens, expected) in [
+        (StopReason::Repetition, repeated, reject),
+        (StopReason::ContextLimit, vec![open, 0], reject),
+        (StopReason::ContextLimit, vec![open, 0, close], reject),
+        (StopReason::TokenLimit, vec![open, 0], reject),
+        (StopReason::EndToken, vec![open, 0], Recovery::Accepted),
+        (
+            StopReason::ClipEnd,
+            vec![open, 0, close],
+            Recovery::Accepted,
+        ),
+    ] {
+        let (segments, advance) =
+            crate::decoding::cut(&tokens, &vocab, window, |start, end, text| WindowSegment {
+                start,
+                end,
+                text,
+                avg_logprob: -0.25,
+                no_speech_prob: 0.0,
+            });
+        assert_eq!(segments[0].end, HALVES.right);
+        assert_eq!(advance, HALVES.right);
+        if stop == StopReason::EndToken {
+            tokens.push(special.end_of_text);
+        }
+        let right = DecodedWindow {
+            report: crate::WindowReport {
+                stop,
+                ..Default::default()
+            },
+            segments,
+            tokens,
+            advance,
+        };
+        let mut decoded = original(300, " a b");
+        // The repeated token has no leading space. Keep it a fifth word so the
+        // word count alone would accept this replacement.
+        let left = piece(600, " a b c d ");
+        let replacement = [left.segments.as_slice(), right.segments.as_slice()].concat();
+        assert_eq!(
+            recovers(&decoded.segments, &replacement),
+            Recovery::Accepted
+        );
+        HALVES
+            .settle(&mut decoded, Ok([left, right]))
+            .expect("pair");
+        assert_eq!(decoded.report.recovery, expected, "{stop:?}");
+        if expected == Recovery::UncredibleHalf {
+            assert_eq!(text(&decoded.segments), "a b");
+        }
+    }
+}
+
+#[test]
 fn rejects_a_partial_uncertain_or_runaway_piece() {
     let before = original(300, " one two");
     for bad in 0..5 {
@@ -248,6 +313,14 @@ fn failed_recovery_keeps_the_original_and_reports_the_failure() {
         .expect("original survives");
     assert_eq!(decoded.segments, before.segments);
     assert_eq!(decoded.report.recovery, Recovery::DecodeFailed);
+    let report = crate::TranscriptionReport {
+        windows: vec![decoded.report],
+        transcript: Default::default(),
+        mel: Default::default(),
+    };
+    let work = report.work();
+    assert_eq!(work.recovery_failures, 1);
+    assert_eq!(work.recovery_halves, 0);
 }
 
 #[test]

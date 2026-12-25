@@ -32,7 +32,7 @@ pub use policy::{
     ClipOptions, Cut, End, EndpointOptions, Endpointer, Threshold, Verdict, cut_point,
     speech_ranges,
 };
-pub use silero::{Silero, Stream};
+pub use silero::{FileFingerprint, Silero, Stream};
 
 /// A frame the detector heard, or a failure that provides no evidence either way.
 #[derive(Clone, Copy, Debug, PartialEq)]

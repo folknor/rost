@@ -52,7 +52,7 @@ The brokkr lock serializes demanding work across all the user's projects. Before
 
 ## Before a release
 
-The GitHub Actions workflows in `.github/workflows` run only when started by hand. Before any release, push the commit to be released, run `release.yml` ("Release check") on it, which runs all the others, and release only when it passes. Each of the others can also be started alone. The user starts them, or asks for it explicitly: `gh workflow run release.yml --ref master`. They cover what our own machines do not: other platforms and CPUs, and the Rust version declared in the root `Cargo.toml`, since every machine here runs nightly. Also run the checks in `reference/whisper-cpu.md`.
+The GitHub Actions workflows in `.github/workflows` run only when started by hand. Before any release, push the commit to be released, run `release.yml` ("Release check") on it, which runs all the others, and release only when it passes. Each of the others can also be started alone. The user starts them, or asks for it explicitly: `gh workflow run release.yml --ref master`. They cover what our own machines do not: other platforms and CPUs, and the Rust version declared in the root `Cargo.toml`, since every machine here runs nightly. Also run the checks in `reference/whisper-cpu.md`. Complete `.github/release.md` for the exact commit to publish.
 
 The user publishes, with `BROKKR_CARGO=1 cargo publish -p roest-whisper -p roest -p roest-dictation`, after the same command with `--dry-run`. The variable lets the build past brokkr's guard while another project holds the lock. Then tag the published commit, such as `v0.1.0`, and make a GitHub release from the changelog.
 
@@ -110,7 +110,7 @@ The root `Cargo.toml` is a virtual workspace manifest. Version and shared metada
 
 When the wake word doesn't fire or STT looks off, work from the bottom of the pipeline up.
 
-`ROST_DUMP_WAV=recordings/dump.wav brokkr run` writes the 16kHz mono stream that røst hears to a PCM-16 WAV file (sized correctly on graceful Ctrl+C shutdown, while a second Ctrl+C exits immediately and may leave it incomplete). Open it in any player to verify the audio actually fed into the models is clean, full-amplitude, and not chipmunked or muffled. This is the single most useful sanity check - confirms mic selection, channel mixdown and the sound server's resampling in one go. A dump stops and finalizes at the RIFF size limit (about 37 hours). Audio from both sides of an interruption ends up back to back in it.
+`ROST_DUMP_WAV=recordings/dump.wav brokkr run` writes the 16kHz mono stream that røst hears to a PCM-16 WAV file (sized correctly on graceful Ctrl+C shutdown, while a second Ctrl+C exits immediately and may leave it incomplete). Open it in any player to verify the audio actually fed into the models is clean, full-amplitude, and not chipmunked or muffled. This is the single most useful sanity check - confirms mic selection, channel mixdown and the sound server's resampling in one go. A dump stops and finalizes at the RIFF size limit (about 37 hours). Audio from both sides of an interruption ends up back to back in it, and so does cancelled speech. røst refuses to start if the file already exists, so remove the old one first.
 
 `brokkr run -- transcribe recordings/dump.wav` runs that WAV through the loaded whisper model and prints the transcription. Useful when you suspect STT is misbehaving (or to confirm you really said what you think you said). The Norwegian nb-whisper model will romanize English phonetically (English "Hey Jarvis" → "Hei Jarvis") - that's not a bug, just the language model doing its job.
 
@@ -122,7 +122,7 @@ The main loop also logs a `Wake word diag` line per configured word roughly ever
 
 `brokkr run live` (the `live-test` subcommand) listens on the microphone like røst, on the same driver, but shows instead of types: a green light at the wake word, the live text while you speak, a ring (terminal bell) when the listener decides you stopped and why, then the final text after an enter mark (what røst would type), with the live text it replaced below it where the two differ, and back to waiting. The live text redraws in place. `brokkr run live --quiet` hides the log below warnings. Nothing goes to `ydotool`.
 
-`brokkr run -- probe-dictation recording.wav` feeds a 16 kHz mono PCM-16 WAV through the same driver as røst. It reports wake-word detections, recording cuts and how dictations end, then prints each piece's text and the text that would be typed. It bypasses the microphone and `ydotool`.
+`brokkr run -- probe-dictation recording.wav` feeds a 16 kHz mono PCM-16 WAV through the same driver as røst. It reports wake-word detections, recording cuts and how dictations end. With `--show-text` it also prints each piece's text and the text that would be typed. It bypasses the microphone and `ydotool`.
 
 `brokkr run -- transcribe recording.wav` is the whole file as one dictation, with no wake word: cut into pieces and cleaned as røst types a dictation.
 
@@ -133,7 +133,7 @@ Runtime requires a PulseAudio server or PipeWire with `pipewire-pulse` (`crates/
 ## Key Concepts
 
 - **The driver's threads** - the audio thread only pushes into the driver's mailbox, which never blocks: audio beyond its budget is refused, and the dictation going on ends there as interrupted. One owner thread holds the state and one worker runs one transcription at a time, so a final that is ready is handed over even while no audio comes
-- **Cancellation** - a job the driver no longer wants is revoked. A new wake leaves finished dictations queued in order. Ctrl+C sets a shutdown flag shared by the main loop, the driver and the typist, which checks it last, just before typing.
+- **Cancellation** - a job the driver no longer wants is revoked. A new wake leaves finished dictations queued in order. Ctrl+C sets a shutdown flag shared by the main loop, the driver and the typist, which checks it last, just before typing. A text that is already being typed is finished, and a second Ctrl+C exits at once.
 - **nb-whisper** normalizes Norwegian dialects to written standard (Bokmål). It still gets many dialect words wrong. The user's answer is live text, so that the speaker sees mistakes and corrects them, and no fine-tuning. Measured accuracy is in `reference/performance.md`
 - **Models**: nb-whisper GGML on HuggingFace, openWakeWord ONNX, Silero VAD ONNX. `roest::vad` runs Silero itself and accepts only files whose network it knows (`KNOWN` in `crates/roest/src/vad/file.rs`)
 - **Submit/cancel words** (optional): openWakeWord detectors that end listening early or discard speech

@@ -1,13 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Match exactly one compute event and both fields in tracing's plain formatter.
-if ! awk -v level="$1" '
-  / INFO roest_dictation::stt: Whisper compute / {
-    events++
-    if ($(NF-1) == "kernels=\"" level "\"" && $NF ~ /^threads=[1-9][0-9]*$/) valid++
-  }
-  END { exit !(events == 1 && valid == 1) }
-' "$2"; then
+if ! jq -es --arg level "$1" '
+  length == 1 and (.[0] | .kernels == $level and
+    (.threads | type == "number" and . > 0 and floor == .))
+' "$2" >/dev/null; then
   echo "::error::Expected one Whisper compute event with $1 kernels"
   exit 1
 fi

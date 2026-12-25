@@ -32,6 +32,10 @@ pub const CONTEXT_MARGIN: Positions = Positions::new(100);
 /// Whisper sometimes misses speech it gets right in an independent clip.
 pub const LONGEST_CLIP: usize = WINDOW_POSITIONS.saturating_sub(CONTEXT_MARGIN).samples();
 
+/// Whisper starts no window with ten or fewer complete mel frames left.
+#[cfg(feature = "live")]
+pub(crate) const SHORTEST_CLIP: usize = roest_whisper::Frames::new(11).samples();
+
 /// Fit the remaining audio and leave up to `margin` of silence.
 pub fn fit(margin: Positions) -> AudioContext {
     AudioContext::Fit {

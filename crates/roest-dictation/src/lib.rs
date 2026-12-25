@@ -82,7 +82,7 @@ enum Command {
     /// Print the text of a WAV file, all of it as one dictation without a wake word
     Transcribe {
         /// A 16 kHz mono WAV file with 16 bits per sample. `ROST_DUMP_WAV=dump.wav rost`
-        /// records what rost hears as one
+        /// records all microphone audio, including cancelled speech, to a new file
         path: PathBuf,
     },
     /// Print how sure the wake word detection is through a WAV file
@@ -100,6 +100,9 @@ enum Command {
     ProbeDictation {
         /// A 16 kHz mono WAV file with 16 bits per sample
         path: PathBuf,
+        /// Print the text of each piece and what would be typed, not only the counts
+        #[arg(long)]
+        show_text: bool,
     },
     /// Listen on the microphone and show each dictation live instead of typing it
     LiveTest {
@@ -147,19 +150,44 @@ pub fn run() -> Result<()> {
         return Ok(());
     }
     let config = Config::load(cli.config.as_deref())?;
+    // Name a missing section before any model or recording is read.
+    config.validate_for(cli.command.as_ref())?;
     match cli.command {
         Some(Command::Transcribe { path }) => commands::transcribe::run_transcribe(&path, &config),
         Some(Command::ProbeWakeword { path }) => {
             commands::probe::run_probe_wakeword(&path, config.words()?)
         }
         Some(Command::ProbeVad { path }) => commands::probe::run_probe_vad(&path, config.vad()?),
-        Some(Command::ProbeDictation { path }) => {
-            commands::probe::run_probe_dictation(&path, &config)
+        Some(Command::ProbeDictation { path, show_text }) => {
+            commands::probe::run_probe_dictation(&path, show_text, &config)
         }
         Some(Command::LiveTest { .. }) => live_test::run(&config),
         Some(Command::Devices) => unreachable!("devices needs no config"),
         None => commands::run(&config),
     }
+}
+
+/// Open the microphone last. Model loading and warm-up can outlast the
+/// capture queue. Drop the driver even on open failure so readers can join.
+/// The listener says when the wake word can be heard, not this.
+fn capture(
+    input: config::DeviceChoice,
+    mut dictation: roest::live::Dictation,
+    shutdown: &AtomicBool,
+    dump: Option<PathBuf>,
+) -> Result<()> {
+    if shutdown.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let mut stream = audio::AudioStream::start(input).context("Failed to start audio capture")?;
+    if !shutdown.load(Ordering::SeqCst)
+        && let Some(path) = dump
+    {
+        stream.enable_dump(&path);
+    }
+    microphone::listen(&mut stream, &mut dictation, shutdown);
+    stream.stop();
+    Ok(())
 }
 
 /// Asks the main loop to stop, waking it if it is parked. A worker thread keeps
@@ -226,6 +254,33 @@ fn interrupt_handler(stop: Stop) -> impl FnMut() -> std::ops::ControlFlow<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_microphone_commands_check_models_before_opening_a_device() -> Result<()> {
+        let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let path = folder.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[audio]
+             input_device = 'nonexistent test microphone'
+             [words]
+             models_dir = 'missing'
+             [words.wake]
+             model = 'wake'
+             [vad]
+             [stt]
+             model_path = 'missing.bin'",
+        )?;
+        let config = Config::load(Some(&path))?;
+        for result in [commands::run(&config), live_test::run(&config)] {
+            let error = result.expect_err("no models");
+            assert!(
+                error.to_string().contains("Failed to initialize wake"),
+                "{error:#}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn only_a_second_interrupt_forces_exit() {

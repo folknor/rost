@@ -205,6 +205,8 @@ fn json_report(args: &Args, decoders: &Arc<Decoders>, silero: &Silero) -> Result
         threads_requested: usize::from(args.threads.get()),
         threads_used: decoders.engine().threads(),
         slowdown: args.slowdown,
+        preview_margin: args.preview_margin,
+        preview_wait: args.preview_wait,
         samples: samples.len(),
         passes,
         text: reports::Verdict::of(&text),

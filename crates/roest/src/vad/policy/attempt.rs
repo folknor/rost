@@ -33,7 +33,7 @@ impl Attempt {
         if is_speech {
             self.speech += Frames::ONE;
             self.gap = Frames::ZERO;
-        } else {
+        } else if self.speech != Frames::ZERO {
             self.gap += Frames::ONE;
             if self.gap > MAX_GAP {
                 self.speech = Frames::ZERO;
@@ -44,5 +44,23 @@ impl Attempt {
     /// The speech in the attempt under way. Zero if there is none.
     pub fn speech(self) -> Frames {
         self.speech
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silence_only_counts_against_active_speech() {
+        let mut attempt = Attempt::new(Frames::ONE);
+        attempt.push(true);
+        for _ in 0..=MAX_GAP.get() {
+            attempt.push(false);
+        }
+        assert_eq!(attempt.speech(), Frames::ZERO);
+        let gap = attempt.gap;
+        attempt.push(false);
+        assert_eq!(attempt.gap, gap);
     }
 }

@@ -9,7 +9,7 @@ models_dir = "./models/wake_word"
 
 [words.wake]
 model = "hey_jarvis_v0.1"
-# Fallback when the classifier JSON sidecar has no probability_cutoff.
+# Fallback when the classifier has no JSON file beside it with a probability_cutoff at its top level.
 threshold = 0.5
 
 [vad]

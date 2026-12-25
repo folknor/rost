@@ -11,8 +11,9 @@ pub struct Classification {
     pub result: Result<Score, Error>,
 }
 
-/// All word diagnostics for one chunk. Each classification keeps its own
-/// position, even when several embeddings fall inside the same chunk.
+/// All word diagnostics for one stretch of audio. It ends where the front end
+/// has heard enough for its next result, at a sample it cannot take, or with the
+/// audio of the call, so one call can give several. Add up `samples` for a length.
 #[derive(Debug, Clone, Copy)]
 pub enum WordObservation<'a> {
     /// The next audio does not follow the last.

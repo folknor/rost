@@ -17,7 +17,7 @@ entry! {
 }
 entry! {
     /// Adds `e^(x - max)` to the sums, one for each lane.
-    add_powers => add_powers_body(x: &[f32], max: f32, lanes: &mut [f32; LANES])
+    add_powers => add_powers_body(x: &[f32], max: f32, lanes: &mut [f64; LANES])
 }
 
 #[inline(always)]
@@ -31,14 +31,16 @@ fn highest_body<S: Simd>(s: S, x: &[f32]) -> f32 {
 }
 
 #[inline(always)]
-fn add_powers_body<S: Simd>(s: S, x: &[f32], max: f32, lanes: &mut [f32; LANES]) {
+fn add_powers_body<S: Simd>(s: S, x: &[f32], max: f32, lanes: &mut [f64; LANES]) {
     let max = s.splat(max);
-    let mut sum = s.load(lanes);
+    let mut powers = [0.0; LANES];
     for x in x.chunks(LANES) {
         let x = load_part(s, x, f32::NEG_INFINITY);
-        sum = s.add(sum, exp(s, s.sub(x, max)));
+        s.store(exp(s, s.sub(x, max)), &mut powers);
+        for (sum, power) in lanes.iter_mut().zip(powers) {
+            *sum += f64::from(power);
+        }
     }
-    s.store(sum, lanes);
 }
 
 /// Up to [`LANES`] values, and `rest` in the other places.

@@ -15,6 +15,14 @@ The three crates share one version. Before 1.0 the API can change in any release
 - Two engines whose cancellation checks use each other no longer wait for each other forever.
 - A prompt gets the same room with and without timestamps, so previews no longer refuse one that finals take.
 - More threads than the pool can count is `Error::Threads` with `worker: 0`, no longer a panic.
+- Probabilities are summed more precisely, and no longer depend on how large the model's scores are. In rare
+  close cases this changes words, or whether a window counts as silence.
+- A window is no longer replaced by two halves of it if either half was stopped by repetition or a limit.
+- The default number of threads follows the CPUs that the thread loading the engine may use, not the main thread.
+- `Frames` and `Positions` panic if a sum, difference or conversion does not fit, also in release builds, where
+  it used to wrap.
+- A very long prompt is refused much faster.
+- The engine no longer requires 64-bit atomics. No such target has been tested.
 
 ### roest
 
@@ -29,6 +37,15 @@ The three crates share one version. Before 1.0 the API can change in any release
   Removing a repetition loop keeps the spacing of the rest of the text.
 - Wake word classifiers are checked more closely, and files that are built differently are refused.
 - `live::Decoders::preview_options` gives the prepared options of the previews.
+- A cut leaves at least four detector frames behind, so that what follows it can be transcribed. A final shorter
+  than 110 ms is padded with silence instead of always coming out empty.
+- No live text is shown before speech has been detected. The final text still has all of it.
+- A recording without speech ends one detector frame earlier, exactly at `EndpointOptions::no_speech_timeout`.
+- `WakeWords::process` reports one `WordObservation::Chunk` per hop or bad sample, so one call can give several.
+  A bad sample no longer hides the scores of the good audio around it.
+- `Silero::file_fingerprint` returns a `vad::FileFingerprint`, no longer a `u64`. It and `Fingerprint` print as 16
+  hexadecimal digits.
+- `wake::ThresholdSource::load` also returns the path of the JSON file it looked for.
 
 ### roest-dictation
 
@@ -39,6 +56,17 @@ The three crates share one version. Before 1.0 the API can change in any release
 - What `ydotool` prints is discarded, since it could contain dictated text. Errors in the config file no longer
   quote the file.
 - `live-test` shows the text as it comes also while the microphone is silent or gone.
+- røst opens the microphone after the models are loaded, and says that it is waiting for the wake word only when
+  the detector has given its first score, also after the microphone has been gone. It no longer says so after
+  each dictation.
+- `ROST_DUMP_WAV` never replaces a file. røst does not start if the name is taken.
+- `probe-dictation` prints what was said only with `--show-text`.
+- Ctrl+C in a terminal no longer stops `ydotool` in the middle of a text. A second one exits at once.
+- The JSON file beside a wake word model may hold any other fields, but a cutoff that is not a number from 0 to
+  1, or that looks misspelled, is an error. So is an empty device name, and a threshold or volume just above 1.
+- A microphone that opens but gives no whole frame of sound counts as lost, and is not reopened without a pause.
+  Ctrl+C no longer waits for it.
+- Up to 32 ms of sound right before an interruption is no longer lost when røst is behind.
 
 ## 0.1.0 - 2026-12-22
 

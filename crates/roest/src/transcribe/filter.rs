@@ -96,6 +96,18 @@ impl Cleaner {
         cancel: Cancel<'_>,
         observe: &mut dyn FnMut(Note<'_>),
     ) -> Result<(String, Work)> {
+        // A recording can end before even one window can start. Pad only
+        // the decoder input, never the range or the speech-rate allowance.
+        // Samples beyond len in the growing clip may belong to a removed word.
+        if len < policy::SHORTEST_CLIP {
+            let mut padded = [0.0; policy::SHORTEST_CLIP];
+            padded[..len].copy_from_slice(&clip.samples()[..len]);
+            return self.clean(
+                |options| engine.transcribe(&padded, options, cancel),
+                len,
+                observe,
+            );
+        }
         self.clean(
             |options| engine.transcribe_range(clip, 0..len, options, cancel),
             len,

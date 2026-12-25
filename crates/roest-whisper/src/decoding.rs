@@ -23,6 +23,8 @@ use batch::Session;
 pub(crate) use batch::decode_pair;
 pub(crate) use draft::Draft;
 pub(crate) use plan::Plan;
+#[cfg(test)]
+pub(crate) use segments::cut;
 
 /// The text of a window.
 #[derive(Clone, Debug, PartialEq)]
@@ -113,9 +115,9 @@ pub(crate) fn decode_one(
 
 /// The probability of `token`, out of all tokens.
 fn probability(isa: Isa, scores: &[f32], token: u32) -> std::result::Result<f32, InvalidScores> {
-    let total = isa.log_sum_exp(scores);
+    let total = isa.log_mass(scores);
     if total.is_finite() {
-        Ok((scores[index(token)] - total).exp())
+        Ok(total.probability(scores[index(token)]))
     } else {
         Err(InvalidScores)
     }

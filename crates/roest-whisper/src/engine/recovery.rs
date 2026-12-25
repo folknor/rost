@@ -9,7 +9,7 @@ use crate::decoding::{DecodedWindow, Window};
 use crate::error::{Error, Result};
 use crate::report::WindowSegment;
 use crate::transcript::{fits_speech_rate, join, letters};
-use crate::{Frames, Recovery};
+use crate::{Frames, Recovery, StopReason};
 
 #[cfg(test)]
 mod tests;
@@ -34,8 +34,7 @@ impl Split {
     /// Where to split `window` of the clip `samples`, if its text seems to have missed speech.
     pub fn find(decoded: &DecodedWindow, window: Window, samples: &[f32]) -> Option<Self> {
         let frames = decoded.advance;
-        if frames != window.longest_advance() || decoded.report.stop != crate::StopReason::EndToken
-        {
+        if frames != window.longest_advance() || decoded.report.stop != StopReason::EndToken {
             return None;
         }
         let end = decoded.segments.last()?.end;
@@ -105,6 +104,13 @@ impl Split {
 /// A speculative replacement needs two complete, confident pieces. Even a confident loop
 /// can run far beyond plausible speech speed.
 fn credible(piece: &DecodedWindow, frames: Frames) -> bool {
+    // An unclosed first segment gets the whole span even when search was interrupted.
+    // Trust a voluntary end token without a closing timestamp, or a timestamp at the
+    // clip end. A speculative replacement can afford to decline every forced stop.
+    match piece.report.stop {
+        StopReason::EndToken | StopReason::ClipEnd => {}
+        StopReason::Repetition | StopReason::ContextLimit | StopReason::TokenLimit => return false,
+    }
     let Some(last) = piece.segments.last() else {
         return false;
     };

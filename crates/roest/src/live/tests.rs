@@ -437,6 +437,36 @@ fn uncertain_or_failed_frames_warrant_a_final_but_no_preview() {
 }
 
 #[test]
+fn a_cut_before_speech_is_kept_for_the_final_and_shown_only_after_speech() {
+    for score in [Score::heard(0.4), Score::Failed] {
+        for previews in [None, Some(PreviewPolicy::default().agreement)] {
+            for speech in [false, true] {
+                let mut live = live();
+                live.text = TextState::new(false, previews);
+                live.push_frames(&[score; PIECE_FRAMES]);
+                let cut = live.job().expect("audible cut");
+                assert!(!cut.is_preview());
+                live.apply(&cut, &said(&cut.range()));
+                assert_eq!(live.snapshot(), Snapshot::default());
+                if speech {
+                    live.push_frames(&[SPEECH]);
+                    assert_eq!(live.snapshot().committed_range, Some(cut.range()));
+                }
+                live.end();
+                let rest = live.job().expect("audible rest");
+                live.apply(&rest, &said(&rest.range()));
+                let expected = format!(
+                    "{} {}",
+                    said(&cut.range()).text(),
+                    said(&rest.range()).text()
+                );
+                assert_eq!(live.text(), Some(expected));
+            }
+        }
+    }
+}
+
+#[test]
 fn a_preview_rolls_at_six_seconds_only_after_a_clear_pause() {
     for (len, last, expected_start) in [
         (187, QUIET, 0),
@@ -496,6 +526,71 @@ fn a_partial_frame_after_a_cut_extends_the_rest() {
     live.end();
     let len = (PIECE_FRAMES + 1) * FRAME_SAMPLES - 1;
     assert_eq!(run_all(&mut live), [cut.clone(), cut.end..len]);
+}
+
+#[test]
+fn even_the_latest_cut_leaves_a_window_and_keeps_the_partial_frame() {
+    for remaining in 0..=4 {
+        let mut scores = [SPEECH; PIECE_FRAMES];
+        scores[PIECE_FRAMES - 5] = Score::heard(0.8);
+        scores[PIECE_FRAMES - 1 - remaining] = Score::heard(0.7);
+        let mut live = live();
+        live.push_frames(&scores);
+        let tail = [0.25; FRAME_SAMPLES - 1];
+        live.push(&tail);
+        live.end();
+        let cut = live.job().expect("cut");
+        let rest = live.job().expect("rest");
+        let at = (PIECE_FRAMES - 4) * FRAME_SAMPLES;
+        assert_eq!(cut.range(), 0..at);
+        assert_eq!(rest.range(), at..PIECE_FRAMES * FRAME_SAMPLES + tail.len());
+        assert!(rest.samples().ends_with(&tail));
+    }
+}
+
+#[test]
+#[ignore = "needs models/stt/nb-whisper-small-q5_0.bin"]
+fn short_audible_finals_start_a_whisper_window() {
+    use roest_whisper::{Cancel, Engine, EngineOptions};
+
+    use crate::transcribe::{Cleaner, policy::Policy};
+
+    let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../models/stt/nb-whisper-small-q5_0.bin");
+    let engine = Engine::load(&model, &EngineOptions::default()).expect("model");
+    let cleaner = Cleaner::new(&engine, Policy::default().options()).expect("options");
+    for frames in [1, 2, 3, PIECE_FRAMES] {
+        let mut live = live();
+        if frames == PIECE_FRAMES {
+            let mut scores = [SPEECH; PIECE_FRAMES];
+            scores[PIECE_FRAMES - 5] = Score::heard(0.8);
+            scores[PIECE_FRAMES - 4] = Score::heard(0.7);
+            for score in scores {
+                live.frame(&[0.1; FRAME_SAMPLES], score);
+            }
+            let cut = live.job().expect("cut");
+            live.apply(&cut, &said(&cut.range()));
+        } else {
+            for _ in 0..frames {
+                live.frame(&[0.1; FRAME_SAMPLES], SPEECH);
+            }
+        }
+        live.end();
+        let Job::Final(request) = live.job().expect("audible final") else {
+            panic!("unexpected preview");
+        };
+        assert_eq!(request.range.len(), frames.min(4) * FRAME_SAMPLES);
+        let (_, work) = cleaner
+            .transcribe_growing(
+                &engine,
+                &request.clip,
+                request.range.len(),
+                Cancel::never(),
+                &mut |_| {},
+            )
+            .expect("decode");
+        assert!(work.windows > 0);
+    }
 }
 
 #[test]

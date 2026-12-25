@@ -85,8 +85,9 @@ model_path = "models/stt/nb-whisper-small-q5_0.bin"
 rost live-test
 ```
 
-Wait for "waiting for the wake word", say "Hey Jarvis", and speak. The text shows up while you speak. Two
-seconds of silence end the dictation, and the final text follows. Ctrl+C quits. `--quiet` hides the log.
+Wait for "waiting for the wake word", say "Hey Jarvis", and speak. The line comes about two seconds after the
+microphone opens, when the detector has heard enough to give its first score. The text shows up while you speak. Two
+seconds of silence end the dictation, and the final text follows. Ctrl+C quits. `--quiet` keeps warnings and errors.
 
 If nothing happens, see [When it does not hear you](#when-it-does-not-hear-you).
 
@@ -113,8 +114,10 @@ rule that Debian uses, then add yourself to `input` as above and reboot:
 
 ```bash
 echo 'KERNEL=="uinput", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"' \
-  | sudo tee /etc/udev/rules.d/80-uinput.rules
+  | sudo sh -C -c 'cat > /etc/udev/rules.d/80-uinput.rules'
 ```
+
+If the file already exists the command fails. Inspect the existing rules before adding one.
 
 If no service starts `ydotoold`, run it as your own user, not as root: only the user that started it may use
 its socket.
@@ -122,7 +125,7 @@ its socket.
 Check that typing works. This should put "hello" on your command line:
 
 ```bash
-ydotool type hello
+printf hello | ydotool type --file -
 ```
 
 ## Use
@@ -131,8 +134,8 @@ ydotool type hello
 rost
 ```
 
-1. Say "Hey Jarvis". The log says that it is listening, and you can also have it
-   [play a sound](#sounds).
+1. Wait until the log says "Waiting for the wake word", then say "Hey Jarvis". The log says that it is
+   listening, and you can also have it [play a sound](#sounds).
 2. Speak. A dictation can last up to 5 minutes. If you say nothing for 5 seconds, røst goes back to waiting.
 3. Stop for 2 seconds. røst types the text into the window that has focus.
 
@@ -141,14 +144,22 @@ since the text goes to whatever window has focus at that moment. You can start t
 last one is typed. They are typed in order.
 
 If part of a dictation could not be transcribed, røst types `[...]` in its place and logs why. If the
-microphone disappears, røst types what it heard until then and keeps trying to open it again.
+microphone disappears, røst types what it heard until then and keeps trying to open it again. It cannot hear
+the wake word until the log says "Waiting for the wake word" once more.
 
-Ctrl+C stops røst and drops what is not typed yet. røst checks for it right before it starts `ydotool`. Once
-it has passed that check, `ydotool` can go on typing after røst has stopped. If the part of røst that types
-or shows the text fails, røst stops listening too.
+Ctrl+C stops røst and drops the texts it has not started to type. A text that `ydotool` is already typing is
+finished first, so that you are not left with half of it. A second Ctrl+C exits at once, and `ydotool` can then
+go on typing on its own. If the part of røst that types or shows the text fails, røst stops listening too.
 
 røst discards what `ydotool` prints, to keep dictated text out of the log. If the log says that `ydotool`
-failed, `ydotool type hello` shows why.
+failed, the check above can show its diagnostics.
+
+Each dictation starts `ydotool type --file -` using PATH, the working directory and environment
+inherited by røst. Typing needs Linux `memfd_create` for stdin. Success means a clean exit and the
+shared file position reaching the end. Check the receiving window to see which letters arrived.
+If `ydotool` is not done after 10 seconds plus 80 ms per input byte, twice what it normally needs, røst takes
+it to be hanging and kills its process group. The same limit holds after Ctrl+C. Already queued keystrokes
+can still arrive. If the wait thread cannot start, restart røst to resume typing.
 
 ## Configuration
 
@@ -158,9 +169,30 @@ røst reads the first of these that it finds:
 2. `$XDG_CONFIG_HOME/rost/config.toml`, or `~/.config/rost/config.toml` if `XDG_CONFIG_HOME` is not set
 3. `config.toml` in the current directory
 
-Relative paths in the file count from the folder it is in. `~` is not expanded. Unknown sections and keys are
-errors, so a typo does not go unnoticed. `rost` and `live-test` need the sections `[audio]`, `[words.wake]`,
-`[vad]` and `[stt]`.
+An explicit file must be readable. An empty or relative `XDG_CONFIG_HOME` falls back to an absolute
+`HOME`. Relative paths count from the config folder, except word models below. No tilde expansion.
+Every supplied section is validated, including unused sections. Unknown keys are errors.
+
+| Command | audio | words.wake | vad | stt |
+|---|---|---|---|---|
+| rost | required | required | required | required |
+| live-test | required | required | required | required |
+| probe-dictation | ignored | required | required | required |
+| probe-wakeword | ignored | required | ignored | ignored |
+| probe-vad | ignored | ignored | required | ignored |
+| transcribe | ignored | ignored | optional | required |
+| devices | ignored | ignored | ignored | ignored |
+
+`devices` skips even an explicit config file. `transcribe` uses VAD defaults when omitted.
+Only plain `rost` uses wake sounds, output settings and `ROST_DUMP_WAV`. A valid `RUST_LOG`
+overrides the info log level and `live-test --quiet`. Empty environment values count as unset.
+
+For microphone, playback and device listing, `PULSE_SERVER` selects a whitespace-separated list of
+local Unix sockets (absolute paths or `unix:/path`, optionally prefixed with this machine's ID in braces).
+Otherwise røst tries `$PULSE_RUNTIME_PATH/native`, `$XDG_RUNTIME_DIR/pulse/native`,
+`/run/user/<uid>/pulse/native` and `/run/pulse/native` in order. `PULSE_COOKIE` selects a required
+256-byte cookie file. Otherwise røst tries `$XDG_CONFIG_HOME/pulse/cookie`, `~/.config/pulse/cookie`
+and `~/.pulse-cookie`, then sends a zero cookie.
 
 ### Microphone and speaker
 
@@ -172,8 +204,9 @@ output_device = "default"   # only for the wake sound
 
 `"default"` is the default of the sound server. Otherwise give the internal name of a device, or a part of its
 name or description. Upper and lower case count. `rost devices` lists them all, and works without a config
-file. If several match, røst uses the first and logs the others. What the speakers play (a "Monitor of") is
-never used as a microphone.
+file. Empty names are invalid. An exact internal name wins silently. Otherwise røst keeps the previous
+match on reconnect if possible, then falls back to the first match in server order. It logs multiple
+matches when choosing a new device. Monitor sources are excluded from microphone selection.
 
 ### Sounds
 
@@ -193,7 +226,7 @@ models_dir = "models/wake_word"
 
 [words.wake]
 model = "hey_jarvis_v0.1"
-threshold = 0.5            # 0 to 1, lower triggers more easily
+threshold = 0.5            # 0 to 1, use a positive value
 
 # Optional, and only if you have models for them
 [words.submit]
@@ -206,13 +239,20 @@ model = "my_cancel_word"
 The submit word ends a dictation at once, without waiting for silence. The cancel word throws away the
 dictation you are in the middle of. Neither is set up unless you configure it.
 
-`model` is the name of an openWakeWord classifier in `models_dir`, without `.onnx`. It can also be a path. The
+`model` is the name of an openWakeWord classifier in `models_dir`, without `.onnx`. Relative paths start
+in `models_dir`. Absolute paths bypass that directory. Both always get the suffix appended. The
 two files `melspectrogram.onnx` and `embedding_model.onnx` must be in `models_dir`. The
 [community collection](https://github.com/fwartner/home-assistant-wakewords-collection/tree/main/en) has many
 other words. Check the license of each. røst refuses a classifier built in another way than these.
 
-If there is a JSON file beside the model, with the same name and a `probability_cutoff` in it, that value is
-used instead of `threshold`.
+If there is a JSON file beside the model, with the same name and a `probability_cutoff` from 0 to 1 at its top
+level, that value is used instead of `threshold`, and the log says which one won. Other fields, such as author
+and version, are ignored. So is everything under `micro` in the files of the community collection: it belongs to
+the `.tflite` model of the same name. røst does not start if the cutoff is not a number from 0 to 1, or if a
+field looks like a misspelled cutoff.
+
+Lower values trigger more easily. Zero fires on the first score after warm-up, even in silence, and cannot rise
+again until reset. This can leave submit or cancel unavailable.
 
 Pause briefly, about a third of a second, before the submit word. røst then leaves it out of the text. Without
 a pause it cannot tell where the word begins, and types it too.
@@ -224,7 +264,7 @@ a pause it cannot tell where the word begins, and types it too.
 model_path = "models/vad/silero_vad.onnx"
 speech_threshold = 0.5
 silence_duration_ms = 2000     # a dictation ends after this much silence
-min_speech_duration_ms = 250   # anything shorter does not count as speech
+min_speech_duration_ms = 250   # 7 frames of 32 ms (224 ms) after rounding down
 no_speech_timeout_ms = 5000    # go back to waiting if nobody has spoken by then
 ```
 
@@ -268,6 +308,10 @@ Record what røst hears, say the wake word and a sentence, and stop it with Ctrl
 ROST_DUMP_WAV=dump.wav rost
 ```
 
+The file must not exist. røst never replaces one, and does not start if the name is taken, so remove the old dump
+or choose a new name each time. The dump has everything the microphone picked up while røst ran, also what you
+said outside dictations and in cancelled ones. Delete it when you are done.
+
 Play `dump.wav`. If your voice is not in it, or sounds wrong, choose another `input_device`. If it sounds
 fine, see what each step makes of it:
 
@@ -277,6 +321,9 @@ rost probe-vad dump.wav         # where there is speech
 rost transcribe dump.wav        # the text of the whole file
 rost probe-dictation dump.wav   # everything but the microphone and the typing
 ```
+
+`probe-dictation` prints when each dictation starts, is cut and ends, but not what was said. Add `--show-text`
+for the text of each piece and what would be typed.
 
 These also take recordings of your own, as 16 kHz mono WAV files with 16 bits per sample.
 `RUST_LOG=debug rost` logs more.

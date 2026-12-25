@@ -310,14 +310,19 @@ fn join(committed: &str, tentative: &str) -> String {
 
 pub fn run(config: &Config) -> Result<()> {
     let listen = config.listen()?;
-    let word = &listen.words.wake.model;
+    let word = listen.words.wake.model.clone();
     let stt = config.stt()?;
-    let mut audio_stream = crate::audio::AudioStream::start(config.audio()?.input_device.clone())
-        .context("Failed to start audio capture")?;
-    let listener = crate::listener::new(&listen)?;
+    let input = config.audio()?.input_device.clone();
+    // From the driver's thread, straight to the screen. The first score comes about two
+    // seconds after a start or a loss, and a loss has ended the dictation being drawn.
+    let listener = crate::listener::new(&listen, move || {
+        say(format_args!(
+            "{DIM}{OFF} waiting for the wake word ({word}){RESET}"
+        ));
+    })?;
     let decoders = crate::stt::decoders(stt, true)?;
     let shutdown = Arc::new(AtomicBool::new(false));
-    let (mut dictation, updates) = Dictation::start(
+    let (dictation, updates) = Dictation::start(
         Source::Listener(listener),
         decoders,
         crate::stt::settings(Arc::clone(&shutdown)),
@@ -327,7 +332,7 @@ pub fn run(config: &Config) -> Result<()> {
     crate::set_ctrlc_handler(stop.clone())?;
 
     say(format_args!(
-        "{DIM}{OFF} waiting for the wake word ({word}). Ctrl+C to quit.{RESET}"
+        "{DIM}{OFF} starting the microphone. Ctrl+C to quit.{RESET}"
     ));
     let display = std::thread::Builder::new()
         .name("live-display".into())
@@ -342,17 +347,16 @@ pub fn run(config: &Config) -> Result<()> {
             }
         })
         .context("Failed to start the display thread")?;
-    crate::microphone::listen(&mut audio_stream, &mut dictation, &shutdown);
-    audio_stream.stop();
-    drop(dictation);
+    let result = crate::capture(input, dictation, &shutdown, None);
     display
         .join()
         .map_err(|_| anyhow::anyhow!("Display thread panicked"))?;
-    Ok(())
+    result
 }
 
 /// Ring, or say why nothing is typed. The final text and its "enter" come
-/// later, when the text is all there, and listening goes on meanwhile.
+/// later, when the text is all there. Even a submit word can come from
+/// the last partial frame of a lost microphone.
 fn end(mut d: Display, ended: Result<(DictationId, Kept), Dropped>) {
     d.release();
     match ended {
@@ -364,15 +368,8 @@ fn end(mut d: Display, ended: Result<(DictationId, Kept), Dropped>) {
         }
         Err(reason) => {
             say(format_args!("{RED}{CROSS} abandoned: {reason}{RESET}"));
-            if matches!(
-                reason,
-                Dropped::Shutdown | Dropped::OwnerDied | Dropped::WorkerDied
-            ) {
-                return;
-            }
         }
     }
-    say(format_args!("{DIM}{OFF} waiting for the wake word{RESET}"));
 }
 
 #[cfg(test)]

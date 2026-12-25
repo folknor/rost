@@ -9,7 +9,9 @@ local function report(passes)
     local list = {}
     for i = 1, passes do list[i] = 500 + i end
     return {
-        report_schema = 2,
+        report_schema = 3,
+        encoder_weights = "as-stored", decoder_weights = "as-stored", audio_cache = "f32",
+        beam = 5, margin = 100, context = "fit",
         build = "rost-whisper, Avx2", threads_requested = 6, threads_used = 6, positions = 1447, frames = 2894,
         samples = 430960, load_us = 80, best_pass_us = 501, pass_us = list, mel_us = list,
     }
@@ -53,4 +55,14 @@ test("a harness that leaves something out or runs too few passes fails the run",
     assert(r.outcome == "failed" and string.find(r.reason, "no mel_us", 1, true), r.reason)
     r = run { bench = "encode", params = {}, calls = { { stdout = json.encode(report(3)) } } }
     assert(r.outcome == "failed" and string.find(r.reason, "3 passes, not 130", 1, true), r.reason)
+end)
+
+test("the minimum, mel timings, context and settings must agree with the request", function()
+    for field, value in pairs({ best_pass_us = 500, mel_us = { 1 }, threads_used = 5,
+        encoder_weights = "f32", frames = 2893, context = "full", audio_cache = "bf16" }) do
+        local bad = report(130)
+        bad[field] = value
+        local r = run { bench = "encode", params = {}, calls = { { stdout = json.encode(bad) } } }
+        assert(r.outcome == "failed", field)
+    end
 end)

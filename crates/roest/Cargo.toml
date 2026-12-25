@@ -39,4 +39,4 @@ wav = []
 [dependencies]
 # Exact, since its API can change in any release before 1.0. The crates share one version, so
 # this goes up with it.
-roest-whisper = { version = "=0.1.0", path = "../roest-whisper", optional = true }
+roest-whisper = { workspace = true, optional = true }

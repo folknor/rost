@@ -61,6 +61,7 @@ use std::num::NonZeroUsize;
 pub(crate) use buffer::with_floats;
 pub(crate) use gemm::Inputs;
 pub(crate) use key_values::StepTable;
+pub(crate) use log_sum::LogMass;
 pub(crate) use matrix::VectorProduct;
 pub(crate) use stacked::Kv;
 

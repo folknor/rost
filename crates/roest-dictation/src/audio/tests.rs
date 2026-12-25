@@ -2,7 +2,8 @@ use super::*;
 use crate::pulse::fake::{Event, FakeServer, finish, recording_server};
 use crate::{CHUNK_SAMPLES, env};
 use roest::wav::wav_header;
-use std::sync::atomic::{AtomicBool, Ordering};
+
+static NO_STOP: AtomicBool = AtomicBool::new(false);
 
 /// A stream from a microphone that the test plays.
 fn stream() -> Result<(AudioStream, FakeServer)> {
@@ -39,7 +40,7 @@ fn open_error_context_renders_each_message_once() {
 fn rest(stream: &mut AudioStream) -> (Vec<f32>, AudioError) {
     let mut samples = Vec::new();
     loop {
-        match stream.recv() {
+        match stream.recv(&NO_STOP) {
             Ok(chunk) => samples.extend(chunk),
             Err(e) => return (samples, e),
         }
@@ -61,7 +62,9 @@ fn audio_comes_whole_whatever_the_server_cuts_it_into() -> Result<()> {
         panic!("expected lost capture, got {why}");
     };
     // Repeated reads report the same terminal error.
-    assert!(matches!(stream.recv(), Err(AudioError::Lost(again)) if Arc::ptr_eq(&reason, &again)));
+    assert!(
+        matches!(stream.recv(&NO_STOP), Err(AudioError::Lost(again)) if Arc::ptr_eq(&reason, &again))
+    );
     Ok(())
 }
 
@@ -74,15 +77,64 @@ fn a_microphone_that_stops_without_a_word_is_lost() -> Result<()> {
     };
     let (mut stream, mut server) = stream_with(timing, capture_time)?;
     server.send_audio(&[0.5; CHUNK_SAMPLES])?;
-    assert_eq!(stream.recv()?, [0.5; CHUNK_SAMPLES]);
+    assert_eq!(stream.recv(&NO_STOP)?, [0.5; CHUNK_SAMPLES]);
     let started = Instant::now();
     // Other messages are not audio, and neither are empty frames. They have to be sent
     // before the limit, so most of it is left for a busy machine that wakes this thread late.
     std::thread::sleep(idle / 4);
     server.tell(Event::Suspended(false))?;
     server.send_bytes(&[])?;
-    assert!(matches!(stream.recv(), Err(AudioError::TimedOut(timeout)) if timeout == idle));
+    assert!(matches!(stream.recv(&NO_STOP), Err(AudioError::TimedOut(timeout)) if timeout == idle));
     assert!(started.elapsed() < NO_AUDIO_TIMEOUT);
+    Ok(())
+}
+
+#[test]
+fn partial_packets_do_not_renew_the_frame_deadline() -> Result<()> {
+    for (first, limit) in [(true, FIRST_AUDIO_TIMEOUT), (false, NO_AUDIO_TIMEOUT)] {
+        let reads = std::sync::atomic::AtomicUsize::new(usize::from(first));
+        let (mut stream, mut server) = stream_with(CaptureTiming::DEFAULT, move || {
+            // Baseline, start and any warmup frame at zero. The final packet
+            // comes just too late, only 200 ms after the single sample.
+            let boot = match reads.fetch_add(1, Ordering::Relaxed) {
+                0..=2 => Duration::ZERO,
+                3 => limit - Duration::from_millis(100),
+                _ => limit + Duration::from_millis(100),
+            };
+            Ok(CaptureTime {
+                boot,
+                least_sleep: Duration::ZERO,
+                most_sleep: Duration::ZERO,
+            })
+        })?;
+        if !first {
+            server.send_audio(&[0.5; CHUNK_SAMPLES])?;
+            assert_eq!(stream.recv(&NO_STOP)?, [0.5; CHUNK_SAMPLES]);
+        }
+        server.send_audio(&[0.25])?;
+        server.send_audio(&[-0.5; CHUNK_SAMPLES - 1])?;
+        assert_eq!(stream.recv(&NO_STOP)?, [0.25]);
+        assert!(matches!(stream.recv(&NO_STOP), Err(AudioError::TimedOut(t)) if t == limit));
+    }
+    Ok(())
+}
+
+#[test]
+fn stop_wakes_receive_between_the_first_two_samples() -> Result<()> {
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let stop = crate::Stop::new(Arc::clone(&shutdown));
+    let (mut stream, mut server) = stream()?;
+    server.send_audio(&[0.5])?;
+    let started = Instant::now();
+    let interrupt = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        stop.request();
+    });
+    assert!(matches!(stream.recv(&shutdown), Err(AudioError::Ended)));
+    drop(stream);
+    assert!(interrupt.join().is_ok());
+    assert!(started.elapsed() < NO_AUDIO_TIMEOUT);
+    drop(server);
     Ok(())
 }
 
@@ -103,7 +155,7 @@ fn a_packet_queued_past_the_deadline_is_rejected() -> Result<()> {
     })?;
     server.send_audio(&[0.5; CHUNK_SAMPLES])?;
     assert!(
-        matches!(stream.recv(), Err(AudioError::TimedOut(timeout)) if timeout == FIRST_AUDIO_TIMEOUT)
+        matches!(stream.recv(&NO_STOP), Err(AudioError::TimedOut(t)) if t == FIRST_AUDIO_TIMEOUT)
     );
     Ok(())
 }
@@ -128,10 +180,11 @@ fn suspend_before_uncork_reply_discards_pending_audio() -> Result<()> {
         resumed.store(true, Ordering::SeqCst);
         Ok(())
     })?;
-    let (capture, _) = Capture::read(connection, &Target::Default, CaptureTiming::DEFAULT, clock)?;
+    let (mut capture, _) =
+        Capture::read(connection, &Target::Default, CaptureTiming::DEFAULT, clock)?;
     let _server = finish(server)?;
     assert!(
-        matches!(capture.recv(), Err(AudioError::Lost(e)) if e.to_string().contains("suspended"))
+        matches!(capture.recv(&NO_STOP), Err(AudioError::Lost(e)) if e.to_string().contains("suspended"))
     );
     Ok(())
 }
@@ -143,7 +196,7 @@ fn short_suspend_preserves_only_the_pre_suspend_tail() -> Result<()> {
     let (mut stream, mut server) = stream_with(CaptureTiming::DEFAULT, clock)?;
     // The first full frame confirms the packet passed the clock check.
     server.send_audio(&[0.5; CHUNK_SAMPLES + 300])?;
-    assert_eq!(stream.recv()?, [0.5; CHUNK_SAMPLES]);
+    assert_eq!(stream.recv(&NO_STOP)?, [0.5; CHUNK_SAMPLES]);
     resumed.store(true, Ordering::SeqCst);
     server.send_audio(&[-0.5; CHUNK_SAMPLES - 300])?;
     let (heard, why) = rest(&mut stream);
@@ -170,11 +223,52 @@ fn a_vague_reading_is_no_suspend_and_the_next_precise_one_finds_it() -> Result<(
         })
     })?;
     server.send_audio(&[0.5; CHUNK_SAMPLES])?;
-    assert_eq!(stream.recv()?, [0.5; CHUNK_SAMPLES]);
+    assert_eq!(stream.recv(&NO_STOP)?, [0.5; CHUNK_SAMPLES]);
     server.send_audio(&[-0.5; CHUNK_SAMPLES])?;
     assert!(
-        matches!(stream.recv(), Err(AudioError::Lost(e)) if e.to_string().contains("suspended"))
+        matches!(stream.recv(&NO_STOP), Err(AudioError::Lost(e)) if e.to_string().contains("suspended"))
     );
+    Ok(())
+}
+
+/// Do not let the reader make room before the producer has finished.
+fn wait_for_end(stream: &AudioStream) -> Result<()> {
+    let capture = stream.capture.as_ref().map_err(Clone::clone)?;
+    let deadline = Instant::now() + FIRST_AUDIO_TIMEOUT;
+    while capture.thread.as_ref().is_some_and(|t| !t.is_finished()) {
+        anyhow::ensure!(Instant::now() < deadline, "capture did not end");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+#[test]
+fn full_queue_preserves_tail_and_reason() -> Result<()> {
+    for overflow in [false, true] {
+        let (mut stream, mut server) = stream()?;
+        for _ in 0..CHANNEL_CHUNKS {
+            server.send_audio(&[0.5; CHUNK_SAMPLES])?;
+        }
+        server.send_audio(&[0.25; CHUNK_SAMPLES - 1])?;
+        if overflow {
+            server.send_audio(&[-0.5])?;
+        } else {
+            server.tell(Event::Killed)?;
+        }
+        wait_for_end(&stream)?;
+        for _ in 0..CHANNEL_CHUNKS {
+            assert_eq!(stream.recv(&NO_STOP)?, [0.5; CHUNK_SAMPLES]);
+        }
+        assert_eq!(stream.recv(&NO_STOP)?, [0.25; CHUNK_SAMPLES - 1]);
+        for _ in 0..2 {
+            let error = stream.recv(&NO_STOP).expect_err("interruption");
+            if overflow {
+                assert!(matches!(error, AudioError::TooSlow));
+            } else {
+                assert!(matches!(error, AudioError::Lost(_)));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -188,13 +282,7 @@ fn audio_lost_under_load_ends_the_capture() -> Result<()> {
             break;
         }
     }
-    // Until the thread has ended, so that reading does not make room first.
-    let capture = &stream.capture;
-    while let Ok(capture) = capture.as_ref()
-        && capture.ended.get().is_none()
-    {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_for_end(&stream)?;
     let (heard, why) = rest(&mut stream);
     let expected: Vec<f32> = (0..CHANNEL_CHUNKS)
         .flat_map(|i| [i as f32; CHUNK_SAMPLES])
@@ -218,9 +306,7 @@ fn dropping_a_silent_capture_does_not_hang() -> Result<()> {
 fn the_dump_is_a_wav_file_of_what_was_heard() -> Result<()> {
     let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
     let path = folder.path().join("dump.wav");
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    std::fs::write(&path, b"old dump")?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+    use std::os::unix::fs::MetadataExt;
     let (mut stream, mut server) = stream()?;
     stream.enable_dump(&path);
     server.send_audio(&[1.0; CHUNK_SAMPLES])?;
@@ -262,7 +348,7 @@ fn a_real_server_is_heard() -> Result<()> {
     let mut heard = 0;
     let mut peak = 0.0f32;
     while started.elapsed() < Duration::from_secs(seconds) {
-        match stream.recv() {
+        match stream.recv(&NO_STOP) {
             Ok(chunk) => {
                 if heard == 0 {
                     println!("first audio after {:?}", started.elapsed());

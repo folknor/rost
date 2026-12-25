@@ -4,7 +4,7 @@ mod rules;
 mod tiles;
 
 use crate::BeamWidth;
-use crate::kernels::Isa;
+use crate::kernels::{Isa, LogMass};
 pub use rules::InvalidScores;
 pub(crate) use rules::{Last, Progress, Rules, index};
 pub(crate) use tiles::Tiles;
@@ -12,7 +12,7 @@ pub(crate) use tiles::Tiles;
 #[derive(Debug)]
 pub struct Ranked {
     /// Log of the total weight before the timestamp group competes with words.
-    pub total: f32,
+    pub(crate) total: LogMass,
     /// Score and token id, ordered by decreasing score and then increasing id.
     pub best: Vec<(f32, u32)>,
 }
@@ -44,12 +44,12 @@ pub struct RankRequest<'a> {
 #[derive(Debug, Default)]
 struct Groups {
     max: f32,
-    times: f32,
+    times: LogMass,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct Distribution {
-    pub(crate) total: f32,
+    pub(crate) total: LogMass,
     timestamps_only: bool,
 }
 
@@ -58,7 +58,7 @@ impl Rules<'_> {
         let (words, times) = self.mask_suffix(first, scores, progress);
         Groups {
             max: words.iter().copied().fold(f32::NEG_INFINITY, f32::max),
-            times: isa.log_sum_exp(times),
+            times: isa.log_mass(times),
         }
     }
 
@@ -71,24 +71,19 @@ impl Rules<'_> {
     ) -> Result<Distribution, InvalidScores> {
         let groups = self.groups(isa, 0, scores, progress);
         let words = &mut scores[..self.timestamps(0)];
-        groups.normalise(isa, isa.log_sum_exp(words), words)
+        groups.normalise(isa.log_mass(words), words)
     }
 }
 
 impl Groups {
     /// Timestamps compete as a group. The normaliser still includes
     /// words when they lose, so the model's confidence is unchanged.
-    fn normalise(
-        &self,
-        isa: Isa,
-        words: f32,
-        tail: &mut [f32],
-    ) -> Result<Distribution, InvalidScores> {
-        let total = isa.log_sum_exp(&[words, self.times]);
+    fn normalise(&self, words: LogMass, tail: &mut [f32]) -> Result<Distribution, InvalidScores> {
+        let total = words.join(self.times);
         if !total.is_finite() {
             return Err(InvalidScores);
         }
-        let timestamps_only = self.times > self.max;
+        let timestamps_only = self.times.relative_to(self.max) > 0.0;
         if timestamps_only {
             tail.fill(f32::NEG_INFINITY);
         }

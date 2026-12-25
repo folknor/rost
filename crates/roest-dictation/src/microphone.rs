@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use roest::live::{Dictation, PushError};
@@ -15,28 +15,38 @@ pub(crate) fn listen(
     dictation: &mut Dictation,
     shutdown: &AtomicBool,
 ) {
+    let mut recovering = false;
     receive_until_shutdown(
         audio_stream,
         shutdown,
-        audio::AudioStream::recv,
+        |stream| stream.recv(shutdown),
         |audio_stream, received| match received {
-            Ok(chunk) => match dictation.push(&chunk) {
-                Ok(()) => {}
-                Err(PushError::Overflow) => {
-                    warn!(
-                        "Audio comes faster than it is handled. The dictation going on is cut short"
-                    );
+            Ok(chunk) => {
+                // A short chunk is the tail of an already interrupted stream.
+                if recovering && chunk.len() == crate::CHUNK_SAMPLES {
+                    recovering = false;
+                    info!("The microphone is delivering audio again");
                 }
-                Err(PushError::Stopped) => shutdown.store(true, Ordering::SeqCst),
-            },
+                match dictation.push(&chunk) {
+                    Ok(()) => {}
+                    Err(PushError::Overflow) => {
+                        warn!(
+                            "Audio comes faster than it is handled. The dictation going on is cut short"
+                        );
+                    }
+                    Err(PushError::Stopped) => shutdown.store(true, Ordering::SeqCst),
+                }
+            }
             Err(e) => {
                 warn!(microphone = %audio_stream.device_name(), error = %format_args!("{e:#}"), "Audio interrupted. Opening the microphone again");
                 dictation.lost();
                 reopen_until_shutdown(
                     shutdown,
+                    recovering,
                     || audio_stream.reopen(),
-                    || std::thread::park_timeout(REOPEN_INTERVAL),
+                    || wait_to_reopen(shutdown),
                 );
+                recovering = true;
             }
         },
     );
@@ -60,19 +70,32 @@ fn receive_until_shutdown<S, T>(
     }
 }
 
-/// Keep trying to open the microphone until it works or røst is stopped.
+fn wait_to_reopen(shutdown: &AtomicBool) {
+    // A wake from the last frame may still be pending.
+    let deadline = Instant::now() + REOPEN_INTERVAL;
+    while !shutdown.load(Ordering::SeqCst) {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            return;
+        };
+        std::thread::park_timeout(left);
+    }
+}
+
+/// Try immediately after a working stream, then pace even successful opens
+/// until a stream delivers a whole frame.
 fn reopen_until_shutdown(
     shutdown: &AtomicBool,
+    recovering: bool,
     mut reopen: impl FnMut() -> Result<(), devices::OpenError>,
     mut wait: impl FnMut(),
 ) {
     let mut last_error = None;
+    if recovering {
+        wait();
+    }
     while !shutdown.load(Ordering::SeqCst) {
         match reopen() {
-            Ok(()) => {
-                info!("The microphone is open again");
-                return;
-            }
+            Ok(()) => return,
             Err(e) => {
                 if last_error
                     .as_ref()
@@ -99,6 +122,7 @@ mod tests {
         let mut attempts = 0;
         reopen_until_shutdown(
             &shutdown,
+            false,
             || {
                 attempts += 1;
                 Err(devices::OpenError::NotFound {
@@ -109,6 +133,18 @@ mod tests {
             || shutdown.store(true, Ordering::SeqCst),
         );
         assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn empty_reopen_waits_before_trying_again() {
+        let shutdown = AtomicBool::new(false);
+        reopen_until_shutdown(
+            &shutdown,
+            true,
+            || panic!("shutdown during backoff must prevent another open"),
+            || shutdown.store(true, Ordering::SeqCst),
+        );
+        assert!(shutdown.load(Ordering::SeqCst));
     }
 
     #[test]

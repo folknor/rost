@@ -163,6 +163,15 @@ pub fn run(args: &Args) -> Result<()> {
             .map(|v| v.get_name().to_owned())
             .context("unknown engine")?,
         build: outcome.build,
+        context: match args.context {
+            ContextMode::Fit => "fit",
+            ContextMode::Full => "full",
+            ContextMode::FitThenFull => "fit-then-full",
+        },
+        margin: args.margin.get(),
+        encoder_weights: args
+            .encoder_weights
+            .map(|w| crate::encode::weight_name(w.into())),
         audio_cache: args
             .audio_cache
             .and_then(|cache| cache.to_possible_value())

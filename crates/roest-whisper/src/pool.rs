@@ -11,7 +11,7 @@ use std::cell::Cell;
 use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -31,43 +31,58 @@ const SPIN_HARD: Duration = Duration::from_micros(50);
 
 type Task<'a> = dyn Fn(usize) + Sync + 'a;
 
+// Targets without 64-bit atomics get half the bits for each part. The number comes round again
+// after 65,536 loops there, which costs speed at most. It only tells a worker which loop it has
+// already done, so a match makes it sit out one ordinary loop, and the caller does that work. No
+// borrow depends on it: a worker joins by exchanging the word as it stands, which only succeeds
+// while a loop is open, and reads the job after that.
+#[cfg(target_has_atomic = "64")]
+use std::sync::atomic::AtomicU64 as AtomicWord;
+#[cfg(target_has_atomic = "64")]
+type Bits = u64;
+#[cfg(not(target_has_atomic = "64"))]
+use std::sync::atomic::AtomicU32 as AtomicWord;
+#[cfg(not(target_has_atomic = "64"))]
+type Bits = u32;
+
 /// The state of the current loop in one word, so that joining it and finding it open is one step:
 /// the loop number in the upper half, the open and region bits, then the
 /// number of workers inside. Only workers join, so Pool::new bounds that count.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Word(u64);
+struct Word(Bits);
 
 impl Word {
-    const OPEN: u64 = 1 << 31;
+    const HALF: u32 = Bits::BITS / 2;
+    const OPEN: Bits = 1 << (Self::HALF - 1);
     // Every worker is needed even if the last job it saw was exactly
-    // 2^32 jobs ago and the number has wrapped.
-    const REGION: u64 = 1 << 30;
-    const INSIDE: u64 = Self::REGION - 1;
+    // a full cycle of jobs ago and the number has wrapped.
+    const REGION: Bits = 1 << (Self::HALF - 2);
+    const INSIDE: Bits = Self::REGION - 1;
 
-    fn number(self) -> u64 {
-        self.0 >> 32
+    fn number(self) -> Bits {
+        self.0 >> Self::HALF
     }
 
     fn is_open(self) -> bool {
         self.0 & Self::OPEN != 0
     }
 
-    fn inside(self) -> u64 {
+    fn inside(self) -> Bits {
         self.0 & Self::INSIDE
     }
 
     fn next_open(self) -> Self {
-        Self((self.number() + 1) << 32 | Self::OPEN)
+        Self((self.number() + 1) << Self::HALF | Self::OPEN)
     }
 
     /// Whether a worker that last joined loop `last` should join.
-    fn wants(self, last: u64) -> bool {
+    fn wants(self, last: Bits) -> bool {
         self.is_open() && (self.number() != last || self.0 & Self::REGION != 0)
     }
 }
 
 struct Shared {
-    word: AtomicU64,
+    word: AtomicWord,
     job: Published,
     /// The next index of the loop to hand out.
     next: AtomicUsize,
@@ -167,7 +182,7 @@ impl Shared {
         }
     }
 
-    fn sleep_until_wanted(&self, last: u64) {
+    fn sleep_until_wanted(&self, last: Bits) {
         let mut guard = lock(&self.sleep);
         // Either the caller that opens a loop sees this thread among the sleepers and takes the lock
         // to wake it, or the load below sees the open loop. Both sides are SeqCst for that.
@@ -230,7 +245,8 @@ impl Pool {
     /// A pool of `threads` threads, the caller of each loop counted as one.
     pub fn new(threads: NonZeroUsize) -> Result<Self> {
         let requested = threads.get();
-        if (requested - 1) as u64 > Word::INSIDE {
+        // A limit beyond usize cannot be passed.
+        if requested - 1 > usize::try_from(Word::INSIDE).unwrap_or(usize::MAX) {
             return Err(Error::Threads {
                 requested,
                 worker: 0,
@@ -241,7 +257,7 @@ impl Pool {
             });
         }
         let shared = Arc::new(Shared {
-            word: AtomicU64::new(0),
+            word: AtomicWord::new(0),
             job: Published::default(),
             next: AtomicUsize::new(0),
             panic: PanicSlot::default(),
@@ -470,8 +486,17 @@ mod tests {
     }
 
     #[test]
+    fn regions_still_need_workers_after_wrap() {
+        let wrapped = Word(Bits::MAX).next_open();
+        assert_eq!(wrapped.number(), 0);
+        assert_eq!(wrapped.inside(), 0);
+        assert!(!wrapped.wants(0));
+        assert!(Word(wrapped.0 | Word::REGION).wants(0));
+    }
+
+    #[test]
     fn too_many_workers_are_rejected_before_starting_any() {
-        let overflow = usize::try_from(Word::INSIDE).expect("30 bits") + 2;
+        let overflow = usize::try_from(Word::INSIDE).expect("worker count fits usize") + 2;
         for count in [overflow, usize::MAX] {
             let threads = NonZeroUsize::new(count).expect("positive");
             assert!(matches!(

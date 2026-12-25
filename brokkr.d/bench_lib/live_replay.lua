@@ -27,7 +27,9 @@ function M.bench(params)
         passes = passes,
     }):ok()
     local report = fields.decode(r.stdout, "speech")
-    fields.copy(report, record, "live")
+    fields.speech(report, params, "live")
+    fields.expect(record, { slowdown = tonumber(params.slowdown),
+        preview_margin = tonumber(params["preview-margin"]), preview_wait = tonumber(params["preview-wait"]) })
     if #report.passes ~= passes then
         fail("the harness reported " .. #report.passes .. " replays, not " .. passes)
     end
@@ -35,6 +37,15 @@ function M.bench(params)
     for i, replay in ipairs(report.passes) do
         local kept = {}
         fields.copy(replay, kept, "live_pass")
+        if (kept.first_update_us ~= json.null) ~= (kept.updates > 0)
+            or (kept.gap_max_us ~= json.null) ~= (kept.updates > 1)
+            or (kept.gap_median_us ~= json.null) ~= (kept.updates > 1)
+            or (kept.age_median_us == json.null) ~= (kept.age_max_us == json.null)
+            or (kept.age_max_us ~= json.null and kept.age_median_us > kept.age_max_us)
+            or (kept.gap_max_us ~= json.null and kept.gap_median_us > kept.gap_max_us)
+            or kept.max_erased > kept.words_erased or kept.revisions > kept.updates then
+            fail("invalid replay statistics")
+        end
         replays[i] = kept
     end
     record.passes = replays

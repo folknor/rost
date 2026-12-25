@@ -16,7 +16,9 @@
 //! What the final text is:
 //!
 //! - If the frame that fills a 28 s piece does not end the dictation, the listener cuts at the
-//!   midpoint of the longest eligible pause, or after the frame least like speech. The earliest
+//!   midpoint of the longest eligible pause, or after the frame least like speech. If that
+//!   leaves fewer than four detector frames, it repeats the search without the last four.
+//!   This leaves enough audio for a decode even if input stops immediately. The earliest
 //!   cut is 312 detector frames (10 s rounded down). These limits stay fixed across decoder
 //!   settings so every consumer transcribes the same non-overlapping pieces. Each piece is
 //!   transcribed on its own and the texts are joined.
@@ -24,6 +26,7 @@
 //!   audio sent to it.
 //! - A piece is left out if every whole frame of it is clearly quiet. A frame the detector failed on
 //!   is not quiet. Less than a frame at the very end goes with the last piece.
+//!   An audible final shorter than 110 ms is padded with silence to 110 ms for decoding.
 //! - Each piece is cleaned by [`Cleaner`](crate::transcribe::Cleaner). A piece whose final failed is
 //!   [`PieceText::Failed`](crate::transcribe::PieceText::Failed), which
 //!   [`FinalText::render`](crate::transcribe::FinalText::render) marks.

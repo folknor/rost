@@ -4,7 +4,8 @@
 //! would have no rule to hold: any id can index the scores, and what one stands for depends on the
 //! vocabulary, which [`SpecialTokens::classify`] answers. No id crosses the engine's interface.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 
 use crate::Positions;
 use crate::error::{Error, ModelError, OptionError, Result};
@@ -316,18 +317,40 @@ fn merge(part: &[u8], ids: &HashMap<Vec<u8>, u32>, tokens: &mut Vec<u32>) {
         tokens.push(id);
         return;
     }
-    let mut bounds: Vec<usize> = (0..=part.len()).collect();
-    loop {
-        let best = bounds
-            .windows(3)
-            .enumerate()
-            .filter_map(|(at, w)| ids.get(&part[w[0]..w[2]]).map(|&id| (id, at)))
-            .min();
-        let Some((_, at)) = best else { break };
-        bounds.remove(at + 1);
+    // Link surviving boundaries in both directions. Only neighbours of a merge
+    // need new ranks. Original byte offsets break ties leftmost first.
+    let mut next: Vec<_> = (1..=part.len()).collect();
+    let mut previous: Vec<_> = (0..part.len()).map(|i| i.saturating_sub(1)).collect();
+    let candidate = |start: usize, next: &[usize]| {
+        let end = *next.get(next[start])?;
+        ids.get(&part[start..end])
+            .map(|&id| Reverse((id, start, end)))
+    };
+    let mut pairs: BinaryHeap<_> = (0..part.len())
+        .filter_map(|i| candidate(i, &next))
+        .collect();
+    while let Some(Reverse((_, start, end))) = pairs.pop() {
+        let middle = next[start];
+        // A neighbour may have absorbed either half since this pair was queued.
+        if middle == start || next.get(middle) != Some(&end) {
+            continue;
+        }
+        next[middle] = middle;
+        next[start] = end;
+        if end < part.len() {
+            previous[end] = start;
+        }
+        if start > 0 {
+            pairs.extend(candidate(previous[start], &next));
+        }
+        pairs.extend(candidate(start, &next));
     }
-    // Every single byte is a token, so every remaining piece is.
-    tokens.extend(bounds.windows(2).map(|w| ids[&part[w[0]..w[1]]]));
+    let mut start = 0;
+    while start < part.len() {
+        let end = next[start];
+        tokens.push(ids[&part[start..end]]);
+        start = end;
+    }
 }
 
 /// What a character is to GPT-2's split.
@@ -444,6 +467,19 @@ mod tests {
         assert_eq!(encode("xbc"), [u32::from(b'x'), 257]);
         assert_eq!(encode(" abc"), [258, u32::from(b'c')]);
         assert_eq!(vocab.text(&encode(" æ, bc!")), " æ, bc!");
+    }
+
+    #[test]
+    fn repeated_pairs_merge_leftmost_and_discard_stale_neighbours() {
+        let mut pieces: Vec<Vec<u8>> = (0..=u8::MAX).map(|b| vec![b]).collect();
+        pieces.extend([b"aa".to_vec(), b"aaaa".to_vec(), b"baaaa".to_vec()]);
+        let special = SpecialTokens {
+            end_of_text: 259,
+            ..SPECIAL
+        };
+        let vocab = Vocab::new(pieces, special).expect("it can encode");
+        assert_eq!(vocab.encode("baaaaaaa"), [258, 256, 97]);
+        assert_eq!(vocab.encode(&"a".repeat(65_536)), vec![257; 16_384]);
     }
 
     #[test]

@@ -19,5 +19,10 @@ function bench(params, keys)
         end,
     })
     fields.copy(report, record, "kernel")
+    local single = keys.kernel == "gelu" or keys.kernel == "softmax" or keys.kernel == "log-sum-exp"
+    local threads = tonumber(params.threads)
+    local team = single and 1 or threads
+    fields.expect(record, { isa = params.isa, threads_requested = threads,
+        threads_used = team, count = params.kernel.count * team })
     return report.output
 end

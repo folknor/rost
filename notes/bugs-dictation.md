@@ -71,16 +71,6 @@ last and alone.
 When a preview that is catching up fails, its stretch of audio is passed over so that later speech still shows. The live text
 then lacks those words until the final, and nothing shows that something is missing. The final text is not affected.
 
-## DICT-005 - Text can be shown before any speech was detected
-
-Reported by live and always-on. Both: medium.
-
-`live/mod.rs` promises that nothing is shown before the detector has heard speech. `Boundary::preview` requires it, but a
-cut accepts any frame that is not quiet, unsure and failed ones included. 875 unsure frames give a forced piece, and any
-text from it is published as committed, with or without previews. A wake listener with a long onset timeout can show text
-and then abandon the recording for lack of speech. A high configured threshold does it with real speech. Gate the display
-separately from the decision to decode, or limit the promise to previews. Keep the final either way.
-
 ## DICT-009 - A rolling preview fixes a correction nobody confirmed
 
 Reported by live. Medium. No effect on the final text.
@@ -99,18 +89,6 @@ Reported by live. Medium.
 example to stop after a retry failure, `Dictation::drop` joins the owner, which joins the worker, which is still in the
 callback. An observer that drops it on the owner thread tries to join itself. Separate asking to stop from joining, or
 document the limits.
-
-## DICT-011 - Less than a frame at the very end can be dropped after a cut
-
-Reported by always-on. Medium.
-
-`live/mod.rs` says that less than a frame at the end goes with the last piece. For a whole file of 875 speech frames with
-the lowest score at the last, plus 511 samples, `Boundary::cut` seals all 28 s. The new piece has no scores, so
-`Boundary::finish` marks the 511 samples quiet and `TextState::seal` drops them. Defer a cut exactly at the current end
-until the next frame or the end of input, or state the exception. Test the ranges given to jobs.
-
-Related, documentation (live): `reference/whisper-omissions.md` and the comment at `PIECE_FRAMES` say that a partial frame
-can eat into the margin. An open piece has at most 447,999 samples, so it cannot.
 
 ## DICT-013 - The live line can leave or erase text when redrawn
 

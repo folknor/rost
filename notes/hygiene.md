@@ -167,18 +167,10 @@ switch but exactly `true` as false.
 Keep one manifest with role, revision, size and hashes, and generate or check the rest against it. Download to a staging folder and publish a complete
 set. *Hold it with* a consistency test. It cannot prove that the source stays available.
 
-## HYG-015 - Three meanings of a model fingerprint
-
-Always-on, files, tooling. `fnv1a` has one owner and a text rule. The recognized network hash ignores weights, the file hash does not, and the bench hashes
-text. The Silero golden test calls the network hash, shared by 5.1 to 6.2.1, proof of 6.2.1. Changed weights can pass, and a repacked equal network can be refused.
-The hash is printed in three ways. Give the kinds separate types, bind goldens to exact bytes, and test equal networks with other weights.
-
 ## HYG-016 - Versions and toolchain pins
 
-Program, tooling, threads. `=0.1.0` is repeated in two manifests, although roest re-exports the engine and the program's direct edge could go. 1.97 is in three
-readmes and read from `Cargo.toml` by a line pattern in `action.yml`. The checkout hash, permissions, flags and steps are copied in five workflows, and
-`release.yml` lists them by hand. Shared dependency versions are repeated. Use workspace dependencies and a common workflow. *Hold it with* a check of
-packaged manifests, pins, documented versions and that release includes every workflow.
+Program, tooling, threads. `action.yml` still reads the Rust version from `Cargo.toml` by a line pattern. The Linux, ARM and Sandy Bridge workflows still copy flags
+and permissions from each other.
 
 ## HYG-017 - Home, config and cookie lookup
 
@@ -193,13 +185,6 @@ Relative or empty sockets are allowed, candidates repeat, and the system server 
 Resolve once at startup into typed, validated paths, say which source won, and reread only cookie contents. Keep the product's rule and Pulse's
 compatibility rule apart, by name. *Hold it with* a pure resolver and a table test, and a text rule on who may call `env::var`.
 
-## HYG-018 - Settings no list explains
-
-Program, always-on. `ROST_DUMP_WAV` is read only by the main command, and live-test ignores it with the sound settings. `RUST_LOG` overrides `--quiet`, which hides
-info but not warnings. The readme does not say either, nor does it describe the Pulse variables. `devices` ignores even a bad `--config`. Which command needs which section
-depends on which accessor runs first, and some load files before finding a section missing. Resolve each command to a typed plan. *Hold it with* a
-command by section table test that also generates the documentation.
-
 ## HYG-019 - Sound protocol numbers and limits
 
 Always-on, program, tooling. Refusal codes are mapped twice in `A/pulse.rs`, and tests spell 5. `MAX_FRAME` and `MAX_PENDING_BYTES` are both 16 MiB for different
@@ -213,12 +198,6 @@ Always-on. `R/listen/roles.rs` has six functions that each list the three roles.
 one a wake word. The same model may be given to two roles without a warning. Use one keyed iterator and name the role in logs and errors.
 *Hold it with* round-trip tests over all combinations, and a check for repeated models.
 
-## HYG-021 - The word threshold and its file
-
-Always-on, program, files. The order manifest, config, 0.5 is in `R/wake/threshold.rs`. The JSON path is built there and in `A/wakeword.rs`. A misspelled or null key counts
-as absent, although unknown keys in the config are refused, and the log does not say which source won. Numbers are parsed as `f32` before the range check,
-so a value just outside can round in. Return source and path together. *Hold it with* tests of real sidecar files.
-
 ## HYG-022 - The gap mark, spaces and what counts as text
 
 Live, program, tooling. `[...]` is a constant in `A/stt.rs` and a literal in `B/score/run.rs`, tests and documents. The one-space rule is in `R/transcribe/text.rs` and again
@@ -228,8 +207,7 @@ all-failed through every command.
 
 ## HYG-023 - The same line is written in several places
 
-Always-on, program, live. "Listening for wake word..." is in `A/commands/run.rs` and `A/output.rs`, and can appear while another recording runs or the microphone is
-closed. Phrases for forced cuts are in the probe and live-test, and the listener also warns about the same cut. Fault text is repeated in
+Always-on, program, live. Phrases for forced cuts are in the probe and live-test, and the listener also warns about the same cut. Fault text is repeated in
 `R/listen/outcome.rs`. "Loaded WAV" differs between commands. The driver setup in the main command and live-test is written twice. Use one renderer that
 knows the state. *Hold it with* event sequence tests with overlapping dictations.
 
@@ -247,7 +225,7 @@ tests.
 Live, always-on, program, search, tooling. Speech detection reports every three seconds at info, wake words at debug. A dead worker and a slow consumer are logged as info,
 like an ordinary cancel. A lost chunk warns once per chunk, although the driver joins the gap. Each connection logs at info, also for each chime. Typing
 failures carry the dictation number only in an info span, so it can vanish at warn. Notes from the cleaner have no dictation, piece, phase or
-warm-up mark. Failed previews and diagnostics are off by default. The load line lacks threshold source, effective frames and why a thread count was
+warm-up mark. Failed previews and diagnostics are off by default. The load line lacks effective frames and why a thread count was
 chosen. Whole `WindowReport`s are dumped in one line.
 
 Define levels by effect, log allowed fields, and summarize repeats with a count and recovery. *Hold it with* captured-log tests for sequences.
@@ -406,7 +384,7 @@ wakes. *Hold it with* a type whose only operation sets and wakes.
 ## HYG-049 - Detectors and numbers carry over between sessions
 
 Always-on, live. A `Listener` accepts detectors that have already heard audio, but starts its clock at zero. Dictation numbers restart at one for each listener, so one driver's number can cancel
-in another. A successful empty chunk clears the front end's error mark. Require a fresh session or an explicit continuation, and scope the number to its driver.
+in another. Require a fresh session or an explicit continuation, and scope the number to its driver.
 *Hold it with* types and a test with two drivers.
 
 # Growth and memory
@@ -427,10 +405,8 @@ Redact `Debug` and log allowed fields. *Hold it with* a marker text through succ
 
 ## HYG-054 - Bench and probes print what was said
 
-Tooling, search, live, program, threads, files. `score` always prints prompt, key and transcript, and puts partial text in an error. `windows` always prints. `probe-dictation` prints each piece. The timed
-runs keep to digests, though equal digests link equal text. `capture_env` in `bench.toml` stores everything starting with `OPENBLAS`, `GGML` or `WHISPER`,
-and misses `OMP_NUM_THREADS`. Lua keeps any value in a known field, text included. Make text a choice, list variables by name, and check
-types. *Hold it with* marker tests on both streams and stored records.
+Tooling, search, live, program, threads, files. Printing text is now a choice. What remains: equal digests in stored records still link equal texts, and brokkr stores the
+arguments and the end of stderr of what it runs, where a prompt can stand.
 
 ## HYG-055 - Names, paths and devices in the log
 
@@ -451,7 +427,6 @@ By the scopes in parentheses. External users of the libraries cannot be seen fro
 - `Decoder::next_window` outside `new`, `Streams::Many` beyond two, `convolve` for quantized weights and the impossible scalar rounded branch in
   `split_heads` (decoder step, encoder).
 - `B/wav.rs`, which only forwards, and `live.lua` over `live_replay.lua` (files, tooling).
-- `Cargo.toml` of the program says that libc stops a process group, but only the child is killed (program).
 - `R/lib.rs` silences dead code and unused imports for the whole ONNX module (files, tooling).
 
 Not dead, though they look it: the old kernel case beside `attention-encoder-v2`, the version 1 report adapter, scalar, bf16, `decoder_weights`, the old
@@ -466,14 +441,6 @@ thread's rounding mode, and one path needs subnormals: a host that changes eithe
 for a newer CPU fails even with scalar chosen. State the environment and record compiler flags with measurements. *Hold it with* the Sandy Bridge check
 and a known subnormal in a test.
 
-## HYG-059 - ydotool and its host
-
-Program, tooling. Each dictation finds `ydotool` in `PATH` again, with the current folder and environment. Success means that the child
-read the bytes, not that the letters arrived. `memfd_create` is needed. The time limit grows without a ceiling, 410 s for 5000 bytes, and Ctrl+C can wait for it. Only
-the child is killed. If the wait thread cannot start, every later text is refused as "yet". The readme's udev command overwrites a rule file that may exist, and
-its test does not use the options røst uses. Correct the instructions and messages, and bound the waits. *Hold it with* a fake child and clock. No check can prove what the window
-received.
-
 ## HYG-060 - Linux sound servers only, unspoken details
 
 Always-on, program, tooling. It needs Unix sockets, `SO_PASSCRED`, protocol 14 and one of two machine ID files, whose absence looks like no match. An old server, a timeout and a
@@ -481,13 +448,17 @@ refused cookie all say "did not let us in". The first socket that connects wins 
 first tried at a wake. Overlapping sounds are skipped. Clips are capped at ten seconds and 1.92 million samples, so a high rate fails earlier than the readme says, and
 broken packets are skipped quietly. Name the phase and document the needs. *Hold it with* fake servers of each kind.
 
+## HYG-059 - Ctrl+C can wait for a hung ydotool
+
+Program. After Ctrl+C, a text that is being typed is finished, so that no half text is left. If `ydotool` hangs, that wait lasts up to the limit for the text, 410 s for
+5000 bytes, unless Ctrl+C is pressed again. The log says so while it waits.
+
 # Tests, benchmark and shipping
 
 ## HYG-061 - Tests write into the build folder and the sources
 
 All scopes. `W/engine/tests.rs::load` writes `../../target/whisper-PID-thread.bin` by a guessed layout, overwrites, and leaves it after a panic. In an unpacked crate that can be Cargo's own
-folder. WAV writer, config, dump and clip tests write in the crate folders and may ignore a failed cleanup. `.github/transcribe.sh` uses fixed names in `target`.
-Cargo owns `target`. Use memory where possible, else a new folder per run under one ignored folder of ours, handed in by the runner. The hunters
+folder. WAV writer, config, dump and clip tests write in the crate folders and may ignore a failed cleanup.Cargo owns `target`. Use memory where possible, else a new folder per run under one ignored folder of ours, handed in by the runner. The hunters
 propose different names for it. CI can use its own temporary folder. *Hold it with* a text rule on `target` and manifest paths, and a run from read-only
 sources.
 
@@ -520,9 +491,7 @@ fair.
 
 ## HYG-066 - Reports are checked for presence, not sense
 
-Tooling, threads, encoder. Lua accepts a count of 9 where 2,500,000 was asked, a best pass below the smallest, wrong thread counts and missing `mel_us`. Its own tests contain such cases. Reports
-leave out weights, preview settings, context mode, model identity, revision and compiler flags. The counters are added by hand in two places. Compare each answer
-with the request. *Hold it with* turning those fixtures into negative tests and summing every counter.
+Tooling, threads, encoder. Reports are now compared with what was asked. What remains: they do not say which compiler flags were in effect.
 
 ## HYG-067 - Building the bench needs a Debian machine
 
@@ -532,14 +501,8 @@ dependency rule and a build without native tools.
 ## HYG-068 - Rules that miss part of what they protect
 
 Tooling, files, live. Dependency rules see direct edges of three crates, not what those bring. A new crate can lack lints and rules. Feature names are repeated in the manifest, `lib.rs`, readme and
-Linux workflow, which only compiles each alone. Packages leave out test fixtures, so an unpacked test build fails, and only the program turns off automatic targets. Check the
+Linux workflow, which compiles each alone and builds its docs, but runs no tests. Packages leave out test fixtures, so an unpacked test build fails, and only the program turns off automatic targets. Check the
 resolved tree, each feature's docs and tests, and archive contents. *Hold it with* exactly those checks.
-
-## HYG-069 - Workflows and release
-
-Tooling, threads. The checker of the smoke test still depends on the plain text of the log. A structured compute event needs a change in `A/stt.rs`. Its parallel test uses
-made-up logs, so whole runs side by side are untested. Text rules, Lua tests and the dry run stay manual, since CI cannot install brokkr. `AGENTS.md` should say, under
-"Before a release": "Complete .github/release.md for the exact commit to publish."
 
 ## HYG-070 - Speech files and what git accepts
 

@@ -26,8 +26,5 @@ function bench(params)
         ["audio-cache"] = params["audio-cache"],
     }):ok()
     local report = fields.decode(r.stdout, "speech")
-    fields.copy(report, record, "encode")
-    if #report.pass_us ~= passes then
-        fail("the harness reported " .. #report.pass_us .. " passes, not " .. passes)
-    end
+    fields.speech(report, params, "encode")
 end

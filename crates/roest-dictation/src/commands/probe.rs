@@ -2,6 +2,7 @@ use anyhow::{Result, ensure};
 use roest::audio::duration;
 use roest::listen::{Roles, WordObservation};
 use roest::live::{Source, Update};
+use roest::transcribe::FinalText;
 use roest::vad::Frames;
 use tracing::info;
 
@@ -132,10 +133,40 @@ fn wake_summary(front_end_failures: usize, stats: Roles<Option<wakeword::Stats>>
     Ok(())
 }
 
+/// How a finished dictation is reported. What was said is only in it if asked
+/// for, since the output of a probe is easily pasted somewhere.
+fn finished(id: u64, text: &FinalText, show_text: bool) -> Vec<String> {
+    if !show_text {
+        let mut lines = vec![format!("dictation {id}: {} pieces", text.pieces.len())];
+        lines.extend(
+            text.failures()
+                .map(|(i, error)| format!("dictation {id}: piece {i} failed: {error}")),
+        );
+        return lines;
+    }
+    let mut lines: Vec<_> = text
+        .pieces
+        .iter()
+        .enumerate()
+        .map(|(i, piece)| format!("dictation {id}: piece {i}: {piece:?}"))
+        .collect();
+    lines.push(if text.has_text() {
+        format!("dictation {id}: typed: {:?}", text.render(stt::GAP_MARK))
+    } else {
+        format!("dictation {id}: nothing to type")
+    });
+    lines
+}
+
 /// Every dictation in the file, as the microphone would have brought it.
-pub(crate) fn run_probe_dictation(path: &std::path::Path, config: &config::Config) -> Result<()> {
+pub(crate) fn run_probe_dictation(
+    path: &std::path::Path,
+    show_text: bool,
+    config: &config::Config,
+) -> Result<()> {
     let samples = roest::wav::read(path)?;
-    let listener = listener::new(&config.listen()?)?;
+    // Nobody waits here to be told that the wake word can be heard.
+    let listener = listener::new(&config.listen()?, || {})?;
     let decoders = stt::decoders(config.stt()?, false)?;
     stt::run_file(
         Source::Listener(listener),
@@ -162,14 +193,8 @@ pub(crate) fn run_probe_dictation(path: &std::path::Path, config: &config::Confi
                 report::line(format_args!("dictation {id}: abandoned: {reason}"));
             }
             Update::Done { id, text, .. } => {
-                for (i, piece) in text.pieces.iter().enumerate() {
-                    report::line(format_args!("dictation {id}: piece {i}: {piece:?}"));
-                }
-                if text.has_text() {
-                    let typed = text.render(stt::GAP_MARK);
-                    report::line(format_args!("dictation {id}: typed: {typed:?}"));
-                } else {
-                    report::line(format_args!("dictation {id}: nothing to type"));
+                for line in finished(id.get(), &text, show_text) {
+                    report::line(format_args!("{line}"));
                 }
             }
         },
@@ -180,6 +205,30 @@ pub(crate) fn run_probe_dictation(path: &std::path::Path, config: &config::Confi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_said_is_reported_only_when_asked_for() {
+        use roest::roest_whisper::{Error, Frames};
+        use roest::transcribe::PieceText;
+
+        const MARKER: &str = "SPEECH_MARKER";
+        let failure = PieceText::Failed(std::sync::Arc::new(Error::Scores {
+            window_start: Frames::ZERO,
+            step: 7,
+            row: 2,
+        }));
+        let text = FinalText {
+            pieces: vec![PieceText::Text(MARKER.into()), failure],
+        };
+        let hidden = finished(3, &text, false);
+        assert_eq!(hidden[0], "dictation 3: 2 pieces");
+        assert!(hidden[1].contains("piece 1 failed") && hidden[1].contains("step 7"));
+        assert!(!hidden.concat().contains(MARKER));
+        let shown = finished(3, &text, true);
+        assert_eq!(shown.len(), 3);
+        assert!(shown[0].contains(MARKER));
+        assert_eq!(shown[2], format!("dictation 3: typed: \"{MARKER} [...]\""));
+    }
 
     #[test]
     fn every_configured_word_needs_a_score_even_if_another_succeeded() {

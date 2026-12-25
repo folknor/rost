@@ -19,6 +19,9 @@ use crate::report;
 
 #[derive(clap::Args)]
 pub struct Args {
+    /// Print prompts, answers and transcripts alongside the counts
+    #[arg(long)]
+    show_text: bool,
     /// Folder containing fasit.json and the 16 kHz mono PCM-16 WAV clips
     #[arg(long)]
     folder: PathBuf,
@@ -183,6 +186,12 @@ impl Counts {
     }
 }
 
+fn print_comparison(show: bool, prompt: &str, answer: &str, transcript: &str) {
+    if show {
+        println!("  Prompt: {prompt:?}\n  Answer: {answer:?}\n  Transcript: {transcript:?}");
+    }
+}
+
 pub fn run(args: &Args) -> Result<()> {
     let key = corpus::load(&args.folder)?;
     println!("Language: {}", key.language);
@@ -216,11 +225,12 @@ pub fn run(args: &Args) -> Result<()> {
         };
         let mut engine = Arc::new(Engine::load(model, &options)?);
         println!("Whisper compute {}", report::compute(&engine));
-        for (prompt, tail) in prompts
+        for ((index, prompt), tail) in prompts
             .iter()
-            .flat_map(|prompt| tails.iter().map(move |tail| (prompt, tail)))
+            .enumerate()
+            .flat_map(|entry| tails.iter().map(move |tail| (entry, tail)))
         {
-            println!("\nPrompt: {:?}", prompt.as_ref().map_or("", Prompt::as_str));
+            println!("\nPrompt {}", index + 1);
             if let Some(tail) = tail {
                 // The decoders of the run before are gone, and with them the other owners.
                 tail.set(Arc::get_mut(&mut engine).context("the engine is still in use")?);
@@ -242,9 +252,11 @@ pub fn run(args: &Args) -> Result<()> {
                     .with_context(|| format!("cannot transcribe {}", item.name))?;
                 let counts = item.reference.score(&transcript);
                 counts.print(&item.name);
-                println!(
-                    "  Answer:     {:?}\n  Transcript: {transcript:?}",
-                    item.answer
+                print_comparison(
+                    args.show_text,
+                    prompt.as_ref().map_or("", Prompt::as_str),
+                    &item.answer,
+                    &transcript,
                 );
                 total += counts;
             }
@@ -309,8 +321,7 @@ fn transcribe(engine: &Engine, how: &How<'_>, samples: &[f32]) -> Result<String>
                 anyhow::bail!("abandoned: {reason}");
             }
             let text = text.context("the dictation never ended")?;
-            complete_text(&text)
-                .with_context(|| format!("incomplete: {:?}", text.render("[...]")))?
+            complete_text(&text)?
         }
     })
 }
@@ -319,6 +330,28 @@ fn transcribe(engine: &Engine, how: &How<'_>, samples: &[f32]) -> Result<String>
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // The child marker is local to this test binary.
+    fn speech_requires_an_explicit_choice() {
+        use std::process::Command;
+
+        // Run the output branch with capture disabled so the parent sees both streams.
+        if std::env::var_os("ROST_SCORE_MARKER_CHILD").is_none() {
+            let output = Command::new(std::env::current_exe().expect("test executable"))
+                .args(["speech_requires_an_explicit_choice", "--nocapture"])
+                .env("ROST_SCORE_MARKER_CHILD", "1")
+                .output()
+                .expect("capture the comparison");
+            assert!(output.status.success());
+            for stream in [output.stdout, output.stderr] {
+                assert!(!String::from_utf8_lossy(&stream).contains("SPEECH_MARKER"));
+            }
+            return;
+        }
+        let marker = "SPEECH_MARKER";
+        print_comparison(false, marker, marker, marker);
+    }
 
     #[test]
     fn refuses_empty_comparisons() {

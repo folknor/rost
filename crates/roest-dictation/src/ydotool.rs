@@ -3,6 +3,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, Seek, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -11,9 +12,11 @@ use tracing::{debug, info, warn};
 /// Time ydotool gets whatever the length of the text.
 const BASE_LIMIT: Duration = Duration::from_secs(10);
 
-/// Budget per byte based on the default key timing in ydotool 1.0.4.
+/// Budget per byte, twice the default key timing in ydotool 1.0.4.
 /// Multibyte characters get extra time.
 /// A slower version can exceed this estimate and leave partial output.
+/// There is no ceiling: a fixed one would cut a long text short while it is
+/// being typed, and the longest recording already bounds the length.
 const LIMIT_PER_BYTE: Duration = Duration::from_millis(80);
 
 /// How often to check whether ydotool is done.
@@ -46,7 +49,7 @@ impl fmt::Display for TypeError {
             // What it printed is gone, but the same fault shows without any dictation in it.
             Self::Failed(status) => write!(
                 f,
-                "ydotool failed ({status}). To see why, run: ydotool type hello"
+                "ydotool failed ({status}). To see why, run: printf hello | ydotool type --file -"
             ),
             Self::CheckInput(error) => write!(f, "Failed to check ydotool stdin: {error}"),
             Self::Partial { read, total } => write!(f, "ydotool read only {read} of {total} bytes"),
@@ -72,6 +75,10 @@ impl Typist {
     /// ydotool hangs if `ydotoold` stops reading from its socket, so it is killed
     /// if it takes far longer than the text should. The text must not be typed
     /// again if the child may already have sent keystrokes.
+    ///
+    /// Shutdown prevents a start, but lets a child that has started finish within
+    /// that same limit. Killing it would leave half a text in the user's window,
+    /// and perhaps a key held down.
     pub fn type_text(&mut self, text: &str, shutdown: &AtomicBool) -> Result<(), TypeError> {
         if text.is_empty() {
             return Ok(());
@@ -80,10 +87,17 @@ impl Typist {
         debug!(bytes = text.len(), "Typing via ydotool");
         let mut command = Command::new("ydotool");
         command.args(["type", "--file", "-"]);
-        self.run(command, text, time_limit(text), || {
-            shutdown.load(Ordering::SeqCst)
-        })?;
-        info!(bytes = text.len(), "Typed transcription");
+        self.run(
+            command,
+            text,
+            time_limit(text),
+            || shutdown.load(Ordering::SeqCst),
+            Instant::now,
+        )?;
+        info!(
+            bytes = text.len(),
+            "ydotool exited successfully with stdin consumed"
+        );
         Ok(())
     }
 
@@ -94,13 +108,18 @@ impl Typist {
         mut command: Command,
         input: &str,
         limit: Duration,
-        shutting_down: impl FnOnce() -> bool,
+        mut shutting_down: impl FnMut() -> bool,
+        mut now: impl FnMut() -> Instant,
     ) -> Result<(), TypeError> {
-        if self.reaper_failed
-            || self
-                .reaper
-                .as_ref()
-                .is_some_and(|thread| !thread.is_finished())
+        if self.reaper_failed {
+            return Err(TypeError::NotTyped(anyhow::anyhow!(
+                "Typing disabled until rost restarts because the wait thread failed to start"
+            )));
+        }
+        if self
+            .reaper
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
         {
             return Err(TypeError::NotTyped(anyhow::anyhow!(
                 "Previous ydotool process could not be reaped yet"
@@ -110,6 +129,9 @@ impl Typist {
             .context("Failed to prepare the text for ydotool")
             .map_err(TypeError::NotTyped)?;
         command
+            // Ctrl+C in a terminal signals its whole foreground group. In a group
+            // of its own the child is spared, and all of it can be killed at once.
+            .process_group(0)
             .stdin(
                 stdin
                     .try_clone()
@@ -127,10 +149,11 @@ impl Typist {
         }
         let mut child = command
             .spawn()
-            .context("Failed to spawn ydotool (is it installed and is ydotoold running?)")
+            .context("Failed to spawn ydotool (check installation and PATH)")
             .map_err(TypeError::NotTyped)?;
 
-        let deadline = Instant::now() + limit;
+        let deadline = now() + limit;
+        let mut told = false;
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
@@ -140,7 +163,11 @@ impl Typist {
                     return Err(TypeError::Wait(e));
                 }
             }
-            if Instant::now() >= deadline {
+            if !told && shutting_down() {
+                told = true;
+                info!("Finishing the text being typed. Ctrl+C again exits without waiting");
+            }
+            if now() >= deadline {
                 self.abandon(child);
                 return Err(TypeError::TimedOut(limit));
             }
@@ -164,8 +191,17 @@ impl Typist {
     /// Kill a child and leave the waiting for it to a thread, since even a killed
     /// process can take its time to go away.
     fn abandon(&mut self, mut child: Child) {
-        if let Err(e) = child.kill() {
-            warn!("Failed to kill ydotool, so it may still type: {e}");
+        // The unreaped leader holds its PID, also the group ID set at spawn.
+        let group = libc::pid_t::try_from(child.id()).expect("Linux PID fits pid_t");
+        // SAFETY: the negative PID names the private process group.
+        if unsafe { libc::kill(-group, libc::SIGKILL) } != 0 {
+            warn!(
+                "Failed to kill ydotool group: {}",
+                io::Error::last_os_error()
+            );
+            if let Err(e) = child.kill() {
+                warn!("Failed to kill ydotool, so it may still type: {e}");
+            }
         }
         let reaper = std::thread::Builder::new()
             .name("ydotool-reaper".into())
@@ -213,7 +249,7 @@ mod tests {
     const LONG: Duration = Duration::from_secs(60);
 
     fn run(command: Command, input: &str, limit: Duration) -> Result<(), TypeError> {
-        Typist::default().run(command, input, limit, || false)
+        Typist::default().run(command, input, limit, || false, Instant::now)
     }
 
     fn shell(script: &str) -> Command {
@@ -226,12 +262,18 @@ mod tests {
     fn shutdown_after_preparation_prevents_spawn() {
         let shutdown = AtomicBool::new(false);
         let error = Typist::default()
-            .run(shell("exit 2"), "hei", LONG, || {
-                std::thread::scope(|scope| {
-                    scope.spawn(|| shutdown.store(true, Ordering::SeqCst));
-                });
-                shutdown.load(Ordering::SeqCst)
-            })
+            .run(
+                shell("exit 2"),
+                "hei",
+                LONG,
+                || {
+                    std::thread::scope(|scope| {
+                        scope.spawn(|| shutdown.store(true, Ordering::SeqCst));
+                    });
+                    shutdown.load(Ordering::SeqCst)
+                },
+                Instant::now,
+            )
             .expect_err("dispatch cancelled");
         assert!(matches!(error, TypeError::NotTyped(_)));
     }
@@ -256,7 +298,7 @@ mod tests {
         };
         assert!(typist.type_text("", &AtomicBool::new(false)).is_ok());
         let error = typist
-            .run(shell("cat >/dev/null"), "hei", LONG, || false)
+            .run(shell("cat >/dev/null"), "hei", LONG, || false, Instant::now)
             .expect_err("the previous child is still being reaped");
         assert!(matches!(error, TypeError::NotTyped(_)));
         release.send(()).expect("reaper is waiting");
@@ -267,7 +309,7 @@ mod tests {
             .join()
             .expect("reaper exited");
         typist
-            .run(shell("cat >/dev/null"), "hei", LONG, || false)
+            .run(shell("cat >/dev/null"), "hei", LONG, || false, Instant::now)
             .expect("typing resumes");
     }
 
@@ -280,13 +322,57 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_lets_a_dispatched_child_finish_within_its_limit() {
+        // Not yet at the check before the start, but at every one after it.
+        fn after_dispatch(checks: &mut usize) -> bool {
+            *checks += 1;
+            *checks > 1
+        }
+        let mut checks = 0;
+        // The child leads a group of its own, or Ctrl+C in a terminal would reach it.
+        let script = "read -r pid name state parent group rest < /proc/$$/stat
+                      test \"$group\" -eq $$ || exit 3
+                      sleep 0.1; cat >/dev/null";
+        Typist::default()
+            .run(
+                shell(script),
+                "hei",
+                LONG,
+                || after_dispatch(&mut checks),
+                Instant::now,
+            )
+            .expect("typed to the end");
+        assert!(checks > 1, "the child was still running at shutdown");
+
+        let start = Instant::now();
+        let mut tick = [start, start + LONG].into_iter();
+        let mut typist = Typist::default();
+        checks = 0;
+        let error = typist
+            .run(
+                shell("exec sleep 10"),
+                "hei",
+                LONG,
+                || after_dispatch(&mut checks),
+                || tick.next().expect("deadline reached on first poll"),
+            )
+            .expect_err("a hung child is still bounded");
+        assert!(matches!(error, TypeError::TimedOut(_)));
+        typist.reaper.take().expect("reaper").join().expect("wait");
+    }
+
+    #[test]
     fn a_hanging_command_is_stopped() {
         use std::os::unix::process::ExitStatusExt;
 
         let mut typist = Typist::default();
         let limit = Duration::from_millis(50);
         let error = typist
-            .run(shell("exec sleep 1"), "hei", limit, || false)
+            .run(shell("exec sleep 10"), "hei", limit, || false, {
+                let start = Instant::now();
+                let mut tick = [start, start + limit].into_iter();
+                move || tick.next().expect("deadline reached on first poll")
+            })
             .expect_err("should time out");
         assert!(matches!(error, TypeError::TimedOut(actual) if actual == limit));
         let status = typist

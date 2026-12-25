@@ -2,7 +2,7 @@
 //! wrong. Each part is transcribed whole in one call of the engine, with its windows and segments, and
 //! whole through `Cleaner`, as a program types it, both with each `--tail`. With `--pieces` it also goes
 //! through the driver `roest::live::Dictation`, which cleans its pieces too. Compare cleaned texts for
-//! what a program gets. It prints the text, so use it only on recordings whose text may be shown.
+//! what a program gets. It requires --show-text since every comparison displays transcripts.
 //!
 //! The times are of one run each, always in that order, with all the audio there from the start. They
 //! do not say how long someone who speaks waits.
@@ -28,6 +28,9 @@ const ROLL: usize = 8;
 
 #[derive(clap::Args)]
 pub struct Args {
+    /// Allow this diagnostic to print transcripts
+    #[arg(long)]
+    show_text: bool,
     #[arg(long)]
     model: PathBuf,
     /// The Silero VAD model
@@ -53,6 +56,7 @@ pub struct Args {
 }
 
 pub fn run(args: &Args) -> Result<()> {
+    ensure!(args.show_text, "windows requires --show-text");
     let mut engine = Engine::load(
         &args.model,
         &EngineOptions {
@@ -227,4 +231,46 @@ fn pieces(decoders: &Arc<Decoders>, silero: &Silero, samples: &[f32]) -> Result<
     dictation.join();
     ensure!(done, "the driver gave no final text");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        args: Args,
+    }
+
+    /// Everything after the refusal prints transcripts, so nothing may come before it.
+    #[test]
+    fn nothing_is_read_or_printed_without_the_flag() {
+        let run = |extra: &[&str]| {
+            let required = [
+                "windows",
+                "--model",
+                "missing.bin",
+                "--silero",
+                "missing.onnx",
+                "--recording",
+                "missing.wav",
+                "--threads",
+                "1",
+                "--start",
+                "0",
+                "--length",
+                "1",
+                "--tail",
+                "off",
+            ];
+            let cli = Cli::try_parse_from(required.iter().chain(extra)).expect("arguments");
+            super::run(&cli.args).expect_err("no model").to_string()
+        };
+        assert_eq!(run(&[]), "windows requires --show-text");
+        // With the flag it gets as far as the model.
+        assert_ne!(run(&["--show-text"]), "windows requires --show-text");
+    }
 }

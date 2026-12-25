@@ -193,10 +193,14 @@ fn without_endpoint_options_only_the_caller_ends_it() {
     let mut recording = Recording::open_ended(Threshold::default());
     let pieces = feed(&mut recording, &[Score::Failed; PIECE_FRAMES]);
     assert_eq!(pieces.len(), 1);
-    assert_eq!(pieces[0].range, 0..PIECE_FRAMES * FRAME_SAMPLES);
+    // Four frames stay behind, enough for a decode of their own.
+    let cut = (PIECE_FRAMES - 4) * FRAME_SAMPLES;
+    assert_eq!(cut, 871 * FRAME_SAMPLES);
+    assert_eq!(pieces[0].range, 0..cut);
     assert!(!recording.qualified());
     let (_, rest) = recording.finish(&[]);
-    assert!(rest.kind == Seal::Quiet && rest.range.is_empty());
+    assert_eq!(rest.kind, Seal::End);
+    assert_eq!(rest.range, cut..PIECE_FRAMES * FRAME_SAMPLES);
 }
 
 #[test]

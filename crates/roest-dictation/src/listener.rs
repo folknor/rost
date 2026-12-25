@@ -2,7 +2,7 @@
 //! observes in the log.
 
 use anyhow::{Context, Result};
-use roest::listen::{Dropped, Kept, Observation, WakeWords};
+use roest::listen::{Dropped, Kept, Observation, Role, WakeWords, WordObservation};
 use tracing::{info, warn};
 
 pub use roest::listen::Listener;
@@ -14,15 +14,50 @@ use crate::wakeword::WakeDiag;
 /// Load the words and the VAD. Whisper can lose sentences when it gets more
 /// than its window of 30s at once, so a long dictation is cut into pieces that
 /// fit, at pauses if there are any.
-pub fn new(config: &ListenConfig<'_>) -> Result<Listener> {
+///
+/// `ready` is called on the driver's thread each time the wake word can be
+/// heard: after the start, and again after audio was lost.
+pub fn new(config: &ListenConfig<'_>, ready: impl FnMut() + Send + 'static) -> Result<Listener> {
     let words = crate::wakeword::load(config.words)
         .context("Failed to initialize wake, submit and cancel word detection")?;
     let vad = crate::vad::load(config.vad)
         .context("Failed to initialize Silero VAD")?
         .stream();
     let mut diag = ListenerDiag::new(&words);
-    Ok(Listener::new(words, vad, config.vad.endpoint())
-        .with_observer(move |_, observation| diag.observe(observation)))
+    let mut readiness = Readiness::new(ready);
+    Ok(
+        Listener::new(words, vad, config.vad.endpoint()).with_observer(move |_, observation| {
+            if let Observation::Words(words) = observation {
+                readiness.observe(words);
+            }
+            diag.observe(observation);
+        }),
+    )
+}
+
+/// The detector needs about two seconds of audio before its first score. An
+/// open microphone says nothing about that, so wait for the score itself.
+struct Readiness<F> {
+    ready: F,
+    announced: bool,
+}
+
+impl<F: FnMut()> Readiness<F> {
+    fn new(ready: F) -> Self {
+        Self {
+            ready,
+            announced: false,
+        }
+    }
+
+    fn observe(&mut self, words: WordObservation<'_>) {
+        if matches!(words, WordObservation::Reset) {
+            self.announced = false;
+        } else if !self.announced && words.scores().any(|(_, role, _)| role == Role::Wake) {
+            self.announced = true;
+            (self.ready)();
+        }
+    }
 }
 
 /// The log lines of a listener.
@@ -92,5 +127,57 @@ impl ListenerDiag {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use roest::Probability;
+    use roest::audio::StreamPosition;
+    use roest::listen::{Classification, Score};
+
+    #[test]
+    fn ready_follows_the_first_wake_score_after_each_start_and_reset() {
+        let mut count = 0;
+        let mut readiness = Readiness::new(|| count += 1);
+        let result = |role, result| {
+            [Classification {
+                at: StreamPosition::START,
+                role,
+                result,
+            }]
+        };
+        let score = |role| {
+            let confidence = Probability::new(0.0).expect("a probability");
+            result(
+                role,
+                Ok(Score {
+                    confidence,
+                    rose: false,
+                }),
+            )
+        };
+        let failure = || roest::wake::Error::from(std::io::Error::other("model"));
+        fn hear(readiness: &mut Readiness<impl FnMut()>, heard: &[Classification]) {
+            readiness.observe(WordObservation::Chunk {
+                samples: 512,
+                peak: 0.0,
+                classifications: Ok(heard),
+            });
+        }
+        // Nothing yet, only another word, and an attempt that failed.
+        hear(&mut readiness, &[]);
+        hear(&mut readiness, &score(Role::Submit));
+        hear(&mut readiness, &result(Role::Wake, Err(failure())));
+        assert!(!readiness.announced);
+        hear(&mut readiness, &score(Role::Wake));
+        hear(&mut readiness, &score(Role::Wake));
+        assert!(readiness.announced);
+        readiness.observe(WordObservation::Reset);
+        assert!(!readiness.announced);
+        hear(&mut readiness, &[]);
+        hear(&mut readiness, &score(Role::Wake));
+        assert_eq!(count, 2);
     }
 }

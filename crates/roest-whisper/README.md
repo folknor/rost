@@ -20,6 +20,9 @@ The API can change in any release before 1.0.
 ## Getting a model
 
 The file must be in the older GGML format, not GGUF, and either q5_0 or not quantized (`f16` or `f32`).
+Each self-attention query, key and value weight triple must be all q5_0 or all floating point.
+The same holds for each decoder cross-attention key and value pair, even with `WeightFormat::F32`.
+Groups may differ across layers, and f16 and f32 can mix within a group.
 **Other quantizations, such as q5_1 and q8_0, do not load.**
 
 - For Norwegian, [nb-whisper](https://huggingface.co/NbAiLab/nb-whisper-small) from the National Library of
@@ -125,7 +128,9 @@ As an example, 27 seconds of speech took 3.2 seconds on a Xeon E5-1650 with 6 th
 and a beam of 5. That is a single measurement.
 
 By default the engine uses one thread per physical core on Linux, and one per logical CPU where it cannot
-tell. `EngineOptions` sets the threads and the kernels. Choosing lower kernels does not make a build with
+tell. Linux uses the loading thread's affinity mask and caps the count at the parallelism
+reported by Rust's `available_parallelism`, which can reflect a CPU quota.
+`EngineOptions` sets the threads and the kernels. Choosing lower kernels does not make a build with
 `target-cpu=native` safe on an older CPU: build for the oldest CPU you intend to run on.
 
 ## License

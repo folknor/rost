@@ -48,14 +48,6 @@ function bench(params)
     end
     local r = binary_with({ warm = inputs, measured = true }, "transcribe", flags):ok()
     local report = fields.decode(r.stdout, "speech")
-    fields.copy(report, record, "transcribe")
-    if params.engine == "rost" then
-        if record.audio_cache ~= params["audio-cache"] then
-            fail("the harness reported a different audio cache format")
-        end
-    end
-    if #report.pass_us ~= passes then
-        fail("the harness reported " .. #report.pass_us .. " passes, not " .. passes)
-    end
+    fields.speech(report, params, "transcribe")
     return report.text
 end

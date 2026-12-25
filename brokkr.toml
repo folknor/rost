@@ -38,14 +38,14 @@ name = "library-needs-only-the-engine"
 from = "roest"
 allow = ["roest-whisper"]
 
-# The program takes the speech parts from the library and the engine, and adds the sound
+# The program takes the speech parts from the library, the engine among them, and adds the sound
 # server, the config and the typing. A new dependency is a decision, made here.
 [[dependency_rule]]
 name = "program-dependencies"
 from = "roest-dictation"
 allow = [
-  "roest", "roest-whisper", "anyhow", "clap", "crossbeam-channel", "ctrlc", "libc", "serde",
-  "serde_json", "socket2", "symphonia", "tempfile", "toml", "tracing", "tracing-subscriber",
+  "roest", "anyhow", "clap", "crossbeam-channel", "ctrlc", "libc", "serde", "serde_json",
+  "socket2", "symphonia", "tempfile", "toml", "tracing", "tracing-subscriber",
 ]
 
 # transcribe needs only the engine. listen alone has no engine dependency. Its recording

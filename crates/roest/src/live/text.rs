@@ -134,6 +134,11 @@ impl TextState {
     /// What to show while the recording goes on.
     pub fn snapshot(&self, boundary: &Boundary, previous: Option<&Snapshot>) -> Snapshot {
         debug_assert!(!boundary.ended());
+        // Uncertain frames and detector failures warrant a final even
+        // when no frame has yet qualified the recording for display.
+        if !boundary.heard_speech() {
+            return Snapshot::default();
+        }
         // Several cuts can pass before the worker catches up. Only the
         // published snapshot tells us what needs replacing. A quiet cut
         // leaves no piece, but can still reset the preview over speech.

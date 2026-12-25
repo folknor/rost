@@ -624,6 +624,38 @@ fn a_bad_text_is_tried_again_at_each_temperature() {
 }
 
 #[test]
+fn small_scores_in_one_lane_keep_silence_below_threshold() {
+    let mut scores = vec![-100.0_f32; 51_865];
+    let special = SpecialTokens::for_vocab_size(scores.len()).expect("vocab");
+    let token = special.no_speech;
+    scores[index(token)] = 0.0;
+    for j in 1..=6250 {
+        scores[2 + 8 * j] = -18.0;
+    }
+    scores[2] = -0.405_535_1;
+    let expected = 1.0 / scores.iter().map(|&x| f64::from(x).exp()).sum::<f64>();
+    assert!(expected < 0.6);
+    for at in [2, 2 + 8 * 6250, 3] {
+        scores.swap(2, at);
+        for isa in Isa::all() {
+            let got = probability(isa, &scores, token).expect("valid");
+            assert!(got < 0.6 && (f64::from(got) - expected).abs() < 1e-7);
+        }
+        scores.swap(2, at);
+    }
+}
+
+#[test]
+fn tied_no_speech_is_half_at_any_offset() {
+    for isa in Isa::all() {
+        for offset in [0.0, 16_777_216.0, f32::MAX, f32::MIN] {
+            let got = probability(isa, &[offset; 2], 1).expect("valid");
+            assert_eq!(got.to_bits(), 0.5_f32.to_bits());
+        }
+    }
+}
+
+#[test]
 fn silence_needs_both_signs() {
     let retries = TranscribeOptions {
         fallback: ladder(vec![1.0; 3]),
