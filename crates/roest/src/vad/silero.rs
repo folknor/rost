@@ -57,7 +57,7 @@ impl Silero {
 
     /// Loads a supported Silero VAD ONNX model (up to 16 MiB) from memory and tries it on silence.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ModelError> {
-        let (network, network_fingerprint) = file::read(bytes, &file::KNOWN)?;
+        let (network, network_fingerprint) = file::read(bytes, &file::KNOWN, file::KNOWN_BASIS)?;
         let silero = Self {
             network: Arc::new(network),
             network_fingerprint,
@@ -286,10 +286,15 @@ mod tests {
     /// `golden.txt` has what ONNX Runtime 1.31 gave for the installed file, version 6.2.1: the
     /// probabilities of all frames, and the whole state after some of them.
     ///
-    /// The differences come from adding the same products in another order. Over 1.6 million frames of
-    /// recordings and test signals, at levels from -60 dB to far too loud, the largest was 0.000025.
-    /// That is far below what a probability can mean: rounding a recording to 16 bits already moves
-    /// some by 0.01 and more. With version 6.3 and audio at -60 dB they were up to 0.0007 apart.
+    /// The differences come from rounding: the same products are added in another order, and the Fourier
+    /// transform is a fast one. With a plain product in its place, the largest over 1.6 million frames of
+    /// recordings and test signals, at levels from -60 dB to far too loud, was 0.000025. That is far
+    /// below what a probability can mean: rounding a recording to 16 bits already moves some by 0.01 and
+    /// more. With version 6.3 and audio at -60 dB they were up to 0.0007 apart.
+    ///
+    /// The fast transform was compared with the plain one, and both with the network in `f64`, over 160
+    /// thousand frames at each of four such levels. At most it moved a probability of this version by
+    /// 0.00002, and by 0.00014 in audio 20 times too loud. On average the two were about as far from `f64`.
     #[test]
     #[cfg_attr(
         not(all(target_family = "wasm", target_os = "unknown")),
@@ -339,6 +344,29 @@ mod tests {
         let spoken = probabilities.iter().filter(|&&p| p > 0.5).count();
         assert!((10..50).contains(&spoken), "{spoken}");
         passed("silero_gives_what_onnx_runtime_gave");
+    }
+
+    /// All frequencies of all windows, over full scale. This is what [`file::KNOWN_BASIS`] stands for.
+    #[test]
+    #[cfg_attr(
+        not(all(target_family = "wasm", target_os = "unknown")),
+        ignore = "requires an external Silero VAD ONNX file"
+    )]
+    fn the_transform_is_the_product_with_the_basis_in_the_file() {
+        let (name, shape) = crate::vad::network::BASIS;
+        let bytes = model();
+        let graph = crate::onnx::Model::read(&bytes).expect("a model").graph;
+        let basis = graph
+            .all()
+            .into_iter()
+            .flat_map(crate::onnx::Graph::tensors)
+            .find(|(found, tensor)| found.ends_with(name) && tensor.shape == shape)
+            .map(|(_, tensor)| tensor.floats(name).expect("numbers"))
+            .expect("the basis");
+        let network = Silero::from_bytes(&bytes).expect("the model").network;
+        let off = network.furthest_from(&basis);
+        assert!(off < 5e-5, "{off}");
+        passed("the_transform_is_the_product_with_the_basis_in_the_file");
     }
 
     /// From sound to the end of a recording, with what a program sees on the way written out. The

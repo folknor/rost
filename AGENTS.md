@@ -100,6 +100,7 @@ The root `Cargo.toml` is a virtual workspace manifest. Version and shared metada
 - **crates/roest/** - The rest of the library, one module per Cargo feature of the same name. Depends only on `roest-whisper` (for `transcribe` and thus `live`)
   - `src/audio.rs` - The sample rate, which samples are audio, conversion to and from 16-bit samples, and time in a stream, for every module
   - `src/input.rs`, `src/diagnostic.rs` - Files read up to a limit, and errors, paths and foreign names on one line. For every module and the program. A text rule in `brokkr.toml` refuses other whole-file reads
+  - `src/fourier.rs` - The Fourier transform of `vad` and `wake`, in place of the matrix in their model files, which must be the one it stands for
   - `src/onnx/` - Reads what is in an ONNX file, without running it. Private to the crate. `roest::fnv1a` lives in `src/digest.rs` and also serves benchmarks
   - `src/vad/` (`vad`) - Silero VAD in pure Rust, and what decides where speech starts and stops, for live audio and for whole clips. Also for the second program
   - `src/transcribe/` (`transcribe`) - Whisper options for finals and previews, the window limit used to cut pieces, `Cleaner` for a piece or whole clip and `FinalText` for rendering pieces

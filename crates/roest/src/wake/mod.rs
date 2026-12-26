@@ -39,16 +39,5 @@ const BINS: usize = 32;
 pub const DIM: usize = 96;
 pub type Embedding = [f32; DIM];
 
-/// All outputs for one input are adjacent, so the compiler can vectorize
-/// across independent outputs without changing the order of additions.
-fn accumulate(output: &mut [f32], input: &[f32], weights: &[f32]) {
-    debug_assert_eq!(weights.len(), input.len() * output.len());
-    for (&x, row) in input.iter().zip(weights.chunks_exact(output.len())) {
-        for (y, &w) in output.iter_mut().zip(row) {
-            *y += w * x;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests;

@@ -1,10 +1,15 @@
 //! The 16 kHz network used by the Silero VAD models accepted by the loader.
 //!
 //! A short-time Fourier transform, four small convolutions, a recurrent cell (LSTM) and a sigmoid:
-//! 0.7 million multiply-adds per frame. These are plain loops without instructions for particular
-//! CPUs. The transform is the product with the basis in the file that the original does too.
+//! 0.35 million multiply-adds per frame and the transform. These are plain loops without
+//! instructions for particular CPUs, laid out so that the compiler can use what the build allows.
+//!
+//! The convolutions and the cell are one operation, [`product`]. How many outputs it computes side by
+//! side, and that it takes one input vector at a time, was measured: two time steps from the same load
+//! of the weights were slower, and so was half or twice the width with SSE2.
 
 use crate::Probability;
+use crate::fourier::Fourier;
 use crate::vad::{FRAME_SAMPLES, FrameError, ModelError};
 
 /// Samples before a frame that the network also looks at.
@@ -27,7 +32,8 @@ const WINDOWS: usize = (INPUT - WINDOW) / HOP + 1;
 /// Steps in time that a convolution looks at: the one before, its own and the next.
 const KERNEL: usize = 3;
 
-/// Inputs, outputs and stride of the convolutions. Four steps in time become one.
+/// Inputs, outputs and stride of the convolutions. The four windows become four, two, one and one
+/// steps in time.
 const CONVOLUTIONS: [(usize, usize, usize); 4] =
     [(BINS, 128, 1), (128, 64, 2), (64, 64, 2), (64, HIDDEN, 1)];
 
@@ -35,6 +41,15 @@ const CONVOLUTIONS: [(usize, usize, usize); 4] =
 pub const BASIS: (&str, &[usize]) = ("stft.forward_basis_buffer", &[2 * BINS, 1, WINDOW]);
 
 const GATES: usize = 4 * HIDDEN;
+
+/// Outputs computed side by side. Every convolution has a multiple of these, and so has the cell.
+const PANEL: usize = 32;
+
+/// Inputs added up before their sum goes to the total. With one long sum the probabilities were on
+/// average up to three times as far from those of the network in `f64`.
+const BLOCK: usize = 16;
+
+type Line = [f32; PANEL];
 
 /// In load order. File exports can prefix these names independently for each sample rate.
 pub(super) const WEIGHTS: [(&str, &[usize]); 15] = [
@@ -68,13 +83,12 @@ pub(super) const WEIGHTS: [(&str, &[usize]); 15] = [
 ];
 
 pub struct Network {
-    /// `[2 * BINS, WINDOW]`: the cosines of all frequencies, then the sines.
-    basis: Vec<f32>,
-    convolutions: Vec<Convolution>,
-    /// `[4 * HIDDEN, HIDDEN]`: the input, forget, cell and output gates.
-    from_input: Vec<f32>,
-    from_hidden: Vec<f32>,
-    gate_bias: Vec<f32>,
+    fourier: Fourier<WINDOW, { WINDOW / 2 }>,
+    convolutions: [Convolution; CONVOLUTIONS.len()],
+    /// To the input, forget, cell and output gates.
+    from_input: Weights,
+    from_hidden: Weights,
+    gate_bias: Vec<Line>,
     output: Vec<f32>,
     output_bias: f32,
 }
@@ -102,11 +116,19 @@ impl State {
     };
 }
 
-/// One that pads the time with a step of zeros at both ends, and is followed by a ReLU.
+/// A line per input for each panel of outputs, one panel after the other.
+struct Weights {
+    lines: Vec<Line>,
+    inputs: usize,
+}
+
+/// One that takes the time before the first step and after the last for silent, and is followed by a
+/// ReLU.
 struct Convolution {
-    /// `[outputs, KERNEL, inputs]`.
-    weight: Vec<f32>,
-    bias: Vec<f32>,
+    /// From the step before, by input, then from its own and from the next.
+    weights: Weights,
+    bias: Vec<Line>,
+    /// In one step.
     inputs: usize,
     stride: usize,
 }
@@ -134,30 +156,38 @@ impl Network {
             output_bias,
         ] = WEIGHTS;
         let mut load = |(name, shape)| get(name, shape);
+        // At frequency 0 every sample counts as much as the window says. The rest of the basis follows
+        // from that, and the loader checks that it does.
         let basis = load(basis)?;
-        let convolutions = [
-            (conv0, bias0),
-            (conv1, bias1),
-            (conv2, bias2),
-            (conv3, bias3),
-        ]
-        .into_iter()
-        .zip(CONVOLUTIONS)
-        .map(|((weight, bias), (inputs, _, stride))| {
-            Ok(Convolution::new(
+        let window = basis.first_chunk().expect("a window");
+        let [first, second, third, last] = CONVOLUTIONS;
+        let mut convolution = |weight, bias, (inputs, _, stride)| {
+            Ok::<_, ModelError>(Convolution::new(
                 &load(weight)?,
-                load(bias)?,
+                &load(bias)?,
                 inputs,
                 stride,
             ))
-        })
-        .collect::<Result<_, ModelError>>()?;
+        };
+        let convolutions = [
+            convolution(conv0, bias0, first)?,
+            convolution(conv1, bias1, second)?,
+            convolution(conv2, bias2, third)?,
+            convolution(conv3, bias3, last)?,
+        ];
+        let mut gates = |weight| {
+            let weight = load(weight)?;
+            Ok::<_, ModelError>(Weights::new(GATES, HIDDEN, |output, input| {
+                weight[output * HIDDEN + input]
+            }))
+        };
+        let (from_input, from_hidden) = (gates(from_input)?, gates(from_hidden)?);
         Ok(Self {
-            basis,
+            fourier: Fourier::new(*window),
             convolutions,
-            from_input: load(from_input)?,
-            from_hidden: load(from_hidden)?,
-            gate_bias: add(&load(input_bias)?, &load(hidden_bias)?),
+            from_input,
+            from_hidden,
+            gate_bias: lines(&add(&load(input_bias)?, &load(hidden_bias)?)),
             output: load(output)?,
             output_bias: load(output_bias)?[0],
         })
@@ -171,12 +201,17 @@ impl Network {
         state: &mut State,
         frame: &[f32; FRAME_SAMPLES],
     ) -> Result<Probability, FrameError> {
-        let mut steps = self.magnitudes(&reflected(&state.context, frame));
-        for convolution in &self.convolutions {
-            steps = convolution.run(&steps);
-        }
-        let features = &steps[HIDDEN..2 * HIDDEN];
-        self.remember(state, features);
+        let [first, second, third, last] = &self.convolutions;
+        let magnitudes = self.magnitudes(&reflected(&state.context, frame));
+        let mut four = [0.0; WINDOWS * CONVOLUTIONS[0].1];
+        first.run(&magnitudes, &mut four);
+        let mut two = [0.0; WINDOWS / 2 * CONVOLUTIONS[1].1];
+        second.run(&four, &mut two);
+        let mut one = [0.0; CONVOLUTIONS[2].1];
+        third.run(&two, &mut one);
+        let mut features = [0.0; HIDDEN];
+        last.run(&one, &mut features);
+        self.remember(state, &features);
         let (_, end) = frame.split_at(FRAME_SAMPLES - CONTEXT);
         state.context.copy_from_slice(end);
 
@@ -191,66 +226,130 @@ impl Network {
         }
     }
 
-    /// How strong each frequency is in each window, with a step of zeros before and after.
-    fn magnitudes(&self, input: &[f32; INPUT]) -> Vec<f32> {
-        let (cosines, sines) = self.basis.split_at(BINS * WINDOW);
-        let mut steps = vec![0.0; (WINDOWS + 2) * BINS];
-        for (i, window) in input.windows(WINDOW).step_by(HOP).enumerate() {
-            let magnitudes = &mut steps[(i + 1) * BINS..(i + 2) * BINS];
-            let waves = cosines.as_chunks::<WINDOW>().0.iter();
-            let waves = waves.zip(sines.as_chunks::<WINDOW>().0);
-            for (magnitude, (cosine, sine)) in magnitudes.iter_mut().zip(waves) {
-                let (re, im) = (dot(cosine, window), dot(sine, window));
-                *magnitude = (re * re + im * im).sqrt();
+    /// How strong each frequency is in each window.
+    fn magnitudes(&self, input: &[f32; INPUT]) -> [f32; WINDOWS * BINS] {
+        let windows = std::array::from_fn(|i| input[i * HOP..].first_chunk().expect("a window"));
+        let spectrum = self.fourier.transform::<WINDOWS>(windows);
+        let mut steps = [0.0; WINDOWS * BINS];
+        for bin in 0..BINS {
+            for (step, power) in spectrum.power(bin).into_iter().enumerate() {
+                steps[step * BINS + bin] = power.sqrt();
             }
         }
         steps
     }
 
     /// One step of the LSTM cell.
-    fn remember(&self, state: &mut State, features: &[f32]) {
-        let rows = self.from_input.as_chunks::<HIDDEN>().0.iter();
-        let gates: Vec<f32> = rows
-            .zip(self.from_hidden.as_chunks::<HIDDEN>().0)
-            .zip(&self.gate_bias)
-            .map(|((input, hidden), bias)| dot(input, features) + dot(hidden, &state.hidden) + bias)
-            .collect();
+    fn remember(&self, state: &mut State, features: &[f32; HIDDEN]) {
+        let mut gates = [0.0; GATES];
+        let weights = self.from_input.panels().zip(self.from_hidden.panels());
+        let outputs = gates
+            .as_chunks_mut::<PANEL>()
+            .0
+            .iter_mut()
+            .zip(&self.gate_bias);
+        for ((from_input, from_hidden), (gates, bias)) in weights.zip(outputs) {
+            // Two sums, and the bias last. One long sum from the bias on would round it away sooner.
+            let input = product(from_input, features);
+            let hidden = product(from_hidden, &state.hidden);
+            *gates = std::array::from_fn(|i| input[i] + hidden[i] + bias[i]);
+        }
         for i in 0..HIDDEN {
             let [input, forget, cell, output] = [0, 1, 2, 3].map(|gate| gates[gate * HIDDEN + i]);
             state.cell[i] = sigmoid(forget) * state.cell[i] + sigmoid(input) * cell.tanh();
             state.hidden[i] = sigmoid(output) * state.cell[i].tanh();
         }
     }
+
+    /// See [`crate::fourier::exact::furthest`].
+    #[cfg(test)]
+    pub fn furthest_from(&self, basis: &[f32]) -> f64 {
+        let (cosines, sines) = basis.split_at(BINS * WINDOW);
+        let basis = [cosines, sines];
+        crate::fourier::exact::furthest::<_, _, WINDOWS>(&self.fourier, basis, HOP, 1.0)
+    }
+}
+
+impl Weights {
+    fn new(outputs: usize, inputs: usize, weight: impl Fn(usize, usize) -> f32) -> Self {
+        assert!(outputs.is_multiple_of(PANEL));
+        let line = |panel, input| std::array::from_fn(|i| weight(panel * PANEL + i, input));
+        let lines = (0..outputs / PANEL)
+            .flat_map(|panel| (0..inputs).map(move |input| (panel, input)))
+            .map(|(panel, input)| line(panel, input))
+            .collect();
+        Self { lines, inputs }
+    }
+
+    fn panels(&self) -> std::slice::ChunksExact<'_, Line> {
+        self.lines.chunks_exact(self.inputs)
+    }
 }
 
 impl Convolution {
     /// `weight` is `[outputs, inputs, KERNEL]`, as in the file.
-    fn new(weight: &[f32], bias: Vec<f32>, inputs: usize, stride: usize) -> Self {
-        // All inputs of a step are used together, so they are kept together.
-        let by_time = weight
-            .chunks_exact(inputs * KERNEL)
-            .flat_map(|output| (0..KERNEL).flat_map(move |t| output.iter().skip(t).step_by(KERNEL)))
-            .copied()
-            .collect();
+    fn new(weight: &[f32], bias: &[f32], inputs: usize, stride: usize) -> Self {
         Self {
-            weight: by_time,
-            bias,
+            weights: Weights::new(bias.len(), KERNEL * inputs, |output, input| {
+                let (time, input) = (input / inputs, input % inputs);
+                weight[(output * inputs + input) * KERNEL + time]
+            }),
+            bias: lines(bias),
             inputs,
             stride,
         }
     }
 
-    /// Both the steps it takes and those it gives have one of zeros before and after.
-    fn run(&self, steps: &[f32]) -> Vec<f32> {
-        let seen = KERNEL * self.inputs;
-        let mut out = vec![0.0; self.bias.len()];
-        for seen_now in steps.windows(seen).step_by(self.stride * self.inputs) {
-            let outputs = self.weight.chunks_exact(seen).zip(&self.bias);
-            out.extend(outputs.map(|(weight, bias)| (dot(weight, seen_now) + bias).max(0.0)));
+    /// Fills `out` with one step for each `stride` steps of `steps`.
+    fn run(&self, steps: &[f32], out: &mut [f32]) {
+        let last = steps.len() / self.inputs - 1;
+        let outputs = self.bias.len() * PANEL;
+        debug_assert_eq!(out.len() / outputs, last / self.stride + 1);
+        for (i, out) in out.chunks_exact_mut(outputs).enumerate() {
+            // Where there is no step before or after, its weights are passed over.
+            let now = i * self.stride;
+            let (from, to) = (now.saturating_sub(1), (now + 1).min(last));
+            let seen = &steps[from * self.inputs..(to + 1) * self.inputs];
+            let missing = (from + 1 - now) * self.inputs;
+            let panels = self.weights.panels().zip(&self.bias);
+            for ((weights, bias), out) in panels.zip(out.as_chunks_mut::<PANEL>().0) {
+                let sums = product(&weights[missing..][..seen.len()], seen);
+                *out = std::array::from_fn(|i| {
+                    let sum = sums[i] + bias[i];
+                    // Not `max`, which would make 0 of what is not a number.
+                    if sum < 0.0 { 0.0 } else { sum }
+                });
+            }
         }
-        out.resize(out.len() + self.bias.len(), 0.0);
-        out
     }
+}
+
+/// The weighted sums of the inputs for one panel of outputs.
+///
+/// The compiler is to turn the inner loop into vector instructions that keep every sum in a register.
+/// Nothing fails when it stops doing so, but `brokkr bench vad` takes several times as long.
+#[inline(always)]
+fn product(weights: &[Line], input: &[f32]) -> Line {
+    debug_assert_eq!(weights.len(), input.len());
+    let mut total = [0.0; PANEL];
+    for (weights, input) in weights.chunks(BLOCK).zip(input.chunks(BLOCK)) {
+        let mut sums = [0.0; PANEL];
+        for (line, &x) in weights.iter().zip(input) {
+            for (sum, &weight) in sums.iter_mut().zip(line) {
+                *sum += weight * x;
+            }
+        }
+        for (total, sum) in total.iter_mut().zip(sums) {
+            *total += sum;
+        }
+    }
+    total
+}
+
+fn lines(values: &[f32]) -> Vec<Line> {
+    let (lines, rest) = values.as_chunks();
+    assert!(rest.is_empty());
+    lines.to_vec()
 }
 
 /// The frame with what came before it, and after it its own end backwards. The last sample itself is
@@ -306,34 +405,47 @@ mod tests {
         assert_eq!(input[639], 511.0);
     }
 
-    /// Two inputs and one output, with a different weight for everything it can see.
+    /// Two inputs and three panels of outputs. The first output has a different weight for everything it
+    /// can see, and each after it a 64th of that more.
     fn convolution(stride: usize) -> Convolution {
         // The first input one step before, now and one step later, then the second.
-        Convolution::new(&[1.0, 10.0, 100.0, 2.0, 20.0, 200.0], vec![-5.0], 2, stride)
+        let first = [1.0, 10.0, 100.0, 2.0, 20.0, 200.0];
+        let weights: Vec<f32> = (0..3 * PANEL)
+            .flat_map(|i| first.map(|weight| weight * scale(i)))
+            .collect();
+        Convolution::new(&weights, &[-5.0; 3 * PANEL], 2, stride)
+    }
+
+    fn scale(output: usize) -> f32 {
+        1.0 + output as f32 / 64.0
     }
 
     #[test]
     fn a_convolution_sees_the_step_before_its_own_and_the_next() {
-        let steps = [
-            [0.0, 0.0],
-            [1.0, 0.0],
-            [0.0, 1.0],
-            [3.0, 0.0],
-            [0.0, 4.0],
-            [0.0, 0.0],
+        let steps = [[1.0, 0.0], [0.0, 1.0], [3.0, 0.0], [0.0, 4.0]].concat();
+        let run = |stride: usize, steps: &[f32], count: usize| {
+            let mut out = vec![f32::NAN; count * 3 * PANEL];
+            convolution(stride).run(steps, &mut out);
+            out
+        };
+        let expected = |sums: &[f32]| -> Vec<f32> {
+            let step = |&sum: &f32| (0..3 * PANEL).map(move |i| (sum * scale(i) - 5.0).max(0.0));
+            sums.iter().flat_map(step).collect()
+        };
+        let [a, b, c, d] = [
+            10.0 + 200.0,
+            1.0 + 20.0 + 300.0,
+            2.0 + 30.0 + 800.0,
+            3.0 + 80.0,
         ];
-        let steps = steps.concat();
-        let sums = [
-            10.0 + 200.0 - 5.0,
-            1.0 + 20.0 + 300.0 - 5.0,
-            2.0 + 30.0 + 800.0 - 5.0,
-            3.0 + 80.0 - 5.0,
-        ];
-        let [a, b, c, d] = sums;
-        assert_eq!(convolution(1).run(&steps), [0.0, a, b, c, d, 0.0]);
-        assert_eq!(convolution(2).run(&steps), [0.0, a, c, 0.0]);
-        // Negative sums become 0.
-        assert_eq!(convolution(1).run(&[0.0; 6]), [0.0; 3]);
+        assert_eq!(run(1, &steps, 4), expected(&[a, b, c, d]));
+        assert_eq!(run(2, &steps, 2), expected(&[a, c]));
+        // With a stride of two, the last of three steps is an end too.
+        assert_eq!(run(2, &steps[..6], 2), expected(&[a, 2.0 + 30.0]));
+        assert_eq!(run(1, &[0.0, 4.0], 1), expected(&[80.0]));
+        // Negative sums become 0, but what is not a number is not hidden.
+        assert_eq!(run(1, &[0.0; 2], 1), [0.0; 3 * PANEL]);
+        assert!(run(1, &[f32::NAN, 0.0], 1).iter().all(|x| x.is_nan()));
     }
 
     #[test]
@@ -344,6 +456,27 @@ mod tests {
             let expected: u32 = (0..u32::from(len)).map(|x| x * (2 * x + 1)).sum();
             assert_eq!(f64::from(dot(&a, &b)), f64::from(expected));
         }
+    }
+
+    #[test]
+    fn a_product_takes_every_input_and_adds_up_in_blocks() {
+        for len in 0..3 * BLOCK + 2 {
+            let input: Vec<f32> = (0..len).map(|i| i as f32 + 1.0).collect();
+            let weights: Vec<Line> = (0..len)
+                .map(|i| std::array::from_fn(|output| (i * PANEL + output) as f32))
+                .collect();
+            let expected: Line = std::array::from_fn(|output| {
+                let term = |i| (i + 1) * (i * PANEL + output);
+                (0..len).map(term).sum::<usize>() as f32
+            });
+            assert_eq!(product(&weights, &input), expected, "{len}");
+        }
+        // One long sum would lose every one of these ones.
+        let mut input = [1.0; 2 * BLOCK];
+        input[0] = 16_777_216.0;
+        input[1..BLOCK].fill(0.0);
+        let sums = product(&[[1.0; PANEL]; 2 * BLOCK], &input);
+        assert_eq!(sums, [16_777_216.0 + BLOCK as f32; PANEL]);
     }
 
     /// A network that hears nothing and has the same four gates for every unit, from its bias, and

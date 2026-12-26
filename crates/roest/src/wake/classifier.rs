@@ -6,7 +6,7 @@ mod read;
 
 use super::error::{Context, Result, ensure};
 use crate::Probability;
-use crate::wake::{DIM, Embedding, accumulate};
+use crate::wake::{DIM, Embedding};
 
 pub struct Classifier {
     first: Network,
@@ -89,6 +89,17 @@ impl Hidden {
             *v = ((*v - mean) * scale * gain + offset).max(0.0);
         }
         Ok(y)
+    }
+}
+
+/// All outputs for one input are adjacent, so the compiler can vectorize
+/// across independent outputs without changing the order of additions.
+fn accumulate(output: &mut [f32], input: &[f32], weights: &[f32]) {
+    debug_assert_eq!(weights.len(), input.len() * output.len());
+    for (&x, row) in input.iter().zip(weights.chunks_exact(output.len())) {
+        for (y, &w) in output.iter_mut().zip(row) {
+            *y += w * x;
+        }
     }
 }
 

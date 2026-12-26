@@ -14,6 +14,7 @@ const expected = [
   "silero_gives_what_onnx_runtime_gave",
   "streams_do_not_affect_each_other_and_forget_bad_audio",
   "the_endpointer_hears_where_the_signal_ends",
+  "the_transform_is_the_product_with_the_basis_in_the_file",
 ];
 
 const [file, ...options] = process.argv.slice(2);

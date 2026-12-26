@@ -57,6 +57,8 @@ pub enum ModelError {
         offset: usize,
         name: String,
     },
+    /// The matrix of the Fourier transform is not the one that the code stands in for.
+    UnknownBasis(String),
     Missing16KhzGraph,
     FailedSilenceCheck,
 }
@@ -109,6 +111,11 @@ impl fmt::Display for ModelError {
                     label(name)
                 )
             }
+            Self::UnknownBasis(name) => write!(
+                f,
+                "{} is not the Fourier transform of a supported version",
+                label(name)
+            ),
             Self::Missing16KhzGraph => {
                 f.write_str("the Silero model has no network for 16 kHz audio")
             }
@@ -193,4 +200,11 @@ pub(crate) fn finite_weight(
             name: name.to_owned(),
         })
     }
+}
+
+/// Identifies the values of a Fourier basis, however they are stored. The code computes the transform
+/// itself, so another basis with the same shape would go unheard.
+pub(crate) fn basis_digest(parts: &[&[f32]]) -> u64 {
+    let values = parts.iter().copied().flatten();
+    crate::fnv1a(values.flat_map(|value| value.to_le_bytes()))
 }

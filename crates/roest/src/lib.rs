@@ -82,6 +82,8 @@ struct Readme;
 mod onnx;
 
 #[cfg(any(feature = "vad", feature = "wake"))]
+mod fourier;
+#[cfg(any(feature = "vad", feature = "wake"))]
 mod probability;
 #[cfg(any(feature = "vad", feature = "wake"))]
 pub use probability::Probability;
