@@ -7,7 +7,7 @@ use super::search::{Attempt, Choice, Random, Search, Text};
 use super::{DecodedWindow, Plan, Window, segments};
 use crate::decoder::Decoder;
 use crate::report::WindowSegment;
-use crate::token_model::{Answer, Feed, Row, Submission, TokenModel};
+use crate::token_model::{Answer, Row, Submission, TokenModel};
 use crate::{Cancel, Frames, Result, vocab::Vocab};
 
 /// Why a pair did not give two usable texts. A rejection is a decision, not a model error.
@@ -135,14 +135,14 @@ impl<'a, M: TokenModel + ?Sized> Session<'a, M> {
                 break rows;
             }
         };
-        speculation.end(*model);
-        let winner = if rows.is_empty() && attempts.winner.is_some() {
+        let feed = speculation.feed(*model, search.plan, rows);
+        let winner = if feed.is_idle() && attempts.winner.is_some() {
             Some((attempts.finish(search)?, search.rules.window.remaining))
         } else {
             None
         };
         Ok(Progress {
-            step: Submission::new(*model, Feed::Rows(rows)),
+            step: Submission::new(*model, feed),
             started: attempts.started,
             winner,
         })
@@ -221,7 +221,7 @@ impl Attempts {
             if !self.active.is_empty() || self.winner.is_some() {
                 break;
             }
-            speculation.end(model);
+            speculation.abandon();
             model.rewind(search.plan.prompt.tokens.len());
             let end = (self.started + search.plan.retry_batch).min(temperatures.len());
             for (i, &temperature) in temperatures.iter().enumerate().take(end).skip(self.started) {

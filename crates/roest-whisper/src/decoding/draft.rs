@@ -1,4 +1,4 @@
-//! What a search asks in the pass over its prompt, with the words of an earlier preview after it as a draft.
+//! How a search checks the words of an earlier preview on the new audio.
 
 use super::Plan;
 use super::search::{Choice, Search};
@@ -8,9 +8,11 @@ use crate::vocab::{SpecialTokens, Token};
 
 /// Maximum candidate tokens verified in one causal pass.
 const DRAFT_TOKENS: usize = 32;
+/// Check fewer tokens until the search agrees with the draft again.
+const RESTART: usize = 4;
 
 /// The words a preview chose, for the next preview of the same start to verify. Only text tokens,
-/// and no more than one pass checks. Empty is a preview with nothing to go by.
+/// bounded by the search that chose them. Empty is a preview with nothing to go by.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct Draft(Vec<u32>);
 
@@ -24,7 +26,7 @@ impl Draft {
     /// What `chosen` begins with, up to the first token that is not text, such as the end token.
     pub fn new(special: &SpecialTokens, chosen: &[u32]) -> Self {
         let text = chosen.iter().copied().take_while(|&id| special.is_text(id));
-        Self(text.take(DRAFT_TOKENS).collect())
+        Self(text.collect())
     }
 
     /// As much of it as the plan has room for.
@@ -47,6 +49,7 @@ impl<'a> Opening<'a> {
     const FIRST: usize = 1;
 
     pub fn new(search: &'a Search<'_>, draft: &[u32]) -> Self {
+        let draft = opening(draft);
         let plan = search.plan;
         let prompt = &plan.prompt;
         let special = search.rules.vocab.special();
@@ -90,53 +93,129 @@ impl<'a> Opening<'a> {
 
     /// The scores of the first token, which every retry draws from.
     pub fn first_scores(plan: &Plan, draft: &[u32]) -> Option<usize> {
-        (!plan.fallback.as_slice().is_empty()).then_some(Self::FIRST + draft.len() + 1)
+        (!plan.fallback.as_slice().is_empty()).then_some(Self::FIRST + opening(draft).len() + 1)
     }
 }
 
-/// How far a search has come with what the pass over the prompt has already answered: the first token,
-/// and with a draft also what follows each token of that.
-///
-/// The search goes on as if there were no draft. As long as it continues its only text with the next
-/// token of the draft, the answer it needs next is there already and no pass is needed. That
-/// follows from the text alone, so it holds for any search.
+fn opening(draft: &[u32]) -> &[u32] {
+    &draft[..draft.len().min(DRAFT_TOKENS)]
+}
+
+/// The search still picks every token. While it picks the next word of the block already
+/// scored, the next answer is waiting. Only the accepted prefix survives a disagreement.
 pub(super) struct Speculation<'a> {
-    /// How long the prompt is without the draft.
-    prompt: usize,
     draft: &'a [u32],
-    accepted: usize,
-    /// Whether the search still reads these answers.
-    reading: bool,
+    /// Indices in the draft still awaiting verification. Empty at zero when out of sync.
+    pending: std::ops::Range<usize>,
+    /// Index of the next answer in this pass, if it scored a block.
+    answer: Option<usize>,
+    /// Positions kept in the model, including the prompt.
+    kept: usize,
+    previous: Option<u32>,
+    width: usize,
 }
 
 impl<'a> Speculation<'a> {
     pub fn new(plan: &Plan, draft: &'a [u32]) -> Self {
         Self {
-            prompt: plan.prompt.tokens.len(),
             draft,
-            accepted: 0,
-            reading: true,
+            pending: 0..opening(draft).len(),
+            answer: Some(Opening::FIRST),
+            kept: plan.prompt.tokens.len(),
+            previous: None,
+            width: DRAFT_TOKENS,
         }
     }
 
-    /// The answer to what follows the accepted tokens, while the search still reads them here.
     pub fn answer(&self) -> Option<usize> {
-        self.reading.then_some(Opening::FIRST + self.accepted)
+        self.answer
     }
 
-    /// Whether `rows` is just the next token of the draft. The model then needs no pass for them.
     pub fn accept(&mut self, rows: &[Row<'_>]) -> bool {
-        let next = self.draft.get(self.accepted).filter(|_| self.reading);
-        let accept = matches!(rows, [row] if row.parent == 0 && Some(&row.token) == next);
-        self.accepted += usize::from(accept);
-        accept
+        let [row] = rows else { return false };
+        if row.parent != 0 || self.pending.is_empty() || self.draft[self.pending.start] != row.token
+        {
+            return false;
+        }
+        self.pending.start += 1;
+        self.kept += 1;
+        self.previous = Some(row.token);
+        self.answer = self.answer.map(|i| i + 1);
+        true
     }
 
-    /// Leaves the answers, and takes what was not accepted of the draft out of the model.
-    pub fn end<M: TokenModel + ?Sized>(&mut self, model: &mut M) {
-        if std::mem::take(&mut self.reading) && !self.draft.is_empty() {
-            model.rewind(self.prompt + self.accepted);
+    /// The retry rewinds to the prompt itself and starts from its saved scores.
+    pub fn abandon(&mut self) {
+        self.draft = &[];
+        self.pending = 0..0;
+        self.answer = None;
+    }
+
+    /// Send the correction and a likely continuation through the layers together. After a
+    /// text token every further text token asks the same question under the greedy rules.
+    pub fn feed<'r, M: TokenModel + ?Sized>(
+        &mut self,
+        model: &mut M,
+        plan: &Plan,
+        rows: Vec<Row<'r>>,
+    ) -> Feed<'r> {
+        self.answer = None;
+        if !self.pending.is_empty() {
+            model.rewind(self.kept);
         }
+        if self.draft.is_empty() {
+            return Feed::Rows(rows);
+        }
+        if rows.len() != 1 || plan.beam != crate::BeamWidth::GREEDY || plan.timestamps {
+            self.abandon();
+            return Feed::Rows(rows);
+        }
+        let row = rows[0];
+        self.kept += 1;
+        let room = plan.prompt.tokens.len() + plan.draft_tokens - self.kept;
+        let start = self.resume(row.token);
+        self.previous = Some(row.token);
+        self.pending = 0..0;
+        let Some(start) = start else {
+            return Feed::Rows(rows);
+        };
+        let count = self.width.min(room).min(self.draft.len() - start);
+        if count == 0 {
+            self.abandon();
+            return Feed::Rows(rows);
+        }
+        self.pending = start..start + count;
+        self.answer = Some(0);
+        Feed::Extend {
+            tokens: [&[row.token][..], &self.draft[self.pending.clone()]].concat(),
+            selection: row.selection,
+        }
+    }
+
+    /// An agreed block earns a longer one. Try a substitution after a miss in a long block. If that
+    /// too misses, wait for two consecutive words that locate us uniquely in the old text.
+    /// Scanning the bounded draft only at a miss avoids building an index on every preview.
+    fn resume(&mut self, token: u32) -> Option<usize> {
+        let at = self.pending.start;
+        if self.pending.end != 0 && self.draft.get(at) == Some(&token) {
+            self.width = (self.width * 2).min(DRAFT_TOKENS);
+            return Some(at + 1);
+        }
+        let substitute = self.pending.end != 0 && self.width != RESTART;
+        self.width = RESTART;
+        if let Some(previous) = self.previous {
+            let mut hits = self
+                .draft
+                .windows(2)
+                .enumerate()
+                .filter(|(_, pair)| *pair == [previous, token]);
+            if let Some((i, _)) = hits.next()
+                && hits.next().is_none()
+            {
+                return Some(i + 2);
+            }
+        }
+        (substitute && at < self.draft.len()).then_some(at + 1)
     }
 }
 
@@ -152,6 +231,6 @@ mod tests {
         assert_eq!(draft(&[1, special.timestamp_begin, 2]), [1]);
         assert_eq!(draft(&[1, u32::MAX, 2]), [1]);
         assert!(draft(&[special.end_of_text, 1]).is_empty());
-        assert_eq!(draft(&[7; DRAFT_TOKENS + 1]), [7; DRAFT_TOKENS]);
+        assert_eq!(draft(&[7; DRAFT_TOKENS + 1]), [7; DRAFT_TOKENS + 1]);
     }
 }

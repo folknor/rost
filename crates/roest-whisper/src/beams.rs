@@ -73,7 +73,7 @@ impl BeamStorage {
 /// Keep text rows in f32 throughout. Rounding when a row changes layout would
 /// make its value depend on which of the other beams survived.
 ///
-/// The texts are replaced through a [`Step`], from [`Self::prompt`] or [`Self::begin`]. Opening one
+/// The texts are replaced through a [`Step`], from [`Self::prompt`], [`Self::extend`] or [`Self::begin`]. Opening one
 /// takes the live texts away, and only [`Finished::publish`] gives new ones. So
 /// whatever becomes of a step that does not get there, also if it is forgotten, there is no text
 /// then, as in a new cache, and only a prompt can follow.
@@ -92,7 +92,7 @@ struct Live {
     packed: usize,
     /// Positions of each text.
     len: usize,
-    /// How much of the original prompt survives, even as the prefix grows.
+    /// How much of the prompt and its causal extensions survives, even as the prefix grows.
     retained: usize,
 }
 
@@ -121,6 +121,24 @@ impl BeamCache<'_> {
             retained: len,
         };
         self.step(0, len, next)
+    }
+
+    /// Only a single text held entirely in the prefix can take several more rows at once.
+    pub fn check_extension(&self, rows: usize) {
+        let live = self.live.as_ref().expect("no text to continue");
+        assert_eq!(live.texts, 1);
+        assert!(self.storage.paths[0].is_empty());
+        assert!((1..=self.capacity() - live.len).contains(&rows));
+    }
+
+    /// Keep the existing prefix and let the search rewind anywhere in the extended one.
+    pub fn extend(&mut self, rows: usize) -> Step<'_> {
+        self.check_extension(rows);
+        let mut next = self.live.take().expect("checked");
+        let start = next.len;
+        next.len += rows;
+        next.retained = next.len;
+        self.step(start, rows, next)
     }
 
     fn step(&mut self, start: usize, rows: usize, next: Live) -> Step<'_> {

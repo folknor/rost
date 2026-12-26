@@ -40,6 +40,12 @@ pub enum Feed<'a> {
     ///
     /// A window that is finished has none, and a batch leaves it alone.
     Rows(Vec<Row<'a>>),
+    /// Continue the sole text in order. Every position asks the same question, as it can
+    /// when all the new tokens are words. Answer `i` is for the position after token `i`.
+    Extend {
+        tokens: Vec<u32>,
+        selection: Selection<'a>,
+    },
 }
 
 impl<'a> Feed<'a> {
@@ -51,6 +57,7 @@ impl<'a> Feed<'a> {
     pub fn tokens(&self) -> usize {
         match self {
             Self::Prompt { tokens, .. } => tokens.len(),
+            Self::Extend { tokens, .. } => tokens.len(),
             Self::Rows(rows) => rows.len(),
         }
     }
@@ -59,6 +66,7 @@ impl<'a> Feed<'a> {
     pub fn token(&self, i: usize) -> (u32, usize) {
         match self {
             Self::Prompt { tokens, .. } => (tokens[i], i),
+            Self::Extend { tokens, .. } => (tokens[i], i),
             Self::Rows(rows) => (rows[i].token, 0),
         }
     }
@@ -67,6 +75,7 @@ impl<'a> Feed<'a> {
     pub fn requests(&self) -> usize {
         match self {
             Self::Prompt { want, .. } => want.len(),
+            Self::Extend { tokens, .. } => tokens.len(),
             Self::Rows(rows) => rows.len(),
         }
     }
@@ -75,6 +84,7 @@ impl<'a> Feed<'a> {
     pub fn request(&self, i: usize) -> (usize, Selection<'a>) {
         match self {
             Self::Prompt { want, .. } => (want[i].position, want[i].selection),
+            Self::Extend { selection, .. } => (i, *selection),
             Self::Rows(rows) => (i, rows[i].selection),
         }
     }
@@ -127,18 +137,19 @@ pub trait TokenModel {
     /// The most texts that can be live.
     fn max_beams(&self) -> usize;
 
-    /// Takes a prompt or one more token per text through the model, and answers what was asked.
+    /// Takes a prompt, a causal extension or one more token per text through the model, and answers what was asked.
     ///
     /// Panics, and changes nothing, if there is no token or one that the model does not know, if a
     /// prompt is longer than [`Self::context_limit`] or a wanted position outside it. For
     /// [`Feed::Rows`] also if there are more than [`Self::max_beams`], if a parent is not live, or if
-    /// the texts are already at [`Self::context_limit`].
+    /// the texts are already at [`Self::context_limit`]. A [`Feed::Extend`] needs one unbranched
+    /// text with room for every new token.
     fn run(&mut self, feed: Feed<'_>, cancel: Cancel<'_>) -> Result<()>;
 
-    /// Keep the first `len` tokens of the last prompt as one live text,
+    /// Keep the first `len` tokens of the text through the last prompt or extension as one live text,
     /// discarding later positions, forks and answers. Requires a completed
     /// prompt and no interruption since. Each rewind permanently shortens
-    /// the retained prompt until the next one.
+    /// the retained prompt until the next prompt or extension.
     fn rewind(&mut self, len: usize);
 
     /// The answer to question `i` of the last pass of this window, of the kind that was asked for.

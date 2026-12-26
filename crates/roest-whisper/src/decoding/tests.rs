@@ -189,6 +189,21 @@ impl<F: Fn(&[u32]) -> Vec<(u32, f32)>> TokenModel for Scripted<F> {
         cancel.check()?;
         match feed {
             Feed::Prompt { tokens, want } => self.read(tokens, want),
+            Feed::Extend { tokens, selection } => {
+                assert_eq!(self.live.len(), 1);
+                self.widest = self.widest.max(1);
+                self.steps += 1;
+                self.answers.clear();
+                for token in tokens {
+                    self.live[0].push(token);
+                    assert!(
+                        self.prompts.last().expect("a prompt").len() + self.live[0].len()
+                            <= self.context
+                    );
+                    let scores = Self::scores(&(self.script)(&self.live[0]));
+                    self.answers.push(selection.whole(Isa::detect(), &scores));
+                }
+            }
             Feed::Rows(rows) => self.step(&rows),
         }
         Ok(())
@@ -1122,7 +1137,7 @@ fn decode_window_with_draft(
 }
 
 #[test]
-fn draft_verification_uses_the_greedy_rules_and_stops_at_the_first_mismatch() {
+fn draft_verification_uses_the_greedy_rules_even_after_a_mismatch() {
     let opts = TranscribeOptions {
         timing: Timing::Untimed { max_tokens: None },
         ..options()
@@ -1131,8 +1146,10 @@ fn draft_verification_uses_the_greedy_rules_and_stops_at_the_first_mismatch() {
     let expected = decode(&mut Scripted::new(says(&tokens)), &opts, whole());
     let opts = PreviewOptions::from(&opts);
     for (draft, steps) in [
-        (&[B, C, D][..], 4),
+        (&[B, C, D][..], 3),
         (&[A, C, D], 3),
+        (&[A, D, C, D], 1),
+        (&[B, B, C, D], 1),
         (&[A, B], 2),
         (&[A, B, C, D], 0),
         (&[A, B, C, D, A, B], 0),
@@ -1338,5 +1355,73 @@ fn plan_reserves_the_larger_of_the_beam_and_a_fallback_batch() {
         let plan = Plan::new(&vocab(), options, 448).expect("plan");
         assert_eq!(plan.capacity(), capacity);
         assert!(plan.recover && plan.timestamps);
+    }
+}
+
+#[test]
+fn draft_resumes_after_insertions_deletions_and_the_first_block() {
+    let mut preview = PreviewOptions::from(&options()).into_options();
+    let tokens = [A, B, C, D, A, C, B];
+    for draft in [&[A, C, D, A, C, B][..], &[A, D, B, C, D, A, C, B]] {
+        // After A the correction B goes with a wrong suffix. The pair B C
+        // locates the continuation when present, otherwise C D does.
+        let saved = if draft.len() > tokens.len() { 5 } else { 4 };
+        check_draft(says(&tokens), &preview, draft, saved);
+    }
+
+    let words = [A, B, C, D].repeat(12);
+    preview.stop_on_repetition = false;
+    check_draft(says(&words), &preview, &words, words.len() - 1);
+}
+
+#[test]
+fn draft_realigns_only_on_a_unique_pair_and_fits_the_remaining_room() {
+    let preview = PreviewOptions::from(&options());
+    let tokens = [A, B, C, D, A, A, C, D];
+    let mut model = Scripted::new(says(&tokens));
+    model.context = 11;
+    // The draft skips B. C D occurs twice, so only D A locates the next block.
+    let draft = [A, C, D, A, A, C, D];
+    let result = decode_window_with_draft(
+        &mut model,
+        &vocab(),
+        &preview,
+        whole(),
+        &draft,
+        Cancel::never(),
+    )
+    .expect("verified");
+    assert_eq!(result.tokens, tokens);
+    assert_eq!(result.report.stop, crate::StopReason::ContextLimit);
+    assert_eq!(model.steps, 4);
+}
+
+#[test]
+fn a_draft_extension_can_be_cancelled_and_only_accepted_scores_count() {
+    let tokens = [A, B, C, D];
+    let script = |text: &[u32]| match text {
+        [A, B, A, ..] => vec![(D, f32::NAN)],
+        _ => says(&tokens)(text),
+    };
+    let preview = PreviewOptions::from(&options());
+    let draft = [A, D, A, D];
+    // Prompt, A, B, extension, C, step, D, step, end. Cancellation still reaches each pick.
+    for limit in 0..=9 {
+        let calls = Cell::new(0);
+        let stop = || calls.replace(calls.get() + 1) == limit;
+        let mut model = Scripted::new(script);
+        let result = decode_window_with_draft(
+            &mut model,
+            &vocab(),
+            &preview,
+            whole(),
+            &draft,
+            Cancel::when(&stop),
+        );
+        if limit < 9 {
+            assert!(matches!(result, Err(Error::Cancelled)));
+        } else {
+            assert_eq!(result.expect("verified").tokens, [A, B, C, D, END]);
+        }
     }
 }

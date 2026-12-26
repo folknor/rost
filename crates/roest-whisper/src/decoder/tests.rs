@@ -822,6 +822,18 @@ fn causal_draft_and_rewound_suffix_match_greedy_bit_for_bit() {
             assert_eq!(bits(draft.logits(i - 2)), bits(greedy.logits(0)));
         }
         draft.rewind(22);
+        for (block, kept) in [(vec![38, 35, 11, 29, 20], 25), (vec![4, 5, 6, 7], 28)] {
+            let feed = Feed::Extend {
+                tokens: block.clone(),
+                selection: Selection::Raw,
+            };
+            draft.run(feed, Cancel::never()).expect("extension");
+            for (i, token) in block[..3].iter().enumerate() {
+                step(&mut greedy, &[0], &[*token]);
+                assert_eq!(bits(draft.logits(i)), bits(greedy.logits(0)));
+            }
+            draft.rewind(kept);
+        }
         for token in [38, 35, 11] {
             step(&mut draft, &[0], &[token]);
             step(&mut greedy, &[0], &[token]);

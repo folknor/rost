@@ -165,6 +165,7 @@ impl<'a> Decoder<'a> {
                     "a question after the prompt"
                 );
             }
+            Feed::Extend { tokens, .. } => self.text.check_extension(tokens.len()),
             Feed::Rows(rows) => {
                 let parents: Vec<_> = rows.iter().map(|row| row.parent).collect();
                 self.text.check(&parents);
@@ -182,6 +183,7 @@ impl<'a> Decoder<'a> {
 fn open<'s>(text: &'s mut BeamCache<'_>, feed: &Feed<'_>) -> Step<'s> {
     match feed {
         Feed::Prompt { tokens, .. } => text.prompt(tokens.len()),
+        Feed::Extend { tokens, .. } => text.extend(tokens.len()),
         Feed::Rows(rows) => {
             let parents: Vec<_> = rows.iter().map(|row| row.parent).collect();
             text.begin(&parents)
