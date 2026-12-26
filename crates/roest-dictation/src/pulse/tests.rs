@@ -3,6 +3,7 @@ use super::discover::{COOKIE_LENGTH, Server};
 use super::fake::*;
 use super::wire::{Command, Message, SampleSpec, Sequence, UNSET, Writer};
 use super::*;
+use crate::clock::Clock;
 use crate::config::DeviceChoice;
 use crate::devices;
 use anyhow::{Result, bail};
@@ -190,9 +191,9 @@ fn a_server_that_hangs_is_given_up() -> Result<()> {
     let fake = finish(server)?;
     let deadline = connection.setup_deadline;
     let command = Command::GetSourceInfoList;
-    connection.now = Some(deadline - SERVER_LIMIT);
+    connection.clock = Clock::held_at(deadline - SERVER_LIMIT);
     let sequence = connection.send_command(deadline, command, Ok)?;
-    connection.now = Some(deadline);
+    connection.clock = Clock::held_at(deadline);
     let error = connection
         .wait_reply(deadline, dispatch::Phase::Setup(command, sequence))
         .expect_err("silent server");
@@ -248,8 +249,14 @@ fn a_failed_handshake_says_where_and_why() -> Result<()> {
             Duration::from_millis(50)
         };
         let path = Path::new("/run/pulse/native");
-        let error = Connection::login(ours, path, &server, Instant::now() + limit)
-            .expect_err("no server lets us in");
+        let error = Connection::login(
+            ours,
+            path,
+            &server,
+            Clock::default(),
+            Instant::now() + limit,
+        )
+        .expect_err("no server lets us in");
         assert_eq!(error.cause, cause);
         let outer = error.to_string();
         for part in [
@@ -546,11 +553,11 @@ fn device_queries_and_stream_creation_share_the_login_deadline() -> Result<()> {
             Ok(())
         })?;
         let end = connection.setup_deadline;
-        connection.now = Some(end - Duration::from_secs(3));
+        connection.clock = Clock::held_at(end - Duration::from_secs(3));
         connection.devices(Direction::Capture)?;
-        connection.now = Some(end - Duration::from_secs(1));
+        connection.clock = Clock::held_at(end - Duration::from_secs(1));
         connection.devices(Direction::Playback)?;
-        connection.now = Some(end);
+        connection.clock = Clock::held_at(end);
         assert!(connection.devices(Direction::Capture).is_err());
         if playback {
             assert!(

@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use super::{Completion, Message};
+use super::Message;
+use super::worker::Completion;
 use crate::listen::DictationId;
 
 /// Stops one driver from any thread, also before it starts. Get it from

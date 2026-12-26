@@ -251,7 +251,8 @@ fn an_outstanding_final_survives_the_end_and_a_new_wake() {
         script.events.last(),
         Some(ListenerEvent::Finished {
             id,
-            reason: Kept::SubmitWord { removed: true }
+            reason: Kept::SubmitWord { removed: true },
+            ..
         }) if id.get() == 1
     ));
     assert!(!first.cancelled());
@@ -559,7 +560,8 @@ fn the_public_loop_divides_chunked_audio_and_keeps_the_tail_at_a_loss() {
         live.audio_lost(Lost::Interrupted),
         Some(ListenerEvent::Finished {
             id,
-            reason: Kept::AudioLost(Lost::Interrupted)
+            reason: Kept::AudioLost(Lost::Interrupted),
+            length: crate::audio::duration(spoken * FRAME_SAMPLES + TAIL),
         })
     );
     assert!(live.changed_text().is_none());

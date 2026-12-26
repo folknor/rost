@@ -1,7 +1,5 @@
-use std::time::Duration;
-
 use super::*;
-use crate::audio::samples;
+use crate::audio::{duration, samples};
 use crate::vad::Frames;
 
 const WAKE: Heard = Heard {
@@ -17,6 +15,7 @@ struct Log {
     starts: Vec<u64>,
     ids: Vec<DictationId>,
     kept_samples: Vec<usize>,
+    lengths: Vec<Duration>,
     ends: Vec<(u64, Result<Kept, Dropped>)>,
 }
 
@@ -46,8 +45,10 @@ impl RecordingHook for Log {
         boundary: Boundary,
         _: Sealed,
         reason: Kept,
+        length: Duration,
     ) {
         assert_eq!(state, id);
+        self.lengths.push(length);
         self.kept_samples.push(boundary.audio().len());
         self.ends.push((id.get(), Ok(reason)));
     }
@@ -98,6 +99,8 @@ fn simultaneous_words_take_precedence_over_the_endpoint() {
             (2, Ok(Kept::SubmitWord { removed: false }))
         ]
     );
+    // From the end of the wake frame, although all of the audio came at once.
+    assert_eq!(log.lengths, [Frames::ONE.duration()]);
     assert!(listening.active().is_none());
 }
 
@@ -147,6 +150,7 @@ fn whole_input_starts_on_the_first_sample_and_keeps_a_partial_frame_once() {
     listening.lost(Lost::EndOfInput, &mut log);
     assert_eq!(log.starts, [1]);
     assert_eq!(log.kept_samples, [5]);
+    assert_eq!(log.lengths, [duration(5)]);
     assert_eq!(log.ends, [(1, Ok(Kept::AudioLost(Lost::EndOfInput)))]);
 }
 
@@ -274,6 +278,9 @@ fn submit_in_the_tail_keeps_the_tail_only_if_the_word_stays() {
         let log = last_word_checked(Some(wake), submit, samples, Lost::EndOfInput, alone);
         assert_eq!(log.ends, [(1, Ok(Kept::SubmitWord { removed }))]);
         assert_eq!(log.kept_samples, [kept]);
+        // The length is of all that was listened to, also what was removed.
+        let recorded = samples - wake.next_multiple_of(FRAME_SAMPLES);
+        assert_eq!(log.lengths, [duration(recorded)]);
     }
 }
 

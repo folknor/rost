@@ -206,7 +206,7 @@ impl Presentation for Probe {
         ));
     }
 
-    fn ended(&mut self, id: u64, reason: Kept) {
+    fn ended(&mut self, id: u64, reason: Kept, _length: std::time::Duration) {
         report::line(format_args!("dictation {id}: finished: {reason}"));
     }
 

@@ -9,7 +9,8 @@ in the code and remove it here.
 - **plantasjen: does ydotool type æ, ø and å?** By the source of 1.0.4 it does not, and røst would log
   success. Parked by the user.
 - **plantasjen: a real microphone.** Unplug it while idle and during a dictation, plug it in again, and check
-  that røst types what it heard and hears the wake word.
+  that røst types what it heard and hears the wake word. Also suspend the machine during a dictation: the recording
+  should end there. That has only been tried on a clock that a test moves.
 - **kdbrain, when it is back:** run the `roest-whisper` tests. Then time bf16 against f32 audio caches, medium
   against whisper.cpp, and live text with small and medium. The commands are in `brokkr.d/bench.toml`.
 - **The customer's delivery** must include `THIRD-PARTY-NOTICES.md` of `roest-whisper` and, if it is used, of
@@ -20,9 +21,10 @@ in the code and remove it here.
   `kernel`, `encode`, `transcribe` and `live` benchmarks, against `975440f`, the commit before them. Beam endings, pauses,
   recovery, sums of probabilities and layer normalization can all change words. New checks of broken arithmetic and rewritten
   kernel entries can change speed. The digests of the kernel cases should be the same but for `log-sum-exp`. After those waves
-  came `c53e1c4` on cancelling, `e5f5223` on the thread pool, `980adbf` on the decoder's rows and `004fdfd` on the full-context
-  retry. They were meant to keep every word, so compare the digests of `transcribe` across them, and the speed, which nobody
-  has measured.
+  came `c53e1c4` on cancelling, `e5f5223` on the thread pool, `980adbf` on the decoder's rows, `004fdfd` on the full-context
+  retry and `84c2233` on the caches. They were meant to keep every word, so compare the digests of `transcribe` across them, and the speed, which nobody
+  has measured. `3a17b24` on bad samples also makes the pause search compute in `f64`, which can change a cut, and so words,
+  in rare close cases.
 - **A real sound server, PulseAudio and PipeWire.** The code that reads its messages was rewritten and has only met the fake
   server. Try `rost devices`, a dictation, the wake sound, a chosen speaker, unplugging the microphone, and restarting the server.
 - **The submit word with a live microphone.** Say it after a pause, straight after speech, and alone right after the wake

@@ -28,6 +28,7 @@ mod control;
 mod outbox;
 #[cfg(test)]
 mod tests;
+mod worker;
 
 use std::collections::BTreeSet;
 use std::io;
@@ -36,20 +37,20 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{Builder, JoinHandle, ThreadId};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use roest_whisper::{
-    Cancel, Engine, Error, Positions, PreparedOptions, PreparedPreview, Result, TranscribeOptions,
-    Work,
+    Engine, Error, Positions, PreparedOptions, PreparedPreview, Result, TranscribeOptions, Work,
 };
 
 use self::control::{Control, Decisions};
 use self::outbox::{Outbox, outbox};
+use self::worker::Completion;
 use super::job::{JobInfo, Reply};
 use crate::audio::{self, NotAudio, SAMPLE_RATE, Sample};
 use crate::listen::{DictationId, Dropped, Kept, Listener, Lost};
 use crate::live::{Job, ListenerEvent, LiveListener, Snapshot};
-use crate::transcribe::{Cleaned, Cleaner, FinalText, Note, policy, preview_text};
+use crate::transcribe::{Cleaner, FinalText, Note, policy};
 use crate::vad::{FRAME_SAMPLES, Frames, Stream, Threshold};
 
 pub use self::control::StopHandle;
@@ -176,7 +177,15 @@ pub enum Update {
     /// Recording has stopped. Wait for either [`Self::Done`] or
     /// [`Self::Abandoned`] for this `id`. [`Dictation::cancel`] can still
     /// withdraw the dictation while its final text is pending.
-    Ended { id: DictationId, reason: Kept },
+    ///
+    /// `length` is how long the recording was, in time of the audio: from the wake word, or
+    /// the first sample of [`Source::Whole`], to where the listener ended it. It counts the
+    /// submit word and the silence at the end, whatever of them is transcribed.
+    Ended {
+        id: DictationId,
+        reason: Kept,
+        length: Duration,
+    },
     /// The final text, and the last text given for it before it ended. `shown`
     /// is `None` if no text was given while it was spoken.
     Done {
@@ -193,7 +202,7 @@ pub enum Update {
 pub enum JobOutcome {
     Done {
         work: Work,
-        /// See [`Cleaned::retry_failure`]. A preview is never tried again.
+        /// See [`Cleaned::retry_failure`](crate::transcribe::Cleaned::retry_failure). A preview is never tried again.
         retry_failure: Option<Arc<Error>>,
     },
     Cancelled,
@@ -306,31 +315,6 @@ fn report(channel: &Option<SyncSender<Diagnostic>>, dropped: &AtomicUsize, event
     }
 }
 
-struct Completion {
-    reply: Reply,
-    took: Duration,
-}
-
-impl Completion {
-    fn diagnostic(&self) -> Diagnostic {
-        let (Reply::Preview(request, answer) | Reply::Final(request, answer)) = &self.reply;
-        let outcome = match answer {
-            Ok(cleaned) => JobOutcome::Done {
-                work: cleaned.work,
-                retry_failure: cleaned.retry_failure.clone(),
-            },
-            Err(error) if matches!(**error, Error::Cancelled) => JobOutcome::Cancelled,
-            Err(error) => JobOutcome::Failed(Arc::clone(error)),
-        };
-        Diagnostic::Job {
-            job: request.about,
-            range: request.range.clone(),
-            took: self.took,
-            outcome,
-        }
-    }
-}
-
 /// The handle that takes audio.
 pub struct Dictation {
     mailbox: SyncSender<Message>,
@@ -389,7 +373,7 @@ impl Dictation {
         let notes = settings.notes;
         let control = Arc::clone(&settings.control);
         Self::start_with(live, settings, dropped, thread, move |job| {
-            run(&decoders, job, &control, notes)
+            worker::run(&decoders, job, &control, notes)
         })
     }
 
@@ -788,7 +772,7 @@ impl Owner {
                     // Stops input even if the owner has a backlog. If it is
                     // sleeping instead, this wakes it to join us.
                     let stop = StopOnPanic(control);
-                    worker(decode, &work, &stop.0);
+                    worker::work(decode, &work, &stop.0);
                 })
             });
             let worker = match spawn {
@@ -906,7 +890,9 @@ impl Owner {
             ListenerEvent::Piece { id, range, forced } => {
                 self.tell(Update::Cut { id, range, forced });
             }
-            ListenerEvent::Finished { id, reason } => self.tell(Update::Ended { id, reason }),
+            ListenerEvent::Finished { id, reason, length } => {
+                self.tell(Update::Ended { id, reason, length });
+            }
             ListenerEvent::Abandoned { id, reason } => {
                 self.end_unless_stopped(id, Ending::Abandoned(reason));
             }
@@ -1012,58 +998,5 @@ impl Owner {
             report(&self.diagnostics, &self.dropped, completion.diagnostic());
         }
         self.live.complete(completion.reply);
-    }
-}
-
-fn worker(mut decode: impl FnMut(Job) -> Reply, jobs: &Receiver<Job>, control: &Control) {
-    for job in jobs {
-        if control.stopped() {
-            return;
-        }
-        let started = Instant::now();
-        let reply = decode(job);
-        control.complete(Completion {
-            reply,
-            took: started.elapsed(),
-        });
-    }
-}
-
-fn run(decoders: &Decoders, job: Job, control: &Control, notes: fn(JobInfo, Note<'_>)) -> Reply {
-    match job {
-        Job::Preview(request) => {
-            // Dictation::start enables previews only with these same decoders.
-            let (_, options) = decoders.preview.as_ref().expect("previews enabled");
-            let stop = || request.cancelled() || control.stopped();
-            let result = decoders
-                .engine
-                .preview(
-                    &request.clip,
-                    0..request.range.len(),
-                    options,
-                    Cancel::when(&stop),
-                )
-                .map(|report| Cleaned {
-                    text: preview_text(&report.transcript, &mut |note| notes(request.about, note)),
-                    work: report.work(),
-                    retry_failure: None,
-                })
-                .map_err(Arc::new);
-            Reply::Preview(request, result)
-        }
-        Job::Final(request) => {
-            let stop = || request.cancelled() || control.stopped();
-            let result = decoders
-                .cleaner
-                .transcribe_growing(
-                    &decoders.engine,
-                    &request.clip,
-                    request.range.len(),
-                    Cancel::when(&stop),
-                    &mut |note| notes(request.about, note),
-                )
-                .map_err(Arc::new);
-            Reply::Final(request, result)
-        }
     }
 }

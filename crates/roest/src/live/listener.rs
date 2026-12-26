@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::ops::Range;
+use std::time::Duration;
 
 use super::job::Reply;
 use crate::audio::Sample;
@@ -23,6 +24,7 @@ pub enum ListenerEvent {
     Finished {
         id: DictationId,
         reason: Kept,
+        length: Duration,
     },
     Abandoned {
         id: DictationId,
@@ -215,9 +217,10 @@ impl<F: FnMut(ListenerEvent)> RecordingHook for Driver<'_, F> {
         boundary: Boundary,
         rest: Sealed,
         reason: Kept,
+        length: Duration,
     ) {
         text.end(rest);
-        (self.handle)(ListenerEvent::Finished { id, reason });
+        (self.handle)(ListenerEvent::Finished { id, reason, length });
         let finished = Finished::new(id, boundary, text);
         self.sessions.finished.push_back(finished);
     }

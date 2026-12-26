@@ -85,6 +85,19 @@ fn test_model() -> std::path::PathBuf {
     model
 }
 
+/// The same for the installed speech detector.
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)] // Only tests read it.
+fn test_detector() -> std::path::PathBuf {
+    std::env::var_os("ROST_TEST_VAD_MODEL_DIR")
+        .filter(|value| !value.is_empty())
+        .map_or_else(
+            || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/vad"),
+            std::path::PathBuf::from,
+        )
+        .join("silero_vad.onnx")
+}
+
 #[cfg(test)]
 mod tests {
     use clap::CommandFactory;

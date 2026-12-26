@@ -13,6 +13,7 @@ use super::discover::Server;
 use super::dispatch::{Event, Phase};
 use super::wire::{self, Command, Message, Reader, Sequence, Writer};
 use super::{SERVER_LIMIT, SetupCause, SetupError};
+use crate::clock::Clock;
 
 const MAX_PENDING_MESSAGES: usize = 256;
 // Total payload retained during setup, independent of the per-frame wire limit.
@@ -22,8 +23,8 @@ const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
 pub struct Connection {
     // Discovery, login, enumeration and stream creation spend one budget.
     pub(super) setup_deadline: Instant,
-    #[cfg(test)]
-    pub(super) now: Option<Instant>,
+    /// Every deadline of the connection is made and judged on this one.
+    pub(super) clock: Clock,
     socket: UnixStream,
     sequence: Sequence,
     /// Received, but not yet a whole frame.
@@ -48,17 +49,18 @@ impl Connection {
     pub(crate) fn open_with(
         on_connect: impl FnOnce(&UnixStream) -> Result<()>,
     ) -> Result<Self, SetupError> {
-        let deadline = Instant::now() + SERVER_LIMIT;
+        let clock = Clock::default();
+        let deadline = clock.now() + SERVER_LIMIT;
         let server = Server::discover()?;
         let mut failures = Vec::new();
         for path in &server.paths {
-            if Instant::now() >= deadline {
+            if clock.now() >= deadline {
                 return Err(anyhow::anyhow!("Sound server discovery timed out").into());
             }
             match connect(path) {
                 Ok(socket) => {
                     on_connect(&socket)?;
-                    let connection = Self::login(socket, path, &server, deadline)?;
+                    let connection = Self::login(socket, path, &server, clock, deadline)?;
                     debug!(socket = %diagnostic::path(path), "Connected to the sound server");
                     return Ok(connection);
                 }
@@ -80,9 +82,10 @@ impl Connection {
         socket: UnixStream,
         path: &Path,
         server: &Server,
+        clock: Clock,
         deadline: Instant,
     ) -> Result<Self, SetupError> {
-        Self::handshake(socket, &server.cookie, deadline).map_err(|e| {
+        Self::handshake(socket, &server.cookie, clock, deadline).map_err(|e| {
             let cookies: Vec<_> = server
                 .cookie_paths
                 .iter()
@@ -103,12 +106,12 @@ impl Connection {
     pub(super) fn handshake(
         socket: UnixStream,
         cookie: &[u8],
+        clock: Clock,
         deadline: Instant,
     ) -> Result<Self, SetupError> {
         let mut connection = Self {
             setup_deadline: deadline,
-            #[cfg(test)]
-            now: None,
+            clock,
             socket,
             sequence: Sequence(0),
             buffer: Vec::new(),
@@ -137,6 +140,18 @@ impl Connection {
         })?;
         Reader(&reply).only_u32()?; // client index
         Ok(connection)
+    }
+
+    pub(crate) fn clock(&self) -> &Clock {
+        &self.clock
+    }
+
+    /// Goes on by the clock of a test, with the whole setup budget from there.
+    #[cfg(test)]
+    pub(crate) fn on_clock(mut self, clock: Clock) -> Self {
+        self.setup_deadline = clock.now() + SERVER_LIMIT;
+        self.clock = clock;
+        self
     }
 
     #[cfg(test)]
@@ -180,12 +195,8 @@ impl Connection {
     }
 
     fn time_left(&self, deadline: Instant) -> Option<Duration> {
-        #[cfg(test)]
-        let now = self.now.unwrap_or_else(Instant::now);
-        #[cfg(not(test))]
-        let now = Instant::now();
         deadline
-            .checked_duration_since(now)
+            .checked_duration_since(self.clock.now())
             .filter(|left| !left.is_zero())
     }
 
@@ -316,7 +327,7 @@ mod tests {
         let _server = finish(server)?;
         connection.buffer = wire::audio_frame(CHANNEL, &[0; 4])?;
         let end = connection.setup_deadline;
-        connection.now = Some(end);
+        connection.clock = Clock::held_at(end);
         assert!(connection.receive(end)?.is_none());
         assert!(connection.receive(end + Duration::from_secs(1))?.is_some());
         Ok(())

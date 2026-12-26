@@ -88,7 +88,7 @@ impl Presentation for Output {
         debug!(dictation_id = id, forced, "Cut a piece off the dictation");
     }
 
-    fn ended(&mut self, id: u64, reason: Kept) {
+    fn ended(&mut self, id: u64, reason: Kept, _length: std::time::Duration) {
         info!(dictation_id = id, %reason, "Dictation finished");
     }
 

@@ -73,6 +73,8 @@ The three crates share one version. Before 1.0 the API can change in any release
 - `live::Updates` can be read at any pace. A dictation is no longer abandoned because its updates were not read,
   and `Dropped::ConsumerLag` is gone. An unread `Update::Text` is replaced by the next one of the same dictation, so
   a slow reader sees fewer steps. All other updates wait for it.
+- `live::Updates::recv_sent` is new. It also gives the time when the driver sent an update, however late it is read.
+- `live::Update::Ended` has the `length` of the recording.
 - A text that is ready no longer waits behind queued audio, up to 30 s of it, or for the end of a long chunk.
   Neither does the next transcription. A cancel also takes effect inside a chunk, so a wake word later in the same
   chunk starts a new dictation.
@@ -164,7 +166,8 @@ The three crates share one version. Before 1.0 the API can change in any release
 
 - `transcribe` prints the text it has and then fails if a part could not be transcribed. `probe-wakeword`
   fails if a configured word never got a score.
-- A suspend ends the recording, however short it is, and what comes after it is not joined to it.
+- A suspend ends the recording, also a short one, and what comes after it is not joined to it. Only one shorter than
+  the clocks can be read, normally some microseconds, goes unseen.
 - røst stops if the part that types fails, instead of listening on without typing.
 - What `ydotool` prints is discarded, since it could contain dictated text. Errors in the config file no longer
   quote the file.
@@ -200,6 +203,8 @@ The three crates share one version. Before 1.0 the API can change in any release
 - A wake sound that the server plays on another speaker than the chosen one is logged.
 - `live-test` marks words that are missing from the live text, and draws nothing in a terminal of one or two columns.
   It says so when there is nothing to type.
+- The times in `live-test` no longer include how long the terminal took. "stopped after" is the length of the recording,
+  and "final in" the time from its end to the finished text.
 - A microphone that opens but gives no lasting sound is tried less and less often, at most 16 seconds apart. One that
   is gone is still tried every 2 seconds.
 - Ctrl+C no longer waits for a microphone that is being opened again. The sound server has 5 seconds for all of it,

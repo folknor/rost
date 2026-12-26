@@ -26,25 +26,6 @@ holding a lock across an await. Nothing there catches `expect`, `.ok()` on a sen
 arithmetic, printing in the libraries, or text in a `Debug`. The text rules match selected spellings, so aliases, `super` paths
 and new files can pass.
 
-# Policies made up at each site
-
-## HYG-037 - A bad sample means something different at each stage
-
-Always-on, live, files, search, program. Capture takes any value. Wake refuses nonfinite chunks and clips the rest, VAD accepts up to 100 and resets, the spectrogram turns
-nonfinite to zero, the pause search filters them but squares in `f32`, where large values overflow, and the WAV dump writes zero or full scale. So 101
-clips for wake, is a fault for VAD and reaches Whisper, and a replay hears ordinary sound. Playback checks nothing after mixing.
-A bare `f32` slice cannot show a wrong rate or stereo either. Check once at capture and at the public entrance, with a stated headroom. *Hold it with* a type for checked audio and one table of values through every
-consumer.
-
-# What the code should have been handed
-
-## HYG-040 - Clocks and waits read directly
-
-Always-on, program, threads, live, tooling. The watchdog, sound phases, typing limit, live-test, the driver's worker and the bench read `Instant` or sleep themselves. Capture
-needs `CLOCK_BOOTTIME`, and finds out only after opening. The pool's waits cannot be set, so tests wait on the scheduler. Live-test times events when
-it reads them. The bench replay can block its own observer in `feed`, and accepts a slowdown that overflows. Pass a clock and
-wait policy. *Hold it with* a text rule on `Instant::now` and `sleep` outside named files.
-
 # Shared state and order of calls
 
 ## HYG-043 - No tool checks the pool's safety argument
@@ -56,3 +37,26 @@ assumes. Nothing explores the interleavings and the weaker orders that it allows
 *Hold it with* Miri over the tests in `W/pool`, with several seeds, for aliasing, lifetimes and some weak orders, and loom, which explores
 interleavings and orders on small cases within its own model, over `loan.rs` and `parking.rs` themselves rather than a copy. loom is a dependency, which the engine may not have, so it needs a harness outside the workspace.
 brokkr can run neither yet, which is filed there.
+
+## HYG-072 - A dropped submission lets the search read the scores of the wrong pass
+
+Search, from the work on reused storage. `Session::next` in `W/decoding/batch.rs` moves the attempts on (paths, depth and row
+numbers) before it returns the `Submission` that makes the model catch up. A caller that drops that submission and calls `next`
+again gets the attempts moved on once more, over the scores of the pass before. If the row numbers happen to fit, nothing
+panics and the search goes on with wrong scores. `Session::new` has the same kind of rule in prose: the model must just have
+read the prompt of the plan. It takes a new caller or a change to one: `decode_one` and `decode_pair` run every submission that
+is not idle and give the session up on an error. `Submission` is `#[must_use]`, which catches a forgotten one but not `let _ =`.
+
+A session that `next` consumes, and that the pass that ran gives back, would rule it out. The difficulty is that a `Submission`
+borrows the rules of the search through its `Selection`.
+
+# Failures that look like ordinary results
+
+## HYG-073 - A value that is not a number can vanish inside the small networks
+
+Speech detection and wake words. `Convolution::run` in `R/vad/network.rs` ends with `max(0.0)`, which turns a value that is
+not a number into 0, and the checks at the end of `Network::run` look only at the state and the probability. In
+`R/wake/embedding.rs` the pooling takes the `max` of two values, which drops one that is not a number, and the activation turns
+negative infinity into -0.4, so the finiteness check on the embedding can pass. A computation that went wrong then counts as a
+feature that is absent, and nothing is reported. It takes an overflow in the arithmetic, which audio within the accepted range
+is not known to cause, and it has not been seen.

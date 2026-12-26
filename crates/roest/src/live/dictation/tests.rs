@@ -1,4 +1,5 @@
 use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+use std::time::Instant;
 
 use super::*;
 use crate::listen::Heard;
@@ -1426,7 +1427,7 @@ fn the_mailbox_has_exactly_the_room_that_is_reserved() {
     let (jobs, work) = mpsc::sync_channel(1);
     jobs.send(job).expect("job");
     drop(jobs);
-    worker(|job| job.failed(), &work, &handle.control);
+    worker::work(|job| job.failed(), &work, &handle.control);
     handle.end_of_input();
     // The feeder gets its wake even if the owner never takes a message.
     let room = handle.room.get_mut().expect("room");

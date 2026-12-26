@@ -198,7 +198,7 @@ Audio K and V per step at 1500 positions are 105.5 MiB on small and 281.3 MiB on
 seconds of speech with the default margin, 24.6 and 65.6.
 
 **Bottleneck, writing.** `VectorGemm::audio` already avoids a giant dense stack for 64-wide heads, which should
-stay. But `AudioCache::write_heads` begins every layer serially, grows and zeroes chunks, builds a vector per head
+stay. But `AudioLayers::fill` reserves every layer serially, grows and zeroes chunks, builds a vector per head
 of borrowed chunk parts, and hands one head of one layer to a worker, which runs four 32-channel strips, finishes a
 temporary row and calls `Head::put`. Keys use strided scalar stores, and bf16 does a read-modify-write per element
 in `Bf16Line::set`. Full medium has 384 head vectors and 36,096 chunk descriptors per projection. Widths not
@@ -317,8 +317,8 @@ Reported by encoder, threads and live. Local changes.
 
 Reported by decoder step (high conviction on removing serialized preparation) and threads (its first rewrite).
 
-**Bottleneck.** `Decoder::advance` opens two pool regions per step, one for the layers and one for the scores, so
-there is no thread wakeup per product. But
+**Bottleneck.** A decoder pass opens a pool region for each group of layers (`Activations::forward`) and one for the
+scores (`Pass::run`), so there is no thread wakeup per product. But
 each phase of a region publishes a borrowed job, the caller runs the last range, and every worker must respond, even with
 an empty range. Each layer has six dense product phases and two attentions, plus a merge when heads divide
 unevenly. For small on 16 threads at 1500 positions that is 108 phases per token and 1620 acknowledgments before
@@ -340,7 +340,7 @@ which writes 640 quantized blocks before anyone starts contract.
   the producer side. Keep the packed kernel for up to five rows: the encoder product unchanged would lose it.
 - *Self-attention by head.* One owner reads its Q, K and V weight ranges for all beams, writes K/V to its history
   slots, keeps Q local and attends at once. No other head is needed. Causal prefill needs all visible K/V of that
-  head first. This needs a head-local cache view and scoped writer like `AudioCache::write_heads`.
+  head first. This needs a head-local cache view and scoped writer like the `AudioStrip` of `AudioLayers::fill`.
 - *Cross-attention.* The same with immutable audio. A finished Q releases helpers for fixed ranges, and the last
   arrival merges partials in position order without a team phase.
 - *Residual and norm.* Output owners add the residual. The final norm reads requested rows by index and packs once:

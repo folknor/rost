@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use crate::audio::{Sample, StreamPosition};
 
 use super::recording::{LastSaid, Progress, Recording};
@@ -30,6 +32,7 @@ pub(crate) trait RecordingHook {
         boundary: Boundary,
         rest: Sealed,
         reason: Kept,
+        length: Duration,
     );
     fn abandoned(&mut self, id: DictationId, reason: Dropped);
 }
@@ -219,6 +222,7 @@ impl<F: FnMut() -> (Heard, Score) + Send> FrameSource for F {
 
 struct Active<T> {
     id: DictationId,
+    began: StreamPosition,
     recording: Recording,
     state: T,
 }
@@ -269,6 +273,7 @@ impl<T> Listening<T> {
         (self.listener.observer)(at, Observation::RecordingStarted { id });
         self.active = Some(Active {
             id,
+            began: at,
             recording,
             state: hook.started(id),
         });
@@ -401,8 +406,10 @@ impl<T> Listening<T> {
                     Kept::SubmitWord { removed: true } => &[],
                     _ => tail,
                 };
+                // Of all that was listened to, also what does not go on from here.
+                let length = at.time() - active.began.time();
                 let (boundary, rest) = active.recording.finish(tail);
-                hook.finished(active.id, active.state, boundary, rest, reason);
+                hook.finished(active.id, active.state, boundary, rest, reason, length);
             }
             Err(reason) => {
                 let id = active.id;

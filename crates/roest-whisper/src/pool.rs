@@ -12,8 +12,8 @@ mod loan;
 mod parking;
 mod split;
 
-use loan::Lender;
 pub(crate) use loan::held;
+use loan::{Lender, Waits};
 pub use split::Tile;
 use std::num::NonZeroUsize;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -36,6 +36,10 @@ pub struct Pool {
 impl Pool {
     /// A pool of `threads` threads, the caller of each loop counted as one.
     pub fn new(threads: NonZeroUsize) -> Result<Self> {
+        Self::with_waits(threads, Waits::default())
+    }
+
+    fn with_waits(threads: NonZeroUsize, waits: Waits) -> Result<Self> {
         let requested = threads.get();
         // A limit beyond usize cannot be passed.
         if requested - 1 > usize::try_from(Lender::MOST).unwrap_or(usize::MAX) {
@@ -49,7 +53,7 @@ impl Pool {
             });
         }
         let mut pool = Self {
-            lender: Lender::new(),
+            lender: Lender::new(waits),
             workers: Vec::new(),
         };
         for i in 1..requested {
@@ -136,6 +140,23 @@ mod tests {
         Pool::new(NonZeroUsize::new(threads).expect("not zero")).expect("threads start")
     }
 
+    /// Its threads sleep whenever they have nothing to do. By the usual waits they hardly ever do
+    /// so between loops that follow each other, and then the race between going to sleep and being
+    /// woken is hardly ever run.
+    fn drowsy_pool(threads: usize) -> Pool {
+        let threads = NonZeroUsize::new(threads).expect("not zero");
+        let waits = Waits {
+            hard: Duration::ZERO,
+            idle: Duration::ZERO,
+        };
+        Pool::with_waits(threads, waits).expect("threads start")
+    }
+
+    /// Until this many workers sleep or are just about to, which is all that a lost wake takes.
+    fn wait_for_sleepers(pool: &Pool, count: usize) {
+        wait_until(|| pool.lender.asleep() == count);
+    }
+
     /// Runs a loop and checks that every index came exactly once.
     fn check(pool: &Pool, count: usize) {
         let hits: Vec<AtomicUsize> = (0..count).map(|_| AtomicUsize::new(0)).collect();
@@ -161,32 +182,36 @@ mod tests {
     #[test]
     fn every_index_runs_once() {
         for threads in [1, 2, 5] {
-            let pool = pool(threads);
-            assert_eq!(pool.threads(), threads);
-            for round in 0..2000 {
-                check(&pool, round % 23);
-            }
-            for _ in 0..100 {
-                pool.region(|| (0..23).for_each(|count| check(&pool, count)));
+            for pool in [pool(threads), drowsy_pool(threads)] {
+                assert_eq!(pool.threads(), threads);
+                for round in 0..2000 {
+                    check(&pool, round % 23);
+                }
+                for _ in 0..100 {
+                    pool.region(|| (0..23).for_each(|count| check(&pool, count)));
+                }
             }
         }
     }
 
     #[test]
     fn sleeping_workers_come_back() {
-        let pool = pool(4);
-        for _ in 0..5 {
-            check(&pool, 100);
-            // Wait until all three workers go to sleep, then see that each takes part again:
-            // the tasks below only end once four threads are in one.
-            wait_until(|| pool.lender.asleep() == 3);
-            let barrier = barrier(4);
-            pool.run(4, &|_| {
-                barrier();
-            });
+        for (pool, rounds) in [(pool(4), 5), (drowsy_pool(4), 500)] {
+            for _ in 0..rounds {
+                check(&pool, 100);
+                // Wait until all three workers go to sleep, then see that each takes part again:
+                // the tasks below only end once four threads are in one.
+                wait_for_sleepers(&pool, 3);
+                let barrier = barrier(4);
+                pool.run(4, &|_| {
+                    barrier();
+                });
+                wait_for_sleepers(&pool, 3);
+                pool.region(|| check(&pool, 100));
+            }
+            // Dropping the pool wakes them too, or it would wait for them here.
+            wait_for_sleepers(&pool, 3);
         }
-        wait_until(|| pool.lender.asleep() == 3);
-        pool.region(|| check(&pool, 100));
     }
 
     #[test]

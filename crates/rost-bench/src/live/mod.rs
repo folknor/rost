@@ -1,11 +1,12 @@
 //! Replays recordings through `roest::live::Dictation`, the driver røst and every other consumer
 //! runs, as if they were spoken now, on a clock of audio time.
 //!
-//! The whole recording is one dictation, with no wake word. Frames are delivered on time by this
-//! thread while the driver's own worker transcribes, so the driver can interrupt work made stale by
+//! The whole recording is one dictation, with no wake word. One thread delivers the frames on time
+//! while the driver's own worker transcribes, so the driver can interrupt work made stale by
 //! a cut or the end, exactly as it does for røst. `--slowdown` makes the audio arrive that many
 //! times faster than real time, so that every job takes that many times longer on the clock, to
-//! estimate a slower machine. The preview margin and wait can vary independently.
+//! estimate a slower machine. The preview margin and wait can vary independently. Another thread
+//! does nothing but take the updates, which are timed by when the driver sent them.
 //! The final text is what røst would type.
 //!
 //! With `--json` it replays one recording `--passes` times and prints one JSON object of
@@ -27,7 +28,7 @@ mod clock;
 mod screen;
 
 use self::{
-    clock::{ClockTime, replay},
+    clock::{ClockTime, Slowdown, replay},
     screen::Change,
 };
 use crate::cli;
@@ -47,9 +48,9 @@ pub struct Args {
     /// Threads for the engine
     #[arg(long)]
     threads: NonZeroU16,
-    /// How many times faster than real time the audio arrives
-    #[arg(long)]
-    slowdown: f64,
+    /// How many times faster than real time the audio arrives, 1 to 100
+    #[arg(long, value_parser = Slowdown::parse)]
+    slowdown: Slowdown,
     /// Generate tentative text during replay
     #[arg(long, default_value = "on")]
     previews: cli::Switch,
@@ -111,16 +112,11 @@ impl Replay {
     }
 
     fn withdrawals(&self) -> usize {
-        self.changes.iter().filter(|u| u.withdrawn).count()
+        self.live().iter().filter(|u| u.withdrawn).count()
     }
 }
 
 pub fn run(args: &Args) -> Result<()> {
-    ensure!(
-        args.slowdown.is_finite() && args.slowdown >= 1.0,
-        "invalid slowdown {}",
-        args.slowdown
-    );
     let engine = Engine::load(
         &args.model,
         &EngineOptions {
@@ -141,7 +137,7 @@ pub fn run(args: &Args) -> Result<()> {
     say!(
         "model {}, slowdown {}, whole recording, previews {}, margin {} positions, wait {} frames, compute {}",
         args.model.display(),
-        args.slowdown,
+        args.slowdown.get(),
         if args.previews == cli::Switch::On {
             "on"
         } else {
@@ -213,7 +209,7 @@ fn json_report(args: &Args, decoders: &Arc<Decoders>, silero: &Silero) -> Result
         build: reports::build(decoders.engine()),
         threads_requested: usize::from(args.threads.get()),
         threads_used: decoders.engine().threads(),
-        slowdown: args.slowdown,
+        slowdown: args.slowdown.get(),
         previews: Some(args.previews == cli::Switch::On),
         preview_margin: args.preview_margin,
         preview_wait: args.preview_wait,
@@ -276,6 +272,26 @@ fn max(times: &[ClockTime]) -> Option<ClockTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Brokkr refuses a value before it builds anything, and the script checks what is reported.
+    #[test]
+    fn the_bench_takes_the_same_slowdowns() {
+        let config = include_str!("../../../../brokkr.d/bench.toml");
+        let config: toml::Table = toml::from_str(config).expect("bench config");
+        let slowdown = &config["bench_params"]["replay"]["slowdown"];
+        let limit = |name: &str| slowdown[name].as_integer().expect(name);
+        for (text, taken) in [
+            (format!("{}.9", limit("min") - 1), false),
+            (limit("min").to_string(), true),
+            (limit("max").to_string(), true),
+            (format!("{}.1", limit("max")), false),
+        ] {
+            assert_eq!(Slowdown::parse(&text).is_ok(), taken, "{text}");
+        }
+        let script = include_str!("../../../../brokkr.d/bench_lib/report.lua");
+        let bound = format!("value >= {} and value <= {}", limit("min"), limit("max"));
+        assert!(script.contains(&bound), "{bound}");
+    }
 
     #[test]
     fn the_median_is_an_observed_time() {

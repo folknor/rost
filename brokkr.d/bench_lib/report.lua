@@ -99,7 +99,7 @@ function M.decode(stdout, family, older)
 end
 
 local function valid(field, value)
-    if field == "slowdown" then return time(value) and value >= 1 end
+    if field == "slowdown" then return time(value) and value >= 1 and value <= 100 end
     local check = checks[field] or uint
     if type(check) == "table" then return check[value] == true end
     return check(value)

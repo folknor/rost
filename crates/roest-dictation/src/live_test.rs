@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use roest::live::{Dropped, Kept, Snapshot};
@@ -34,7 +34,11 @@ const ENTER: &str = "\u{23ce}";
 struct Display {
     /// The newest text given: what will not change, and what still may.
     latest: (String, String),
+    /// When the driver sent the start.
     started: Instant,
+    /// How long after that it sent the newest text. Shown again when an earlier
+    /// dictation makes the text be drawn anew.
+    at: Duration,
     /// Terminal rows the live text takes up, 0 when it is not being drawn.
     rows: usize,
 }
@@ -148,22 +152,24 @@ fn layout(
 }
 
 impl Display {
-    fn new() -> Self {
+    fn new(started: Instant) -> Self {
         Self {
             latest: Default::default(),
-            started: Instant::now(),
+            started,
+            at: Duration::ZERO,
             rows: 0,
         }
     }
 
-    /// Draw the text so far in place of the last drawing.
-    fn show(&mut self, now: &Snapshot) {
+    /// Draw the text so far, which was sent at `at`, in place of the last drawing.
+    fn show(&mut self, now: &Snapshot, at: Instant) {
         let text = (
             printable(&now.committed_with(GAP_MARK)),
             printable(&now.tentative_with(GAP_MARK)),
         );
         if text != self.latest {
             self.latest = text;
+            self.at = at.saturating_duration_since(self.started);
             self.draw();
         }
     }
@@ -173,7 +179,7 @@ impl Display {
     /// which. Guessing extra rows can erase earlier results on terminals
     /// that clipped. Accept a stale fragment on terminals that reflow.
     fn draw(&mut self) {
-        let at = self.started.elapsed().as_secs_f32();
+        let at = self.at.as_secs_f32();
         let head = format!("{ON} {at:5.1}s  ");
         let (committed, tentative) = &self.latest;
         let (text, rows) = layout(&head, committed, tentative, terminal_size());
@@ -203,13 +209,32 @@ impl Display {
 }
 
 /// The screen: the dictation going on, and when each one still finishing ended.
-#[derive(Default)]
+///
+/// The terminal can hold up this thread for as long as it likes, so nothing is timed here. How far the live text has come and how long the final took go by when the driver sent the
+/// updates. How long the recording was goes by its audio, and the two can differ when the
+/// driver has had to catch up.
 struct Screen {
     display: Option<(u64, Display)>,
     ended: HashMap<u64, Instant>,
+    /// When the update being shown was sent. Before the first, when the screen was made.
+    sent: Instant,
 }
 
 impl Screen {
+    fn new(now: Instant) -> Self {
+        Self {
+            display: None,
+            ended: HashMap::new(),
+            sent: now,
+        }
+    }
+
+    /// The one way to show something that was sent.
+    fn show(&mut self, sent: Instant, present: impl FnOnce(&mut Self)) {
+        self.sent = sent;
+        present(self);
+    }
+
     fn active(&mut self, id: u64) -> Option<&mut Display> {
         self.display
             .as_mut()
@@ -228,12 +253,13 @@ impl Presentation for Screen {
         say(format_args!(
             "{GREEN}{ON} REC{RESET}  dictation {id}, speak now"
         ));
-        self.display = Some((id, Display::new()));
+        self.display = Some((id, Display::new(self.sent)));
     }
 
     fn text(&mut self, id: u64, view: &Snapshot) {
+        let sent = self.sent;
         if let Some(d) = self.active(id) {
-            d.show(view);
+            d.show(view, sent);
         }
     }
 
@@ -246,10 +272,10 @@ impl Presentation for Screen {
         say(format_args!("{DIM}  (listener cut {how}){RESET}"));
     }
 
-    fn ended(&mut self, id: u64, reason: Kept) {
-        self.ended.insert(id, Instant::now());
+    fn ended(&mut self, id: u64, reason: Kept, length: Duration) {
+        self.ended.insert(id, self.sent);
         if let Some(d) = self.take_active(id) {
-            end(d, Ok((id, reason)));
+            end(d, Ok((id, reason, length)));
         }
     }
 
@@ -273,16 +299,19 @@ impl Presentation for Screen {
     fn done(&mut self, id: u64, text: &roest::transcribe::FinalText, shown: Option<&Snapshot>) {
         let typed = crate::commands::to_type(text)
             .map_or_else(|| "(nothing to type)".to_owned(), |line| printable(&line));
-        let wait = self
-            .ended
-            .remove(&id)
-            .map_or(0.0, |when| when.elapsed().as_secs_f32());
+        let wait = self.ended.remove(&id).map_or_else(
+            || "final".to_owned(),
+            |ended| {
+                let wait = self.sent.saturating_duration_since(ended);
+                format!("final in {:.2}s", wait.as_secs_f32())
+            },
+        );
         if let Some((_, d)) = &mut self.display {
             d.release();
         }
         crate::stt::log_failures(id, text);
         say(format_args!(
-            "{YELLOW}{BELL}ding{RESET} {DIM}(final in {wait:.2}s){RESET} dictation {id}\n{ENTER}  {typed}"
+            "{YELLOW}{BELL}ding{RESET} {DIM}({wait}){RESET} dictation {id}\n{ENTER}  {typed}"
         ));
         // The live text the final replaced, where they differ.
         if let Some(shown) = shown {
@@ -332,10 +361,10 @@ pub fn run(config: &Config, driver: roest::live::Settings, stop: &crate::Stop) -
     let show = move || {
         // Also stops røst if this thread panics.
         let stop = display_stop;
-        let mut screen = Screen::default();
+        let mut screen = Screen::new(crate::clock::Clock::default().now());
         loop {
             use std::sync::mpsc::RecvTimeoutError;
-            let update = updates.recv_timeout(std::time::Duration::from_millis(50));
+            let update = updates.recv_sent(Some(Duration::from_millis(50)));
             // A blocked screen may still have to process the ending
             // that preceded this announcement. Leave it pending.
             if screen.display.is_none() {
@@ -350,7 +379,7 @@ pub fn run(config: &Config, driver: roest::live::Settings, stop: &crate::Stop) -
                 }
             }
             match update {
-                Ok(update) => screen.handle(&update),
+                Ok((sent, update)) => screen.show(sent, |screen| screen.handle(&update)),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
@@ -379,13 +408,13 @@ pub fn run(config: &Config, driver: roest::live::Settings, stop: &crate::Stop) -
 /// Ring, or say why nothing is typed. The final text and its "enter" come
 /// later, when the text is all there. Even a submit word can come from
 /// the last partial frame of a lost microphone.
-fn end(mut d: Display, ended: Result<(u64, Kept), Dropped>) {
+fn end(mut d: Display, ended: Result<(u64, Kept, Duration), Dropped>) {
     d.release();
     match ended {
-        Ok((dictation_id, reason)) => {
-            let took = d.started.elapsed().as_secs_f32();
+        Ok((dictation_id, reason, length)) => {
+            let length = length.as_secs_f32();
             say(format_args!(
-                "{YELLOW}{STOP} dictation {dictation_id} stopped after {took:.1}s: {reason} {BELL}ding{RESET}"
+                "{YELLOW}{STOP} dictation {dictation_id} stopped after {length:.1}s: {reason} {BELL}ding{RESET}"
             ));
         }
         Err(reason) => {
@@ -400,7 +429,7 @@ mod tests {
 
     #[test]
     fn earlier_results_redraw_the_newest_preview_in_order() {
-        let mut screen = Screen::default();
+        let mut screen = Screen::new(Instant::now());
         let output = crate::report::capture(|| crate::commands::overlap(&mut screen));
         let mut rest = output.as_str();
         for marker in [
@@ -431,6 +460,38 @@ mod tests {
         assert_eq!(output.matches("live: ").count(), 1);
         assert!(screen.ended.is_empty());
         assert!(screen.display.is_none());
+    }
+
+    /// Shown all at once, as after a terminal that was blocked.
+    #[test]
+    fn times_are_those_of_the_driver_and_the_audio() {
+        let start = Instant::now();
+        let mut screen = Screen::new(start);
+        let at = |seconds: f32| start + Duration::from_secs_f32(seconds);
+        let text = |word: &str| Snapshot {
+            tentative: word.into(),
+            ..Snapshot::default()
+        };
+        let output = crate::report::capture(|| {
+            screen.show(at(1.0), |s| s.started(1));
+            screen.show(at(2.5), |s| s.text(1, &text("one")));
+            // The driver caught up, so it took less time than the recording lasted.
+            let length = Duration::from_secs(7);
+            screen.show(at(3.0), |s| s.ended(1, Kept::Silence, length));
+            screen.show(at(4.0), |s| s.started(2));
+            screen.show(at(4.5), |s| s.text(2, &text("two")));
+            // Draws the text of the second again, which got no newer by that.
+            let last = roest::transcribe::FinalText::default();
+            screen.show(at(5.25), |s| s.done(1, &last, None));
+        });
+        for (time, count) in [
+            ("  1.5s", 1),
+            ("stopped after 7.0s", 1),
+            ("(final in 2.25s)", 1),
+            ("  0.5s", 2),
+        ] {
+            assert_eq!(output.matches(time).count(), count, "{time}: {output:?}");
+        }
     }
 
     #[test]

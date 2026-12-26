@@ -6,6 +6,7 @@ use tracing::debug;
 use super::dispatch::{Event, Phase};
 use super::wire::{Channel, Command, Reader, SAMPLE_BYTES, SampleSpec};
 use super::{Connection, Device, DeviceName, SetupError, Target};
+use crate::clock::Clock;
 
 /// Only a verified, uncorked recording can deliver samples.
 pub struct Recording {
@@ -74,8 +75,18 @@ impl Connection {
 }
 
 impl Recording {
-    /// Wait for recorded audio until `deadline`, as mono f32. `None`
-    /// means that the time is up.
+    pub(crate) fn clock(&self) -> &Clock {
+        self.connection.clock()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn on_clock(mut self, clock: Clock) -> Self {
+        self.connection = self.connection.on_clock(clock);
+        self
+    }
+
+    /// Wait for recorded audio until `deadline` on [`Self::clock`], as mono f32.
+    /// `None` means that the time is up.
     ///
     /// It is an error when the recording is over, or what comes next does not
     /// follow what came before: the stream was ended, suspended, or moved to

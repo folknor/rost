@@ -59,7 +59,7 @@ encoder-weights = { choices = ["as-stored", "f32"], default = "as-stored", help 
 audio-cache = { choices = ["f32", "bf16"], default = "f32", help = "the storage of the audio's keys and values, only for rost" }
 
 [bench_params.replay]
-slowdown = { number = true, min = 1, default = "1", help = "how many times longer each job takes on the clock" }
+slowdown = { number = true, min = 1, max = 100, default = "1", help = "how many times longer each job takes on the clock" }
 preview-margin = { integer = "u16", default = "100", help = "silence after preview audio in 20 ms encoder positions" }
 preview-wait = { integer = "u16", default = "8", help = "wait for agreement in 32 ms detector frames, 0 to show each guess" }
 vad = { from = "data.vad", default_only = true, help = "the speech detector" }
@@ -239,6 +239,10 @@ params.context = { choices = ["fit", "full"], default = "fit", help = "fit: what
 # the final text, cleaned as røst types it, which does not depend on timing. Timing fields with no
 # observations are null.
 #
+# All of these but `busy_us` go by when the driver sent an update. A thread that does nothing else
+# takes them, and a text that was replaced before it could take it never was on screen and is not
+# counted. A driver that falls so far behind that it refuses audio fails the replay.
+#
 # Each replay's `work` sums the same counters as transcribe across completed jobs, including
 # speculative ones. Interrupted jobs count toward jobs, busy_us and cancelled. `withdrawals`
 # counts decreases in bytes of the text shown while speaking. During speech, `words_erased` sums
@@ -251,11 +255,12 @@ params.previews = { choices = ["on", "off"], default = "on", help = "off: finals
 uses = ["speech", "replay"]
 script_file = "live.lua"
 description = "Replay a recording through the dictation driver many times"
-version = 4
+version = 5
 changelog = [
   { version = 2, note = "Shared screen observation and nullable timings" },
   { version = 3, note = "Runs on the dictation driver røst runs, always on its own audio clock: cleaned final text, the product's job order and cancellation. The unclocked replay and live-clock are gone" },
   { version = 4, note = "Since 2569791, WAV samples are divided by 32768. Earlier builds use 32767 for the same file, even under --commit, which can change the text digest." },
+  { version = 5, note = "Updates are timed when the driver sends them and taken by a thread of their own, no longer timed when the thread that delivers the audio gets to them. Audio that the driver refuses fails the replay, where delivery used to wait. withdrawals no longer counts changes after the end of the recording. Builds from before this measure the old way, even under --commit." },
 ]
 target = "rost-bench"
 profile = "release"

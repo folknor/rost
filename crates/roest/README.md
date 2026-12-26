@@ -208,7 +208,9 @@ fn dictate(microphone: impl Iterator<Item = Vec<f32>>) -> Result<()> {
                         (view.committed_with("[...]"), view.tentative_with("[...]"));
                     println!("{id}: {committed} | {tentative}");
                 }
-                Update::Ended { id, reason } => println!("{id}: stopped listening: {reason}"),
+                Update::Ended { id, reason, length } => {
+                    println!("{id}: stopped listening after {length:.1?}: {reason}");
+                }
                 Update::Done { id, text, .. } => {
                     for (piece, error) in text.failures() {
                         eprintln!("{id}: piece {piece} failed: {error}");
@@ -251,6 +253,8 @@ What to know when you build on it:
   lost because its updates were not. `Text` is always the whole text so far. If you have not read one
   before the next of the same dictation comes, you only get the newer one. All other updates wait for
   you, so drop the `Updates` if you stop reading for good.
+- To time the updates, use `Updates::recv_sent`, which also gives the time when the driver sent each. The
+  time when you read one says more about your reader. How long a recording was is in `Update::Ended`.
 - `Done` also has the text last shown before the end. The final text can differ from it, since it
   comes from a more thorough search.
 - `Dictation::cancel` drops a dictation by its `id`, until its `Done` is sent, also when audio is

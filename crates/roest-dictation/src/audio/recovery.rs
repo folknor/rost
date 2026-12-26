@@ -49,20 +49,16 @@ impl Recovery {
     }
 
     pub(crate) fn reopen(&mut self, stream: &mut AudioStream, stop: &Stop, until: Option<Instant>) {
+        let clock = Clock::default();
         self.retry(
             stop,
             || stream.reopen(stop),
             |pause| {
-                // A wake from the last frame may still be pending.
-                let end = Instant::now() + pause;
+                let end = clock.now() + pause;
                 let deadline = until.map_or(end, |limit| limit.min(end));
-                while !stop.requested() {
-                    let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                        break;
-                    };
-                    std::thread::park_timeout(left);
-                }
-                until.is_none_or(|limit| Instant::now() < limit)
+                // A wake from the last frame may still be pending, and does not end this.
+                clock.park_until(deadline, || stop.requested());
+                until.is_none_or(|limit| clock.now() < limit)
             },
         );
     }

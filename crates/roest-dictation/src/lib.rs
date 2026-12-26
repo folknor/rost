@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::thread::Thread;
 
 mod audio;
+mod clock;
 mod commands;
 mod config;
 mod devices;

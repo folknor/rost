@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::Update;
 
@@ -22,6 +22,9 @@ pub struct Outbox(Arc<Shared>);
 ///
 /// Read them at any pace. Of the texts of one dictation at most one waits, the newest: see
 /// [`Update::Text`]. Every other update waits until it is read.
+///
+/// Each update has the time when it was sent, which [`Self::recv_sent`] gives. Time them by
+/// that and not by when they are read, which can be much later.
 pub struct Updates(Arc<Shared>);
 
 #[derive(Default)]
@@ -34,7 +37,8 @@ struct Shared {
 
 #[derive(Default)]
 struct Queue {
-    updates: VecDeque<Update>,
+    /// With the time each was added.
+    updates: VecDeque<(Instant, Update)>,
     /// Where in `updates` the newest text is, if it still waits.
     text: Option<usize>,
     /// Nothing more comes.
@@ -45,24 +49,24 @@ struct Queue {
 
 impl Queue {
     /// Returns the text that this one replaces. The new one goes last, so that it never comes
-    /// before an update that was sent before it.
-    fn add(&mut self, update: Update) -> Option<Update> {
+    /// before an update that was sent before it, and with a time of its own.
+    fn add(&mut self, update: Update) -> Option<(Instant, Update)> {
         let mut replaced = None;
         if let Update::Text { id, .. } = &update {
             // Only the dictation going on gets texts. The last one of an earlier dictation
             // stays, since its `Done` names it.
             if let Some(at) = self.text.take()
-                && matches!(self.updates.get(at), Some(Update::Text { id: old, .. }) if old == id)
+                && matches!(self.updates.get(at), Some((_, Update::Text { id: old, .. })) if old == id)
             {
                 replaced = self.updates.remove(at);
             }
             self.text = Some(self.updates.len());
         }
-        self.updates.push_back(update);
+        self.updates.push_back((Instant::now(), update));
         replaced
     }
 
-    fn take(&mut self) -> Option<Update> {
+    fn take(&mut self) -> Option<(Instant, Update)> {
         let update = self.updates.pop_front()?;
         self.text = self.text.and_then(|at| at.checked_sub(1));
         Some(update)
@@ -103,19 +107,35 @@ impl Drop for Outbox {
 impl Updates {
     /// The next update, `None` once the driver has stopped.
     pub fn recv(&self) -> Option<Update> {
-        self.0
-            .changed
-            .wait_while(self.0.lock(), |queue| queue.waits())
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
+        self.recv_sent(None).ok().map(|(_, update)| update)
     }
 
     pub fn recv_timeout(&self, timeout: Duration) -> Result<Update, RecvTimeoutError> {
-        let (mut queue, _) = self
-            .0
-            .changed
-            .wait_timeout_while(self.0.lock(), timeout, |queue| queue.waits())
-            .unwrap_or_else(PoisonError::into_inner);
+        self.recv_sent(Some(timeout)).map(|(_, update)| update)
+    }
+
+    /// The next update and when the driver sent it. Without a timeout it waits until there is one
+    /// or the driver has stopped, and never fails with [`RecvTimeoutError::Timeout`].
+    ///
+    /// These are times of the driver's work, not of the speech. A driver that catches up on audio
+    /// that waited handles it faster than it was spoken. How long a recording was is in
+    /// [`Update::Ended`].
+    pub fn recv_sent(
+        &self,
+        timeout: Option<Duration>,
+    ) -> Result<(Instant, Update), RecvTimeoutError> {
+        let (queue, changed) = (self.0.lock(), &self.0.changed);
+        let mut queue = match timeout {
+            None => changed
+                .wait_while(queue, |queue| queue.waits())
+                .unwrap_or_else(PoisonError::into_inner),
+            Some(timeout) => {
+                changed
+                    .wait_timeout_while(queue, timeout, |queue| queue.waits())
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0
+            }
+        };
         queue.take().ok_or(if queue.closed {
             RecvTimeoutError::Disconnected
         } else {
@@ -125,7 +145,8 @@ impl Updates {
 
     pub fn try_recv(&self) -> Result<Update, TryRecvError> {
         let mut queue = self.0.lock();
-        queue.take().ok_or(if queue.closed {
+        let next = queue.take().map(|(_, update)| update);
+        next.ok_or(if queue.closed {
             TryRecvError::Disconnected
         } else {
             TryRecvError::Empty
@@ -173,6 +194,7 @@ mod tests {
         Update::Ended {
             id,
             reason: Kept::Silence,
+            length: Duration::ZERO,
         }
     }
 
@@ -230,6 +252,39 @@ mod tests {
         assert!(matches!(updates.try_recv(), Ok(Update::Ended { .. })));
         outbox.send(text(second, "4"));
         assert_eq!(unread(&updates), ["4"]);
+    }
+
+    #[test]
+    fn an_update_has_the_time_it_was_sent_however_late_it_is_read() {
+        // A coarse clock shows the same time for a while.
+        let tick = || {
+            let before = Instant::now();
+            loop {
+                let now = Instant::now();
+                if now > before {
+                    return now;
+                }
+            }
+        };
+        let (outbox, updates) = outbox();
+        let id = DictationId::first();
+        outbox.send(text(id, "a"));
+        let replacing = tick();
+        outbox.send(ended(id));
+        outbox.send(text(id, "a b"));
+        let sent = Instant::now();
+        drop(outbox);
+        tick();
+        let (first, update) = updates.recv_sent(None).expect("the end");
+        assert!(matches!(update, Update::Ended { .. }));
+        // The time of the text is that of the newest, not of the one it replaced.
+        let (second, update) = updates.recv_sent(Some(Duration::ZERO)).expect("the text");
+        assert!(matches!(update, Update::Text { .. }));
+        assert!(replacing <= first && first <= second && second <= sent);
+        assert_eq!(
+            updates.recv_sent(None).err(),
+            Some(RecvTimeoutError::Disconnected)
+        );
     }
 
     #[test]

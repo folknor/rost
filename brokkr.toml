@@ -182,6 +182,60 @@ test_code = "skip"
 pattern = '\benv::var\b|\bcrate::(?:\{[^}]*?)?\benv\b'
 message = "Read the variable in one of the files this rule excludes, and pass the value on"
 
+# Whatever decides something by the time is given it, so that a test can choose it. Each file left out
+# says why it has a clock of its own: the program's clock, the time an update is sent, a stopwatch
+# around a job or a kernel, how long an idle thread looks for work, and the replay's clock. The other
+# benchmarks are not among the paths, since timing work is all they do.
+#
+# This finds the usual spellings and no alias.
+[[textlint]]
+name = "time-is-read-in-few-places"
+paths = [
+  "crates/roest-whisper/src/**/*.rs", "crates/roest/src/**/*.rs", "crates/roest-dictation/src/**/*.rs",
+  "crates/rost-bench/src/live/**/*.rs",
+]
+exclude = [
+  "crates/roest-whisper/src/bench/kernel.rs",
+  "crates/roest-whisper/src/pool/loan.rs",
+  "crates/roest/src/live/dictation/outbox.rs",
+  "crates/roest/src/live/dictation/worker.rs",
+  "crates/roest-dictation/src/clock.rs",
+  "crates/rost-bench/src/live/clock.rs",
+]
+region = "code"
+test_code = "skip"
+pattern = '\b(?:Instant|SystemTime)\s*::\s*now\b|\bclock_gettime\b|\.\s*elapsed\s*\('
+must_scan = [
+  "crates/roest-whisper/src/pool.rs", "crates/roest/src/live/dictation.rs",
+  "crates/roest-dictation/src/audio/reader.rs", "crates/roest-dictation/src/live_test.rs",
+  "crates/roest-dictation/src/ydotool.rs", "crates/rost-bench/src/live/mod.rs",
+]
+message = "Take the time as a value, from the caller or from crate::clock::Clock in the program"
+
+# A sleep cannot be woken and a test has to sit through it. Waiting for an event up to a limit, as
+# `recv_timeout` and the limits of a socket do, is no sleep and is allowed. sink.rs waits in a signal
+# handler, where nothing else may be called.
+[[textlint]]
+name = "sleeping-is-done-in-few-places"
+paths = [
+  "crates/roest-whisper/src/**/*.rs", "crates/roest/src/**/*.rs", "crates/roest-dictation/src/**/*.rs",
+  "crates/rost-bench/src/live/**/*.rs",
+]
+exclude = [
+  "crates/roest-dictation/src/clock.rs",
+  "crates/roest-dictation/src/sink.rs",
+  "crates/rost-bench/src/live/clock.rs",
+]
+region = "code"
+test_code = "skip"
+pattern = '\bthread\s*::\s*(?:\{[^}]*?)?\bsleep\b|(?:^|[^.\w])sleep\s*\(|\bpark_timeout\b|\blibc\s*::\s*poll\b'
+must_scan = [
+  "crates/roest-whisper/src/pool/loan.rs", "crates/roest/src/live/dictation.rs",
+  "crates/roest-dictation/src/audio.rs", "crates/roest-dictation/src/audio/recovery.rs",
+  "crates/roest-dictation/src/ydotool.rs",
+]
+message = "Wait for an event, or let crate::clock wait in the program"
+
 # The updates of the driver have a queue of their own, `live/dictation/outbox.rs`, which says why it needs no limit.
 [[textlint]]
 name = "live-channels-have-limits"

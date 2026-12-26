@@ -104,7 +104,8 @@ pub(crate) fn log() -> io::Result<Sink<Vec<u8>>> {
 
 /// Give the log thread up to a fifth of a second to write what waits. Normally
 /// it needs far less, and with a blocked stderr no time would be enough. Takes
-/// no lock and allocates nothing, so a signal handler can call it.
+/// no lock and allocates nothing, so a signal handler can call it. It counts its
+/// waits and reads no clock, since a handler could not be given another one.
 pub(crate) fn settle() {
     for _ in 0..20 {
         if UNWRITTEN.load(Ordering::SeqCst) == 0 {

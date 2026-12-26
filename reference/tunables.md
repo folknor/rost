@@ -65,9 +65,10 @@ hand. `Frames` of `roest` are detector frames of 32 ms, and those of
 | `AUDIO_BUDGET` | `30 * SAMPLE_RATE` | `roest/src/live/dictation.rs` | Samples that wait for the driver before audio is refused |
 | `MIN_CHARGE` | `SAMPLE_RATE / 50` | `roest/src/live/dictation.rs` | Least that a chunk counts for, 20 ms |
 | `FIRST_AUDIO_TIMEOUT` | `Duration::from_secs(5)` | `roest-dictation/src/audio.rs` | Time to the first audio of an opened microphone |
-| `NO_AUDIO_TIMEOUT` | `Duration::from_secs(2)` | `roest-dictation/src/audio.rs` | Time between deliveries |
+| `NO_AUDIO_TIMEOUT` | `Duration::from_secs(2)` | `roest-dictation/src/audio.rs` | Time between whole frames, while the machine is awake |
 | `CHANNEL_CHUNKS` | `(8 * crate::SAMPLE_RATE).div_ceil(crate::CHUNK_SAMPLES).next_power_of_two()` | `roest-dictation/src/audio.rs` | Frames that wait for the main loop, 256 |
-| `PRECISE` | `Duration::from_micros(10)` | `roest-dictation/src/audio.rs` | Uncertainty at which a reading of the clocks is good enough. At most three are taken |
+| `LOST_WAKE` | `Duration::from_secs(2)` | `roest-dictation/src/audio.rs` | How long the main loop parks before it looks by itself for what it was not woken for |
+| `PRECISE` | `Duration::from_micros(10)` | `roest-dictation/src/clock.rs` | Uncertainty at which a reading of the clocks is good enough. At most three are taken |
 | `WAITING` | `(60 * crate::SAMPLE_RATE).div_ceil(crate::CHUNK_SAMPLES)` | `roest-dictation/src/audio/dump.rs` | Frames that the dump may be behind |
 | `FIRST_PAUSE` | `Duration::from_secs(2)` | `roest-dictation/src/audio/recovery.rs` | Pause between attempts to open a microphone |
 | `MAX_PAUSE` | `Duration::from_secs(16)` | `roest-dictation/src/audio/recovery.rs` | Longest pause for one that opens and gives no lasting sound |
@@ -97,6 +98,7 @@ hand. `Frames` of `roest` are detector frames of 32 ms, and those of
 | `WAKE_PROBE_PRINT_THRESHOLD` | `0.01` | `roest-dictation/src/commands/probe.rs` | `probe-wakeword` prints scores above this, and every rise of a word |
 | `FRAMES` | `30` | `roest-dictation/src/vad.rs` | Frames of each synthetic input |
 | `ROLL` | `8` | `rost-bench/src/windows.rs` | Frames that the benchmark `windows` keeps around speech |
+| `MAX` | `100.0` | `rost-bench/src/live/clock.rs` | Largest slowdown of the benchmark `live`. `brokkr.d` has it too, and a test compares them |
 
 ## Recording times and ending words
 

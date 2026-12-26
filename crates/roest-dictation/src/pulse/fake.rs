@@ -3,6 +3,7 @@ use std::thread::JoinHandle;
 use super::discover::COOKIE_LENGTH;
 use super::wire::{Channel, Command, Message, SampleSpec, Sequence, UNSET, Writer};
 use super::*;
+use crate::clock::Clock;
 use anyhow::{Result, bail, ensure};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -39,8 +40,8 @@ pub(super) fn connected<T: Send + 'static>(
         fake.expect(Command::SetClientName, |w| w.u32(1))?;
         server(fake)
     });
-    let connection =
-        Connection::handshake(ours, &[0; COOKIE_LENGTH], Instant::now() + SERVER_LIMIT)?;
+    let deadline = Instant::now() + SERVER_LIMIT;
+    let connection = Connection::handshake(ours, &[0; COOKIE_LENGTH], Clock::default(), deadline)?;
     Ok((connection, thread))
 }
 

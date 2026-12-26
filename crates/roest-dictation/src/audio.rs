@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use tracing::{error, info};
 
 use crate::Stop;
+use crate::clock::{self, Clock};
 use crate::config::DeviceChoice;
 use crate::devices::{self, OpenError};
 use crate::pulse::{self, Connection, Device, Direction, Recording, Target};
@@ -15,6 +16,7 @@ use crate::sink::Sink;
 
 mod dump;
 mod open;
+mod reader;
 mod recovery;
 pub(crate) use dump::check_dump_name;
 pub(crate) use recovery::Recovery;
@@ -64,7 +66,7 @@ impl std::error::Error for AudioError {
 }
 
 // Keep capture watchdogs internal until hardware needs different budgets.
-// Capture::read already accepts timing and a clock for deterministic tests.
+// Capture::read already accepts timing, and a connection with its clock, for deterministic tests.
 
 /// How long a device that has just been opened has to deliver audio. A
 /// Bluetooth headset first has to switch its microphone on.
@@ -73,6 +75,10 @@ const FIRST_AUDIO_TIMEOUT: Duration = Duration::from_secs(5);
 /// A working microphone delivers audio many times per second, silent or not.
 /// After this long without a complete frame, it is considered lost.
 const NO_AUDIO_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long the listening thread parks before it looks by itself for what it was not
+/// woken for, such as a panic of the capture thread before its last wake.
+const LOST_WAKE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy)]
 struct CaptureTiming {
@@ -213,190 +219,43 @@ impl Capture {
     }
 
     fn recv(&mut self, stop: &Stop) -> Result<Vec<f32>, AudioError> {
-        self.recv_with(stop, std::thread::park_timeout)
-    }
-
-    fn recv_with(
-        &mut self,
-        stop: &Stop,
-        mut wait: impl FnMut(Duration),
-    ) -> Result<Vec<f32>, AudioError> {
-        loop {
-            if stop.requested() {
+        match wait_for(&self.receiver, stop, clock::park) {
+            Waited::Received(chunk) => Ok(chunk),
+            Waited::Stopped => {
                 self.socket.stop();
-                return Err(AudioError::Ended);
+                Err(AudioError::Ended)
             }
-            match self.receiver.try_recv() {
-                Ok(chunk) => return Ok(chunk),
-                // Both Stop and the producer unpark the opening thread. The
-                // timeout also covers a producer panic before the last wake.
-                Err(TryRecvError::Empty) => wait(NO_AUDIO_TIMEOUT),
-                Err(TryRecvError::Disconnected) => {
-                    if let Some((tail, reason)) = self.join() {
-                        self.ended = Some(reason);
-                        if !tail.is_empty() {
-                            return Ok(tail);
-                        }
+            Waited::Disconnected => {
+                if let Some((tail, reason)) = self.join() {
+                    self.ended = Some(reason);
+                    if !tail.is_empty() {
+                        return Ok(tail);
                     }
-                    return Err(self.ended.clone().unwrap_or(AudioError::Ended));
                 }
+                Err(self.ended.clone().unwrap_or(AudioError::Ended))
             }
         }
     }
 }
 
-/// Linux boot time minus monotonic time is cumulative time asleep. The boot
-/// reading is bracketed, so the truth is always between the two bounds. A
-/// scheduling delay moves them apart, but can never look like a suspend.
-#[derive(Clone, Copy)]
-struct CaptureTime {
-    boot: Duration,
-    least_sleep: Duration,
-    most_sleep: Duration,
+enum Waited<T> {
+    Received(T),
+    Stopped,
+    Disconnected,
 }
 
-impl CaptureTime {
-    fn read() -> Result<Self> {
-        let before = clock_time(libc::CLOCK_MONOTONIC)?;
-        let boot = clock_time(libc::CLOCK_BOOTTIME)?;
-        let after = clock_time(libc::CLOCK_MONOTONIC)?;
-        Ok(Self {
-            boot,
-            least_sleep: boot.saturating_sub(after),
-            most_sleep: boot.saturating_sub(before),
-        })
-    }
-
-    fn doubt(&self) -> Duration {
-        self.most_sleep.saturating_sub(self.least_sleep)
-    }
-}
-
-/// The most precise of up to three readings. A machine so busy that all three
-/// are vague is no reason to end a recording: a suspend shorter than the doubt
-/// goes unseen here, and the next precise reading still finds it.
-fn capture_time() -> Result<CaptureTime> {
-    // Well below one 16 kHz sample period, even across two readings.
-    const PRECISE: Duration = Duration::from_micros(10);
-
-    let mut best = CaptureTime::read()?;
-    for _ in 0..2 {
-        if best.doubt() <= PRECISE {
-            break;
-        }
-        let again = CaptureTime::read()?;
-        if again.doubt() < best.doubt() {
-            best = again;
+/// Wait for the capture thread, on the thread that the stop unparks. The capture
+/// thread unparks it too, after each send and after it has dropped its sender. A wake
+/// between the look and the parking is kept by the thread, so none is missed.
+fn wait_for<T>(from: &Receiver<T>, stop: &Stop, mut park: impl FnMut(Duration)) -> Waited<T> {
+    while !stop.requested() {
+        match from.try_recv() {
+            Ok(received) => return Waited::Received(received),
+            Err(TryRecvError::Empty) => park(LOST_WAKE),
+            Err(TryRecvError::Disconnected) => return Waited::Disconnected,
         }
     }
-    Ok(best)
-}
-
-fn clock_time(id: libc::clockid_t) -> Result<Duration> {
-    let mut time = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: time is valid writable storage for the clock reading.
-    if unsafe { libc::clock_gettime(id, &mut time) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("Read the Linux capture clock");
-    }
-    Ok(Duration::new(
-        u64::try_from(time.tv_sec)?,
-        u32::try_from(time.tv_nsec)?,
-    ))
-}
-
-/// The socket uses Instant, which pauses during suspend. The capture clock
-/// also catches a gap when audio is already queued by the time we resume.
-struct Watchdog {
-    socket: Instant,
-    capture: Duration,
-    timeout: Duration,
-}
-
-impl Watchdog {
-    fn arm(now: Duration, timeout: Duration) -> Self {
-        Self {
-            socket: Instant::now() + timeout,
-            capture: now + timeout,
-            timeout,
-        }
-    }
-
-    fn expired(&self, now: Duration) -> bool {
-        now >= self.capture || Instant::now() >= self.socket
-    }
-}
-
-/// Return the last partial frame and the reason capture ended.
-fn read_audio(
-    recording: &mut Recording,
-    sender: &Sender<Vec<f32>>,
-    main: &Thread,
-    timing: CaptureTiming,
-    baseline: CaptureTime,
-    clock: impl Fn() -> Result<CaptureTime>,
-) -> (Vec<f32>, AudioError) {
-    let mut frames = FrameBuffer::default();
-    let lost = |error: anyhow::Error| AudioError::Lost(Arc::new(error));
-    // Keep the tightest upper bound for the whole recording. Never rebase
-    // on resume, even when a packet only completes a partial sample or frame.
-    let mut most_sleep = baseline.most_sleep;
-    let mut checked_time = || -> Result<Duration> {
-        let now = clock()?;
-        anyhow::ensure!(
-            now.least_sleep <= most_sleep,
-            "System suspended during capture"
-        );
-        most_sleep = most_sleep.min(now.most_sleep);
-        Ok(now.boot)
-    };
-    let start = match checked_time() {
-        Ok(now) => now,
-        Err(e) => return (Vec::new(), lost(e)),
-    };
-    let mut watchdog = Watchdog::arm(start, timing.first);
-    let gap = loop {
-        let audio = match recording.next(watchdog.socket) {
-            Ok(Some(audio)) => audio,
-            Ok(None) => break AudioError::TimedOut(watchdog.timeout),
-            Err(e) => break lost(e),
-        };
-        let now = match checked_time() {
-            Ok(now) => now,
-            Err(e) => break lost(e),
-        };
-        if watchdog.expired(now) {
-            break AudioError::TimedOut(watchdog.timeout);
-        }
-        // Where such a sample is, there was sound that nobody has, so it is a gap like any other.
-        // Silence in its place would pass for a working microphone, and if a filter of the server
-        // is stuck on it, only opening the stream again can help.
-        let bad = roest::audio::check(&audio).err();
-        let mut rest = &audio[..bad.map_or(audio.len(), |bad| bad.at)];
-        let mut prior = frames.tail().len();
-        while let Some(frame) = frames.next(&mut rest) {
-            match sender.try_send(frame.to_vec()) {
-                Ok(()) => {
-                    main.unpark();
-                    prior = 0;
-                    watchdog = Watchdog::arm(now, timing.idle);
-                }
-                Err(TrySendError::Disconnected(_)) => return (Vec::new(), AudioError::Ended),
-                Err(TrySendError::Full(mut rejected)) => {
-                    // Keep any prefix accepted from the previous packet.
-                    rejected.truncate(prior);
-                    return (rejected, AudioError::TooSlow);
-                }
-            }
-        }
-        if let Some(bad) = bad {
-            let error = anyhow::Error::new(bad);
-            break lost(error.context("The sound server sent something else than sound"));
-        }
-    };
-    (frames.tail().to_vec(), gap)
+    Waited::Stopped
 }
 
 #[cfg(test)]

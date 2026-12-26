@@ -44,9 +44,29 @@ const SPIN: Duration = Duration::from_millis(2);
 /// How long it, or a caller waiting for the last worker, does so without yielding its core.
 const SPIN_HARD: Duration = Duration::from_micros(50);
 
-// These waits bridge work on the same pool. Tune them together against worker
-// wake latency and idle CPU use before exposing independent caller controls.
+/// How long threads keep looking for what they wait for outside a phase. What ends a wait, and
+/// so what makes it safe, never depends on it. Zero means to sleep at once.
+///
+/// These waits bridge work on the same pool. Tune them together against worker wake latency and
+/// idle CPU use before giving programs a say.
+#[derive(Clone, Copy)]
+pub(super) struct Waits {
+    /// See [`SPIN_HARD`].
+    pub(super) hard: Duration,
+    /// See [`SPIN`].
+    pub(super) idle: Duration,
+}
 
+impl Default for Waits {
+    fn default() -> Self {
+        Self {
+            hard: SPIN_HARD,
+            idle: SPIN,
+        }
+    }
+}
+
+/// Between two phases a thread never sleeps, so this counts and reads no clock.
 const YIELD_AFTER_SPINS: usize = 4096;
 
 pub(super) type Task<'a> = dyn Fn(usize) + Sync + 'a;
@@ -258,6 +278,7 @@ struct Shared {
     idle: Parking,
     /// For the caller, until the workers inside have left.
     leaving: Parking,
+    waits: Waits,
     shutdown: AtomicBool,
 }
 
@@ -296,7 +317,7 @@ impl Shared {
         let mut waiting_since = None;
         // Only this condition ends it. `Parking` just saves the processor time.
         while !empty() {
-            if waiting_since.get_or_insert_with(Instant::now).elapsed() > SPIN_HARD {
+            if waiting_since.get_or_insert_with(Instant::now).elapsed() >= self.waits.hard {
                 self.leaving.wait_until(empty);
             } else {
                 std::hint::spin_loop();
@@ -386,13 +407,13 @@ impl Worker {
                 std::hint::spin_loop();
             }
             let idle = idle_since.get_or_insert_with(Instant::now).elapsed();
-            if idle > SPIN {
+            if idle >= shared.waits.idle {
                 shared.idle.wait_until(|| {
                     shared.shutdown.load(Ordering::Relaxed)
                         || shared.word(Ordering::Relaxed).wants(last)
                 });
                 idle_since = None;
-            } else if idle > SPIN_HARD {
+            } else if idle >= shared.waits.hard {
                 thread::yield_now();
             }
         }
@@ -464,7 +485,7 @@ impl Lender {
     /// How many workers there can be.
     pub(super) const MOST: Bits = Word::INSIDE;
 
-    pub(super) fn new() -> Self {
+    pub(super) fn new(waits: Waits) -> Self {
         Self {
             shared: Arc::new(Shared {
                 word: AtomicWord::new(0),
@@ -474,6 +495,7 @@ impl Lender {
                 panic: PanicSlot::default(),
                 idle: Parking::default(),
                 leaving: Parking::default(),
+                waits,
                 shutdown: AtomicBool::new(false),
             }),
             done: Vec::new(),
@@ -676,7 +698,7 @@ mod tests {
 
     /// Runs `test` with a team of its own, which it can look into.
     fn with_team(workers: usize, test: impl FnOnce(&Lender)) {
-        let mut lender = Lender::new();
+        let mut lender = Lender::new(Waits::default());
         let team = (0..workers).map(|_| lender.add_worker()).collect();
         run_team(&lender, team, || test(&lender));
     }
@@ -714,7 +736,7 @@ mod tests {
     #[test]
     fn a_worker_that_is_too_late_stays_out() {
         // No thread runs the worker, so it is late for everything.
-        let mut lender = Lender::new();
+        let mut lender = Lender::new(Waits::default());
         let worker = lender.add_worker();
         let shared = &*lender.shared;
         let seen = Mutex::new(None);
@@ -741,7 +763,7 @@ mod tests {
     #[test]
     fn a_worker_does_not_join_a_region_twice() {
         const ROUNDS: usize = 500;
-        let mut lender = Lender::new();
+        let mut lender = Lender::new(Waits::default());
         let worker = lender.add_worker();
         let shared = &*lender.shared;
         let still_open = thread::scope(|scope| {
@@ -786,7 +808,8 @@ mod tests {
                             1 => {
                                 let line = &lender.done[0].0;
                                 wait_until(|| line.load(Ordering::Acquire) & FAILED != 0);
-                                // Usually long enough for the caller to go on, if it did.
+                                // Usually long enough for the caller to go on, if it did. Nothing
+                                // can be waited for instead, since it must not happen.
                                 thread::sleep(Duration::from_millis(20));
                                 left.store(true, Ordering::Relaxed);
                             }

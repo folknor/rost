@@ -54,7 +54,7 @@ pub(crate) trait Presentation {
     fn started(&mut self, id: u64);
     fn text(&mut self, _id: u64, _view: &roest::live::Snapshot) {}
     fn cut(&mut self, id: u64, end: usize, forced: bool);
-    fn ended(&mut self, id: u64, reason: roest::live::Kept);
+    fn ended(&mut self, id: u64, reason: roest::live::Kept, length: std::time::Duration);
     fn abandoned(&mut self, id: u64, reason: roest::live::Dropped);
     fn done(
         &mut self,
@@ -69,7 +69,7 @@ pub(crate) trait Presentation {
             Update::Started { id } => self.started(id.get()),
             Update::Text { id, view } => self.text(id.get(), view),
             Update::Cut { id, range, forced } => self.cut(id.get(), range.end, *forced),
-            Update::Ended { id, reason } => self.ended(id.get(), *reason),
+            Update::Ended { id, reason, length } => self.ended(id.get(), *reason, *length),
             Update::Abandoned { id, reason } => {
                 log_abandonment(id.get(), *reason);
                 self.abandoned(id.get(), *reason);
@@ -103,18 +103,19 @@ pub(crate) fn overlap(command: &mut impl Presentation) {
         pieces: vec![PieceText::Text(word.into())],
     };
     let first = preview("draft");
+    let length = std::time::Duration::from_millis(3200);
     command.started(1);
     command.text(1, &first);
     command.cut(1, crate::SAMPLE_RATE, false);
-    command.ended(1, Kept::Silence);
+    command.ended(1, Kept::Silence, length);
     command.started(2);
-    command.ended(2, Kept::Limit);
+    command.ended(2, Kept::Limit, length);
     command.started(3);
     let latest = preview("latest");
     command.text(3, &latest);
     command.done(1, &final_text("first"), Some(&first));
     command.abandoned(2, Dropped::Cancelled);
-    command.ended(3, Kept::Silence);
+    command.ended(3, Kept::Silence, length);
     command.done(3, &final_text("latest"), Some(&latest));
 }
 
