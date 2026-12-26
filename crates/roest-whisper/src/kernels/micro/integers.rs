@@ -3,9 +3,10 @@ use crate::kernels::q5_0::{QUAD, activation_scales};
 
 use super::math::size_of;
 entry! {
-    /// Adds to `sums`, one for each input, the products of the input with the rows in
+    /// Accumulate from zero for the first slice, from the previous sums for later slices of
     /// `groups`. The input view starts at the first block of these groups.
     integer_products => integer_products_body(
+        start: bool,
         inputs: BlockRows<'_>, groups: &[Group], sums: &mut [[f32; GROUP]]
     )
 }
@@ -30,12 +31,13 @@ entry! {
 #[inline(always)]
 fn integer_products_body<S: Simd>(
     s: S,
+    start: bool,
     inputs: BlockRows<'_>,
     groups: &[Group],
     sums: &mut [[f32; GROUP]],
 ) {
     in_tiles!(sums, S::INTEGER_INPUTS, [1 2 3 4], |T, first, rest| {
-        integer_tile::<S, T>(s, inputs, first, groups, rest);
+        integer_tile::<S, T>(s, inputs, first, groups, rest, start);
     });
 }
 
@@ -46,13 +48,16 @@ fn integer_tile<S: Simd, const T: usize>(
     first: usize,
     groups: &[Group],
     sums: &mut [[f32; GROUP]],
+    start: bool,
 ) {
     let sums = sums.first_chunk_mut::<T>().expect("a sum for each input");
     let mut input = [inputs.row_start(first); T];
     let mut totals = [s.splat(0.0); T];
     for t in 0..T {
         input[t] = &inputs.row_start(first + t)[..groups.len()];
-        totals[t] = s.load(&sums[t]);
+        if !start {
+            totals[t] = s.load(&sums[t]);
+        }
     }
     for (b, group) in groups.iter().enumerate() {
         let mut narrow = [s.integers(0); T];

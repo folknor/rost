@@ -2,9 +2,9 @@ use super::*;
 use crate::kernels::buffer::Lines;
 
 entry! {
-    /// Adds to `sums`, one for each input, the products of the input with the weights in `panel`, a
-    /// line for each column.
-    float_products => float_products_body(inputs: Rows<'_>, panel: &[Line], sums: &mut [[f32; LINE]])
+    /// Accumulate one slice of the product, starting from zero for the first slice. A
+    /// panel contains one line per column.
+    float_products => float_products_body(start: bool, inputs: Rows<'_>, panel: &[Line], sums: &mut [[f32; LINE]])
 }
 /// Inputs that the float kernel takes at once: as many as the 16 registers have room for.
 pub(in crate::kernels) const FLOAT_INPUTS: usize = 6;
@@ -68,9 +68,20 @@ pub(in crate::kernels) fn float_tiles<S: Simd, U: Unit>(
     panel: Panel<'_, U>,
     sums: &mut [[f32; LINE]],
 ) {
+    accumulate_tiles(s, inputs, panel, sums, false);
+}
+
+#[inline(always)]
+fn accumulate_tiles<S: Simd, U: Unit>(
+    s: S,
+    inputs: Rows<'_>,
+    panel: Panel<'_, U>,
+    sums: &mut [[f32; LINE]],
+    start: bool,
+) {
     assert_eq!(inputs.count(), sums.len());
     in_tiles!(sums, FLOAT_INPUTS, [1 2 3 4 5 6], |T, first, rest| {
-        float_tile::<S, U, T>(s, inputs, first, panel, rest);
+        accumulate::<S, U, T>(s, inputs, first, panel, rest, start);
     });
 }
 
@@ -82,6 +93,18 @@ pub(in crate::kernels) fn float_tile<S: Simd, U: Unit, const T: usize>(
     panel: Panel<'_, U>,
     sums: &mut [[f32; LINE]],
 ) {
+    accumulate::<S, U, T>(s, inputs, first, panel, sums, false);
+}
+
+#[inline(always)]
+fn accumulate<S: Simd, U: Unit, const T: usize>(
+    s: S,
+    inputs: Rows<'_>,
+    first: usize,
+    panel: Panel<'_, U>,
+    sums: &mut [[f32; LINE]],
+    start: bool,
+) {
     assert!(panel.fits(inputs.width()));
     let sums = sums.first_chunk_mut::<T>().expect("a sum for each input");
     let mut input = [std::ptr::null(); T];
@@ -89,9 +112,11 @@ pub(in crate::kernels) fn float_tile<S: Simd, U: Unit, const T: usize>(
     let mut high = low;
     for t in 0..T {
         input[t] = inputs.row(first + t).as_ptr();
-        let (halves, _) = sums[t].as_chunks();
-        low[t] = s.load(&halves[0]);
-        high[t] = s.load(&halves[1]);
+        if !start {
+            let (halves, _) = sums[t].as_chunks();
+            low[t] = s.load(&halves[0]);
+            high[t] = s.load(&halves[1]);
+        }
     }
     let mut k = 0;
     for segment in 0..panel.segments {
@@ -116,8 +141,14 @@ pub(in crate::kernels) fn float_tile<S: Simd, U: Unit, const T: usize>(
 }
 
 #[inline(always)]
-fn float_products_body<S: Simd>(s: S, inputs: Rows<'_>, panel: &[Line], sums: &mut [[f32; LINE]]) {
-    float_tiles(s, inputs, Panel::dense(panel), sums);
+fn float_products_body<S: Simd>(
+    s: S,
+    start: bool,
+    inputs: Rows<'_>,
+    panel: &[Line],
+    sums: &mut [[f32; LINE]],
+) {
+    accumulate_tiles(s, inputs, Panel::dense(panel), sums, start);
 }
 
 /// The products of each input with one panel of keys, times `scale`. They replace the line `panel` of

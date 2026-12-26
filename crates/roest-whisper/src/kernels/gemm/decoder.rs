@@ -164,10 +164,9 @@ fn floats(depth: usize, weights: &[Line], input: Rows<'_>, mut to: Finish<'_, '_
         let (sums, _) = sums.as_chunks_mut::<LINE>();
         for at in to.panels(LINE) {
             let panel = &weights[at / LINE * cols..][..cols];
-            sums.fill([0.0; LINE]);
             for (i, panel) in panel.chunks(depth).enumerate() {
                 let input = input.columns(i * depth, panel.len());
-                micro::float_products(to.isa, input, panel, sums);
+                micro::float_products(to.isa, i == 0, input, panel, sums);
             }
             to.panel(at, sums);
         }
@@ -186,13 +185,13 @@ fn integers(depth: usize, groups: &[Packed], inputs: BlockRows<'_>, mut to: Fini
                 to.panel(at, sums);
                 continue;
             }
-            sums.fill([0.0; GROUP]);
             for (i, packed) in panel.chunks(depth).enumerate() {
                 let skip = i * depth;
                 buffer::with_groups(packed.len(), |groups| {
                     micro::unpack(to.isa, packed, groups);
                     micro::integer_products(
                         to.isa,
+                        i == 0,
                         inputs.starting_at(0, Blocks(skip)),
                         groups,
                         sums,

@@ -124,7 +124,10 @@ impl Schedule {
 
 impl Compute {
     /// Cuts an encoder window of `count` positions into loops. The caller can be asked whether to stop
-    /// before each.
+    /// before each. Keep loops nearly equal even if that gives some bands an extra panel.
+    /// At 1372 positions, cutting at 24, 26 and 36 panels instead of 28, 29 and 29 saved
+    /// about 1% or less on the feed-forward products on a 5900X with 12 threads,
+    /// and put 23% more positions between questions in the longest loop.
     pub(crate) fn band_loops(&self, count: usize) -> impl ExactSizeIterator<Item = usize> + use<> {
         let plan = self.schedule;
         shares(count, count.div_ceil(plan.loop_rows))

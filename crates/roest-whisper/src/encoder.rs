@@ -3,7 +3,9 @@
 use crate::ContextLength;
 use crate::cancel::Cancel;
 use crate::error::{Error, Result};
-use crate::kernels::{AudioCache, CacheFormat, Compute, Inputs, Rows, WindowHeads, unwritten};
+use crate::kernels::{
+    AudioCache, Buffer, CacheFormat, Compute, Inputs, Rows, WindowHeads, unwritten,
+};
 use crate::layers::{self, EncoderScratch, WindowContext};
 use crate::mel::MelSection;
 use crate::model::{CONV_PAD, Network};
@@ -14,11 +16,11 @@ use crate::model::{CONV_PAD, Network};
 #[derive(Default)]
 pub struct Storage {
     /// The mel frames, with a row of zeros at both ends.
-    frames: Vec<f32>,
+    frames: Buffer,
     /// What the first convolution makes of them, also between rows of zeros.
-    convolved: Vec<f32>,
+    convolved: Buffer,
     /// Residual stream, one row per audio position.
-    rows: Vec<f32>,
+    rows: Buffer,
     scratch: EncoderScratch,
     /// The queries, keys and values of one layer at a time, with room for the model's whole audio
     /// context.
@@ -173,27 +175,35 @@ pub fn encode<'m, 's>(
         scratch,
         heads,
     } = storage;
-    let [first, second] = layout.convolutions(length);
-    let count = first.count;
-    mel.copy_to(between_zeros(frames, count, bins));
+    let input = between_zeros(frames, length.frames().get(), bins);
+    mel.copy_to(input);
+    let short = convolution_length(input, bins, length);
+    let [first, second] = layout.convolutions(short);
+    // The right pad has to move with the edge, even when silence is nonzero.
+    frames[(first.count + CONV_PAD) * bins..][..CONV_PAD * bins].fill(0.0);
     layers::convolve(
         compute,
         &weights.conv1,
         Rows::strided(frames, first),
-        between_zeros(convolved, count, width),
+        between_zeros(convolved, first.count, width),
     );
     cancel.check()?;
-    // Not cut any further: even this one is less work than a feed-forward product.
-    rows.resize(positions * width, 0.0);
+    rows.grow(positions * width);
+    let rows = &mut rows[..positions * width];
     layers::convolve(
         compute,
         &weights.conv2,
         Rows::strided(convolved, second),
-        unwritten(rows),
+        unwritten(&mut rows[..second.count * width]),
     );
-    for (x, position) in rows.iter_mut().zip(&weights.positions[..positions * width]) {
-        *x += position;
-    }
+    add_positions(
+        compute,
+        rows,
+        width,
+        second.count,
+        &weights.positions,
+        convolved,
+    );
 
     let shape = layout.window_heads();
     if !heads.as_ref().is_some_and(|h| h.fits(compute, shape)) {
@@ -221,13 +231,66 @@ pub fn encode<'m, 's>(
 
 /// Makes `buffer` hold `count` rows between two rows of zeros, and returns the ones between, for the
 /// caller to write.
-fn between_zeros(buffer: &mut Vec<f32>, count: usize, width: usize) -> &mut [f32] {
-    buffer.resize((count + 2 * CONV_PAD) * width, 0.0);
+fn between_zeros(buffer: &mut Buffer, count: usize, width: usize) -> &mut [f32] {
+    let len = (count + 2 * CONV_PAD) * width;
+    buffer.grow(len);
+    let buffer = &mut buffer[..len];
     let (before, rest) = buffer.split_at_mut(CONV_PAD * width);
     let (rows, after) = rest.split_at_mut(count * width);
     before.fill(0.0);
     after.fill(0.0);
     unwritten(rows)
+}
+
+/// Output i sees mel frames 2i-2 through 2i+2. Keep the first position
+/// wholly inside the constant suffix and the last one, which sees padding.
+/// Removing pairs of frames between them leaves both convolutions in phase.
+fn convolution_length(input: &[f32], bins: usize, length: ContextLength) -> ContextLength {
+    const { assert!(CONV_PAD == 1 && crate::FRAMES_PER_POSITION == 2) };
+    let last = input.last().expect("a frame").to_bits();
+    let end = input
+        .iter()
+        .rposition(|x| x.to_bits() != last)
+        .map_or(0, |i| i + 1);
+    let first_constant = end.div_ceil(bins);
+    let keep = (first_constant + 2).div_ceil(2) + 2;
+    keep.min(length.positions().get())
+        .try_into()
+        .expect("within the window")
+}
+
+/// Restore the right edge and give every copy its own positional embedding.
+/// Borrow one row from the first convolution, whose output has already been read.
+fn add_positions(
+    compute: &Compute,
+    rows: &mut [f32],
+    width: usize,
+    count: usize,
+    positions: &[f32],
+    scratch: &mut [f32],
+) {
+    let end = count * width;
+    let last = rows.len() - width;
+    let repeat = &mut scratch[..width];
+    if end < rows.len() {
+        repeat.copy_from_slice(&rows[end - 2 * width..end - width]);
+        rows.copy_within(end - width..end, last);
+    }
+    compute.for_blocks(rows, width, compute.product_rows(), &|first, block| {
+        for (i, row) in (first..).zip(block.chunks_exact_mut(width)) {
+            let at = i * width;
+            let position = &positions[at..][..width];
+            if at >= end - width && at < last {
+                for ((x, &y), &p) in row.iter_mut().zip(repeat.iter()).zip(position) {
+                    *x = y + p;
+                }
+            } else {
+                for (x, &p) in row.iter_mut().zip(position) {
+                    *x += p;
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -286,6 +349,73 @@ mod tests {
                     let expected = tiny.encode(first, positions);
                     reference::assert_close(window.rows, &expected, tolerance);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn the_constant_suffix_starts_with_a_whole_frame_of_identical_bits() {
+        let mut data = vec![0.0; 2 * BINS * AUDIO_CONTEXT];
+        let kept = |data: &[f32]| convolution_length(data, BINS, length(AUDIO_CONTEXT));
+        assert_eq!(kept(&data), length(3));
+        data[2 * BINS] = -0.0;
+        assert_eq!(kept(&data), length(5));
+    }
+
+    /// Check before attention mixes the positions. Every possible end of speech,
+    /// including one between the frames of a position, and a right pad unlike silence.
+    #[test]
+    fn repeated_silence_matches_both_full_convolutions_bit_for_bit() {
+        for isa in Isa::all() {
+            let compute = kernels::finely_cut(isa, 3);
+            let mut tiny = Tiny::new(&compute, TestWeights::F32);
+            tiny.network.encoder.layers.clear();
+            let network = &tiny.network;
+            let weights = &network.encoder;
+            let mut storage = Storage::default();
+            let length = length(AUDIO_CONTEXT);
+            let [first, second] = network.layout().convolutions(length);
+            let mut frames = vec![0.0; (first.count + 2) * BINS];
+            let mut convolved = vec![0.0; (first.count + 2) * STATE];
+            let mut expected = vec![0.0; second.count * STATE];
+            for end in (0..=first.count).rev() {
+                let mel = Mel::new(
+                    BINS,
+                    Frames::new(end),
+                    -1.25,
+                    reference::noise(end * BINS, 18),
+                );
+                let input = mel.after(Frames::new(0));
+                input.copy_to(&mut frames[BINS..][..first.count * BINS]);
+                compute.linear(
+                    &weights.conv1,
+                    Rows::strided(&frames, first),
+                    &mut convolved[STATE..][..first.count * STATE],
+                    crate::kernels::Epilogue::Gelu,
+                );
+                compute.linear(
+                    &weights.conv2,
+                    Rows::strided(&convolved, second),
+                    &mut expected,
+                    crate::kernels::Epilogue::Gelu,
+                );
+                for (x, p) in expected.iter_mut().zip(&weights.positions) {
+                    *x += p;
+                }
+                let got = encode(
+                    network,
+                    &compute,
+                    input,
+                    length,
+                    &mut storage,
+                    Cancel::never(),
+                )
+                .expect("a window");
+                assert_eq!(
+                    reference::bits(got.rows),
+                    reference::bits(&expected),
+                    "{isa:?} {end}"
+                );
             }
         }
     }

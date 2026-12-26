@@ -62,6 +62,8 @@ impl Inputs {
     }
 
     /// Materialize once for several products with potentially different layouts.
+    /// Both passes use parallel row tasks. Delay the second until a stack actually
+    /// asks for blocks, since even a multi-stack projection can be all floats.
     pub(crate) fn shared<'a>(
         &'a mut self,
         compute: &'a Compute,

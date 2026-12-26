@@ -1,5 +1,5 @@
 //! One product over the positions of an audio window, or of a band of it. A task owns a strip of
-//! weight rows for every position. For each slice of K, bring those weights in once and pass all
+//! weight rows for some or all positions. For each slice of K, bring those weights in once and pass all
 //! positions over them before advancing. Only the task's sums survive from one slice to the
 //! next. Each sum follows the decoder kernel's K order, including across slices.
 
@@ -220,9 +220,22 @@ impl<'a> VectorGemm<'a> {
     fn write(&self, out: &mut [f32], op: Epilogue) {
         let width = self.layer.weight.rows();
         assert_eq!(Some(out.len()), self.count.checked_mul(width));
+        // In the convolutions a whole window of sums can evict the inputs of the next
+        // strip. Cut across positions too. Keep a band together to share weight unpacking.
+        let height = match self.pair {
+            Pair::Floats(..) => self.schedule.encoder_rows,
+            Pair::Blocks(..) => self.count,
+        };
         self.pool
-            .for_each_tile(out, width, (self.count, STRIP), &|_, col, tile| {
-                self.strip(col, |i, sums, bias| {
+            .for_each_tile(out, width, (height, STRIP), &|first, col, tile| {
+                let part;
+                let product = if tile.rows() == self.count {
+                    self
+                } else {
+                    part = self.slice(first, tile.rows());
+                    &part
+                };
+                product.strip(col, |i, sums, bias| {
                     micro::finish(self.isa, sums, bias, op, tile.row(i));
                 });
             });
@@ -275,24 +288,21 @@ impl<'a> VectorGemm<'a> {
         let bias = self.layer.bias.as_deref().map(|b| &b[col..][..width]);
         let isa = self.isa;
         let count = self.count;
-        buffer::with_floats(count * STRIP, |sums| {
-            sums.fill(0.0);
-            match self.pair {
-                Pair::Floats(w, x) => {
-                    let first = col / LINE * x.width();
-                    let weights = &w[first..][..width.div_ceil(LINE) * x.width()];
-                    let sums = sums.as_chunks_mut().0;
-                    floats(self.schedule, isa, weights, x, sums);
-                    gather(sums, count, |i, row| emit(i, &row[..width], bias));
-                }
-                Pair::Blocks(w, x) => {
-                    let blocks_per_row = x.per_row.count();
-                    let first = col / GROUP * blocks_per_row;
-                    let weights = &w[first..][..width.div_ceil(GROUP) * blocks_per_row];
-                    let sums = sums.as_chunks_mut().0;
-                    integers(self.schedule, isa, weights, x, sums);
-                    gather(sums, count, |i, row| emit(i, &row[..width], bias));
-                }
+        buffer::with_floats(count * STRIP, |sums| match self.pair {
+            Pair::Floats(w, x) => {
+                let first = col / LINE * x.width();
+                let weights = &w[first..][..width.div_ceil(LINE) * x.width()];
+                let sums = sums.as_chunks_mut().0;
+                floats(self.schedule, isa, weights, x, sums);
+                gather(sums, count, |i, row| emit(i, &row[..width], bias));
+            }
+            Pair::Blocks(w, x) => {
+                let blocks_per_row = x.per_row.count();
+                let first = col / GROUP * blocks_per_row;
+                let weights = &w[first..][..width.div_ceil(GROUP) * blocks_per_row];
+                let sums = sums.as_chunks_mut().0;
+                integers(self.schedule, isa, weights, x, sums);
+                gather(sums, count, |i, row| emit(i, &row[..width], bias));
             }
         });
     }
@@ -331,7 +341,7 @@ fn floats(
             let n = schedule.encoder_rows.min(count - i);
             let x = x.slice(i, n);
             for (w, y) in weights.chunks_exact(cols).zip(sums.chunks_exact_mut(count)) {
-                micro::float_products(isa, x, &w[k..][..depth], &mut y[i..][..n]);
+                micro::float_products(isa, k == 0, x, &w[k..][..depth], &mut y[i..][..n]);
             }
         }
     }
@@ -363,7 +373,7 @@ fn integers(
                 let n = schedule.encoder_rows.min(count - i);
                 let x = input.starting_at(i, Blocks(k));
                 for (g, y) in groups.chunks_exact(depth).zip(sums.chunks_exact_mut(count)) {
-                    micro::integer_products(isa, x, g, &mut y[i..][..n]);
+                    micro::integer_products(isa, k == 0, x, g, &mut y[i..][..n]);
                 }
             }
         }

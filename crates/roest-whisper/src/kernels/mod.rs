@@ -18,9 +18,9 @@
 //! go from one core to another. Its loops, over strips of a matrix, are open to threads that find no
 //! more bands. The last of them writes queries, keys and values where attention reads them, one head
 //! after another, if the heads fit its strips. In attention a task owns a head of a block of
-//! positions. The convolutions and the projection of the audio for the decoder are one product each.
-//! There a task of the vector kernels owns a strip of the matrix for the whole window, unless the
-//! heads of the decoder are too narrow for that.
+//! positions. In a convolution a task of the vector kernels owns a strip for a block of rows.
+//! In the projection of audio for the decoder it owns a whole head of one layer for the window,
+//! unless the head is too narrow for a strip.
 //! The decoder usually has only a few input rows. Its threads divide each
 //! product by weight rows and attention by heads and position ranges. With a long prompt the
 //! threads take separate blocks of input rows through several operations,
@@ -68,7 +68,7 @@ pub use stacked::Qkv;
 use std::num::NonZeroUsize;
 pub use window::WindowHeads;
 
-pub(crate) use buffer::{unwritten, with_floats};
+pub(crate) use buffer::{Buffer, unwritten, with_floats};
 pub(crate) use gemm::Inputs;
 pub(crate) use key_values::StepTable;
 pub(crate) use log_sum::{LogMass, Mass};
