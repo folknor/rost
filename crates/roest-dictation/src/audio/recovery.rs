@@ -49,6 +49,9 @@ impl Recovery {
     }
 
     pub(crate) fn reopen(&mut self, stream: &mut AudioStream, stop: &Stop, until: Option<Instant>) {
+        // Give up the device before backoff, even when a server that
+        // stopped delivering sound still has the connection open.
+        stream.capture = Err(AudioError::NotOpen);
         let clock = Clock::default();
         self.retry(
             stop,
@@ -56,7 +59,7 @@ impl Recovery {
             |pause| {
                 let end = clock.now() + pause;
                 let deadline = until.map_or(end, |limit| limit.min(end));
-                // A wake from the last frame may still be pending, and does not end this.
+                // A wake from setup may still be pending, and does not end this.
                 clock.park_until(deadline, || stop.requested());
                 until.is_none_or(|limit| clock.now() < limit)
             },

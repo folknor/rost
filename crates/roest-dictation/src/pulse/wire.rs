@@ -147,7 +147,17 @@ impl std::fmt::Debug for Message {
 }
 
 /// Take the first frame out of `buffer`, if all of it is there.
+#[cfg(test)]
 pub fn take_frame(buffer: &mut Vec<u8>) -> Result<Option<Message>> {
+    let mut cursor = 0;
+    let message = read_frame(buffer, &mut cursor)?;
+    buffer.drain(..cursor);
+    Ok(message)
+}
+
+/// Advance only past a complete frame. Leave compaction to the next read.
+pub fn read_frame(buffer: &[u8], cursor: &mut usize) -> Result<Option<Message>> {
+    let buffer = &buffer[*cursor..];
     let Some(header) = buffer.first_chunk::<FRAME_HEADER>() else {
         return Ok(None);
     };
@@ -183,7 +193,7 @@ pub fn take_frame(buffer: &mut Vec<u8>) -> Result<Option<Message>> {
             bytes: payload.to_vec(),
         }
     };
-    buffer.drain(..FRAME_HEADER + length);
+    *cursor += FRAME_HEADER + length;
     Ok(Some(message))
 }
 
@@ -508,13 +518,12 @@ mod tests {
                 .u32(5)
                 .into_frame()?,
         );
-        let mut buffer = Vec::new();
+        let mut cursor = 0;
         let mut messages = Vec::new();
-        for byte in sent {
-            buffer.push(byte);
-            messages.extend(take_frame(&mut buffer)?);
+        for end in 1..=sent.len() {
+            messages.extend(read_frame(&sent[..end], &mut cursor)?);
         }
-        assert!(buffer.is_empty());
+        assert_eq!(cursor, sent.len());
         assert_eq!(
             messages,
             [

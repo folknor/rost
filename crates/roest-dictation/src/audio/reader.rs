@@ -1,8 +1,7 @@
-//! What the capture thread makes of the packets: whole frames, for as long as they follow each other.
-
-use std::ops::ControlFlow;
+//! Split accepted packets into detector frames on the socket reader.
 
 use super::*;
+use crate::CHUNK_SAMPLES;
 use crate::clock::{Asleep, Clock};
 
 /// Reads a recording until something would make a gap in it.
@@ -16,7 +15,9 @@ pub(super) struct Reader {
     /// The clock that the connection judges the deadline by.
     clock: Clock,
     timing: CaptureTiming,
-    frames: FrameBuffer,
+    audio: Vec<f32>,
+    offset: usize,
+    ended: Option<AudioError>,
     /// The tightest upper bound for the whole recording. Never rebase it on resume,
     /// even when a packet only completes a partial sample or frame.
     most_asleep: Duration,
@@ -56,19 +57,67 @@ impl Reader {
             recording,
             clock,
             timing,
-            frames: FrameBuffer::default(),
+            audio: Vec::new(),
+            offset: 0,
+            ended: None,
             most_asleep,
             timeout: timing.first,
             deadline: now + timing.first,
         })
     }
 
-    /// The next packet, and when it was accepted.
-    fn packet(&mut self) -> Result<(Vec<f32>, Instant), AudioError> {
-        match self.recording.next(self.deadline).map_err(lost)? {
-            Some(audio) => Ok((audio, self.accept()?)),
-            None => Err(AudioError::TimedOut(self.timeout)),
+    /// Return every accepted sample once, including the final short frame.
+    pub(super) fn recv(&mut self) -> Result<&[f32], AudioError> {
+        while self.audio.len() - self.offset < CHUNK_SAMPLES {
+            if let Some(error) = &self.ended {
+                if self.audio.len() == self.offset {
+                    return Err(error.clone());
+                }
+                break;
+            }
+            if let Err(error) = self.packet() {
+                self.ended = Some(error);
+            }
         }
+        let start = self.offset;
+        self.offset = (start + CHUNK_SAMPLES).min(self.audio.len());
+        Ok(&self.audio[start..self.offset])
+    }
+
+    /// Keep only the unfinished frame. A packet renews the watchdog
+    /// once, however many frames it completes. A late packet contributes
+    /// nothing, even if it would complete a frame.
+    fn packet(&mut self) -> Result<(), AudioError> {
+        self.audio.drain(..self.offset);
+        self.offset = 0;
+        let prior = self.audio.len();
+        if !self
+            .recording
+            .append(self.deadline, &mut self.audio)
+            .map_err(lost)?
+        {
+            return Err(AudioError::TimedOut(self.timeout));
+        }
+        let now = match self.accept() {
+            Ok(now) => now,
+            Err(error) => {
+                self.audio.truncate(prior);
+                return Err(error);
+            }
+        };
+        // A bad sample is a gap. Keep its prefix but never put silence
+        // in its place, which could mask a broken server filter.
+        if let Err(bad) = roest::audio::check(&self.audio[prior..]) {
+            self.audio.truncate(prior + bad.at);
+            return Err(lost(
+                anyhow::Error::new(bad).context("The sound server sent something else than sound"),
+            ));
+        }
+        if self.audio.len() >= CHUNK_SAMPLES {
+            self.timeout = self.timing.idle;
+            self.deadline = now + self.timing.idle;
+        }
+        Ok(())
     }
 
     /// Whether a packet that has been decoded still counts. The connection takes no
@@ -81,55 +130,11 @@ impl Reader {
         }
         Ok(now)
     }
-
-    /// Take one packet and hand over the frames that it completes. Breaks with the
-    /// last partial frame and the reason when the recording is over.
-    pub(super) fn step(
-        &mut self,
-        sender: &Sender<Vec<f32>>,
-        main: &Thread,
-    ) -> ControlFlow<(Vec<f32>, AudioError)> {
-        let (audio, now) = match self.packet() {
-            Ok(accepted) => accepted,
-            Err(gap) => return ControlFlow::Break((self.frames.tail().to_vec(), gap)),
-        };
-        // Where such a sample is, there was sound that nobody has, so it is a gap like any other.
-        // Silence in its place would pass for a working microphone, and if a filter of the server
-        // is stuck on it, only opening the stream again can help.
-        let bad = roest::audio::check(&audio).err();
-        let mut rest = &audio[..bad.map_or(audio.len(), |bad| bad.at)];
-        let mut prior = self.frames.tail().len();
-        while let Some(frame) = self.frames.next(&mut rest) {
-            match sender.try_send(frame.to_vec()) {
-                Ok(()) => {
-                    main.unpark();
-                    prior = 0;
-                    self.timeout = self.timing.idle;
-                    self.deadline = now + self.timing.idle;
-                }
-                Err(TrySendError::Disconnected(_)) => {
-                    return ControlFlow::Break((Vec::new(), AudioError::Ended));
-                }
-                Err(TrySendError::Full(mut rejected)) => {
-                    // Keep any prefix accepted from the previous packet.
-                    rejected.truncate(prior);
-                    return ControlFlow::Break((rejected, AudioError::TooSlow));
-                }
-            }
-        }
-        if let Some(bad) = bad {
-            let error = anyhow::Error::new(bad);
-            let gap = lost(error.context("The sound server sent something else than sound"));
-            return ControlFlow::Break((self.frames.tail().to_vec(), gap));
-        }
-        ControlFlow::Continue(())
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::CHUNK_SAMPLES;
     use crate::pulse::fake::{FakeServer, recording};
 
     /// A reader on a clock that stands still, driven by the test itself.
@@ -137,8 +142,6 @@ mod tests {
         clock: Clock,
         server: FakeServer,
         reader: Reader,
-        sender: Sender<Vec<f32>>,
-        frames: Receiver<Vec<f32>>,
     }
 
     impl ByHand {
@@ -146,21 +149,21 @@ mod tests {
             let clock = Clock::held_now();
             let (recording, server) = recording()?;
             let recording = recording.on_clock(clock.clone());
-            let (sender, frames) = crossbeam_channel::bounded(CHANNEL_CHUNKS);
             Ok(Self {
                 reader: Reader::new(recording, CaptureTiming::DEFAULT, baseline)?,
                 clock,
                 server,
-                sender,
-                frames,
             })
         }
 
         /// Send one packet and take it. What ends the recording, if it does.
         fn packet(&mut self, audio: &[f32]) -> Result<Option<(Vec<f32>, AudioError)>> {
             self.server.send_audio(audio)?;
-            let step = self.reader.step(&self.sender, &std::thread::current());
-            Ok(step.break_value())
+            Ok(self
+                .reader
+                .packet()
+                .err()
+                .map(|why| (self.reader.audio[self.reader.offset..].to_vec(), why)))
         }
     }
 
@@ -173,7 +176,7 @@ mod tests {
                 // The time before the first frame does not count against the next.
                 by_hand.clock.advance(FIRST_AUDIO_TIMEOUT - SHORT);
                 assert!(by_hand.packet(&[0.5; CHUNK_SAMPLES])?.is_none());
-                assert_eq!(by_hand.frames.try_recv()?, [0.5; CHUNK_SAMPLES]);
+                assert_eq!(by_hand.reader.recv()?, [0.5; CHUNK_SAMPLES]);
             }
             by_hand.clock.advance(limit - SHORT);
             assert!(by_hand.packet(&[0.25])?.is_none());
@@ -186,7 +189,6 @@ mod tests {
                 matches!(why, AudioError::TimedOut(t) if t == limit),
                 "{why}"
             );
-            assert!(by_hand.frames.is_empty());
         }
         Ok(())
     }
@@ -215,7 +217,7 @@ mod tests {
         by_hand.clock.set_asleep(SECOND, SECOND);
         let (_, why) = by_hand.packet(&[-0.5; CHUNK_SAMPLES])?.expect("a suspend");
         assert!(format!("{why:#}").contains("suspended"), "{why:#}");
-        assert_eq!(by_hand.frames.len(), 1);
+        assert_eq!(by_hand.reader.audio, [0.5; CHUNK_SAMPLES]);
         Ok(())
     }
 

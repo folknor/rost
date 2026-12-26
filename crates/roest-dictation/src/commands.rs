@@ -19,7 +19,7 @@ fn read_wav(path: &std::path::Path) -> Result<Vec<f32>, roest::wav::ReadError> {
 }
 
 pub(crate) fn start(
-    listener: crate::listener::Listener,
+    (listener, idle): (roest::listen::Listener, crate::microphone::Idle),
     config: &crate::config::SttConfig,
     previews: bool,
     settings: roest::live::Settings,
@@ -30,7 +30,14 @@ pub(crate) fn start(
     let decoders = crate::stt::decoders(config, previews).context("Failed to initialize STT")?;
     let (settings, jobs) = crate::stt::log_jobs(settings, crate::stt::JOBS_WAITING);
     let (dictation, updates) = Dictation::start(Source::Listener(listener), decoders, settings)?;
-    Ok((crate::microphone::Driver { dictation, jobs }, updates))
+    Ok((
+        crate::microphone::Driver {
+            dictation,
+            jobs,
+            idle,
+        },
+        updates,
+    ))
 }
 
 pub(crate) fn cut(forced: bool) -> &'static str {

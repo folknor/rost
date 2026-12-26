@@ -72,7 +72,7 @@ Code reaches other machines only through `cowbell --apply -p røst`, never by co
 ## Architecture
 
 ```
-mic (PulseAudio protocol, 16kHz) → [crossbeam bounded(256)] → Wake Word (roest::wake)
+mic (PulseAudio protocol, 16kHz) → [bounded driver mailbox] → Wake Word (roest::wake)
                                           │ wake word detected
                                           ▼
                                      VAD + Capture

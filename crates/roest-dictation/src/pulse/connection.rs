@@ -27,8 +27,9 @@ pub struct Connection {
     pub(super) clock: Clock,
     socket: UnixStream,
     sequence: Sequence,
-    /// Received, but not yet a whole frame.
+    /// One read can contain several frames and part of the next.
     buffer: Vec<u8>,
+    cursor: usize,
     /// Messages that came while a request waited for its answer.
     pending: VecDeque<Message>,
 }
@@ -115,6 +116,7 @@ impl Connection {
             socket,
             sequence: Sequence(0),
             buffer: Vec::new(),
+            cursor: 0,
             pending: VecDeque::new(),
         };
         // The flags for shared memory stay off, so audio comes over the socket.
@@ -205,9 +207,11 @@ impl Connection {
             let Some(left) = self.time_left(deadline) else {
                 return Ok(None);
             };
-            if let Some(message) = wire::take_frame(&mut self.buffer)? {
+            if let Some(message) = wire::read_frame(&self.buffer, &mut self.cursor)? {
                 return Ok(Some(message));
             }
+            self.buffer.drain(..self.cursor);
+            self.cursor = 0;
             self.socket.set_read_timeout(Some(left))?;
             let mut chunk = [0; 16 * 1024];
             match self.socket.read(&mut chunk) {
@@ -325,7 +329,9 @@ mod tests {
     fn even_a_complete_frame_in_the_read_buffer_expires() -> Result<()> {
         let (mut connection, server) = connected(Ok)?;
         let _server = finish(server)?;
-        connection.buffer = wire::audio_frame(CHANNEL, &[0; 4])?;
+        connection
+            .buffer
+            .extend(wire::audio_frame(CHANNEL, &[0; 4])?);
         let end = connection.setup_deadline;
         connection.clock = Clock::held_at(end);
         assert!(connection.receive(end)?.is_none());

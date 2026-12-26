@@ -1,11 +1,9 @@
 use anyhow::{Context, Result};
-use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError};
-use roest::vad::FrameBuffer;
+use crossbeam_channel::{Receiver, TryRecvError};
 use std::path::Path;
 use std::sync::Arc;
-use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, Instant};
-use tracing::{error, info};
+use tracing::info;
 
 use crate::Stop;
 use crate::clock::{self, Clock};
@@ -29,7 +27,6 @@ pub(crate) enum AudioError {
     Open(OpenError),
     Lost(Arc<anyhow::Error>),
     TimedOut(Duration),
-    TooSlow,
     Ended,
 }
 
@@ -44,9 +41,6 @@ impl std::fmt::Display for AudioError {
             }
             Self::Lost(_) => f.write_str("The microphone was interrupted"),
             Self::TimedOut(timeout) => write!(f, "No complete audio frame for {timeout:?}"),
-            Self::TooSlow => {
-                f.write_str("røst could not keep up with the microphone, so audio was lost")
-            }
             Self::Ended => f.write_str("Audio capture ended"),
         }
     }
@@ -77,7 +71,7 @@ const FIRST_AUDIO_TIMEOUT: Duration = Duration::from_secs(5);
 const NO_AUDIO_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long the listening thread parks before it looks by itself for what it was not
-/// woken for, such as a panic of the capture thread before its last wake.
+/// woken for, such as a panic of the setup thread before its last wake.
 const LOST_WAKE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy)]
@@ -92,11 +86,6 @@ impl CaptureTiming {
         idle: NO_AUDIO_TIMEOUT,
     };
 }
-
-/// At least eight seconds of complete detector frames can wait for the pipeline.
-const CHANNEL_CHUNKS: usize = (8 * crate::SAMPLE_RATE)
-    .div_ceil(crate::CHUNK_SAMPLES)
-    .next_power_of_two();
 
 /// Captures from the microphone and provides 16kHz mono f32 chunks.
 ///
@@ -141,24 +130,19 @@ impl AudioStream {
     /// Wait on the opening thread for audio or a stop request.
     ///
     /// After an error nothing more comes before `reopen`.
-    pub fn recv(&mut self, stop: &Stop) -> Result<Vec<f32>, AudioError> {
+    pub fn recv(&mut self, stop: &Stop) -> Result<&[f32], AudioError> {
         let chunk = match &mut self.capture {
             Ok(capture) => capture.recv(stop)?,
             Err(e) => return Err(e.clone()),
         };
         if let Some(dump) = &self.dump {
-            dump.offer(chunk.clone());
+            dump.offer(chunk.to_vec());
         }
         Ok(chunk)
     }
 
-    /// Close the microphone and open it again.
+    /// Open at startup or after recovery has released the old device.
     fn reopen(&mut self, stop: &Stop) -> Result<(), OpenError> {
-        // First, since a device may refuse to be opened twice.
-        drop(std::mem::replace(
-            &mut self.capture,
-            Err(AudioError::NotOpen),
-        ));
         let previous = self.device.name();
         let opened = Capture::start(self.input.clone(), previous.cloned(), stop);
         match opened {
@@ -184,57 +168,26 @@ impl AudioStream {
     }
 }
 
-/// One recording stream and the thread that reads it.
-///
-/// What it delivers has no gaps. Whatever would make one ends it instead, also
-/// when the pipeline is too slow. What was captured before that is still
-/// delivered.
+/// Only setup needs a separate thread. The main thread reads straight
+/// into the driver's bounded mailbox, independent of model execution.
+/// PulseAudio can silently lose capture data if we stall on detection.
 struct Capture {
-    receiver: Receiver<Vec<f32>>,
-    /// After joining, repeated reads report the same interruption.
-    ended: Option<AudioError>,
-    /// Shared with the capture thread from setup through the final read.
+    reader: Result<reader::Reader, AudioError>,
     socket: Arc<pulse::Interrupt>,
-    /// The last partial frame has its own storage even when the queue is full.
-    thread: Option<JoinHandle<(Vec<f32>, AudioError)>>,
 }
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        // Fails only if the connection is already gone, which also ends it.
-        self.socket.stop();
-        drop(self.join());
+        self.socket.finish(|| {});
     }
 }
 
 impl Capture {
-    fn join(&mut self) -> Option<(Vec<f32>, AudioError)> {
-        self.thread
-            .take()?
-            .join()
-            .map_err(|_| {
-                error!("Audio capture thread panicked");
-            })
-            .ok()
-    }
-
-    fn recv(&mut self, stop: &Stop) -> Result<Vec<f32>, AudioError> {
-        match wait_for(&self.receiver, stop, clock::park) {
-            Waited::Received(chunk) => Ok(chunk),
-            Waited::Stopped => {
-                self.socket.stop();
-                Err(AudioError::Ended)
-            }
-            Waited::Disconnected => {
-                if let Some((tail, reason)) = self.join() {
-                    self.ended = Some(reason);
-                    if !tail.is_empty() {
-                        return Ok(tail);
-                    }
-                }
-                Err(self.ended.clone().unwrap_or(AudioError::Ended))
-            }
+    fn recv(&mut self, stop: &Stop) -> Result<&[f32], AudioError> {
+        if stop.requested() {
+            return Err(AudioError::Ended);
         }
+        self.reader.as_mut().map_err(|e| e.clone())?.recv()
     }
 }
 
@@ -244,9 +197,8 @@ enum Waited<T> {
     Disconnected,
 }
 
-/// Wait for the capture thread, on the thread that the stop unparks. The capture
-/// thread unparks it too, after each send and after it has dropped its sender. A wake
-/// between the look and the parking is kept by the thread, so none is missed.
+/// Setup and stop both unpark the main thread. A wake between
+/// the look and the parking is kept by the thread.
 fn wait_for<T>(from: &Receiver<T>, stop: &Stop, mut park: impl FnMut(Duration)) -> Waited<T> {
     while !stop.requested() {
         match from.try_recv() {

@@ -1,3 +1,7 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use roest::listen::{Role, WordObservation};
 use roest::live::{Dictation, PushError};
 use tracing::{info, warn};
 
@@ -8,33 +12,41 @@ use crate::stt::JobLog;
 pub(crate) struct Driver {
     pub(crate) dictation: Dictation,
     pub(crate) jobs: JobLog,
+    pub(crate) idle: Idle,
 }
 
 pub(crate) fn listen(audio_stream: &mut audio::AudioStream, driver: &mut Driver, stop: &Stop) {
-    let Driver { dictation, jobs } = driver;
+    let Driver {
+        dictation,
+        jobs,
+        idle,
+    } = driver;
     let mut recovery = audio::Recovery::default();
     let mut overflow = Overflow::default();
-    receive_until_shutdown(
-        audio_stream,
-        stop,
-        |stream| stream.recv(stop),
-        |audio_stream, received| {
-            jobs.drain();
-            match received {
-                Ok(chunk) => {
-                    recovery.heard(chunk.len());
-                    if overflow.observe(dictation.push(&chunk)) == Err(PushError::Stopped) {
-                        stop.request();
-                    }
-                }
-                Err(e) => {
-                    warn!(microphone = %audio_stream.device_name(), error = %format_args!("{e:#}"), "Opening the microphone again");
-                    dictation.lost();
-                    recovery.reopen(audio_stream, stop, None);
+    let mut batch = Batch::default();
+    while !stop.requested() {
+        let received = audio_stream.recv(stop);
+        if stop.requested() {
+            break;
+        }
+        jobs.drain();
+        match received {
+            Ok(chunk) => {
+                recovery.heard(chunk.len());
+                if !batch.hold(chunk, idle) {
+                    batch.send(dictation, &mut overflow, stop);
                 }
             }
-        },
-    );
+            Err(e) => {
+                warn!(microphone = %audio_stream.device_name(), error = %format_args!("{e:#}"), "Opening the microphone again");
+                // Even a tail can contain a word. Send it before the gap.
+                batch.send(dictation, &mut overflow, stop);
+                dictation.lost();
+                batch.gap();
+                recovery.reopen(audio_stream, stop, None);
+            }
+        }
+    }
     jobs.finish();
     let dropped = dictation.diagnostics_dropped();
     if dropped > 0 {
@@ -76,20 +88,54 @@ impl Overflow {
     }
 }
 
-/// A handler may reopen the stream. Check shutdown again before waiting for
-/// its first packet, as well as after a receive returns.
-fn receive_until_shutdown<S, T>(
-    source: &mut S,
-    stop: &Stop,
-    mut receive: impl FnMut(&mut S) -> T,
-    mut handle: impl FnMut(&mut S, T),
-) {
-    while !stop.requested() {
-        let received = receive(source);
-        if stop.requested() {
-            break;
+/// The last wake score that could not start a recording. One hint
+/// buys at most one hop. A missed or late hint just sends smaller chunks.
+/// The driver's mailbox remains the only queue and handles all wakes.
+#[derive(Clone, Default)]
+pub(crate) struct Idle(Arc<AtomicU64>);
+
+impl Idle {
+    pub(crate) fn observe(&self, words: WordObservation<'_>) {
+        for (at, role, score) in words.scores() {
+            if role == Role::Wake && !score.rose {
+                self.0.store(at.get(), Ordering::Relaxed);
+            }
         }
-        handle(source, received);
+    }
+}
+
+#[derive(Default)]
+struct Batch {
+    samples: Vec<f32>,
+    accepted: u64,
+    last_gap: u64,
+}
+
+impl Batch {
+    fn hold(&mut self, frame: &[f32], idle: &Idle) -> bool {
+        self.samples.extend_from_slice(frame);
+        let scored = idle.0.load(Ordering::Relaxed);
+        // Positions count only accepted samples. Ignore even a score
+        // published after a gap if it belongs to the old recording.
+        scored > self.last_gap
+            && scored <= self.accepted
+            && self.accepted + (self.samples.len() as u64) < scored + roest::wake::HOP as u64
+    }
+
+    fn send(&mut self, dictation: &mut Dictation, overflow: &mut Overflow, stop: &Stop) {
+        if self.samples.is_empty() {
+            return;
+        }
+        match overflow.observe(dictation.push(&self.samples)) {
+            Ok(()) => self.accepted += self.samples.len() as u64,
+            Err(PushError::Stopped) => stop.request(),
+            Err(_) => self.gap(),
+        }
+        self.samples.clear();
+    }
+
+    fn gap(&mut self) {
+        self.last_gap = self.accepted;
     }
 }
 
@@ -120,22 +166,98 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_during_successful_reopen_skips_next_receive() {
+    fn a_rise_does_not_delay_the_first_frame_of_speech() {
+        use roest::Probability;
+        use roest::audio::StreamPosition;
+        use roest::listen::{Classification, Score};
+
+        let idle = Idle::default();
+        let at = StreamPosition::START + 10 * crate::CHUNK_SAMPLES;
+        let scores = [Classification {
+            at,
+            role: Role::Wake,
+            result: Ok(Score {
+                confidence: Probability::new(1.0).expect("valid"),
+                rose: true,
+            }),
+        }];
+        idle.observe(WordObservation::Chunk {
+            samples: crate::CHUNK_SAMPLES,
+            peak: 1.0,
+            classifications: Ok(&scores),
+        });
+        let mut batch = Batch {
+            accepted: at.get(),
+            ..Batch::default()
+        };
+        assert!(!batch.hold(&[0.5; crate::CHUNK_SAMPLES], &idle));
+    }
+
+    #[test]
+    fn only_idle_frames_before_the_next_hop_wait() {
+        use crate::CHUNK_SAMPLES;
+        let idle = Idle::default();
+        let mut batch = Batch::default();
+        let frame = [0.5; CHUNK_SAMPLES];
+        let mut sends = 0;
+        // Four seconds of steady idle input. Publish a score only
+        // after the frame containing its end has reached the owner.
+        let mut score = roest::wake::FrontEnd::FIRST_EMBEDDING_SAMPLES as u64;
+        batch.accepted = score.next_multiple_of(CHUNK_SAMPLES as u64);
+        idle.0.store(score, Ordering::Relaxed);
+        for _ in 0..125 {
+            if !batch.hold(&frame, &idle) {
+                sends += 1;
+                batch.accepted += batch.samples.len() as u64;
+                batch.samples.clear();
+                score += roest::wake::HOP as u64;
+                assert!((score..score + CHUNK_SAMPLES as u64).contains(&batch.accepted));
+                idle.0.store(score, Ordering::Relaxed);
+            }
+        }
+        assert_eq!(sends, 50);
+        assert!(batch.samples.is_empty());
+        batch.gap();
+        assert!(!batch.hold(&frame, &idle));
+    }
+
+    #[test]
+    #[ignore = "requires the configured wake, VAD and Whisper models"]
+    fn idle_mailbox_sends_at_microphone_speed() -> anyhow::Result<()> {
+        use crate::{CHUNK_SAMPLES, commands, config, listener};
+        use std::time::Duration;
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.toml");
+        let config = config::Config::load(Some(&path))?;
+        let listener = listener::new(&config.listen()?, || {})?;
+        let (mut driver, _updates) = commands::start(
+            listener,
+            config.stt()?,
+            false,
+            roest::live::Settings::default(),
+        )?;
         let stop = Stop::without_driver();
-        let mut reopened = false;
-        receive_until_shutdown(
-            &mut reopened,
-            &stop,
-            |reopened| {
-                assert!(!*reopened, "the reopened stream has no packet");
-                Err::<(), _>("microphone disconnected")
-            },
-            |reopened, received| {
-                assert!(received.is_err());
-                stop.request();
-                *reopened = true;
-            },
-        );
-        assert!(reopened);
+        let mut overflow = Overflow::default();
+        let mut batch = Batch::default();
+        let clock = crate::clock::Clock::default();
+        let start = clock.now();
+        let mut sends = 0;
+        // Three seconds for the first score, then four seconds at 31.25 frames/s.
+        for i in 0..219 {
+            let deadline = start + Duration::from_millis(i * 32);
+            clock.park_until(deadline, || stop.requested());
+            if !batch.hold(&[0.0; CHUNK_SAMPLES], &driver.idle) {
+                batch.send(&mut driver.dictation, &mut overflow, &stop);
+                if i >= 94 {
+                    sends += 1;
+                }
+            }
+        }
+        batch.send(&mut driver.dictation, &mut overflow, &stop);
+        assert_eq!(batch.accepted, 219 * CHUNK_SAMPLES as u64);
+        assert_eq!(driver.dictation.join(), 0);
+        println!("{sends} mailbox sends for 125 idle frames (4 s)");
+        assert!((50..125).contains(&sends));
+        Ok(())
     }
 }

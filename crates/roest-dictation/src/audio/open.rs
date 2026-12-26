@@ -1,7 +1,5 @@
-//! The capture thread opens its own connection. The listener waits for
-//! setup or Stop, even while discovery has yet to find a socket.
-
-use std::ops::ControlFlow;
+//! Discovery can block even before there is a socket to shut down.
+//! Hand the uncorked recording back to the main thread.
 
 use super::reader::Reader;
 use super::*;
@@ -36,13 +34,12 @@ impl Capture {
         stop: &Stop,
         timing: CaptureTiming,
     ) -> Result<(Self, Device), OpenError> {
-        let (sender, receiver) = crossbeam_channel::bounded(CHANNEL_CHUNKS);
         let (setup, ready) = crossbeam_channel::bounded(1);
-        let socket = Arc::new(pulse::Interrupt::default());
+        let socket = Arc::clone(&stop.microphone);
         let interrupt = Arc::clone(&socket);
         let main = std::thread::current();
-        let thread = std::thread::Builder::new()
-            .name("audio-capture".into())
+        let _setup_thread = std::thread::Builder::new()
+            .name("audio-setup".into())
             .spawn(move || {
                 let opened = connect(&interrupt).and_then(|(connection, source)| {
                     // The baseline precedes even audio queued before the uncork reply. A system
@@ -53,53 +50,28 @@ impl Capture {
                         .map_err(|e| e.context("Failed to open the microphone"))?;
                     Ok((recording, device, baseline.asleep))
                 });
-                let (recording, device, baseline) = match opened {
-                    Ok(opened) => opened,
-                    Err(error) => {
-                        drop(setup.send(Err(error)));
-                        main.unpark();
-                        return (Vec::new(), AudioError::Ended);
-                    }
-                };
-                if setup.send(Ok(device)).is_err() {
-                    return (Vec::new(), AudioError::Ended);
-                }
+                let result = opened.map(|(recording, device, baseline)| {
+                    (Reader::new(recording, timing, baseline), device)
+                });
+                drop(setup.send(result));
                 drop(setup);
                 main.unpark();
-                let end = match Reader::new(recording, timing, baseline) {
-                    Ok(mut reader) => loop {
-                        if let ControlFlow::Break(end) = reader.step(&sender, &main) {
-                            break end;
-                        }
-                    },
-                    Err(gap) => (Vec::new(), gap),
-                };
-                drop(sender);
-                main.unpark();
-                end
             })
             .context("Failed to spawn the audio capture thread")
             .map_err(pulse::SetupError::from)?;
-        let device = match wait_for(&ready, stop, clock::park) {
-            Waited::Received(result) => result?,
+        let (reader, device) = match wait_for(&ready, stop, clock::park) {
+            Waited::Received(result) => result.inspect_err(|_| socket.finish(|| {}))?,
             Waited::Stopped => {
                 // Close the socket and detach. Discovery or logging may still be blocked.
                 socket.stop();
                 return Err(pulse::SetupError::from(anyhow::anyhow!("Capture stopped")).into());
             }
             Waited::Disconnected => {
+                socket.finish(|| {});
                 let error = anyhow::anyhow!("Capture setup panicked");
                 return Err(pulse::SetupError::from(error).into());
             }
         };
-        Ok((
-            Self {
-                receiver,
-                ended: None,
-                socket,
-                thread: Some(thread),
-            },
-            device,
-        ))
+        Ok((Self { reader, socket }, device))
     }
 }

@@ -3,12 +3,11 @@
 
 use anyhow::{Context, Result};
 use roest::audio::{StreamPosition, duration};
-use roest::listen::{Dropped, Kept, Observation, Role, SubmitWord, WordObservation};
+use roest::listen::{Dropped, Kept, Listener, Observation, Role, SubmitWord, WordObservation};
 use tracing::{info, warn};
 
-pub use roest::listen::Listener;
-
 use crate::config::{ListenConfig, VadConfig};
+use crate::microphone::Idle;
 use crate::vad::VadDiag;
 use crate::wakeword::WakeDiag;
 
@@ -18,7 +17,10 @@ use crate::wakeword::WakeDiag;
 ///
 /// `ready` is called on the driver's thread each time the wake word can be
 /// heard: after the start, and again after audio was lost.
-pub fn new(config: &ListenConfig<'_>, ready: impl FnMut() + Send + 'static) -> Result<Listener> {
+pub fn new(
+    config: &ListenConfig<'_>,
+    ready: impl FnMut() + Send + 'static,
+) -> Result<(Listener, Idle)> {
     let words =
         crate::wakeword::load(config.words).context("Failed to initialize word detection")?;
     let vad = crate::vad::load(config.vad)
@@ -34,14 +36,26 @@ pub fn new(config: &ListenConfig<'_>, ready: impl FnMut() + Send + 'static) -> R
     );
     let mut diag = ListenerDiag::new(Some(WakeDiag::new(&words)));
     let mut readiness = Readiness::new(ready);
-    Ok(
+    let idle = Idle::default();
+    let decisions = idle.clone();
+    let mut recording = false;
+    Ok((
         Listener::new(words, vad, endpoint).with_observer(move |at, observation| {
-            if let Observation::Words(words) = observation {
-                readiness.observe(words);
+            match observation {
+                Observation::RecordingStarted { .. } => recording = true,
+                Observation::RecordingEnded { .. } => recording = false,
+                Observation::Words(words) => {
+                    readiness.observe(words);
+                    if !recording {
+                        decisions.observe(words);
+                    }
+                }
+                _ => {}
             }
             diag.observe(at, observation);
         }),
-    )
+        idle,
+    ))
 }
 
 /// All of a file as one dictation, without a wake word, with the same log

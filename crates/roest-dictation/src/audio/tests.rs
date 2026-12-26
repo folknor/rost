@@ -27,7 +27,7 @@ fn stream() -> Result<(AudioStream, FakeServer)> {
 fn stream_with(timing: CaptureTiming, clock: Clock) -> Result<(AudioStream, FakeServer)> {
     let (connection, server) = recording_server(|_| Ok(()))?;
     let connection = connection.on_clock(clock);
-    let (capture, _) = Capture::read(fake_connect(connection), &NO_STOP, timing)?;
+    let (capture, _) = Capture::read(fake_connect(connection), &Stop::without_driver(), timing)?;
     let stream = AudioStream {
         input: DeviceChoice::default(),
         capture: Ok(capture),
@@ -73,7 +73,7 @@ fn rest(stream: &mut AudioStream) -> (Vec<f32>, AudioError) {
     let mut samples = Vec::new();
     loop {
         match stream.recv(&NO_STOP) {
-            Ok(chunk) => samples.extend(chunk),
+            Ok(chunk) => samples.extend_from_slice(chunk),
             Err(e) => return (samples, e),
         }
     }
@@ -128,7 +128,10 @@ fn audio_comes_whole_whatever_the_server_cuts_it_into() -> Result<()> {
     let (mut stream, mut server) = stream()?;
     let sent: Vec<f32> = (0..2000).map(numbered).collect();
     let bytes: Vec<u8> = sent.iter().flat_map(|s| s.to_le_bytes()).collect();
-    for part in bytes.chunks(777) {
+    for byte in &bytes[..7] {
+        server.send_bytes(&[*byte])?;
+    }
+    for part in bytes[7..].chunks(777) {
         server.send_bytes(part)?;
     }
     server.tell(Event::Killed)?;
@@ -141,6 +144,20 @@ fn audio_comes_whole_whatever_the_server_cuts_it_into() -> Result<()> {
     assert!(
         matches!(stream.recv(&NO_STOP), Err(AudioError::Lost(again)) if Arc::ptr_eq(&reason, &again))
     );
+    Ok(())
+}
+
+#[test]
+fn an_accepted_burst_is_drained_before_the_next_deadline_check() -> Result<()> {
+    let clock = Clock::held_now();
+    let (mut stream, mut server) = stream_with(CaptureTiming::DEFAULT, clock.clone())?;
+    let sent: Vec<_> = (0..5 * CHUNK_SAMPLES + 1).map(numbered).collect();
+    server.send_audio(&sent)?;
+    assert_eq!(stream.recv(&NO_STOP)?, &sent[..CHUNK_SAMPLES]);
+    clock.advance(NO_AUDIO_TIMEOUT);
+    let (tail, error) = rest(&mut stream);
+    assert_eq!(tail, sent[CHUNK_SAMPLES..]);
+    assert!(matches!(error, AudioError::TimedOut(_)));
     Ok(())
 }
 
@@ -210,8 +227,11 @@ fn suspend_before_uncork_reply_discards_pending_audio() -> Result<()> {
         Ok(())
     })?;
     let connection = connection.on_clock(clock);
-    let (mut capture, _) =
-        Capture::read(fake_connect(connection), &NO_STOP, CaptureTiming::DEFAULT)?;
+    let (mut capture, _) = Capture::read(
+        fake_connect(connection),
+        &Stop::without_driver(),
+        CaptureTiming::DEFAULT,
+    )?;
     let _server = finish(server)?;
     assert!(
         matches!(capture.recv(&NO_STOP), Err(AudioError::Lost(e)) if e.to_string().contains("suspended"))
@@ -234,68 +254,29 @@ fn short_suspend_preserves_only_the_pre_suspend_tail() -> Result<()> {
     Ok(())
 }
 
-/// Do not let the reader make room before the producer has finished.
-fn wait_for_end(stream: &AudioStream) -> Result<()> {
-    let capture = stream.capture.as_ref().map_err(Clone::clone)?;
-    if let Some(thread) = &capture.thread {
-        crate::wait_until(|| thread.is_finished());
-    }
-    Ok(())
-}
-
 #[test]
-fn full_queue_preserves_tail_and_reason() -> Result<()> {
-    for overflow in [false, true] {
-        let (mut stream, mut server) = stream()?;
-        for _ in 0..CHANNEL_CHUNKS {
-            server.send_audio(&[0.5; CHUNK_SAMPLES])?;
-        }
-        server.send_audio(&[0.25; CHUNK_SAMPLES - 1])?;
-        if overflow {
-            server.send_audio(&[-0.5])?;
-        } else {
-            server.tell(Event::Killed)?;
-        }
-        wait_for_end(&stream)?;
-        for _ in 0..CHANNEL_CHUNKS {
-            assert_eq!(stream.recv(&NO_STOP)?, [0.5; CHUNK_SAMPLES]);
-        }
-        assert_eq!(stream.recv(&NO_STOP)?, [0.25; CHUNK_SAMPLES - 1]);
-        for _ in 0..2 {
-            let error = stream.recv(&NO_STOP).expect_err("interruption");
-            if overflow {
-                assert!(matches!(error, AudioError::TooSlow));
-            } else {
-                assert!(matches!(error, AudioError::Lost(_)));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// The audio before a loss is still heard, and none of what follows it.
-#[test]
-fn audio_lost_under_load_ends_the_capture() -> Result<()> {
-    let (mut stream, mut server) = stream()?;
-    for i in 0..CHANNEL_CHUNKS + 20 {
-        // Fails once the capture has ended and closed the connection.
-        if server.send_audio(&[numbered(i); CHUNK_SAMPLES]).is_err() {
-            break;
-        }
-    }
-    wait_for_end(&stream)?;
-    let (heard, why) = rest(&mut stream);
-    let expected: Vec<f32> = (0..CHANNEL_CHUNKS)
-        .flat_map(|i| [numbered(i); CHUNK_SAMPLES])
-        .collect();
-    assert!(heard == expected, "{} samples", heard.len());
-    assert!(matches!(why, AudioError::TooSlow), "{why}");
+fn stop_interrupts_a_silent_socket_after_setup() -> Result<()> {
+    let stop = Stop::without_driver();
+    let (connection, server) = recording_server(|_| Ok(()))?;
+    let timing = CaptureTiming {
+        first: crate::TEST_TIMEOUT * 2,
+        ..CaptureTiming::DEFAULT
+    };
+    let (mut capture, _) = Capture::read(fake_connect(connection), &stop, timing)?;
+    let _server = finish(server)?;
+    let worker = std::thread::spawn(move || capture.recv(&NO_STOP).is_err());
+    stop.request();
+    crate::wait_until(|| worker.is_finished());
+    assert!(
+        worker
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    );
     Ok(())
 }
 
 #[test]
 fn dropping_a_silent_capture_does_not_hang() -> Result<()> {
-    // Only socket shutdown can complete the drop before the outer guard.
     let timing = CaptureTiming {
         first: crate::TEST_TIMEOUT * 2,
         ..CaptureTiming::DEFAULT

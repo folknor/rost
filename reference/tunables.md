@@ -68,8 +68,7 @@ hand. `Frames` of `roest` are detector frames of 32 ms, and those of
 | `MIN_CHARGE` | `SAMPLE_RATE / 50` | `roest/src/live/dictation.rs` | Least that a chunk counts for, 20 ms |
 | `FIRST_AUDIO_TIMEOUT` | `Duration::from_secs(5)` | `roest-dictation/src/audio.rs` | Time to the first audio of an opened microphone |
 | `NO_AUDIO_TIMEOUT` | `Duration::from_secs(2)` | `roest-dictation/src/audio.rs` | Time between whole frames, while the machine is awake |
-| `CHANNEL_CHUNKS` | `(8 * crate::SAMPLE_RATE).div_ceil(crate::CHUNK_SAMPLES).next_power_of_two()` | `roest-dictation/src/audio.rs` | Frames that wait for the main loop, 256 |
-| `LOST_WAKE` | `Duration::from_secs(2)` | `roest-dictation/src/audio.rs` | How long the main loop parks before it looks by itself for what it was not woken for |
+| `LOST_WAKE` | `Duration::from_secs(2)` | `roest-dictation/src/audio.rs` | How long the main loop parks before it checks for a panic during microphone setup |
 | `PRECISE` | `Duration::from_micros(10)` | `roest-dictation/src/clock.rs` | Uncertainty at which a reading of the clocks is good enough. At most three are taken |
 | `WAITING` | `(60 * crate::SAMPLE_RATE).div_ceil(crate::CHUNK_SAMPLES)` | `roest-dictation/src/audio/dump.rs` | Frames that the dump may be behind |
 | `FIRST_PAUSE` | `Duration::from_secs(2)` | `roest-dictation/src/audio/recovery.rs` | Pause between attempts to open a microphone |
@@ -191,7 +190,11 @@ down, minus one token for the previous-text marker.
   `XDG_RUNTIME_DIR`. `PULSE_COOKIE` overrides the search for a cookie.
   `cli/pulse/wire.rs` asks for little-endian float samples.
   `cli/pulse/record.rs` requests mono fragments of one detector frame and
-  leaves maximum queue length to the server.
+  leaves maximum queue length to the server. The main thread reads the socket
+  and feeds the bounded driver mailbox. While idle, a wake score without a
+  rise lets it group frames through the frame containing the next hop end.
+  Without a recent score and during recording it sends each frame at once.
+  A gap flushes even a partial frame before the listener resets.
 
 ## Values without a constant
 

@@ -181,7 +181,7 @@ pub(crate) fn run_probe_dictation(
 ) -> Result<()> {
     let samples = super::read_wav(path)?;
     // Nobody waits here to be told that the wake word can be heard.
-    let listener = listener::new(&config.listen()?, || {})?;
+    let (listener, _) = listener::new(&config.listen()?, || {})?;
     let decoders = stt::decoders(config.stt()?, false)?;
     let mut probe = Probe { show_text };
     stt::run_file(Source::Listener(listener), decoders, &samples, |update| {

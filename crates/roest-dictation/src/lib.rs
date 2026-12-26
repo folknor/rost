@@ -112,8 +112,7 @@ mod report {
     }
 }
 
-// Deliver one detector frame per chunk so the listener can borrow it directly.
-// The server fragment and capture queue use the same frame duration.
+// The server fragment and detector use the same frame duration.
 const CHUNK_SAMPLES: usize = roest::vad::FRAME_SAMPLES;
 
 use config::Config;
@@ -289,8 +288,8 @@ fn execute(cli: &Cli) -> Result<()> {
     }
 }
 
-/// Open the microphone last. Model loading and warm-up can outlast the
-/// capture queue. Drop the driver even on open failure so readers can join.
+/// Open the microphone last. Model loading and warm-up can take seconds.
+/// Drop the driver even on open failure so readers can join.
 /// The listener says when the wake word can be heard, not this.
 fn capture(
     input: config::DeviceChoice,
@@ -328,6 +327,7 @@ fn capture(
 struct Stop {
     driver: StopHandle,
     main: Thread,
+    microphone: std::sync::Arc<pulse::Interrupt>,
 }
 
 impl Stop {
@@ -336,6 +336,7 @@ impl Stop {
         Self {
             driver,
             main: std::thread::current(),
+            microphone: Default::default(),
         }
     }
 
@@ -347,6 +348,7 @@ impl Stop {
 
     fn request(&self) {
         self.driver.stop();
+        self.microphone.stop();
         self.main.unpark();
     }
 

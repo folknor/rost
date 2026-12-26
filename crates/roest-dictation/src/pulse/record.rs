@@ -85,33 +85,46 @@ impl Recording {
         self
     }
 
-    /// Wait for recorded audio until `deadline` on [`Self::clock`], as mono f32.
-    /// `None` means that the time is up.
+    /// Append mono samples until the first nonempty packet or the deadline
+    /// on [`Self::clock`]. False means the deadline expired.
     ///
     /// It is an error when the recording is over, or what comes next does not
     /// follow what came before: the stream was ended, suspended, or moved to
     /// another device. PulseAudio moves streams to a monitor when the last
     /// microphone is unplugged, and that one would be heard as if it spoke.
-    pub fn next(&mut self, deadline: Instant) -> Result<Option<Vec<f32>>> {
+    pub(crate) fn append(&mut self, deadline: Instant, audio: &mut Vec<f32>) -> Result<bool> {
+        let start = audio.len();
         while let Some(Event::Audio(bytes)) = self
             .connection
             .next(deadline, Phase::Record(self.channel))?
         {
-            let samples = self.decode(bytes);
-            if !samples.is_empty() {
-                return Ok(Some(samples));
+            self.decode(&bytes, audio);
+            if audio.len() > start {
+                return Ok(true);
             }
         }
-        Ok(None)
+        Ok(false)
     }
 
-    fn decode(&mut self, mut bytes: Vec<u8>) -> Vec<f32> {
-        // Aligned packets need no copy into a carry buffer.
+    #[cfg(test)]
+    pub fn next(&mut self, deadline: Instant) -> Result<Option<Vec<f32>>> {
+        let mut audio = Vec::new();
+        Ok(self.append(deadline, &mut audio)?.then_some(audio))
+    }
+
+    fn decode(&mut self, mut bytes: &[u8], audio: &mut Vec<f32>) {
         if !self.partial.is_empty() {
-            bytes.splice(..0, self.partial.drain(..));
+            let take = bytes.len().min(SAMPLE_BYTES - self.partial.len());
+            self.partial.extend_from_slice(&bytes[..take]);
+            let Some(&sample) = self.partial.first_chunk() else {
+                return;
+            };
+            audio.push(f32::from_le_bytes(sample));
+            self.partial.clear();
+            bytes = &bytes[take..];
         }
         let (whole, tail) = bytes.as_chunks::<SAMPLE_BYTES>();
         self.partial.extend_from_slice(tail);
-        whole.iter().copied().map(f32::from_le_bytes).collect()
+        audio.extend(whole.iter().copied().map(f32::from_le_bytes));
     }
 }
