@@ -427,6 +427,73 @@ Each phase gave each thread its index to pass to `black_box`. This measures poll
 coordination alone. The short phases give no estimate of transcription speed or the cost
 of waking workers between real decoder steps.
 
+### Waking after a gap
+
+27 December 2026, plantasjen. A temporary test through `brokkr test` timed one region
+of one phase on 12 threads, with one index per thread passed to `black_box`. Time from
+entry to return includes waking, scheduling and joining. The caller slept before each
+region. Two sets of 500 samples per cell, in the order 250, 2000, 2000, 250 us of idle
+wait. The hard spin stayed at 50 us. Times in us, rounded to the nearest us.
+
+| Other busy threads | Requested sleep, us | Idle wait, us | Median | p95 | p99 |
+|---|---:|---:|---:|---:|---:|
+| 0 | 400 | 250 | 8, 8 | 13, 13 | 22, 27 |
+| 0 | 400 | 2000 | 2, 2 | 3, 3 | 5, 14 |
+| 6 | 400 | 250 | 11, 10 | 189, 249 | 273, 356 |
+| 6 | 400 | 2000 | 2, 2 | 10, 3 | 346, 10 |
+| 6 | 3000 | 250 | 16, 13 | 438, 269 | 4773, 421 |
+| 6 | 3000 | 2000 | 13, 13 | 241, 253 | 628, 471 |
+
+The shorter wait costs a wake at 400 us. At 3 ms both waits allow sleep and
+the tail varies widely. The frequency of such gaps in speech determines how
+much the saved CPU time costs in latency.
+
+### Placement and team size
+
+27 December 2026, plantasjen, Ryzen 5900X, two groups of six physical cores.
+A temporary test through `brokkr test` on the working tree at 06daecb timed
+`Lender::run_bands` and `Lender::region` from entry to return. The engine had
+12 threads throughout. The caller could run anywhere.
+
+- Grouped workers had the affinity of their L3 group, five workers on CPUs
+  0-5 and 12-17, six on 6-11 and 18-23. The test used Linux `taskset` at startup.
+- With a representative, one worker in the second group waited for the other
+  five in that group and reported their failures along with its own. The caller
+  waited for that worker and all five in the first group.
+- With local help first, workers scanned the boards of their own group before
+  scanning all boards. The caller kept its usual search order.
+- With six in a region, only workers 0 to 4 could join a region. They and the
+  caller split every phase. All workers could still join ordinary loops and bands.
+
+For each q5_0 model and beam width, warm up once, then transcribe four
+three-second tones, sample `0.1 * sin(0.075 * n + k)` for sample index n and
+k from 1 through 4. Fixed 180 positions, Norwegian, untimed, at most 12 tokens,
+fallback off. The transcripts agreed across schedules for each input.
+Three rounds, reversing the order in the second. Times in ms, median of the
+three totals with the range in parentheses. Bands sum both beam widths.
+Regions include both layers and scoring. These are parts of synthetic runs,
+so they cannot establish latency on speech.
+
+| Model | Schedule | Bands | Greedy regions | Beam 5 regions |
+|---|---|---:|---:|---:|
+| small | Unbound | 117 (113-120) | 82 (79-90) | 101 (97-106) |
+| small | Grouped | 114 (113-118) | 77 (77-79) | 95 (94-107) |
+| small | Grouped, representative | 114 (113-118) | 76 (73-77) | 93 (90-110) |
+| small | Grouped, local help first | 113 (112-114) | 79 (78-79) | 96 (94-103) |
+| small | Grouped, six in regions | 118 (117-119) | 93 (86-101) | 109 (108-109) |
+| small | Unbound, six in regions | 125 (123-128) | 85 (82-87) | 109 (108-121) |
+| medium | Unbound | 391 (376-431) | 330 (328-366) | 405 (388-440) |
+| medium | Grouped | 406 (391-437) | 339 (335-350) | 395 (394-481) |
+| medium | Grouped, representative | 382 (381-384) | 324 (322-332) | 387 (372-404) |
+| medium | Grouped, local help first | 380 (375-391) | 324 (323-325) | 407 (396-420) |
+| medium | Grouped, six in regions | 381 (381-401) | 359 (357-394) | 407 (400-408) |
+| medium | Unbound, six in regions | 403 (396-439) | 361 (352-370) | 422 (419-439) |
+
+Six threads took longer at the median for both beam widths on both models,
+with and without placement. The representative improved some grouped medians,
+but band times moved too, even though bands never used the representative.
+No consistent gain from searching local boards first stood clear of that spread.
+
 ## Short spectrogram updates
 
 26 December 2026, plantasjen, Ryzen 5900X, 12 threads. A temporary test through `brokkr test` compared

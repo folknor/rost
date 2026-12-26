@@ -56,7 +56,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// How long an idle worker keeps looking for work before it sleeps. Meant to cover what the
-/// decoder does on one thread between two steps.
+/// decoder does on one thread between two steps. A 400 us gap already costs a wake under
+/// load. A longer wait spends CPU on every burst, see "Waiting in the thread pool" in
+/// reference/performance.md.
 const SPIN: Duration = Duration::from_micros(250);
 
 /// How long it, or a caller waiting for the last worker, does so without yielding its core.
@@ -797,21 +799,26 @@ impl Lender {
     fn phase(&self, count: usize, task: &Task<'_>) -> thread::Result<()> {
         let shared = &*self.shared;
         let last = shared.start.value.load(Ordering::Relaxed);
+        // Fix the readers before lending. Inside the drain closure threads() is one, since
+        // lend has entered Place::Task. Using it there could release a job still being read.
+        // Even an empty range reads the job. A smaller team would have to exclude workers
+        // before they borrow it. Six instead of twelve slowed short steps on a 5900X.
+        let readers = self.done.as_slice();
         let job = Job {
             count,
-            cut: Cut::Even(self.done.len() + 1),
+            cut: Cut::Even(readers.len() + 1),
             task,
         };
         self.lend(
             &shared.outer,
-            self.done.len(),
+            readers.len(),
             &job,
             || shared.start.publish(last ^ 1),
             || {
                 // Wait for every line. The first failure must not end this early, as `any` would:
                 // the other workers can still be reading the job.
                 let mut failed = false;
-                for line in &self.done {
+                for line in readers {
                     failed |= line.changed(last) & FAILED != 0;
                 }
                 failed.then(|| shared.outer.panic.take().expect("a failed worker"))
