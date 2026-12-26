@@ -39,18 +39,3 @@ frame and at most 62 frames in all. Nothing shows where in that run the command 
 **Direction.** Separate the decision to submit from the decision to discard samples. To protect dictated words, keep
 ambiguous runs unless there is independent evidence of where the command began. Otherwise document exactly what can be
 lost. Report reason and range of a trim. Test both intentions on the same scores, also across a cut.
-
-## DICT-002 - A final can still be delivered after shutdown has begun
-
-Reported by live. High.
-
-The library readme and `Drop for Dictation` promise that everything outstanding is abandoned, also when a thread panics.
-`Owner::drive` checks shutdown once after receiving a message, and not during listener processing, publishing, finishing
-or scheduling. Pause the owner in the `RecordingEnded` callback with a matching predicted final ready, drop the handle
-from another thread until the flag is set, and release: the final is sent. One large chunk can even start and end new
-dictations after the flag. A worker panic can lose the same race and escape `WorkerDied`. There are never two endings.
-The program's typist checks shutdown separately, but library clients have no such protection.
-
-Let shutdown take part in the same ending decision as cancellation, check it between frames and before publishing, and
-stop scheduling. Test drop and worker panic while the owner is in a callback. A cancel already wins until `Done` is
-sent, and shutdown can share its decision.

@@ -1,8 +1,7 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use roest::live::{Dictation, PushError};
 use tracing::{info, warn};
 
+use crate::Stop;
 use crate::audio;
 use crate::stt::JobLog;
 
@@ -11,31 +10,27 @@ pub(crate) struct Driver {
     pub(crate) jobs: JobLog,
 }
 
-pub(crate) fn listen(
-    audio_stream: &mut audio::AudioStream,
-    driver: &mut Driver,
-    shutdown: &AtomicBool,
-) {
+pub(crate) fn listen(audio_stream: &mut audio::AudioStream, driver: &mut Driver, stop: &Stop) {
     let Driver { dictation, jobs } = driver;
     let mut recovery = audio::Recovery::default();
     let mut overflow = Overflow::default();
     receive_until_shutdown(
         audio_stream,
-        shutdown,
-        |stream| stream.recv(shutdown),
+        stop,
+        |stream| stream.recv(stop),
         |audio_stream, received| {
             jobs.drain();
             match received {
                 Ok(chunk) => {
                     recovery.heard(chunk.len());
                     if overflow.observe(dictation.push(&chunk)) == Err(PushError::Stopped) {
-                        shutdown.store(true, Ordering::SeqCst);
+                        stop.request();
                     }
                 }
                 Err(e) => {
                     warn!(microphone = %audio_stream.device_name(), error = %format_args!("{e:#}"), "Opening the microphone again");
                     dictation.lost();
-                    recovery.reopen(audio_stream, shutdown, None);
+                    recovery.reopen(audio_stream, stop, None);
                 }
             }
         },
@@ -83,13 +78,13 @@ impl Overflow {
 /// its first packet, as well as after a receive returns.
 fn receive_until_shutdown<S, T>(
     source: &mut S,
-    shutdown: &AtomicBool,
+    stop: &Stop,
     mut receive: impl FnMut(&mut S) -> T,
     mut handle: impl FnMut(&mut S, T),
 ) {
-    while !shutdown.load(Ordering::SeqCst) {
+    while !stop.requested() {
         let received = receive(source);
-        if shutdown.load(Ordering::SeqCst) {
+        if stop.requested() {
             break;
         }
         handle(source, received);
@@ -124,18 +119,18 @@ mod tests {
 
     #[test]
     fn shutdown_during_successful_reopen_skips_next_receive() {
-        let shutdown = AtomicBool::new(false);
+        let stop = Stop::without_driver();
         let mut reopened = false;
         receive_until_shutdown(
             &mut reopened,
-            &shutdown,
+            &stop,
             |reopened| {
                 assert!(!*reopened, "the reopened stream has no packet");
                 Err::<(), _>("microphone disconnected")
             },
             |reopened, received| {
                 assert!(received.is_err());
-                shutdown.store(true, Ordering::SeqCst);
+                stop.request();
                 *reopened = true;
             },
         );

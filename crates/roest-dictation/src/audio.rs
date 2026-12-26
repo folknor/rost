@@ -3,11 +3,11 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError};
 use roest::vad::FrameBuffer;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, Instant};
 use tracing::{error, info};
 
+use crate::Stop;
 use crate::config::DeviceChoice;
 use crate::devices::{self, OpenError};
 use crate::pulse::{self, Connection, Device, Direction, Recording, Target};
@@ -110,15 +110,16 @@ pub struct AudioStream {
 impl AudioStream {
     /// Open the configured microphone once and report startup failures to the caller.
     /// After capture starts, callers decide how to recover from interruptions.
-    /// Signals still exit immediately at startup. Recovery uses the live stop flag.
-    pub fn start(input: DeviceChoice) -> Result<Self, OpenError> {
+    /// A signal still ends the process at once here. `stop` is for a driver or
+    /// worker that fails meanwhile.
+    pub fn start(input: DeviceChoice, stop: &Stop) -> Result<Self, OpenError> {
         let mut stream = Self {
             input,
             capture: Err(AudioError::NotOpen),
             device: Target::Default,
             dump: None,
         };
-        stream.reopen(&AtomicBool::new(false))?;
+        stream.reopen(stop)?;
         Ok(stream)
     }
 
@@ -133,9 +134,9 @@ impl AudioStream {
     /// Wait on the opening thread for audio or a stop request.
     ///
     /// After an error nothing more comes before `reopen`.
-    pub fn recv(&mut self, shutdown: &AtomicBool) -> Result<Vec<f32>, AudioError> {
+    pub fn recv(&mut self, stop: &Stop) -> Result<Vec<f32>, AudioError> {
         let chunk = match &mut self.capture {
-            Ok(capture) => capture.recv(shutdown)?,
+            Ok(capture) => capture.recv(stop)?,
             Err(e) => return Err(e.clone()),
         };
         if let Some(dump) = &self.dump {
@@ -145,14 +146,14 @@ impl AudioStream {
     }
 
     /// Close the microphone and open it again.
-    fn reopen(&mut self, shutdown: &AtomicBool) -> Result<(), OpenError> {
+    fn reopen(&mut self, stop: &Stop) -> Result<(), OpenError> {
         // First, since a device may refuse to be opened twice.
         drop(std::mem::replace(
             &mut self.capture,
             Err(AudioError::NotOpen),
         ));
         let previous = self.device.name();
-        let opened = Capture::start(self.input.clone(), previous.cloned(), shutdown);
+        let opened = Capture::start(self.input.clone(), previous.cloned(), stop);
         match opened {
             Ok((capture, device)) => {
                 if previous != Some(&device.name) {
@@ -210,17 +211,17 @@ impl Capture {
             .ok()
     }
 
-    fn recv(&mut self, shutdown: &AtomicBool) -> Result<Vec<f32>, AudioError> {
-        self.recv_with(shutdown, std::thread::park_timeout)
+    fn recv(&mut self, stop: &Stop) -> Result<Vec<f32>, AudioError> {
+        self.recv_with(stop, std::thread::park_timeout)
     }
 
     fn recv_with(
         &mut self,
-        shutdown: &AtomicBool,
+        stop: &Stop,
         mut wait: impl FnMut(Duration),
     ) -> Result<Vec<f32>, AudioError> {
         loop {
-            if shutdown.load(Ordering::SeqCst) {
+            if stop.requested() {
                 self.socket.stop();
                 return Err(AudioError::Ended);
             }

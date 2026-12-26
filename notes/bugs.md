@@ -39,11 +39,3 @@ text, gap markers and the last snapshot delivered before the end, so that `Done.
 Turning previews off does not help, since each snapshot carries all committed text: 300 updates that each add 200 bytes cost
 at least 9,030,000 bytes. `Dictation::run` reads while it feeds, so files no longer hit this. A view larger than the budget
 fails even with an empty queue, so the description "the updates were not read" is not accurate.
-
-## BUG-013 - Joining the driver, or only setting its shutdown flag, can wait forever
-
-Hygiene hunt: live, threads, program.
-
-The owner and worker both hold a sender to the mailbox. `Dictation::join` before `end_of_input` waits without closing the input.
-Setting `Settings::shutdown` does not wake an idle owner, even if it was set before the start. Drop does wake it, as the
-documentation of the flag says. Proposed: a finishing call that closes the input itself, and a stop handle that wakes. Test idle, already stopped and busy.

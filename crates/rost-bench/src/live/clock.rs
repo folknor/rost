@@ -75,16 +75,15 @@ pub(super) fn replay(
     // Without a sample no dictation begins, so there would be no end to wait for.
     ensure!(!samples.is_empty(), "the recording is empty");
     let (diagnostics, jobs) = mpsc::sync_channel(DIAGNOSTICS);
+    let mut settings = Settings::default();
+    settings.diagnostics = Some(diagnostics);
     let (mut dictation, updates) = Dictation::start(
         Source::Whole {
             vad: silero.stream(),
             threshold: Threshold::default(),
         },
         Arc::clone(decoders),
-        Settings {
-            diagnostics: Some(diagnostics),
-            ..Settings::default()
-        },
+        settings,
     )?;
     let mut replay = Replay {
         length: ClockTime::of_audio(samples.len()),

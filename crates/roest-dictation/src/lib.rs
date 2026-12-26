@@ -6,8 +6,6 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::Thread;
 
 mod audio;
@@ -119,6 +117,7 @@ const CHUNK_SAMPLES: usize = roest::vad::FRAME_SAMPLES;
 
 use config::Config;
 use roest::audio::SAMPLE_RATE;
+use roest::live::{Settings, StopHandle};
 
 /// Diagnostic cadence in 16 kHz audio, carrying fractional frames forward.
 #[derive(Default)]
@@ -254,7 +253,9 @@ fn finish(parsed: std::result::Result<Cli, clap::Error>) -> std::process::ExitCo
 }
 
 fn execute(cli: &Cli) -> Result<()> {
-    let stop = Stop::new(Arc::default());
+    // Made before the driver, since the signal thread needs it already.
+    let driver = Settings::default();
+    let stop = Stop::new(driver.stop_handle());
     signals::install(&stop)?;
     let quiet = matches!(cli.command, Some(Command::LiveTest { quiet: true }));
     let microphone = matches!(cli.command, None | Some(Command::LiveTest { .. }));
@@ -275,7 +276,7 @@ fn execute(cli: &Cli) -> Result<()> {
         Some(Command::ProbeDictation { path, show_text }) => {
             commands::probe::run_probe_dictation(path, *show_text, &load()?)
         }
-        Some(Command::LiveTest { .. }) => live_test::run(&load()?, &stop),
+        Some(Command::LiveTest { .. }) => live_test::run(&load()?, driver, &stop),
         Some(Command::Devices) => {
             for device in devices::list_devices()? {
                 report::line(format_args!("{device}"));
@@ -283,7 +284,7 @@ fn execute(cli: &Cli) -> Result<()> {
             }
             Ok(())
         }
-        None => commands::run(&load()?, &stop),
+        None => commands::run(&load()?, driver, &stop),
     }
 }
 
@@ -293,45 +294,60 @@ fn execute(cli: &Cli) -> Result<()> {
 fn capture(
     input: config::DeviceChoice,
     mut dictation: microphone::Driver,
-    shutdown: &AtomicBool,
+    stop: &Stop,
     dump: Option<PathBuf>,
 ) -> Result<()> {
-    if shutdown.load(Ordering::SeqCst) {
+    if stop.requested() {
         return Ok(());
     }
-    let mut stream = audio::AudioStream::start(input).context("Failed to start audio capture")?;
+    let mut stream =
+        audio::AudioStream::start(input, stop).context("Failed to start audio capture")?;
     signals::listening();
-    if !shutdown.load(Ordering::SeqCst)
+    if !stop.requested()
         && let Some(path) = dump
     {
         stream.enable_dump(&path);
     }
-    microphone::listen(&mut stream, &mut dictation, shutdown);
+    microphone::listen(&mut stream, &mut dictation, stop);
     stream.stop();
     Ok(())
 }
 
-/// Asks the main loop to stop, waking it if it is parked. A worker thread keeps
-/// one while it runs, so that a panic there also stops røst from listening to
-/// dictations that nobody would show or type.
+/// Asks the driver and the main loop to stop, waking the loop if it is parked. A
+/// worker thread keeps one while it runs, so that a panic there also stops røst
+/// from listening to dictations that nobody would show or type.
+///
+/// There is no other state for this than the driver's own. So a panic of the
+/// driver is seen at once wherever røst looks for a stop, also before the last
+/// updates are read, but does not wake the main loop by itself.
 #[derive(Clone)]
 struct Stop {
-    shutdown: Arc<AtomicBool>,
+    driver: StopHandle,
     main: Thread,
 }
 
 impl Stop {
     /// Call it on the thread that runs the main loop.
-    fn new(shutdown: Arc<AtomicBool>) -> Self {
+    fn new(driver: StopHandle) -> Self {
         Self {
-            shutdown,
+            driver,
             main: std::thread::current(),
         }
     }
 
+    /// For a test that has no driver.
+    #[cfg(test)]
+    fn without_driver() -> Self {
+        Self::new(Settings::default().stop_handle())
+    }
+
     fn request(&self) {
-        self.shutdown.store(true, Ordering::SeqCst);
+        self.driver.stop();
         self.main.unpark();
+    }
+
+    fn requested(&self) -> bool {
+        self.driver.stopped()
     }
 }
 
@@ -395,10 +411,10 @@ mod tests {
              model_path = 'missing.bin'",
         )?;
         let config = Config::load(Some(&path))?;
-        let stop = Stop::new(Arc::default());
+        let stop = Stop::without_driver();
         for result in [
-            commands::run(&config, &stop),
-            live_test::run(&config, &stop),
+            commands::run(&config, Settings::default(), &stop),
+            live_test::run(&config, Settings::default(), &stop),
         ] {
             let error = result.expect_err("no models");
             assert!(
@@ -413,14 +429,16 @@ mod tests {
     }
 
     fn send_interrupt(case: &str) -> Result<()> {
-        let stop = Stop::new(Arc::default());
+        let stop = Stop::without_driver();
         signals::install(&stop)?;
         if case != "startup" {
             signals::listening();
-            stop.shutdown.store(case == "failed", Ordering::SeqCst);
+            if case == "failed" {
+                stop.driver.stop();
+            }
             // SAFETY: Send the installed signal to this test thread.
             assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
-            wait_until(|| stop.shutdown.load(Ordering::SeqCst));
+            wait_until(|| stop.requested());
         }
         if case == "graceful" {
             return Ok(());
@@ -478,13 +496,13 @@ mod tests {
 
     #[test]
     fn a_worker_panic_stops_listening_before_it_is_joined() {
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let stop = Stop::new(Arc::clone(&shutdown));
+        let stop = Stop::without_driver();
+        let held = stop.clone();
         let worker = std::thread::spawn(move || {
-            let _stop = stop;
+            let _stop = held;
             panic!("worker failed");
         });
-        wait_until(|| shutdown.load(Ordering::SeqCst));
+        wait_until(|| stop.requested());
         wait_until(|| worker.is_finished());
         assert!(worker.join().is_err());
     }

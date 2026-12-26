@@ -25,7 +25,8 @@ gives live text all the way, where yours freezes at 28 s.
 - Start when he qualifies or holds the button. Push the audio kept so far, then only what is new in
   `utterance()`, then the rest from `Frame::Finished`, and call `end_of_input`.
 - `push` never blocks, so it belongs on the microphone thread. `feed` and dropping a driver can block, so
-  they do not. To cancel, set the driver's own `Settings::shutdown` and drop it on another thread.
+  they do not. To cancel, set the driver's own `Settings::shutdown` and drop it on another thread. After
+  0.1.0 that flag is gone: take `Settings::stop_handle` before the start, call `stop`, and drop as before.
 - Pass the text from `Done` through `apply_final`, once, with today's generation check. Reserve its place
   among the queued finals before listening closes, or an older text can be sent first.
 - If a piece failed or sound was refused, send what there is and tell Claude that some is missing. It can

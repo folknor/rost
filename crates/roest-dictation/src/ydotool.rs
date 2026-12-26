@@ -5,9 +5,10 @@ use std::io::{self, Seek, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
+
+use crate::Stop;
 
 /// Time ydotool gets whatever the length of the text.
 const BASE_LIMIT: Duration = Duration::from_secs(10);
@@ -88,7 +89,7 @@ impl Typist {
         &mut self,
         dictation_id: u64,
         text: &str,
-        shutdown: &AtomicBool,
+        stop: &Stop,
     ) -> Result<(), TypeError> {
         if text.is_empty() {
             return Ok(());
@@ -102,7 +103,7 @@ impl Typist {
             command,
             text,
             time_limit(text),
-            || shutdown.load(Ordering::SeqCst),
+            || stop.requested(),
             Instant::now,
         )?;
         info!(
@@ -149,7 +150,7 @@ impl Typist {
             )
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        // This load orders dispatch against the shutdown store. Once it passes,
+        // This check orders dispatch against a stop. Once it passes,
         // even a pending spawn counts as dispatched and must never be retried.
         if shutting_down() {
             return Err(TypeError::NotTyped(anyhow::anyhow!(
@@ -296,7 +297,7 @@ mod tests {
 
     #[test]
     fn shutdown_after_preparation_prevents_spawn() {
-        let shutdown = AtomicBool::new(false);
+        let stop = Stop::without_driver();
         let error = Typist::default()
             .run(
                 1,
@@ -305,9 +306,9 @@ mod tests {
                 LONG,
                 || {
                     std::thread::scope(|scope| {
-                        scope.spawn(|| shutdown.store(true, Ordering::SeqCst));
+                        scope.spawn(|| stop.request());
                     });
-                    shutdown.load(Ordering::SeqCst)
+                    stop.requested()
                 },
                 Instant::now,
             )
@@ -333,7 +334,7 @@ mod tests {
             })),
             reaper_failed: false,
         };
-        assert!(typist.type_text(1, "", &AtomicBool::new(false)).is_ok());
+        assert!(typist.type_text(1, "", &Stop::without_driver()).is_ok());
         let error = typist
             .run(
                 1,

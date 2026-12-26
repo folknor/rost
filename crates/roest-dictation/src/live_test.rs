@@ -309,7 +309,7 @@ fn joined(committed: &str, tentative: &str) -> String {
     text
 }
 
-pub fn run(config: &Config, stop: &crate::Stop) -> Result<()> {
+pub fn run(config: &Config, driver: roest::live::Settings, stop: &crate::Stop) -> Result<()> {
     let listen = config.listen()?;
     let word = listen.words.wake.model.clone();
     let stt = config.stt()?;
@@ -322,18 +322,18 @@ pub fn run(config: &Config, stop: &crate::Stop) -> Result<()> {
         announced.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     })?;
     crate::report::stop_on_failure(stop);
-    let shutdown = &stop.shutdown;
-    let (dictation, updates) = crate::commands::start(listener, stt, true, stop)?;
+    let (dictation, updates) = crate::commands::start(listener, stt, true, driver)?;
 
     say(format_args!(
         "{DIM}{OFF} starting the microphone. Ctrl+C to quit.{RESET}"
     ));
     crate::report::check()?;
-    let stop = stop.clone();
+    let display_stop = stop.clone();
     let display = std::thread::Builder::new()
         .name("live-display".into())
         .spawn(move || {
-            let _stop_on_panic = stop;
+            // Also stops røst if this thread panics.
+            let stop = display_stop;
             let mut screen = Screen::default();
             loop {
                 use std::sync::mpsc::RecvTimeoutError;
@@ -357,12 +357,14 @@ pub fn run(config: &Config, stop: &crate::Stop) -> Result<()> {
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
             }
+            // If the driver ended by a panic, the main loop may be parked.
+            stop.request();
             if let Some((_, mut d)) = screen.display {
                 d.release();
             }
         })
         .context("Failed to start the display thread")?;
-    let result = crate::capture(input, dictation, shutdown, None);
+    let result = crate::capture(input, dictation, stop, None);
     display
         .join()
         .map_err(|_| anyhow::anyhow!("Display thread panicked"))?;

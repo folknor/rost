@@ -10,11 +10,12 @@
 //! with [`Update::Done`] or [`Update::Abandoned`]. `Done` gives the
 //! [`FinalText`](crate::transcribe::FinalText) and the last snapshot shown, if any. The two can differ.
 //!
-//! A driver thread panic sets [`Settings::shutdown`], abandons open dictations and closes the
-//! updates. [`Dictation::push`] returns [`PushError::Stopped`]. Joining or dropping the driver
-//! from outside its threads propagates the panic. From a listener observer or [`Settings::notes`],
-//! either operation requests shutdown without waiting. These callbacks must never wait for
-//! the driver, including through [`Dictation::feed`] or [`Updates::recv`].
+//! A [`StopHandle`] stops the driver at once from any thread. A panic of a driver thread stops it
+//! too, which [`StopHandle::stopped`] tells. Either way open dictations are abandoned, the
+//! updates close and [`Dictation::push`] returns [`PushError::Stopped`]. Joining or dropping the
+//! driver from outside its threads propagates the panic. From a listener observer or
+//! [`Settings::notes`], either operation stops the driver without waiting. These callbacks must
+//! never wait for the driver, including through [`Dictation::feed`] or [`Updates::recv`].
 //!
 //! What the final text is:
 //!
@@ -72,7 +73,7 @@ use crate::transcribe::join;
 pub use crate::listen::{DictationId, Dropped, Kept, Lost};
 pub use dictation::{
     Decoders, Diagnostic, Dictation, JobOutcome, PreviewPolicy, PushError, Settings, Source,
-    Update, Updates,
+    StopHandle, Update, Updates,
 };
 use job::Job;
 pub use job::{JobInfo, Phase};

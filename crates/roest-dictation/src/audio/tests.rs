@@ -2,8 +2,10 @@ use super::*;
 use crate::pulse::fake::{Event, FakeServer, finish, recording_server};
 use crate::{CHUNK_SAMPLES, env};
 use roest::wav::wav_header;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-static NO_STOP: AtomicBool = AtomicBool::new(false);
+static NO_STOP: LazyLock<Stop> = LazyLock::new(Stop::without_driver);
 
 fn fake_connect(
     connection: Connection,
@@ -173,13 +175,12 @@ fn partial_packets_do_not_renew_the_frame_deadline() -> Result<()> {
 #[test]
 fn stop_wakes_receive_between_the_first_two_samples() -> Result<()> {
     let worker = std::thread::spawn(|| -> Result<()> {
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let stop = crate::Stop::new(Arc::clone(&shutdown));
+        let stop = Stop::without_driver();
         let (mut stream, mut server) = stream()?;
         server.send_audio(&[0.5])?;
         let capture = stream.capture.as_mut().expect("capture opened");
         let mut requested = false;
-        let result = capture.recv_with(&shutdown, |_| {
+        let result = capture.recv_with(&stop, |_| {
             // Request stop after the empty check, before parking. The wake
             // token must survive this ordering even when the producer is idle.
             assert!(!requested, "receive waited again after stop");
@@ -409,7 +410,7 @@ fn a_real_server_is_heard() -> Result<()> {
     }
     let seconds = env::var("ROST_TEST_SECONDS").map_or(Ok(3), |s| s.to_string_lossy().parse())?;
     let started = Instant::now();
-    let mut stream = AudioStream::start(input)?;
+    let mut stream = AudioStream::start(input, &NO_STOP)?;
     println!("opened in {:?}", started.elapsed());
     let mut heard = 0;
     let mut peak = 0.0f32;
@@ -444,18 +445,18 @@ fn a_real_server_is_heard() -> Result<()> {
 
 #[test]
 fn shutdown_leaves_setup_even_before_there_is_a_socket() -> Result<()> {
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let stop = crate::Stop::new(Arc::clone(&shutdown));
+    let stop = Stop::without_driver();
+    let requested = stop.clone();
     let (release, wait) = crossbeam_channel::bounded(1);
     let (finished, done) = crossbeam_channel::bounded(1);
     let result = Capture::read(
         move |_| {
-            stop.request();
+            requested.request();
             let released = wait.recv_timeout(pulse::SERVER_LIMIT).is_ok();
             finished.send(released).ok();
             Err(pulse::SetupError::from(anyhow::anyhow!("No server")).into())
         },
-        &shutdown,
+        &stop,
         CaptureTiming::DEFAULT,
         capture_time,
     );
@@ -467,12 +468,11 @@ fn shutdown_leaves_setup_even_before_there_is_a_socket() -> Result<()> {
 
 #[test]
 fn shutdown_closes_the_socket_while_waiting_for_uncork() -> Result<()> {
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let stop = crate::Stop::new(Arc::clone(&shutdown));
-    let (connection, server) = pulse::fake::stalled_uncork(stop)?;
+    let stop = Stop::without_driver();
+    let (connection, server) = pulse::fake::stalled_uncork(stop.clone())?;
     let result = Capture::read(
         fake_connect(connection),
-        &shutdown,
+        &stop,
         CaptureTiming::DEFAULT,
         capture_time,
     );

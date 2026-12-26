@@ -48,20 +48,15 @@ impl Recovery {
         }
     }
 
-    pub(crate) fn reopen(
-        &mut self,
-        stream: &mut AudioStream,
-        shutdown: &AtomicBool,
-        until: Option<Instant>,
-    ) {
+    pub(crate) fn reopen(&mut self, stream: &mut AudioStream, stop: &Stop, until: Option<Instant>) {
         self.retry(
-            shutdown,
-            || stream.reopen(shutdown),
+            stop,
+            || stream.reopen(stop),
             |pause| {
                 // A wake from the last frame may still be pending.
                 let end = Instant::now() + pause;
                 let deadline = until.map_or(end, |limit| limit.min(end));
-                while !shutdown.load(Ordering::SeqCst) {
+                while !stop.requested() {
                     let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                         break;
                     };
@@ -74,7 +69,7 @@ impl Recovery {
 
     fn retry(
         &mut self,
-        shutdown: &AtomicBool,
+        stop: &Stop,
         mut reopen: impl FnMut() -> Result<(), OpenError>,
         mut wait: impl FnMut(Duration) -> bool,
     ) {
@@ -82,8 +77,8 @@ impl Recovery {
         self.awaiting_return = true;
         // Failed opens neither lengthen the backoff nor wait it out again.
         let mut pause = self.pause;
-        while !shutdown.load(Ordering::SeqCst) && wait(pause) {
-            if shutdown.load(Ordering::SeqCst) {
+        while !stop.requested() && wait(pause) {
+            if stop.requested() {
                 return;
             }
             let Err(error) = reopen() else {
@@ -91,7 +86,7 @@ impl Recovery {
                 return;
             };
             pause = FIRST_PAUSE;
-            if shutdown.load(Ordering::SeqCst) {
+            if stop.requested() {
                 return;
             }
             if self
@@ -123,29 +118,29 @@ mod tests {
     #[test]
     fn flapping_opens_back_off_until_audio_lasts() {
         let mut recovery = Recovery::default();
-        let shutdown = AtomicBool::new(false);
+        let stop = Stop::without_driver();
         for seconds in [2, 4, 8, 16, 16] {
             recovery.heard(crate::CHUNK_SAMPLES);
             recovery.heard(1);
             assert_eq!(recovery.pause, Duration::from_secs(seconds));
-            recovery.retry(&shutdown, || Ok(()), |_| true);
+            recovery.retry(&stop, || Ok(()), |_| true);
         }
         for _ in 0..crate::SAMPLE_RATE.div_ceil(crate::CHUNK_SAMPLES) {
             recovery.heard(crate::CHUNK_SAMPLES);
         }
         assert_eq!(recovery.pause, Duration::ZERO);
-        recovery.retry(&shutdown, || Ok(()), |_| true);
+        recovery.retry(&stop, || Ok(()), |_| true);
         assert_eq!(recovery.pause, FIRST_PAUSE);
     }
 
     #[test]
     fn a_missing_microphone_is_asked_for_steadily_until_stop_or_the_time_limit() {
-        for stop in [false, true] {
-            let shutdown = AtomicBool::new(false);
+        for stops in [false, true] {
+            let stop = Stop::without_driver();
             let mut attempts = 0;
             let mut waits = Vec::new();
             Recovery::default().retry(
-                &shutdown,
+                &stop,
                 || {
                     attempts += 1;
                     Err(OpenError::NotFound {
@@ -156,8 +151,10 @@ mod tests {
                 |pause| {
                     waits.push(pause.as_secs());
                     if waits.len() == 5 {
-                        shutdown.store(stop, Ordering::SeqCst);
-                        return stop;
+                        if stops {
+                            stop.request();
+                        }
+                        return stops;
                     }
                     true
                 },
@@ -169,7 +166,7 @@ mod tests {
 
     #[test]
     fn a_working_microphone_is_tried_at_once_and_then_every_two_seconds() {
-        let shutdown = AtomicBool::new(false);
+        let stop = Stop::without_driver();
         let mut recovery = Recovery::default();
         for _ in 0..crate::SAMPLE_RATE.div_ceil(crate::CHUNK_SAMPLES) {
             recovery.heard(crate::CHUNK_SAMPLES);
@@ -177,7 +174,7 @@ mod tests {
         let mut waits = Vec::new();
         let mut attempts = 0;
         recovery.retry(
-            &shutdown,
+            &stop,
             || {
                 attempts += 1;
                 if attempts < 4 {
@@ -198,15 +195,15 @@ mod tests {
 
     #[test]
     fn a_flapping_microphone_that_goes_away_is_asked_for_every_two_seconds() {
-        let shutdown = AtomicBool::new(false);
+        let stop = Stop::without_driver();
         let mut recovery = Recovery::default();
         for _ in 0..3 {
-            recovery.retry(&shutdown, || Ok(()), |_| true);
+            recovery.retry(&stop, || Ok(()), |_| true);
         }
         let mut waits = Vec::new();
         let mut attempts = 0;
         recovery.retry(
-            &shutdown,
+            &stop,
             || {
                 attempts += 1;
                 if attempts < 3 {

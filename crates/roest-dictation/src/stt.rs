@@ -89,19 +89,13 @@ pub fn decoders(config: &SttConfig, previews: bool) -> Result<Arc<Decoders>> {
     Ok(Arc::new(decoders))
 }
 
-/// The driver's settings for a program that logs its jobs and what the cleaner
-/// did, and the reader of those jobs. `waiting` jobs can be over before the
-/// reader looks, and those beyond are left out of the log.
-pub fn settings(
-    shutdown: Arc<std::sync::atomic::AtomicBool>,
-    waiting: usize,
-) -> (Settings, JobLog) {
+/// Have the driver of `settings` log what the cleaner did, and give the reader
+/// that logs its jobs. `waiting` jobs can be over before the reader looks, and
+/// those beyond are left out of the log.
+pub fn log_jobs(mut settings: Settings, waiting: usize) -> (Settings, JobLog) {
     let (send, jobs) = mpsc::sync_channel(waiting);
-    let settings = Settings {
-        shutdown,
-        diagnostics: Some(send),
-        notes: |job, note| log(job.into(), note),
-    };
+    settings.diagnostics = Some(send);
+    settings.notes = |job, note| log(job.into(), note);
     let log = JobLog {
         jobs,
         failed_previews: 0,
@@ -235,7 +229,7 @@ pub fn run_file(
     // the end of a dictation until its text is done. The jobs of all its pieces
     // can wait meanwhile, and a piece is at least several seconds long.
     let waiting = JOBS_WAITING + samples.len() / crate::SAMPLE_RATE;
-    let (settings, mut jobs) = settings(Arc::default(), waiting);
+    let (settings, mut jobs) = log_jobs(Settings::default(), waiting);
     Dictation::run(source, decoders, settings, samples, |update| {
         jobs.drain();
         if let Update::Done { id, text, .. } = &update {
@@ -359,7 +353,7 @@ mod tests {
     fn failed_previews_are_counted_until_a_successful_preview() {
         use roest::roest_whisper::Error;
 
-        let (_settings, mut log) = settings(Arc::default(), JOBS_WAITING);
+        let (_settings, mut log) = log_jobs(Settings::default(), JOBS_WAITING);
         let about = About {
             dictation_id: Some(1),
             piece: Some(3),

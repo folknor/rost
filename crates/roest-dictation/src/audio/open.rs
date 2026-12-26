@@ -7,7 +7,7 @@ impl Capture {
     pub(super) fn start(
         input: DeviceChoice,
         previous: Option<pulse::DeviceName>,
-        shutdown: &AtomicBool,
+        stop: &Stop,
     ) -> Result<(Self, Device), OpenError> {
         Self::read(
             move |interrupt| {
@@ -20,7 +20,7 @@ impl Capture {
                 )?;
                 Ok((connection, source))
             },
-            shutdown,
+            stop,
             CaptureTiming::DEFAULT,
             capture_time,
         )
@@ -30,7 +30,7 @@ impl Capture {
         connect: impl FnOnce(&pulse::Interrupt) -> Result<(Connection, Target), OpenError>
         + Send
         + 'static,
-        shutdown: &AtomicBool,
+        stop: &Stop,
         timing: CaptureTiming,
         clock: impl Fn() -> Result<CaptureTime> + Send + 'static,
     ) -> Result<(Self, Device), OpenError> {
@@ -71,7 +71,7 @@ impl Capture {
             .context("Failed to spawn the audio capture thread")
             .map_err(pulse::SetupError::from)?;
         let device = loop {
-            if shutdown.load(Ordering::SeqCst) {
+            if stop.requested() {
                 // Close the socket and detach. Discovery or logging may still be blocked.
                 socket.stop();
                 return Err(pulse::SetupError::from(anyhow::anyhow!("Capture stopped")).into());

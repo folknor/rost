@@ -197,10 +197,8 @@ fn pieces(decoders: &Arc<Decoders>, silero: &Silero, samples: &[f32]) -> Result<
         vad: silero.stream(),
         threshold: Threshold::default(),
     };
-    let settings = Settings {
-        notes: cli::report_job_retry,
-        ..Settings::default()
-    };
+    let mut settings = Settings::default();
+    settings.notes = cli::report_job_retry;
     let mut done = false;
     let mut result = Ok(());
     Dictation::run(source, Arc::clone(decoders), settings, samples, |update| {

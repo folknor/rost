@@ -2,7 +2,6 @@
 //! log, and the final text typed into the focused window, one dictation after
 //! the other in the order they ended.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result};
@@ -42,23 +41,28 @@ pub fn spawn(
     spawn_pair(
         |name| Ok(std::thread::Builder::new().name(name.into())),
         move |texts| {
-            // Take all of it, not only the flag, so that a panic drops it here.
+            // Owned here, so that a panic drops it.
             let stop = typing_stop;
-            typist(&texts, &stop.shutdown);
+            typist(&texts, &stop);
         },
         move |typing, typist| {
             let mut output = Output {
                 typing,
                 wake_sound,
-                stop,
                 disconnected: false,
             };
+            // Bound after the output, so that a panic stops røst before the queue
+            // to the typist closes and before the sound is stopped.
+            let output_stop = stop;
             for update in &updates {
                 output.handle(&update);
                 if output.disconnected {
                     break;
                 }
             }
+            // The typist is gone, or the driver ended, perhaps by a panic while the
+            // main loop is parked.
+            output_stop.request();
             drop(output.typing);
             typist
                 .join()
@@ -72,7 +76,6 @@ pub fn spawn(
 struct Output {
     typing: Sender<Pending>,
     wake_sound: Option<AudioPlayer>,
-    stop: Stop,
     disconnected: bool,
 }
 
@@ -121,7 +124,6 @@ impl Presentation for Output {
             }
             Err(TrySendError::Disconnected(_)) => {
                 self.disconnected = true;
-                self.stop.request();
                 error!(
                     dictation_id = id,
                     "Typist disconnected, dictation not typed"
@@ -164,16 +166,16 @@ fn typing_queue() -> (Sender<Pending>, Receiver<Pending>) {
     crossbeam_channel::bounded(WAITING)
 }
 
-fn typist(texts: &Receiver<Pending>, shutdown: &AtomicBool) {
+fn typist(texts: &Receiver<Pending>, stop: &Stop) {
     let mut typist = Typist::default();
     for Pending { id, text } in texts {
         // Keep reading after shutdown. A closed channel means that this thread died.
-        if shutdown.load(Ordering::SeqCst) {
+        if stop.requested() {
             info!(dictation_id = id, "Interrupted before typing");
             continue;
         }
-        if let Err(e) = typist.type_text(id, &text, shutdown) {
-            if shutdown.load(Ordering::SeqCst) && matches!(e, TypeError::NotTyped(_)) {
+        if let Err(e) = typist.type_text(id, &text, stop) {
+            if stop.requested() && matches!(e, TypeError::NotTyped(_)) {
                 info!(dictation_id = id, "Interrupted before typing");
                 continue;
             }
@@ -201,7 +203,6 @@ mod tests {
         let mut output = Output {
             typing,
             wake_sound: None,
-            stop: Stop::new(Default::default()),
             disconnected: false,
         };
         let log = crate::sink::capture(tracing::Level::INFO, || {
@@ -215,6 +216,24 @@ mod tests {
                 (1, Box::<str>::from("first")),
                 (3, Box::<str>::from("latest"))
             ]
+        );
+    }
+
+    #[test]
+    fn nothing_that_waits_is_typed_after_the_driver_stopped_by_itself() {
+        let (typing, texts) = typing_queue();
+        let stop = Stop::without_driver();
+        stop.driver.stop();
+        let pending = Pending {
+            id: 4,
+            text: "a".into(),
+        };
+        assert!(typing.try_send(pending).is_ok());
+        drop(typing);
+        let log = crate::sink::capture(tracing::Level::INFO, || typist(&texts, &stop));
+        assert!(
+            log.contains("Interrupted before typing") && log.contains("dictation_id=4"),
+            "{log}"
         );
     }
 

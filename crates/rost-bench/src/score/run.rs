@@ -320,10 +320,8 @@ fn transcribe(engine: &Engine, how: &How<'_>, samples: &[f32]) -> Result<String>
                 vad: silero.stream(),
                 threshold: *threshold,
             };
-            let settings = Settings {
-                notes: cli::report_job_retry,
-                ..Settings::default()
-            };
+            let mut settings = Settings::default();
+            settings.notes = cli::report_job_retry;
             let mut text = None;
             let mut abandoned = None;
             Dictation::run(source, Arc::clone(decoders), settings, samples, |update| {

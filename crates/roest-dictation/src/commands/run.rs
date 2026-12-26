@@ -1,11 +1,12 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
+use roest::live::Settings;
 use tracing::info;
 
 use crate::{Stop, audio, config, env, listener, output, playback};
 
-pub(crate) fn run(config: &config::Config, stop: &Stop) -> Result<()> {
+pub(crate) fn run(config: &config::Config, driver: Settings, stop: &Stop) -> Result<()> {
     let sound = config.audio()?;
     let listen = config.listen()?;
     let stt = config.stt()?;
@@ -20,11 +21,11 @@ pub(crate) fn run(config: &config::Config, stop: &Stop) -> Result<()> {
     let wake_sound = wake_sound(sound)?;
 
     // Nothing shows the text before it is typed, so no previews.
-    let (dictation, updates) = super::start(listener, stt, false, stop)?;
+    let (dictation, updates) = super::start(listener, stt, false, driver)?;
     let output = output::spawn(updates, wake_sound, stop.clone())?;
 
     info!("Press Ctrl+C to exit");
-    let result = crate::capture(sound.input_device.clone(), dictation, &stop.shutdown, dump);
+    let result = crate::capture(sound.input_device.clone(), dictation, stop, dump);
     output
         .join()
         .map_err(|_| anyhow::anyhow!("The output thread panicked"))??;

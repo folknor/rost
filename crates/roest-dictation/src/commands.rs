@@ -22,14 +22,13 @@ pub(crate) fn start(
     listener: crate::listener::Listener,
     config: &crate::config::SttConfig,
     previews: bool,
-    stop: &crate::Stop,
+    settings: roest::live::Settings,
 ) -> anyhow::Result<(crate::microphone::Driver, roest::live::Updates)> {
     use anyhow::Context;
     use roest::live::{Dictation, Source};
 
     let decoders = crate::stt::decoders(config, previews).context("Failed to initialize STT")?;
-    let shutdown = std::sync::Arc::clone(&stop.shutdown);
-    let (settings, jobs) = crate::stt::settings(shutdown, crate::stt::JOBS_WAITING);
+    let (settings, jobs) = crate::stt::log_jobs(settings, crate::stt::JOBS_WAITING);
     let (dictation, updates) = Dictation::start(Source::Listener(listener), decoders, settings)?;
     Ok((crate::microphone::Driver { dictation, jobs }, updates))
 }
