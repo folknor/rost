@@ -93,6 +93,9 @@ impl Detector {
     pub fn push(&mut self, embedding: &Embedding) -> Result<Option<Score>> {
         let size = self.word.window();
         if self.window.len() == size {
+            // A 16-frame word shifts 5760 bytes every 80 ms. Keeping this
+            // contiguous lets each word refill independently after failure
+            // and gives the dense layer one slice without a second copy.
             self.window.remove(0);
             self.first_frame += 1;
         }

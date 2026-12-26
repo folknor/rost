@@ -27,7 +27,11 @@ pub use threshold::ThresholdSource;
 const WINDOW: usize = 512;
 const STRIDE: usize = 160;
 const FRAMES: usize = 8;
-// Retain whole strides so the first window of the next hop stays on the mel grid.
+// The eighth window ends at 7 * 160 + 512 = 1632. The remaining 128 samples
+// belong to the next hop but count towards this hop's published end. Moving
+// it would admit another score just before some gaps (including a cancel).
+// It would save no listener frame: 1632 and 1760 modulo 512 are 96 and 224,
+// then 352 and 480 after one hop, then the same two pairs again.
 const HISTORY: usize = (WINDOW - 1) / STRIDE * STRIDE;
 const SAMPLES: usize = HISTORY + HOP;
 const _: () = assert!((SAMPLES - WINDOW) / STRIDE + 1 == FRAMES);

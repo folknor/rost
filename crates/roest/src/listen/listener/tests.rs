@@ -160,6 +160,65 @@ const RISE: usize = crate::wake::FrontEnd::FIRST_EMBEDDING_SAMPLES + 15 * crate:
 /// A wake one embedding earlier leaves a recording of two whole frames.
 const JUST_BEFORE_RISE: usize = RISE - crate::wake::HOP;
 
+#[test]
+#[ignore = "requires the openWakeWord v0.5.1 files and Silero VAD"]
+fn word_scores_follow_the_hop_but_recording_waits_for_the_frame() {
+    use crate::listen::Words;
+    use crate::wake::{HOP, Word, fixtures};
+
+    // All three rise together and stay high, even across changes of state.
+    let dir = fixtures::model_dir();
+    let bytes = fixtures::model(&dir, fixtures::JARVIS);
+    let threshold = crate::Probability::new(0.0).expect("zero");
+    let word = || Word::from_bytes("jarvis", &bytes, threshold).expect("classifier");
+    let words = Words {
+        wake: word(),
+        submit: Some(word()),
+        cancel: Some(word()),
+    };
+    let words = WakeWords::new(fixtures::front_end(&dir), words);
+    let vad = crate::fixtures::model_dir("ROST_TEST_VAD_MODEL_DIR", "vad");
+    let vad = crate::vad::Silero::load(&vad.join("silero_vad.onnx")).expect("vad");
+    let (send, scores) = std::sync::mpsc::channel();
+    let listener = Listener::new(words, vad.stream(), endpoint()).with_observer(move |_, event| {
+        if let Observation::Words(chunk) = event {
+            for (at, role, score) in chunk.scores() {
+                send.send((at, role, score.rose)).expect("receiver");
+            }
+        }
+    });
+    let mut listening = Listening::new(listener);
+    let mut log = Log::default();
+    let silence = samples(&vec![0.0; (RISE + 2 * HOP).next_multiple_of(FRAME_SAMPLES)]);
+
+    // All eight mel windows fit, but the hop is one sample short.
+    listening.process(&silence[..RISE - 1], &mut log);
+    listening.lost(Lost::Interrupted, &mut log);
+    assert!(scores.try_iter().next().is_none());
+    let base = StreamPosition::START + (RISE - 1);
+    let mut fed = 0;
+    for hop in 0..3 {
+        let end = RISE + hop * HOP;
+        let frame = end.next_multiple_of(FRAME_SAMPLES);
+        listening.process(&silence[fed..end], &mut log);
+        if hop == 0 {
+            assert!(log.starts.is_empty());
+        }
+        listening.process(&silence[end..frame], &mut log);
+        fed = frame;
+        assert_eq!(log.starts, [1]);
+        let roles = [Role::Wake, Role::Submit, Role::Cancel];
+        assert_eq!(
+            scores.try_iter().collect::<Vec<_>>(),
+            roles.map(|role| (base + end, role, hop == 0))
+        );
+        if hop == 1 {
+            assert!(listening.cancel(log.ids[0]));
+        }
+    }
+    assert!(log.ends.is_empty());
+}
+
 struct LastWord {
     wake_at: Option<usize>,
     word: Heard,

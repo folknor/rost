@@ -80,7 +80,9 @@ impl FrameSource for Models {
         recording: Option<DictationId>,
         observe: &mut Observer,
     ) -> (Heard, Score) {
-        // Feed every word in both states to keep its window warm.
+        // The program observes every role in both states. Even without an
+        // observer, scoring only at a transition could miss a classifier
+        // failure that clears its window but leaves its last high score held.
         let heard = self.words(frame, at, observe);
         let Some(id) = recording else {
             if heard.wake {
@@ -293,6 +295,8 @@ impl<T> Listening<T> {
             );
         }
         self.position += audio.len();
+        // A rise inside an unfinished frame cannot start a recording yet.
+        // If a gap comes first, lost() honors only the ending words.
         let mut partial = std::mem::take(&mut self.partial);
         while let Some(frame) = partial.next(&mut audio) {
             let at = self.position.before(audio.len());
