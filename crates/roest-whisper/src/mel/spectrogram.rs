@@ -5,7 +5,7 @@ use crate::error::{Error, OptionError, Result};
 use crate::kernels::Compute;
 use crate::{MelWork, SAMPLES_PER_FRAME};
 
-use super::{Input, LEAD, MelFilters, log_energy, scaled, stored_frames, transform};
+use super::{HALF, Input, MelFilters, log_energy, scaled, stored_frames, transform};
 
 /// An append-only recording with reusable, unscaled log-mel frames.
 /// Keep the samples for boundary frames, planning window ends and recovering missed speech.
@@ -82,8 +82,8 @@ impl Spectrogram {
         // Frame i reads through i * 160 + 199, except that frame
         // zero also reflects sample 200. All later frames need fresh
         // right padding. Depending on the end this can be three frames.
-        let stable = if samples.len() > LEAD {
-            (samples.len() - LEAD) / SAMPLES_PER_FRAME + 1
+        let stable = if samples.len() > HALF {
+            (samples.len() - HALF) / SAMPLES_PER_FRAME + 1
         } else {
             0
         };

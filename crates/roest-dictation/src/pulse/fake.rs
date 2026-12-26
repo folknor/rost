@@ -16,6 +16,7 @@ pub(super) fn unauthenticated() -> Result<(UnixStream, FakeServer)> {
     let (ours, theirs) = UnixStream::pair()?;
     // The server must still be there when the client's deadline expires.
     theirs.set_read_timeout(Some(SERVER_LIMIT * 2))?;
+    theirs.set_write_timeout(Some(SERVER_LIMIT * 2))?;
     let fake = FakeServer {
         socket: theirs,
         buffer: Vec::new(),
@@ -44,6 +45,7 @@ pub(super) fn connected<T: Send + 'static>(
 }
 
 pub fn finish<T>(thread: JoinHandle<Result<T>>) -> Result<T> {
+    crate::wait_until(|| thread.is_finished());
     thread
         .join()
         .map_err(|_| anyhow::anyhow!("The fake server panicked"))?
@@ -223,11 +225,14 @@ pub(super) fn named(name: &str) -> Target {
 
 /// Stop while the client is waiting for the server to acknowledge uncork.
 pub fn stalled_uncork(stop: crate::Stop) -> Result<(Connection, JoinHandle<Result<()>>)> {
-    connected(move |mut fake| {
+    let (mut connection, server) = connected(move |mut fake| {
         fake.answer_record(&[MIC], Some(MIC.0), None)?;
         fake.read_command(Command::CorkRecordStream)?;
         stop.request();
         ensure!(fake.read()?.is_none(), "Expected the client to disconnect");
         Ok(())
-    })
+    })?;
+    // The peer must see the interruption before ordinary setup expiry.
+    connection.setup_deadline = Instant::now() + crate::TEST_TIMEOUT * 2;
+    Ok((connection, server))
 }

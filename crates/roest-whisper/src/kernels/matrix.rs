@@ -57,7 +57,7 @@ impl std::error::Error for MatrixError {}
 ///
 /// A block whose largest value is below [`Self::SMALLEST_ACTIVATION`] counts as zero, so that no
 /// scale underflows. A nonfinite activation makes the block scale NaN. For finite activations
-/// above [`Self::LARGEST_ACTIVATION`] the result is unspecified.
+/// above `1e25` the result is unspecified.
 #[derive(Debug)]
 pub struct Matrix {
     rows: usize,
@@ -133,7 +133,7 @@ impl Matrix {
     pub const SMALLEST_ACTIVATION: f32 = 1e-30;
 
     /// See the note on q5_0 above. Up to here nothing overflows, whatever the weights.
-    #[cfg(any(test, feature = "bench"))]
+    #[cfg(test)]
     pub const LARGEST_ACTIVATION: f32 = 1e25;
 }
 

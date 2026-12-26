@@ -341,6 +341,19 @@ impl Drop for Stop {
     }
 }
 
+// An outer guard for test workers, independent of the deadlines under test.
+#[cfg(test)]
+const TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[cfg(test)]
+fn wait_until(mut ready: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + TEST_TIMEOUT;
+    while !ready() {
+        assert!(std::time::Instant::now() < deadline, "test worker stalled");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -386,11 +399,7 @@ mod tests {
             stop.shutdown.store(case == "failed", Ordering::SeqCst);
             // SAFETY: Send the installed signal to this test thread.
             assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while !stop.shutdown.load(Ordering::SeqCst) {
-                assert!(std::time::Instant::now() < deadline);
-                std::thread::park_timeout(std::time::Duration::from_millis(50));
-            }
+            wait_until(|| stop.shutdown.load(Ordering::SeqCst));
         }
         if case == "graceful" {
             return Ok(());
@@ -418,7 +427,7 @@ mod tests {
             let (args, expected) = match case {
                 "help" => (vec!["rost", "--help"], 0),
                 "usage" => (vec!["rost", "--bad-option"], 2),
-                "config" => (vec!["rost", "--config", "Cargo.toml/missing"], 1),
+                "config" => (vec!["rost", "--config", "/dev/null/missing"], 1),
                 _ => return send_interrupt(case),
             };
             assert_eq!(finish(Cli::try_parse_from(args)), ExitCode::from(expected));
@@ -454,11 +463,8 @@ mod tests {
             let _stop = stop;
             panic!("worker failed");
         });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !shutdown.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
-            std::thread::park_timeout(std::time::Duration::from_millis(100));
-        }
-        assert!(shutdown.load(Ordering::SeqCst));
+        wait_until(|| shutdown.load(Ordering::SeqCst));
+        wait_until(|| worker.is_finished());
         assert!(worker.join().is_err());
     }
 }

@@ -50,7 +50,7 @@ impl Compute {
     ) {
         let state = queries.width();
         assert_eq!(Some(out.len()), queries.count().checked_mul(state));
-        Self::check_runs(queries, runs);
+        self.check_runs(queries, runs);
         let limit = self.schedule.decoder_queries;
         self.for_blocks(out, state, limit, &|first, out| {
             let count = out.len() / state;
@@ -67,7 +67,7 @@ impl Compute {
         });
     }
 
-    fn check_runs(queries: Rows<'_>, runs: &[Run<'_>]) {
+    fn check_runs(&self, queries: Rows<'_>, runs: &[Run<'_>]) {
         let total = runs
             .iter()
             .fold(0usize, |sum, run| sum.saturating_add(run.queries));
@@ -75,6 +75,7 @@ impl Compute {
         // So that the threads can divide the rows of all runs by heads.
         let heads = runs.first().map(|run| run.shape.heads);
         for run in runs {
+            assert!(run.shape.accepts(self), "incompatible cache layout");
             assert_eq!(run.shape.state(), queries.width());
             assert_eq!(Some(run.shape.heads), heads);
         }

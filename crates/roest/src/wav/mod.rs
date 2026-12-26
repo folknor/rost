@@ -257,8 +257,10 @@ mod tests {
         }
         assert_eq!(
             stereo.to_string(),
-            "expected PCM with 16 bits, 16000 Hz and 1 channel, \
-             got PCM with 16 bits, 44100 Hz and 2 channels"
+            format!(
+                "expected PCM with 16 bits, {HEADER_RATE} Hz and 1 channel, \
+                 got PCM with 16 bits, 44100 Hz and 2 channels"
+            )
         );
     }
 

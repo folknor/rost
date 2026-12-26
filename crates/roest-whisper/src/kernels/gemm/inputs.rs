@@ -3,7 +3,7 @@
 //! float and quantized matrices within a layer.
 
 use super::*;
-use crate::kernels::{LayerNorm, WindowCache, attention};
+use crate::kernels::{BlockShape, LayerNorm, WindowCache, attention};
 use buffer::Buffer;
 
 /// Storage for one product's inputs, reused across layers and windows.
@@ -30,22 +30,24 @@ impl Inputs {
         &'a mut self,
         compute: &'a Compute,
         norm: &LayerNorm,
+        shape: BlockShape,
         rows: &[f32],
         next: &'a Linear,
     ) -> Gemm<'a> {
-        let state = norm.gain.len();
-        assert!(rows.len().is_multiple_of(state));
+        let state = shape.state;
+        assert_eq!(norm.gain.len(), state);
+        assert_eq!(norm.bias.len(), state);
         match compute.consumer(next) {
             Consumer::Floats(w) => {
                 let out = self.floats(rows.len());
-                compute.layer_norm(norm, rows, out);
+                compute.layer_norm(norm, shape, rows, out);
                 w.with(Rows::dense(out, state))
             }
             Consumer::Blocks(w) => {
                 let isa = w.isa();
                 let out = self.blocks(Blocks::covering(rows.len()));
                 let blocks_per_row = Blocks::covering(state).count();
-                compute.normalize_rows(rows, state, out, blocks_per_row, &|rows, out| {
+                compute.normalize_rows(rows, shape, out, blocks_per_row, &|rows, out| {
                     buffer::with_floats(state, |row| {
                         let out = out.chunks_exact_mut(blocks_per_row);
                         for (x, blocks) in rows.chunks_exact(state).zip(out) {
@@ -64,14 +66,15 @@ impl Inputs {
         &'a mut self,
         compute: &'a Compute,
         norm: &LayerNorm,
+        shape: BlockShape,
         rows: &[f32],
     ) -> Shared<'a> {
-        compute.layer_norm(norm, rows, self.floats(rows.len()));
+        compute.layer_norm(norm, shape, rows, self.floats(rows.len()));
         Shared {
             compute,
             inputs: self,
             len: rows.len(),
-            state: norm.gain.len(),
+            state: shape.state,
             quantized: false,
         }
     }
@@ -129,9 +132,9 @@ impl Inputs {
         compute: &'a Compute,
         expanded: &Gemm<'_>,
         next: &'a Linear,
-        count: usize,
+        shape: BlockShape,
     ) -> Gemm<'a> {
-        let hidden = next.weight.cols();
+        let BlockShape { hidden, count, .. } = shape;
         let len = count * hidden;
         match compute.consumer(next) {
             Consumer::Floats(w) => {

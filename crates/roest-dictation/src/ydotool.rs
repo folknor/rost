@@ -163,6 +163,7 @@ impl Typist {
         let deadline = now() + limit;
         let mut told = false;
         let status = loop {
+            let stopping = !told && shutting_down();
             match child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) => {}
@@ -171,11 +172,12 @@ impl Typist {
                     return Err(TypeError::Wait(e));
                 }
             }
-            if !told && shutting_down() {
+            if stopping {
                 told = true;
                 info!(
                     dictation_id,
-                    "Finishing the text being typed. A second Ctrl+C or SIGTERM exits without waiting"
+                    limit_seconds = limit.as_secs_f64(),
+                    "Finishing the text within the original typing limit. A second Ctrl+C or SIGTERM exits immediately"
                 );
             }
             if now() >= deadline {
@@ -325,7 +327,7 @@ mod tests {
         let (release, wait) = std::sync::mpsc::channel();
         let mut typist = Typist {
             reaper: Some(std::thread::spawn(move || {
-                wait.recv().expect("release reaper");
+                wait.recv_timeout(LONG).expect("release reaper");
                 None
             })),
             reaper_failed: false,
@@ -343,6 +345,7 @@ mod tests {
             .expect_err("the previous child is still being reaped");
         assert!(matches!(error, TypeError::NotTyped(_)));
         release.send(()).expect("reaper is waiting");
+        assert!(typist.reaped_within(crate::TEST_TIMEOUT));
         typist
             .reaper
             .take()
@@ -364,18 +367,20 @@ mod tests {
     #[test]
     fn the_text_after_a_killed_child_is_typed() {
         let mut typist = Typist::default();
-        let limit = Duration::from_millis(50);
+        let start = Instant::now();
+        let mut tick = [start, start + LONG].into_iter();
         let error = typist
             .run(
                 1,
-                shell("exec sleep 10"),
+                shell("exec sleep 120"),
                 "hei",
-                limit,
+                LONG,
                 || false,
-                Instant::now,
+                || tick.next().expect("deadline reached on first poll"),
             )
             .expect_err("should time out");
         assert!(matches!(error, TypeError::TimedOut(_)));
+        assert!(typist.reaped_within(crate::TEST_TIMEOUT));
         typist
             .run(
                 1,
@@ -385,7 +390,7 @@ mod tests {
                 || false,
                 Instant::now,
             )
-            .expect("the next text waits for the kill to finish");
+            .expect("typing resumes after the kill");
     }
 
     #[test]
@@ -407,7 +412,7 @@ mod tests {
         // The child leads a group of its own, or Ctrl+C in a terminal would reach it.
         let script = "read -r pid name state parent group rest < /proc/$$/stat
                       test \"$group\" -eq $$ || exit 3
-                      sleep 0.1; cat >/dev/null";
+                      cat >/dev/null";
         Typist::default()
             .run(
                 1,
@@ -418,7 +423,7 @@ mod tests {
                 Instant::now,
             )
             .expect("typed to the end");
-        assert!(checks > 1, "the child was still running at shutdown");
+        assert!(checks > 1, "shutdown was checked after dispatch");
 
         let start = Instant::now();
         let mut tick = [start, start + LONG].into_iter();
@@ -427,7 +432,7 @@ mod tests {
         let error = typist
             .run(
                 1,
-                shell("exec sleep 10"),
+                shell("exec sleep 120"),
                 "hei",
                 LONG,
                 || after_dispatch(&mut checks),
@@ -435,6 +440,7 @@ mod tests {
             )
             .expect_err("a hung child is still bounded");
         assert!(matches!(error, TypeError::TimedOut(_)));
+        assert!(typist.reaped_within(crate::TEST_TIMEOUT));
         typist.reaper.take().expect("reaper").join().expect("wait");
     }
 
@@ -443,15 +449,16 @@ mod tests {
         use std::os::unix::process::ExitStatusExt;
 
         let mut typist = Typist::default();
-        let limit = Duration::from_millis(50);
+        let limit = LONG;
         let error = typist
-            .run(1, shell("exec sleep 10"), "hei", limit, || false, {
+            .run(1, shell("exec sleep 120"), "hei", limit, || false, {
                 let start = Instant::now();
                 let mut tick = [start, start + limit].into_iter();
                 move || tick.next().expect("deadline reached on first poll")
             })
             .expect_err("should time out");
         assert!(matches!(error, TypeError::TimedOut(actual) if actual == limit));
+        assert!(typist.reaped_within(crate::TEST_TIMEOUT));
         let status = typist
             .reaper
             .take()
@@ -479,6 +486,7 @@ mod tests {
     #[test]
     fn the_limit_leaves_room_for_long_texts() {
         let text = "a".repeat(5000);
+        assert_eq!(time_limit(&text), Duration::from_secs(410));
         let typing = Duration::from_millis(40) * 5000;
         assert!(time_limit(&text) > typing * 2);
     }

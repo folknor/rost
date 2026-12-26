@@ -1,6 +1,6 @@
 //! Keep both product inputs across layers, including quantized activations.
 use crate::kernels::{
-    AudioCache, Compute, Epilogue, Inputs, Kv, LayerNorm, Linear, Qkv, Rows, WindowCache,
+    AudioCache, BlockShape, Compute, Epilogue, Inputs, LayerNorm, Linear, Qkv, Rows, WindowCache,
 };
 use crate::model::{AudioProjection, FeedForward, SelfAttention};
 
@@ -13,20 +13,22 @@ pub(crate) fn audio(
     inputs: &mut Inputs,
     compute: &Compute,
     projection: &AudioProjection,
+    shape: BlockShape,
     rows: &[f32],
     mut caches: &mut [AudioCache],
 ) -> bool {
     let norm = &projection.norm;
-    let state = norm.gain.len();
     if let [stack] = projection.stacks.as_slice() {
-        return inputs.normalize(compute, norm, rows, stack).audio(caches);
+        assert_eq!(stack.layers, caches.len());
+        return inputs
+            .normalize(compute, norm, shape, rows, &stack.projection)
+            .audio(caches);
     }
-    let mut shared = inputs.shared(compute, norm, rows);
+    let mut shared = inputs.shared(compute, norm, shape, rows);
     for stack in &projection.stacks {
-        let layers = Kv(state).layers(stack.weight.rows());
-        let (group, rest) = caches.split_at_mut(layers);
+        let (group, rest) = caches.split_at_mut(stack.layers);
         caches = rest;
-        if !shared.product(stack).audio(group) {
+        if !shared.product(&stack.projection).audio(group) {
             return false;
         }
     }
@@ -47,14 +49,15 @@ impl EncoderScratch {
         &mut self,
         compute: &Compute,
         norm: &LayerNorm,
+        shape: BlockShape,
         layer: &SelfAttention,
         rows: &mut [f32],
         cache: &mut WindowCache,
     ) {
-        let state = norm.gain.len();
+        let state = shape.state;
         let qkv = &layer.query_key_value;
-        let x = self.narrow.normalize(compute, norm, rows, qkv);
-        let products = self.wide.floats(Qkv::width(state) * (rows.len() / state));
+        let x = self.narrow.normalize(compute, norm, shape, rows, qkv);
+        let products = self.wide.floats(Qkv::width(state) * shape.count);
         x.write(products, Epilogue::Store);
         let Qkv {
             queries,
@@ -67,22 +70,20 @@ impl EncoderScratch {
     }
 
     /// Normalize the window, expand with GELU, then add the contracted
-    /// activations back to `rows`. Each row has `norm.gain.len()` values.
+    /// activations back to `rows`.
     /// Scratch grows on demand and can be reused across layers and windows.
     pub fn feed_forward(
         &mut self,
         compute: &Compute,
         norm: &LayerNorm,
+        shape: BlockShape,
         layer: &FeedForward,
         rows: &mut [f32],
     ) {
         let FeedForward { expand, contract } = layer;
-        let product = self.narrow.normalize(compute, norm, rows, expand);
-        let hidden = expand.weight.rows();
-        assert_eq!(hidden, contract.weight.cols());
-        let count = rows.len() / norm.gain.len();
+        let product = self.narrow.normalize(compute, norm, shape, rows, expand);
         self.wide
-            .gelu(compute, &product, contract, count)
+            .gelu(compute, &product, contract, shape)
             .write(rows, Epilogue::Add);
     }
 }

@@ -232,13 +232,14 @@ mod tests {
     /// How far a probability may be from ONNX Runtime's. See `silero_gives_what_onnx_runtime_gave`.
     const TOLERANCE: f32 = 1e-4;
 
-    /// Two seconds that sound a little like speech: a buzz through moving resonances, in syllables,
+    /// About two seconds that sound a little like speech: a buzz through moving resonances, in syllables,
     /// with hiss, a start of hiss alone and a silent part. Made with whole numbers, so that it is the
     /// same on every machine.
     fn signal() -> Vec<f32> {
         let mut noise = 0x2545_f491u32;
         let mut phases = [0u32; 3];
-        (0..60 * 512u32)
+        let frame = u32::try_from(FRAME_SAMPLES).expect("frame size");
+        (0..60 * frame)
             .map(|i| {
                 noise ^= noise << 13;
                 noise ^= noise >> 17;
@@ -257,7 +258,7 @@ mod tests {
                 let voice = buzz * (wave(phases[1]) * 2 + wave(phases[2])) / 1024;
                 let loudness = i64::from((i % 2400).min(2400 - i % 2400));
                 let hiss = i64::from(noise >> 16) - 32768;
-                let value = match i / 5120 {
+                let value = match i / (10 * frame) {
                     0 => hiss / 64,
                     5 => 0,
                     _ => voice * loudness / 1200 + hiss / 128,

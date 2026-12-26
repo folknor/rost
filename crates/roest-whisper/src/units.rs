@@ -14,7 +14,9 @@ use std::time::Duration;
 use crate::error::{Error, OptionError, Result};
 use crate::{FRAMES_PER_POSITION, FRAMES_PER_SECOND, SAMPLES_PER_FRAME};
 
-const FRAME_NANOS: usize = 1_000_000_000 / FRAMES_PER_SECOND;
+const SECOND_NANOS: usize = 1_000_000_000;
+const FRAME_NANOS: usize = SECOND_NANOS / FRAMES_PER_SECOND;
+const _: () = assert!(SECOND_NANOS.is_multiple_of(FRAMES_PER_SECOND));
 
 /// Mel frames of 10 ms: a length of audio, or a distance from where a clip or window starts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]

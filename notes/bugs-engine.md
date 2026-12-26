@@ -26,7 +26,7 @@ Reported by the scopes in parentheses.
   a timestamp (encoder, decoder step, search).
 - The crate readme says AVX alone. `cpu.rs` also requires SSSE3 and SSE4.1. Without them it falls back to scalar or
   refuses an explicit request (encoder, decoder step, threads).
-- `gelu` in `bench.rs` and `kernels/mod.rs` is called exact. It is the erf form by approximation, and vectors return zero
+- `gelu` in `kernels/mod.rs` is called exact. It is the erf form by approximation, and vectors return zero
   below a cutoff where the true value is a subnormal, as at -14 (encoder, threads).
 - `kernels/micro/mod.rs` says matrices keep LINE rows together. Float panels have 16 and q5_0 groups 8 (encoder).
 - `Compute::for_blocks` promises two blocks or more per thread. 37 rows on six threads give ten tasks, and 100 on seven

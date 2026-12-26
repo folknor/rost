@@ -9,7 +9,7 @@ fn layer_norm_centres_and_scales() {
         };
         let mut out = [0.0; 8];
         let input = [1.0, 3.0, 1.0, 3.0, 7.0, 7.0, 7.0, 7.0];
-        compute(isa, 2).layer_norm(&norm, &input, &mut out);
+        compute(isa, 2).layer_norm(&norm, BlockShape::new(2, 4), &input, &mut out);
         let expected = [-1.0, 1.0, -2.0, 3.0, 0.0, 0.0, 0.0, 1.0];
         assert_close(&out, &expected, 1e-4);
     }
@@ -27,7 +27,7 @@ fn layer_norm_retains_one_ulp_around_a_large_offset() {
             let mut out = vec![0.0; width];
             for base in [100.1_f32, 1000.1] {
                 let mut input = vec![base; width];
-                compute.layer_norm(&norm, &input, &mut out);
+                compute.layer_norm(&norm, BlockShape::new(1, width), &input, &mut out);
                 assert_close(&out, &norm.bias, 0.0);
 
                 // Change the anchor too. The true mean lies between adjacent floats.
@@ -38,7 +38,7 @@ fn layer_norm_retains_one_ulp_around_a_large_offset() {
                 let divisor = (variance + LayerNorm::EPSILON).sqrt();
                 for i in [0, width - 1] {
                     input[i] = base.next_up();
-                    compute.layer_norm(&norm, &input, &mut out);
+                    compute.layer_norm(&norm, BlockShape::new(1, width), &input, &mut out);
                     let mut expected = vec![-mean / divisor; width];
                     expected[i] = (delta - mean) / divisor;
                     assert_close(&out, &expected, 1e-7);
@@ -171,7 +171,7 @@ fn slices_of_any_length_match_the_scalar_kernels() {
             };
             let [got, expected] = [isa, Isa::Scalar].map(|isa| {
                 let mut out = vec![0.0; len];
-                compute(isa, 1).layer_norm(&norm, &x, &mut out);
+                compute(isa, 1).layer_norm(&norm, BlockShape::new(1, len), &x, &mut out);
                 out
             });
             assert_close(&got, &expected, 1e-5);

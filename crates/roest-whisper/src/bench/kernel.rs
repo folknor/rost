@@ -1,0 +1,441 @@
+//! Fixed inputs, seeds and timing boundaries for comparisons across commits.
+
+use std::hint::black_box;
+use std::time::{Duration, Instant};
+
+use crate::CacheFormat;
+use crate::kernels::{
+    BlockShape, CacheShape, Compute, Epilogue, Kv, LayerNorm, Linear, Matrix, MatrixError,
+    Q5_0_BLOCK, Q5_0_BLOCK_BYTES, Qkv, Rows, Run, TextCache,
+};
+use crate::layers::EncoderScratch;
+use crate::model::{FeedForward, hidden_width};
+
+type Result<T> = std::result::Result<T, MatrixError>;
+
+// The case names freeze these shapes for comparisons across commits, even
+// when the models used by other benchmarks change.
+struct Dims {
+    layers: u32,
+    heads: usize,
+    state: usize,
+}
+
+const SMALL: Dims = Dims {
+    layers: 12,
+    heads: 12,
+    state: 768,
+};
+const MEDIUM: Dims = Dims {
+    layers: 24,
+    heads: 16,
+    state: 1024,
+};
+const STATE: usize = SMALL.state;
+const HIDDEN: usize = hidden_width(STATE);
+const HEADS: usize = SMALL.heads;
+const VOCAB: usize = 51_865;
+/// Encoder positions of a full window.
+const AUDIO: usize = 1500;
+const BEAMS: usize = 5;
+/// Tokens that the short decoder case has behind it.
+const TEXT: usize = 32;
+/// Tokens that the long decoder case has behind it: a long text after a prompt.
+const LONG_TEXT: usize = 400;
+/// Tokens of a prompt, decoded in one call.
+const PROMPT: usize = 224;
+
+#[derive(Clone, Copy, Debug)]
+pub enum Kernel {
+    /// The first product of a feed-forward block over a full window, through the decoder's driver.
+    /// The encoder has a driver of its own, so this says nothing about its speed
+    ExpandQ5_0,
+    ExpandF32,
+    /// Full encoder window, including the input copy, norm and both q5_0 products
+    FeedForwardEncoderQ5_0,
+    /// The same block with both products in f32
+    FeedForwardEncoderF32,
+    /// Scores for every token, for all beams
+    LogitsQ5_0,
+    LogitsF32,
+    /// The same for one text, as in a greedy search. Reading the weights takes most of the time
+    LogitsOneQ5_0,
+    /// Historical full-window case using decoder attention
+    AttentionEncoder,
+    /// Encoder self-attention over a full window, with f32 output
+    AttentionEncoderV2,
+    /// One step of every beam, each looking at its own short text
+    AttentionText,
+    /// The same with a long text behind every beam
+    AttentionTextLong,
+    /// A prompt read in one call: every token sees those before it
+    AttentionPrefill,
+    /// One step of every beam, all looking at a full window of audio
+    AttentionAudio,
+    AttentionAudioSmallBeam1F32,
+    AttentionAudioSmallBeam1Bf16,
+    AttentionAudioSmallBeam5F32,
+    AttentionAudioSmallBeam5Bf16,
+    AttentionAudioMediumBeam1F32,
+    AttentionAudioMediumBeam1Bf16,
+    AttentionAudioMediumBeam5F32,
+    AttentionAudioMediumBeam5Bf16,
+    LayerNorm,
+    /// This and the two below work on one thread and do not use the others. Those that overwrite
+    /// their input get it copied back each time, which is part of the time
+    Gelu,
+    Softmax,
+    LogSumExp,
+}
+
+impl Kernel {
+    /// The threads that the operation has to itself: all of them, or one for an operation on a
+    /// single slice, which does not use the pool. How many of them find work is up to the engine.
+    ///
+    /// The number of repeats follows from it, so it is part of the work that a case's name
+    /// stands for. A case that gets another team needs a new name.
+    pub fn team(self, compute: &super::Compute) -> usize {
+        match self {
+            Self::Gelu | Self::Softmax | Self::LogSumExp => 1,
+            _ => compute.threads(),
+        }
+    }
+}
+
+pub struct Timed {
+    pub time: Duration,
+    pub out: Vec<f32>,
+}
+
+/// Prepare fixed inputs and time only the requested repetitions.
+pub(super) fn measure(kernel: Kernel, count: u32, compute: &Compute) -> Result<Timed> {
+    let audio_layers =
+        |dims, beams, format| attention_audio_layers(compute, count, dims, beams, format);
+    Ok(match kernel {
+        Kernel::ExpandQ5_0 => {
+            let weight = q5_0(compute, HIDDEN, STATE, 1)?;
+            linear(compute, count, weight, AUDIO, Epilogue::Gelu)
+        }
+        Kernel::ExpandF32 => {
+            let weight = floats(compute, HIDDEN, STATE, 1)?;
+            linear(compute, count, weight, AUDIO, Epilogue::Gelu)
+        }
+        Kernel::FeedForwardEncoderQ5_0 => feed_forward_encoder(compute, count, AUDIO, STATE, q5_0)?,
+        Kernel::FeedForwardEncoderF32 => {
+            feed_forward_encoder(compute, count, AUDIO, STATE, floats)?
+        }
+        Kernel::LogitsQ5_0 => {
+            let weight = q5_0(compute, VOCAB, STATE, 1)?;
+            linear(compute, count, weight, BEAMS, Epilogue::Store)
+        }
+        Kernel::LogitsOneQ5_0 => {
+            let weight = q5_0(compute, VOCAB, STATE, 1)?;
+            linear(compute, count, weight, 1, Epilogue::Store)
+        }
+        Kernel::LogitsF32 => {
+            let weight = floats(compute, VOCAB, STATE, 1)?;
+            linear(compute, count, weight, BEAMS, Epilogue::Store)
+        }
+        Kernel::AttentionEncoder => attention_audio(compute, count, AUDIO),
+        Kernel::AttentionEncoderV2 => attention_encoder(compute, count, AUDIO),
+        Kernel::AttentionText => attention_text(compute, count, TEXT),
+        Kernel::AttentionTextLong => attention_text(compute, count, LONG_TEXT),
+        Kernel::AttentionPrefill => {
+            let source = cache(compute, PROMPT, 3);
+            let run = source.causal(0, PROMPT);
+            attention(compute, count, &[run])
+        }
+        Kernel::AttentionAudio => attention_audio(compute, count, BEAMS),
+        Kernel::AttentionAudioSmallBeam1F32 => audio_layers(SMALL, 1, CacheFormat::F32),
+        Kernel::AttentionAudioSmallBeam1Bf16 => audio_layers(SMALL, 1, CacheFormat::Bf16),
+        Kernel::AttentionAudioSmallBeam5F32 => audio_layers(SMALL, 5, CacheFormat::F32),
+        Kernel::AttentionAudioSmallBeam5Bf16 => audio_layers(SMALL, 5, CacheFormat::Bf16),
+        Kernel::AttentionAudioMediumBeam1F32 => audio_layers(MEDIUM, 1, CacheFormat::F32),
+        Kernel::AttentionAudioMediumBeam1Bf16 => audio_layers(MEDIUM, 1, CacheFormat::Bf16),
+        Kernel::AttentionAudioMediumBeam5F32 => audio_layers(MEDIUM, 5, CacheFormat::F32),
+        Kernel::AttentionAudioMediumBeam5Bf16 => audio_layers(MEDIUM, 5, CacheFormat::Bf16),
+        Kernel::LayerNorm => {
+            let norm = LayerNorm {
+                gain: noise(STATE, 1),
+                bias: noise(STATE, 2),
+            };
+            let input = noise(AUDIO * STATE, 3);
+            repeat(count, input.len(), |out| {
+                compute.layer_norm(&norm, BlockShape::new(AUDIO, STATE), black_box(&input), out);
+            })
+        }
+        Kernel::Gelu => {
+            let input = noise(HIDDEN, 1);
+            repeat(count, input.len(), |out| {
+                out.copy_from_slice(black_box(&input));
+                compute.isa().gelu(out);
+            })
+        }
+        Kernel::Softmax => {
+            let input = scores();
+            repeat(count, input.len(), |out| {
+                out.copy_from_slice(black_box(&input));
+                compute.isa().softmax(out);
+            })
+        }
+        Kernel::LogSumExp => {
+            let input = scores();
+            repeat(count, 1, |out| {
+                out[0] = compute.isa().log_sum_exp(black_box(&input));
+            })
+        }
+    })
+}
+
+/// Times `count` calls of `kernel`, which writes `len` values.
+fn repeat(count: u32, len: usize, mut kernel: impl FnMut(&mut [f32])) -> Timed {
+    let mut out = vec![0.0; len];
+    let start = Instant::now();
+    for _ in 0..count {
+        kernel(black_box(&mut out));
+    }
+    Timed {
+        time: start.elapsed(),
+        out: black_box(out),
+    }
+}
+
+/// The product of `weight` with `rows` rows.
+fn linear(compute: &Compute, count: u32, weight: Matrix, rows: usize, epilogue: Epilogue) -> Timed {
+    let layer = Linear {
+        bias: Some(noise(weight.rows(), 2)),
+        weight,
+    };
+    let input = noise(rows * layer.weight.cols(), 3);
+    let input = Rows::dense(&input, layer.weight.cols());
+    repeat(count, rows * layer.weight.rows(), |out| {
+        compute.linear(&layer, black_box(input), out, epilogue);
+    })
+}
+
+fn feed_forward_encoder(
+    compute: &Compute,
+    count: u32,
+    positions: usize,
+    state: usize,
+    weight: fn(&Compute, usize, usize, u32) -> Result<Matrix>,
+) -> Result<Timed> {
+    let norm = LayerNorm {
+        gain: noise(state, 1),
+        bias: noise(state, 2),
+    };
+    let shape = BlockShape::new(positions, state);
+    let hidden = shape.hidden;
+    let layer = FeedForward {
+        expand: Linear {
+            weight: weight(compute, hidden, state, 3)?,
+            bias: Some(noise(hidden, 4)),
+        },
+        // The contract weights decide whether GELU can write quantized blocks directly.
+        contract: Linear {
+            weight: weight(compute, state, hidden, 5)?,
+            bias: Some(noise(state, 6)),
+        },
+    };
+    let input = noise(positions * state, 7);
+    let mut scratch = EncoderScratch::default();
+    // The first call sizes both scratch buffers. Keep that outside the clock.
+    scratch.feed_forward(compute, &norm, shape, &layer, &mut input.clone());
+    Ok(repeat(count, input.len(), |out| {
+        out.copy_from_slice(black_box(&input));
+        scratch.feed_forward(compute, &norm, shape, &layer, out);
+    }))
+}
+
+fn attention(compute: &Compute, count: u32, runs: &[Run<'_>]) -> Timed {
+    let rows: usize = runs.iter().map(Run::queries).sum();
+    let queries = noise(rows * STATE, 2);
+    let queries = Rows::dense(&queries, STATE);
+    repeat(count, rows * STATE, |out| {
+        compute.attention(black_box(queries), runs, out);
+    })
+}
+
+/// One step of every beam, each with `text` tokens of its own behind it.
+fn attention_text(compute: &Compute, count: u32, text: usize) -> Timed {
+    let sources: Vec<TextCache> = (3..).take(BEAMS).map(|s| cache(compute, text, s)).collect();
+    let runs: Vec<Run<'_>> = sources
+        .iter()
+        .map(|source| source.causal(text - 1, 1))
+        .collect();
+    attention(compute, count, &runs)
+}
+
+/// Keep cache preparation out of the timing. As in the encoder, queries
+/// are the first state-wide columns of the projected QKV rows.
+fn attention_encoder(compute: &Compute, count: u32, positions: usize) -> Timed {
+    let mut source = compute.window_cache(CacheShape {
+        heads: HEADS,
+        state: STATE,
+        capacity: positions,
+    });
+    let rows = noise(positions * Qkv::width(STATE), 2);
+    let qkv = Qkv::new(&rows, STATE);
+    source.store(compute, qkv.keys_values);
+    repeat(count, positions * STATE, |out| {
+        compute.window_attention(black_box(qkv.queries), &source, out);
+    })
+}
+
+/// All queries see the same full window, with one layer of f32 keys and values.
+fn attention_audio(compute: &Compute, count: u32, queries: usize) -> Timed {
+    let mut source = compute.audio_cache(
+        CacheShape {
+            heads: HEADS,
+            state: STATE,
+            capacity: AUDIO,
+        },
+        CacheFormat::F32,
+    );
+    let rows = noise(AUDIO * Kv(STATE).width(), 3);
+    source.store(0, Rows::dense(&rows, Kv(STATE).width()));
+    attention(compute, count, &[source.all(queries)])
+}
+
+/// A full decoder step's worth of cross-attention, with independently populated layer caches.
+fn attention_audio_layers(
+    compute: &Compute,
+    count: u32,
+    Dims {
+        layers,
+        heads,
+        state,
+    }: Dims,
+    beams: usize,
+    format: CacheFormat,
+) -> Timed {
+    let caches: Vec<_> = (3..layers + 3)
+        .map(|seed| {
+            let mut cache = compute.audio_cache(
+                CacheShape {
+                    heads,
+                    state,
+                    capacity: AUDIO,
+                },
+                format,
+            );
+            let rows = noise(AUDIO * Kv(state).width(), seed);
+            cache.store(0, Rows::dense(&rows, Kv(state).width()));
+            cache
+        })
+        .collect();
+    let queries = noise(caches.len() * beams * state, 2);
+    repeat(count, queries.len(), |out| {
+        for ((source, queries), out) in caches
+            .iter()
+            .zip(queries.chunks_exact(beams * state))
+            .zip(out.chunks_exact_mut(beams * state))
+        {
+            let run = source.all(beams);
+            compute.attention(Rows::dense(black_box(queries), state), &[run], out);
+        }
+    })
+}
+
+/// Keys and values for `positions` positions.
+fn cache(compute: &Compute, positions: usize, seed: u32) -> TextCache {
+    let mut cache = compute.text_cache(CacheShape {
+        heads: HEADS,
+        state: STATE,
+        capacity: positions,
+    });
+    let rows = noise(positions * Kv(STATE).width(), seed);
+    cache.store(0, Rows::dense(&rows, Kv(STATE).width()));
+    cache
+}
+
+/// One score per token, from -16 to 16.
+fn scores() -> Vec<f32> {
+    noise(VOCAB, 1).iter().map(|x| 16.0 * x).collect()
+}
+
+/// Random weights from -1 to 1.
+fn floats(compute: &Compute, rows: usize, cols: usize, seed: u32) -> Result<Matrix> {
+    compute.matrix_f32(rows, cols, &noise(rows * cols, seed))
+}
+
+fn q5_0(compute: &Compute, rows: usize, cols: usize, seed: u32) -> Result<Matrix> {
+    if !cols.is_multiple_of(Q5_0_BLOCK) {
+        return Err(MatrixError::PartialBlock { cols });
+    }
+    let size = rows * (cols / Q5_0_BLOCK) * Q5_0_BLOCK_BYTES;
+    let mut bytes: Vec<u8> = random(seed).flat_map(u32::to_le_bytes).take(size).collect();
+    for block in bytes.as_chunks_mut::<Q5_0_BLOCK_BYTES>().0 {
+        // The scale, 1/16 in IEEE binary16.
+        block[..2].copy_from_slice(&0x2c00u16.to_le_bytes());
+    }
+    compute.matrix_q5_0(rows, cols, &bytes)
+}
+
+/// Numbers from -1 to 1 that look random and are always the same.
+fn noise(count: usize, seed: u32) -> Vec<f32> {
+    random(seed)
+        .map(|bits| {
+            let [_, _, low, high] = bits.to_le_bytes();
+            // Map the signed high word to [-1, 1) in exact steps of 1/32768.
+            f32::from(i16::from_le_bytes([low, high])) / 32768.0
+        })
+        .take(count)
+        .collect()
+}
+
+/// Marsaglia's xorshift.
+fn random(seed: u32) -> impl Iterator<Item = u32> {
+    let mut state = seed.wrapping_mul(2_654_435_761) | 1;
+    std::iter::repeat_with(move || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroU16;
+
+    fn compute(threads: NonZeroU16) -> Compute {
+        Compute::new(crate::kernels::Isa::detect(), threads.into()).expect("threads start")
+    }
+
+    #[test]
+    fn encoder_feed_forward_restarts_from_the_same_window() {
+        for weight in [floats, q5_0] {
+            let [one, three] = [1, 3].map(|count| {
+                let threads = NonZeroU16::new(count).expect("not zero");
+                let compute = compute(threads);
+                feed_forward_encoder(&compute, count.into(), 65, 96, weight)
+                    .expect("it runs")
+                    .out
+            });
+            assert_eq!(one.len(), 65 * 96);
+            assert!(one.iter().any(|&x| x.abs() > 0.0));
+            for (a, b) in one.iter().zip(three) {
+                assert!(a.is_finite());
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn encoder_attention_crosses_a_tile_boundary() {
+        let [one, three] = [1, 3].map(|threads| {
+            let threads = NonZeroU16::new(threads).expect("not zero");
+            let compute = compute(threads);
+            attention_encoder(&compute, 1, 65).out
+        });
+        assert_eq!(one.len(), 65 * STATE);
+        assert!(one.iter().any(|&x| x.abs() > 0.0));
+        assert!(
+            one.iter()
+                .zip(three)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+    }
+}

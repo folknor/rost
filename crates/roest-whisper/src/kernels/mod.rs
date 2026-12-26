@@ -63,7 +63,9 @@ pub(crate) use gemm::Inputs;
 pub(crate) use key_values::StepTable;
 pub(crate) use log_sum::LogMass;
 pub(crate) use matrix::VectorProduct;
+#[cfg(feature = "bench")]
 pub(crate) use stacked::Kv;
+pub(crate) use stacked::Projection;
 
 use crate::error::Result;
 use crate::pool::Pool;
@@ -95,6 +97,25 @@ pub struct Linear {
     pub weight: Matrix,
     /// One value per row of `weight`.
     pub bias: Option<Vec<f32>>,
+}
+
+/// One window or decoder step. The model supplies the widths, the caller the row count.
+/// Kernel tests can exercise intermediate widths that no model uses.
+#[derive(Clone, Copy)]
+pub(crate) struct BlockShape {
+    pub count: usize,
+    pub state: usize,
+    pub hidden: usize,
+}
+
+impl BlockShape {
+    pub(crate) fn new(count: usize, state: usize) -> Self {
+        Self {
+            count,
+            state,
+            hidden: crate::model::hidden_width(state),
+        }
+    }
 }
 
 /// The weights of a layer normalization.
@@ -130,8 +151,7 @@ pub enum Epilogue {
     Add,
 }
 
-/// The instruction set and the threads to compute with. What it leaves open to the benchmarks is
-/// `pub`, see the crate's `bench` module.
+/// The instruction set and the threads to compute with.
 pub struct Compute {
     isa: Isa,
     pool: Pool,
@@ -190,12 +210,19 @@ impl Compute {
     }
 
     /// Normalizes every row of `input`, `[rows][state]`, into `out`.
-    pub fn layer_norm(&self, norm: &LayerNorm, input: &[f32], out: &mut [f32]) {
-        let state = norm.gain.len();
+    pub(crate) fn layer_norm(
+        &self,
+        norm: &LayerNorm,
+        shape: BlockShape,
+        input: &[f32],
+        out: &mut [f32],
+    ) {
+        let state = shape.state;
+        assert_eq!(norm.gain.len(), state);
         assert_eq!(norm.bias.len(), state);
         assert_eq!(input.len(), out.len());
         assert!(state > 0 && input.len().is_multiple_of(state));
-        self.normalize_rows(input, state, out, state, &|input, out| {
+        self.normalize_rows(input, shape, out, state, &|input, out| {
             for (input, out) in input.chunks_exact(state).zip(out.chunks_exact_mut(state)) {
                 match self.isa {
                     Isa::Scalar => scalar::layer_norm(norm, input, out),
@@ -210,14 +237,14 @@ impl Compute {
     fn normalize_rows<T: Send>(
         &self,
         input: &[f32],
-        state: usize,
+        shape: BlockShape,
         out: &mut [T],
         per_row: usize,
         task: &(dyn Fn(&[f32], &mut [T]) + Sync),
     ) {
         let rows = self.schedule.norm_rows;
 
-        let count = input.len() / state;
+        let BlockShape { count, state, .. } = shape;
         assert_eq!(input.len(), count * state);
         assert_eq!(out.len(), count * per_row);
         if count <= self.schedule.norm_serial {

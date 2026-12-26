@@ -46,6 +46,9 @@ The three crates share one version. Before 1.0 the API can change in any release
   longer `Eq`. The text from before the attempt is kept whatever goes wrong with it, unless the caller cancels.
 - Memory that runs out while the weights are packed is `ModelError::Allocation`, and no longer ends the program.
 - `OptionError::PromptLength` gives the fewest tokens the text can have if it is too long however it is split.
+- The feature `bench`, which is not for programs, no longer gives out matrices, caches and single operations.
+  `bench::Compute::measure` runs one of a fixed set of cases instead. `bench::set_tail_policy` returns false for a
+  threshold it does not take, and no longer panics.
 
 ### roest
 
@@ -157,6 +160,7 @@ The three crates share one version. Before 1.0 the API can change in any release
   A preview that fails is logged with its cause, and those that follow are counted. The log says how the engine computes.
 - A dictation lost to a crashed thread or to unread updates is logged as an error. Statistics of speech detection and
   each connection to the sound server are at debug level.
+- After Ctrl+C the log says how long the text being typed can take at most, counted from when its typing began.
 - The README downloads fixed versions of the models, checks them, and never overwrites a `models` folder.
 
 ## 0.1.0 - 2026-12-22

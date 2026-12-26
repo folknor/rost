@@ -157,17 +157,17 @@ impl AudioCache {
         caches: &mut [Self],
         count: usize,
         pool: &Pool,
-        project: impl Fn(usize, &mut AudioHead<'_>) + Sync,
+        project: impl Fn(&mut AudioHead<'_>) + Sync,
     ) -> bool {
         let mut writes: Vec<_> = caches
             .iter_mut()
             .map(|cache| cache.0.begin(0, count))
             .collect();
         let mut heads = Vec::new();
-        for write in &mut writes {
-            write.split_heads(&mut heads);
+        for (layer, write) in writes.iter_mut().enumerate() {
+            write.split_heads(layer, &mut heads);
         }
-        pool.for_each_chunk(&mut heads, 1, &|i, dst| project(i, &mut dst[0]));
+        pool.for_each_chunk(&mut heads, 1, &|_, dst| project(&mut dst[0]));
         if !heads.iter().all(|head| head.finite) {
             return false;
         }
@@ -179,13 +179,15 @@ impl AudioCache {
 }
 
 impl Write<'_, AudioData> {
-    fn split_heads<'a>(&'a mut self, out: &mut Vec<AudioHead<'a>>) {
+    fn split_heads<'a>(&'a mut self, layer: usize, out: &mut Vec<AudioHead<'a>>) {
         let shape = self.cache.shape;
         assert_eq!(shape.layout, Layout::Panels);
         let format = self.cache.data.format();
         let chunks = shape.chunks(self.end);
         let first = out.len();
-        out.extend((0..shape.heads).map(|_| AudioHead {
+        out.extend((0..shape.heads).map(|head| AudioHead {
+            layer,
+            head,
             shape,
             format,
             finite: true,
@@ -216,6 +218,8 @@ impl Write<'_, AudioData> {
 }
 
 pub(in crate::kernels) struct AudioHead<'a> {
+    pub layer: usize,
+    pub head: usize,
     shape: Shape,
     format: CacheFormat,
     finite: bool,

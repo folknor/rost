@@ -236,7 +236,7 @@ mod tests {
         let mut audio = vec![0.0; first * 2 + 1];
         audio[first] = f32::NAN;
         let mut base = StreamPosition::START;
-        for size in [audio.len(), first, 512] {
+        for size in [audio.len(), first, crate::vad::FRAME_SAMPLES] {
             words.reset();
             let mut events = Vec::new();
             let mut fed = 0;

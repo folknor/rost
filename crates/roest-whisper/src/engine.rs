@@ -130,7 +130,11 @@ impl Engine {
     pub fn prepare_options(&self, options: TranscribeOptions) -> Result<PreparedOptions> {
         Ok(PreparedOptions {
             identity: Arc::clone(&self.identity),
-            plan: Plan::new(&self.model.vocab, options, self.model.dims.text_context)?,
+            plan: Plan::new(
+                &self.model.vocab,
+                options,
+                self.model.decoder.layout.dims().text_context,
+            )?,
         })
     }
 

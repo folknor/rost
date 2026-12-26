@@ -101,7 +101,34 @@ fn audio_comes_whole_whatever_the_server_cuts_it_into() -> Result<()> {
 
 #[test]
 fn a_microphone_that_stops_without_a_word_is_lost() -> Result<()> {
-    let idle = Duration::from_millis(400);
+    let idle = CaptureTiming::DEFAULT.idle;
+    let reads = std::sync::atomic::AtomicUsize::new(0);
+    let (mut stream, mut server) = stream_with(CaptureTiming::DEFAULT, move || {
+        // Baseline, start and the full frame precede the gap.
+        let boot = if reads.fetch_add(1, Ordering::Relaxed) < 3 {
+            Duration::ZERO
+        } else {
+            idle
+        };
+        Ok(CaptureTime {
+            boot,
+            least_sleep: Duration::ZERO,
+            most_sleep: Duration::ZERO,
+        })
+    })?;
+    server.send_audio(&[0.5; CHUNK_SAMPLES])?;
+    assert_eq!(stream.recv(&NO_STOP)?, [0.5; CHUNK_SAMPLES]);
+    server.tell(Event::Suspended(false))?;
+    server.send_bytes(&[])?;
+    server.send_audio(&[0.25; CHUNK_SAMPLES])?;
+    assert!(matches!(stream.recv(&NO_STOP), Err(AudioError::TimedOut(timeout)) if timeout == idle));
+    Ok(())
+}
+
+/// No message follows the first frame, so only the deadline on the socket can end this.
+#[test]
+fn a_silent_socket_ends_the_capture() -> Result<()> {
+    let idle = Duration::from_millis(50);
     let timing = CaptureTiming {
         idle,
         ..CaptureTiming::DEFAULT
@@ -109,14 +136,7 @@ fn a_microphone_that_stops_without_a_word_is_lost() -> Result<()> {
     let (mut stream, mut server) = stream_with(timing, capture_time)?;
     server.send_audio(&[0.5; CHUNK_SAMPLES])?;
     assert_eq!(stream.recv(&NO_STOP)?, [0.5; CHUNK_SAMPLES]);
-    let started = Instant::now();
-    // Other messages are not audio, and neither are empty frames. They have to be sent
-    // before the limit, so most of it is left for a busy machine that wakes this thread late.
-    std::thread::sleep(idle / 4);
-    server.tell(Event::Suspended(false))?;
-    server.send_bytes(&[])?;
-    assert!(matches!(stream.recv(&NO_STOP), Err(AudioError::TimedOut(timeout)) if timeout == idle));
-    assert!(started.elapsed() < NO_AUDIO_TIMEOUT);
+    assert!(matches!(stream.recv(&NO_STOP), Err(AudioError::TimedOut(t)) if t == idle));
     Ok(())
 }
 
@@ -152,21 +172,29 @@ fn partial_packets_do_not_renew_the_frame_deadline() -> Result<()> {
 
 #[test]
 fn stop_wakes_receive_between_the_first_two_samples() -> Result<()> {
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let stop = crate::Stop::new(Arc::clone(&shutdown));
-    let (mut stream, mut server) = stream()?;
-    server.send_audio(&[0.5])?;
-    let started = Instant::now();
-    let interrupt = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(50));
-        stop.request();
+    let worker = std::thread::spawn(|| -> Result<()> {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = crate::Stop::new(Arc::clone(&shutdown));
+        let (mut stream, mut server) = stream()?;
+        server.send_audio(&[0.5])?;
+        let capture = stream.capture.as_mut().expect("capture opened");
+        let mut requested = false;
+        let result = capture.recv_with(&shutdown, |_| {
+            // Request stop after the empty check, before parking. The wake
+            // token must survive this ordering even when the producer is idle.
+            assert!(!requested, "receive waited again after stop");
+            requested = true;
+            stop.request();
+            std::thread::park();
+        });
+        assert!(requested);
+        assert!(matches!(result, Err(AudioError::Ended)));
+        Ok(())
     });
-    assert!(matches!(stream.recv(&shutdown), Err(AudioError::Ended)));
-    drop(stream);
-    assert!(interrupt.join().is_ok());
-    assert!(started.elapsed() < NO_AUDIO_TIMEOUT);
-    drop(server);
-    Ok(())
+    crate::wait_until(|| worker.is_finished());
+    worker
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 #[test]
@@ -269,10 +297,8 @@ fn a_vague_reading_is_no_suspend_and_the_next_precise_one_finds_it() -> Result<(
 /// Do not let the reader make room before the producer has finished.
 fn wait_for_end(stream: &AudioStream) -> Result<()> {
     let capture = stream.capture.as_ref().map_err(Clone::clone)?;
-    let deadline = Instant::now() + FIRST_AUDIO_TIMEOUT;
-    while capture.thread.as_ref().is_some_and(|t| !t.is_finished()) {
-        anyhow::ensure!(Instant::now() < deadline, "capture did not end");
-        std::thread::sleep(Duration::from_millis(5));
+    if let Some(thread) = &capture.thread {
+        crate::wait_until(|| thread.is_finished());
     }
     Ok(())
 }
@@ -329,10 +355,17 @@ fn audio_lost_under_load_ends_the_capture() -> Result<()> {
 
 #[test]
 fn dropping_a_silent_capture_does_not_hang() -> Result<()> {
-    let (stream, server) = stream()?;
-    let started = Instant::now();
-    drop(stream);
-    assert!(started.elapsed() < NO_AUDIO_TIMEOUT);
+    // Only socket shutdown can complete the drop before the outer guard.
+    let timing = CaptureTiming {
+        first: crate::TEST_TIMEOUT * 2,
+        ..CaptureTiming::DEFAULT
+    };
+    let (stream, server) = stream_with(timing, capture_time)?;
+    let worker = std::thread::spawn(move || drop(stream));
+    crate::wait_until(|| worker.is_finished());
+    worker
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     drop(server);
     Ok(())
 }
@@ -363,20 +396,17 @@ fn the_dump_is_a_wav_file_of_what_was_heard() -> Result<()> {
 
 /// Against a real sound server, for example one started for the purpose and
 /// named in `PULSE_SERVER`. `ROST_TEST_INPUT` and `ROST_TEST_OUTPUT` choose the
-/// devices. `ROST_TEST_SECONDS` is how long to listen. Gaps are printed and the
+/// devices, and without them the tests fail before they open one.
+/// `ROST_TEST_SECONDS` is how long to listen. Gaps are printed and the
 /// microphone is opened again, so that it can be unplugged meanwhile.
 #[test]
-#[ignore = "needs a sound server and a microphone"]
+#[ignore = "needs a sound server and a microphone named in ROST_TEST_INPUT"]
 fn a_real_server_is_heard() -> Result<()> {
-    tracing_subscriber::fmt().init();
-    let env = |name: &str| env::var(name).and_then(|value| value.into_string().ok());
-    let input = env("ROST_TEST_INPUT")
-        .map(DeviceChoice::from)
-        .unwrap_or_default();
+    let input = devices::test_device("ROST_TEST_INPUT")?;
     for device in devices::list_devices()? {
         eprintln!("{device}");
     }
-    let seconds = env("ROST_TEST_SECONDS").map_or(Ok(3), |s| s.parse())?;
+    let seconds = env::var("ROST_TEST_SECONDS").map_or(Ok(3), |s| s.to_string_lossy().parse())?;
     let started = Instant::now();
     let mut stream = AudioStream::start(input)?;
     println!("opened in {:?}", started.elapsed());
@@ -430,7 +460,7 @@ fn shutdown_leaves_setup_even_before_there_is_a_socket() -> Result<()> {
     );
     assert!(result.is_err());
     release.send(())?;
-    assert!(done.recv_timeout(NO_AUDIO_TIMEOUT)?);
+    assert!(done.recv_timeout(crate::TEST_TIMEOUT)?);
     Ok(())
 }
 
@@ -439,7 +469,6 @@ fn shutdown_closes_the_socket_while_waiting_for_uncork() -> Result<()> {
     let shutdown = Arc::new(AtomicBool::new(false));
     let stop = crate::Stop::new(Arc::clone(&shutdown));
     let (connection, server) = pulse::fake::stalled_uncork(stop)?;
-    let started = Instant::now();
     let result = Capture::read(
         fake_connect(connection),
         &shutdown,
@@ -448,6 +477,5 @@ fn shutdown_closes_the_socket_while_waiting_for_uncork() -> Result<()> {
     );
     assert!(result.is_err());
     finish(server)?;
-    assert!(started.elapsed() < NO_AUDIO_TIMEOUT);
     Ok(())
 }

@@ -29,10 +29,12 @@ use crate::{Frames, MelWork, SAMPLES_PER_FRAME, WINDOW_POSITIONS};
 pub const FFT_SIZE: usize = 400;
 
 /// Frequencies from zero to half the sample rate, both included.
-const FREQUENCIES: usize = FFT_SIZE / 2 + 1;
+pub(crate) const FREQUENCIES: usize = HALF + 1;
 
-/// Samples of a frame's window before the start of its own 10 ms.
-const LEAD: usize = FFT_SIZE / 2;
+/// Samples of a frame's window before the start of its own 10 ms. Also the complex numbers in a
+/// transform of `FFT_SIZE` real ones.
+const HALF: usize = FFT_SIZE / 2;
+const _: () = assert!(2 * HALF == FFT_SIZE);
 
 /// The least energy the logarithm sees.
 const ENERGY_FLOOR: f64 = 1e-10;
@@ -169,7 +171,7 @@ fn stored_frames(samples: usize) -> usize {
     if samples == 0 {
         0
     } else {
-        (samples + LEAD).div_ceil(SAMPLES_PER_FRAME)
+        (samples + HALF).div_ceil(SAMPLES_PER_FRAME)
     }
 }
 
@@ -249,7 +251,7 @@ fn scaled(
 fn window_of(samples: &[f32], frame: usize) -> [f64; FFT_SIZE] {
     let start = frame * SAMPLES_PER_FRAME;
     std::array::from_fn(|i| {
-        let sample = samples.get((start + i).abs_diff(LEAD)).copied();
+        let sample = samples.get((start + i).abs_diff(HALF)).copied();
         f64::from(sample.filter(|x| x.is_finite()).unwrap_or(0.0))
     })
 }

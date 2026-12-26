@@ -165,7 +165,7 @@ mod tests {
             "test",
             4,
             move |_: Vec<u8>| {
-                blocked.recv().ok();
+                blocked.recv_timeout(crate::TEST_TIMEOUT * 2).ok();
                 UNWRITTEN.fetch_sub(1, Ordering::SeqCst);
             },
             |_| {},
@@ -173,15 +173,14 @@ mod tests {
         .expect("thread");
         let mut writer = sink.writer()();
         writer.write_all(b"last words").expect("queued");
+        // Only a lower bound, well below the full wait, since a busy machine makes it longer.
+        let started = std::time::Instant::now();
         settle();
+        assert!(started.elapsed() >= std::time::Duration::from_millis(100));
         assert_eq!(UNWRITTEN.load(Ordering::SeqCst), 1);
-        let release = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            resume.send(()).expect("log thread");
-        });
+        resume.send(()).expect("log thread");
+        crate::wait_until(|| UNWRITTEN.load(Ordering::SeqCst) == 0);
         settle();
-        assert_eq!(UNWRITTEN.load(Ordering::SeqCst), 0);
-        release.join().expect("released");
     }
 
     #[test]
@@ -196,7 +195,9 @@ mod tests {
             move |item| {
                 if item == 1 {
                     started.send(()).expect("waiting");
-                    blocked.recv().expect("resume");
+                    blocked
+                        .recv_timeout(crate::TEST_TIMEOUT * 2)
+                        .expect("resume");
                 }
                 sent.send(item).expect("item");
             },
@@ -204,12 +205,13 @@ mod tests {
         )
         .expect("thread");
         sink.offer(1);
-        waiting.recv().expect("blocked");
+        waiting.recv_timeout(crate::TEST_TIMEOUT).expect("blocked");
         sink.offer(2);
         sink.offer(3);
         sink.offer(4);
         resume.send(()).expect("release");
-        assert_eq!(counts.recv().expect("loss"), 2);
+        let lost = counts.recv_timeout(crate::TEST_TIMEOUT).expect("loss");
+        assert_eq!(lost, 2);
         sink.offer(5);
         drop(sink);
         assert_eq!(items.try_iter().collect::<Vec<_>>(), [1, 2, 5]);

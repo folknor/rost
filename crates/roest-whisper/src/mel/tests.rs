@@ -65,8 +65,8 @@ fn noise(count: usize) -> Vec<f32> {
 /// The definition, with 30 s of actual zeros after the clip and a plain Fourier sum.
 fn by_definition(filters: &MelFilters, samples: &[f32]) -> Vec<f64> {
     let mut clip: Vec<f64> = samples.iter().copied().map(f64::from).collect();
-    clip.resize(samples.len() + WINDOW + LEAD, 0.0);
-    let mut padded: Vec<f64> = clip[1..=LEAD].iter().rev().copied().collect();
+    clip.resize(samples.len() + WINDOW + HALF, 0.0);
+    let mut padded: Vec<f64> = clip[1..=HALF].iter().rev().copied().collect();
     padded.append(&mut clip);
 
     let turn = |i: u32| 2.0 * PI * f64::from(i) / 400.0;

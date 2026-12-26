@@ -1,9 +1,6 @@
 use std::f64::consts::PI;
 
-use super::{FFT_SIZE, FREQUENCIES};
-
-/// Complex numbers in a transform of `FFT_SIZE` real ones.
-const HALF: usize = FFT_SIZE / 2;
+use super::{FFT_SIZE, FREQUENCIES, HALF};
 
 #[derive(Clone, Copy)]
 struct Complex {

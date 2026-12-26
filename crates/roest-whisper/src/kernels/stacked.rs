@@ -4,6 +4,31 @@
 use super::Rows;
 use super::key_values::Shape;
 
+/// Biases and column order of the stacked projections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Projection {
+    Query,
+    Key,
+    Value,
+}
+
+impl Projection {
+    pub(crate) const KV: [Self; 2] = [Self::Key, Self::Value];
+    pub(crate) const QKV: [Self; 3] = [Self::Query, Self::KV[0], Self::KV[1]];
+
+    pub(crate) fn has_bias(self) -> bool {
+        self != Self::Key
+    }
+}
+
+// The views below split after the first role in each stack.
+const _: () = {
+    assert!(matches!(
+        Projection::QKV,
+        [Projection::Query, Projection::Key, Projection::Value]
+    ));
+};
+
 /// Self-attention projects all three matrices at once. The two views
 /// retain the product's row stride so the encoder can use them in place.
 pub struct Qkv<'a> {
@@ -13,7 +38,7 @@ pub struct Qkv<'a> {
 
 impl<'a> Qkv<'a> {
     pub fn width(state: usize) -> usize {
-        state + Kv(state).width()
+        Projection::QKV.len() * state
     }
 
     pub fn new(data: &'a [f32], state: usize) -> Self {
@@ -31,18 +56,13 @@ impl<'a> Qkv<'a> {
 pub(crate) struct Kv(pub usize);
 
 impl Kv {
-    fn width(self) -> usize {
-        2 * self.0
+    pub(crate) fn width(self) -> usize {
+        Projection::KV.len() * self.0
     }
 
     pub(super) fn split(self, row: &[f32]) -> (&[f32], &[f32]) {
         assert_eq!(row.len(), self.width());
         row.split_at(self.0)
-    }
-
-    pub(crate) fn layers(self, width: usize) -> usize {
-        assert!(width.is_multiple_of(self.width()));
-        width / self.width()
     }
 
     fn first(self, layer: usize) -> usize {
@@ -53,10 +73,10 @@ impl Kv {
         rows.columns(self.first(layer), self.width())
     }
 
-    /// Cache writers visit all heads of a layer before the next layer.
-    pub(super) fn head(self, shape: Shape, task: usize) -> (usize, usize) {
+    pub(super) fn head(self, shape: Shape, layer: usize, head: usize) -> (usize, usize) {
         assert_eq!(shape.state(), self.0);
-        let key = self.first(task / shape.heads) + task % shape.heads * shape.head_width;
+        assert!(head < shape.heads);
+        let key = self.first(layer) + head * shape.head_width;
         (key, key + self.0)
     }
 }

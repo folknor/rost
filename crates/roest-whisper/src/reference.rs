@@ -230,8 +230,9 @@ impl Hidden {
     fn new(random: &mut Random) -> Self {
         Self {
             norm: layer_norm(random),
-            expand: Plain::new(random, 4 * STATE, STATE, true),
-            contract: Plain::new(random, STATE, 4 * STATE, true),
+            // Independent oracle for the hidden width of the 64-wide test model.
+            expand: Plain::new(random, 256, STATE, true),
+            contract: Plain::new(random, STATE, 256, true),
         }
     }
 
@@ -277,8 +278,19 @@ impl Tiny {
                 (attention.0, attention.1, Hidden::new(random))
             })
             .collect();
+        let layout = crate::model::Layout::synthetic(crate::model::Dims {
+            vocab: VOCAB,
+            state: STATE,
+            audio_context: AUDIO_CONTEXT,
+            audio_layers: LAYERS,
+            audio_heads: AUDIO_HEADS,
+            text_context: TEXT_CONTEXT,
+            text_layers: LAYERS,
+            text_heads: TEXT_HEADS,
+            mel_bins: BINS,
+        });
         let encoder = EncoderWeights {
-            heads: AUDIO_HEADS,
+            layout,
             conv1: Plain::pack(compute, format, &[&conv1]),
             conv2: Plain::pack(compute, format, &[&conv2]),
             positions: random.numbers(AUDIO_CONTEXT * STATE, 0.5, 0.0),
@@ -299,9 +311,12 @@ impl Tiny {
         let decoder = DecoderWeights {
             audio: AudioProjection {
                 norm: layer_norm(random),
-                stacks: vec![Plain::pack(compute, format, &parts)],
+                stacks: vec![crate::model::AudioStack {
+                    layers: LAYERS,
+                    projection: Plain::pack(compute, format, &parts),
+                }],
             },
-            heads: TEXT_HEADS,
+            layout,
             embedding: Plain::pack(compute, format, &[&embedding]),
             positions: random.numbers(TEXT_CONTEXT * STATE, 0.5, 0.0),
             layers: text_layers

@@ -41,7 +41,7 @@ fn products_and_norm() {
             gain: noise(cols, 92),
             bias: noise(cols, 93),
         };
-        team.layer_norm(&norm, &data, &mut result);
+        team.layer_norm(&norm, BlockShape::new(16, cols), &data, &mut result);
         for make in LAYERS {
             let layer = make(team, width, cols);
             if let Some(product) = team.vector_product(&layer) {

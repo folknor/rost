@@ -208,7 +208,7 @@ mod tests {
         let path = folder.path().join("wake.wav");
         std::fs::write(&path, b"not a sound at all")?;
         assert!(SoundClip::load(&path).is_err());
-        assert!(SoundClip::load(Path::new("no such file")).is_err());
+        assert!(SoundClip::load(&folder.path().join("missing.wav")).is_err());
         Ok(())
     }
 }

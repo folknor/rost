@@ -1,5 +1,7 @@
 //! Compose decoder operations a block at a time, reusing thread-local scratch.
-use crate::kernels::{Compute, Epilogue, LayerNorm, Linear, Qkv, Rows, Run, with_floats};
+use crate::kernels::{
+    BlockShape, Compute, Epilogue, LayerNorm, Linear, Qkv, Rows, Run, with_floats,
+};
 use crate::model::FeedForward;
 
 /// Adds to every row, `[rows][state]`, what a feed-forward block makes of it: the row is
@@ -7,18 +9,25 @@ use crate::model::FeedForward;
 pub(crate) fn feed_forward(
     compute: &Compute,
     norm: &LayerNorm,
+    shape: BlockShape,
     weights: &FeedForward,
     rows: &mut [f32],
 ) {
     let FeedForward { expand, contract } = weights;
-    let state = norm.gain.len();
-    assert!(rows.len().is_multiple_of(state));
-    let hidden = expand.weight.rows();
+    let BlockShape {
+        state,
+        hidden,
+        count,
+    } = shape;
+    assert_eq!(rows.len(), count * state);
     compute.for_blocks(rows, state, compute.product_rows(), &|_, rows| {
-        let count = rows.len() / state;
+        let block = BlockShape {
+            count: rows.len() / state,
+            ..shape
+        };
         with_floats(rows.len(), |normed| {
-            compute.layer_norm(norm, rows, normed);
-            with_floats(count * hidden, |wide| {
+            compute.layer_norm(norm, block, rows, normed);
+            with_floats(block.count * hidden, |wide| {
                 compute.product(expand, Rows::dense(normed, state), wide, Epilogue::Gelu);
                 compute.product(contract, Rows::dense(wide, hidden), rows, Epilogue::Add);
             });
@@ -48,21 +57,20 @@ pub(crate) fn add_attention(
 pub(crate) fn project<T>(
     compute: &Compute,
     norm: &LayerNorm,
+    shape: BlockShape,
     layer: &Linear,
     input: &[f32],
     queries: &mut [f32],
     store: impl FnOnce(Rows<'_>) -> T,
 ) -> T {
-    let state = norm.gain.len();
-    assert!(input.len().is_multiple_of(state));
-    let (wide, count) = (layer.weight.rows(), input.len() / state);
-    assert_eq!(wide, Qkv::width(state));
+    let BlockShape { state, count, .. } = shape;
+    let wide = Qkv::width(state);
     assert_eq!(queries.len(), count * state);
     // The product already divides long prompts into row blocks. Keep
     // those boundaries independent of the cache's position chunks.
     with_floats(count * wide, |products| {
         with_floats(count * state, |normed| {
-            compute.layer_norm(norm, input, normed);
+            compute.layer_norm(norm, shape, input, normed);
             compute.linear(layer, Rows::dense(normed, state), products, Epilogue::Store);
         });
         let qkv = Qkv::new(products, state);

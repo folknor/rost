@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use crate::error::ModelError;
-use crate::kernels::PANEL;
+use crate::kernels::{PANEL, Projection};
 use crate::model::{CONV_KERNEL, Dims};
 
 // Large-v3 needs about 5.8 GiB expanded and another 800 MiB while packing
@@ -62,7 +62,8 @@ impl Plan {
         debug_assert_eq!(count, plan.slots.len());
         // Each stack can coexist with its input during conversion or packing.
         // Self-attention stacks three matrices, cross-attention up to two per layer.
-        let stack = (2 * d.text_layers).max(3) as u64 * s as u64 * s as u64 * 4;
+        let parts = (Projection::KV.len() * d.text_layers).max(Projection::QKV.len());
+        let stack = parts as u64 * s as u64 * s as u64 * 4;
         let required = plan.resident + 2 * plan.largest.max(stack);
         if required > limit {
             return Err(ModelError::WeightBudget { required, limit });
@@ -89,15 +90,21 @@ impl Plan {
 
     fn attention(&mut self, name: &str, s: usize, cross: bool) {
         self.norm(&format!("{name}_ln"), s);
-        for part in ["query", "value", "out"] {
-            self.linear(&format!("{name}.{part}"), s, s);
+        self.linear(&format!("{name}.out"), s, s);
+        for role in Projection::QKV {
+            let part = role.name(name);
+            if role.has_bias() {
+                self.linear(&part, s, s);
+            } else {
+                self.add(&format!("{part}.weight"), &[s, s], true);
+                self.resident += s as u64 * 4; // Zero bias supplied by the loader.
+            }
         }
-        let key = format!("{name}.key.weight");
-        self.add(&key, &[s, s], true);
-        self.resident += s as u64 * 4; // Zero key bias supplied by the loader.
-        let mut group = vec![key, format!("{name}.value.weight")];
+        // Keep the diagnostic order (key, value, then query) independent of packing order.
+        let weight = |role: Projection| format!("{}.weight", role.name(name));
+        let mut group = Vec::from(Projection::KV.map(weight));
         if !cross {
-            group.push(format!("{name}.query.weight"));
+            group.push(weight(Projection::Query));
         }
         self.groups.push(group);
     }

@@ -2,9 +2,9 @@
 
 use super::Decoder;
 use crate::beams::BeamCache;
-use crate::kernels::{Compute, Epilogue, LayerNorm, Rows, Run};
+use crate::kernels::{BlockShape, Compute, Epilogue, LayerNorm, Rows, Run};
 use crate::layers;
-use crate::model::{CrossAttention, DecoderWeights, FeedForward, SelfAttention};
+use crate::model::{CrossAttention, DecoderWeights, SelfAttention};
 use crate::{Cancel, Result};
 
 /// The rows that travel through the layers, with buffers to reuse. Every part of a layer reads them
@@ -69,12 +69,12 @@ impl Activations {
         &mut self,
         weights: &DecoderWeights,
         compute: &Compute,
+        shape: BlockShape,
         models: &mut [Decoder<'_>],
         inputs: &[&[u32]],
         cancel: Cancel<'_>,
     ) -> Result<()> {
-        let state = weights.norm.gain.len();
-        let count: usize = inputs.iter().map(|t| t.len()).sum();
+        let BlockShape { count, state, .. } = shape;
         let mut rows = self.start(count * state).chunks_exact_mut(state);
         for (model, tokens) in models.iter().zip(inputs) {
             assert!(std::ptr::eq(model.weights, weights));
@@ -99,6 +99,7 @@ impl Activations {
             self.self_attention(
                 compute,
                 &layer.self_attention_norm,
+                shape,
                 &layer.self_attention,
                 i,
                 texts,
@@ -113,10 +114,17 @@ impl Activations {
             self.cross_attention(
                 compute,
                 &layer.cross_attention_norm,
+                shape,
                 &layer.cross_attention,
                 audio.as_slice(),
             );
-            self.feed_forward(compute, &layer.feed_forward_norm, &layer.feed_forward);
+            layers::feed_forward(
+                compute,
+                &layer.feed_forward_norm,
+                shape,
+                &layer.feed_forward,
+                &mut self.rows,
+            );
         }
         Ok(())
     }
@@ -126,15 +134,17 @@ impl Activations {
         &mut self,
         compute: &Compute,
         norm: &LayerNorm,
+        shape: BlockShape,
         weights: &SelfAttention,
         layer: usize,
         texts: impl Iterator<Item = (&'a mut BeamCache, usize)>,
     ) {
-        let state = norm.gain.len();
+        let state = shape.state;
         let queries = part(&mut self.queries, self.rows.len());
         let runs = layers::project(
             compute,
             norm,
+            shape,
             &weights.query_key_value,
             &self.rows,
             queries,
@@ -164,12 +174,13 @@ impl Activations {
         &mut self,
         compute: &Compute,
         norm: &LayerNorm,
+        shape: BlockShape,
         weights: &CrossAttention,
         audio: &[Run<'_>],
     ) {
-        let state = norm.gain.len();
+        let state = shape.state;
         let normed = part(&mut self.normed, self.rows.len());
-        compute.layer_norm(norm, &self.rows, normed);
+        compute.layer_norm(norm, shape, &self.rows, normed);
         let queries = part(&mut self.queries, self.rows.len());
         let input = Rows::dense(normed, state);
         compute.linear(&weights.query, input, queries, Epilogue::Store);
@@ -177,25 +188,26 @@ impl Activations {
         layers::add_attention(compute, queries, audio, &weights.out, &mut self.rows);
     }
 
-    pub fn feed_forward(&mut self, compute: &Compute, norm: &LayerNorm, weights: &FeedForward) {
-        layers::feed_forward(compute, norm, weights, &mut self.rows);
-    }
-
     /// The rows numbered in `want`, normalized. They can come in any order and repeat.
     pub fn finish_some(
         &mut self,
         compute: &Compute,
         norm: &LayerNorm,
+        shape: BlockShape,
         want: impl ExactSizeIterator<Item = usize>,
     ) -> &[f32] {
-        let state = norm.gain.len();
-        let len = want.len() * state;
+        let state = shape.state;
+        let shape = BlockShape {
+            count: want.len(),
+            ..shape
+        };
+        let len = shape.count * state;
         let wanted = part(&mut self.queries, len);
         for (out, row) in wanted.chunks_exact_mut(state).zip(want) {
             out.copy_from_slice(&self.rows[row * state..][..state]);
         }
         let normed = part(&mut self.normed, len);
-        compute.layer_norm(norm, wanted, normed);
+        compute.layer_norm(norm, shape, wanted, normed);
         normed
     }
 }

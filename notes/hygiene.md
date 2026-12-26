@@ -28,19 +28,6 @@ and new files can pass.
 
 # One value, more than one owner
 
-## HYG-001 - The sample rate, frames and time grids
-
-All scopes but decoder step. `SAMPLE_RATE` is 16000 in `W/lib.rs` and `R/audio.rs`. That copy is needed, since the engine has no dependencies and
-roest can leave the engine out, and a const assertion ties them when `transcribe` is on. 512, 32 ms and `CHUNK_SAMPLES`
-already derive from `R/vad/mod.rs`. Literal copies: the refusal text in `R/wav/mod.rs`, `A/pulse/fake.rs` (also 2048),
-`A/pulse/tests.rs`, `A/pulse/wire.rs`, `B/engine/whisper_cpp.rs`, `R/vad/silero.rs` tests, W mel and engine tests, the readmes, and
-`brokkr.d/speech/make.sh` and `npsc.sh`. `W/lib.rs` frames per second and `FRAME_MILLIS` in `W/units.rs` divide without checking that
-it is exact, as `R/audio.rs` does. Three grids are all called frames: 32 ms, 10 ms, and 20 ms positions.
-
-Keep independent wire and format fixtures literal. Format messages and incidental tests from the constant. A bare `f32` slice
-cannot show a wrong rate or stereo, so offer a checked input at the boundary.
-*Hold it with* const assertions, a text rule for literals in production, and a cross-crate test with the real detector frame.
-
 ## HYG-004 - Nobody can list the tunables
 
 All scopes. `reference/tunables.md` and `reference/whisper-tunables.md` are the index, but leave out:
@@ -57,25 +44,6 @@ The kernel schedule, the loader's budget, the microphone retry, the preview cons
 *Hold it with* a test that compares names and values in the tables to the code, or generates them. No check can tell whether a new literal is a
 policy or a rationale still holds.
 
-## HYG-010 - Model geometry spelled where it is used
-
-Encoder, live, always-on, files. The convolution width 3, its padding of two rows and stride two are separate in `W/model.rs`, `W/encoder.rs` and the loader. The
-201 frequencies are computed in `W/mel.rs` and `loader/file.rs`, and half the window has two more names. Hidden width four times state is in
-`Dims::hidden`, tests and the bench. Query, key, value order and which has a bias depend on loader, stacked views, cache scatter and head numbers
-agreeing: a swap keeps every size right. In `R/wake`, 1760, 1280, 512, stride 160, 8 rows, skip 4 and 76 describe one geometry, and `zip`
-would hide a mismatch.
-
-Derive from one description each, and give each destination its layer and head. *Hold it with* const assertions, sentinels per role, and
-independent expected values in tests.
-
-# Output, logging and errors
-
-## HYG-030 - Panics on input a caller controls
-
-Encoder, decoder step, threads, files. The public `bench` feature asserts on shapes, empty rows, ranges and layouts, some inside worker tasks. Attention checks shape first and layout only
-inside the task. Public time and unit arithmetic is filed as bugs. Internal assertions are fine as they are. Give public constructors checked errors or
-expose only prepared operations. *Hold it with* negative tests through the public feature.
-
 # Policies made up at each site
 
 ## HYG-037 - A bad sample means something different at each stage
@@ -83,7 +51,7 @@ expose only prepared operations. *Hold it with* negative tests through the publi
 Always-on, live, files, search, program. Capture takes any value. Wake refuses nonfinite chunks and clips the rest, VAD accepts up to 100 and resets, the spectrogram turns
 nonfinite to zero, the pause search filters them but squares in `f32`, where large values overflow, and the WAV dump writes zero or full scale. So 101
 clips for wake, is a fault for VAD and reaches Whisper, and a replay hears ordinary sound. Playback checks nothing after mixing.
-Check once at capture and at the public entrance, with a stated headroom. *Hold it with* a type for checked audio and one table of values through every
+A bare `f32` slice cannot show a wrong rate or stereo either. Check once at capture and at the public entrance, with a stated headroom. *Hold it with* a type for checked audio and one table of values through every
 consumer.
 
 # What the code should have been handed
@@ -132,11 +100,6 @@ include old data past the visible end. No fault was seen today.
 Return a finished window or a ready stream as a type, and let the destination drive what must be written. *Hold it with* compile-fail tests and poisoned
 buffers over shrinking windows.
 
-## HYG-046 - Sizes are worked out again from the weights
-
-Encoder, decoder step, files, threads. `Dims` is validated, but width, layers, heads, context and rows are derived again by division in the encoder, decoder, layers and kernels. Decoder and
-audio heads can differ. Pass one checked layout with the model. *Hold it with* private fields and one constructor.
-
 ## HYG-047 - The shutdown flag has many writers
 
 Live, always-on, program, threads. The program now has one stop handle that sets the flag and wakes its main thread. The flag in the library still has many writers: the caller, the
@@ -170,13 +133,6 @@ By the scopes in parentheses. External users of the libraries cannot be seen fro
 Not dead, though they look it: the old kernel case beside `attention-encoder-v2`, the version 1 report adapter, scalar, bf16, `decoder_weights`, the old
 cookie path and older Silero networks. *Hold it with* dead-code checks across feature sweeps.
 
-# What it assumes about the machine
-
-## HYG-059 - Ctrl+C can wait for a hung ydotool
-
-Program. After Ctrl+C or SIGTERM, a text that is being typed is finished, so that no half text is left. If `ydotool` hangs, that wait lasts up to the limit for the text, 410 s for
-5000 bytes, unless Ctrl+C is pressed again. The log says so while it waits.
-
 # Tests, benchmark and shipping
 
 ## HYG-061 - Tests write into the build folder and the sources
@@ -194,14 +150,13 @@ override. Text rules cover four files. Make selected fixtures required, with one
 
 ## HYG-063 - Tests that depend on time, luck or the desk
 
-Threads, always-on, program, tooling, live, search. Pool tests wait without a limit or judge by milliseconds. Capture, playback and ydotool tests use real delays near real limits, and fake-server writes and
-joins can hang. Some assume that "no such file" does not exist, or that `Cargo.toml` does. Cancel sweeps loop until success. Hardware tests can use the real microphone and
-speaker when a pattern matches them, fall back to the default on a bad name, and set the global logger. Use barriers, fake clocks, an outer limit, and
-explicit hardware settings. *Hold it with* a per-test time limit and separate targets.
+Threads, live, search. The program's tests are done. What remains: pool tests in `W/pool.rs` wait without a limit or judge by milliseconds, cancel sweeps such as
+`a_cancelled_window_is_no_window` in `W/encoder.rs` loop until success, and the tests of the live driver and the search have not been looked through. Use barriers and bounded waits.
+brokkr already stops a test after 20 s.
 
 ## HYG-064 - Test helpers copied, and an oracle that shares code
 
-Encoder, decoder step, threads, live, files, tooling. The same random stream is in `W/reference.rs`, W kernel and mel tests and `B/kernel.rs`. `bits`, compute builders, protobuf writers and synthetic scores are repeated. The reference model
+Encoder, decoder step, threads, live, files, tooling. The same random stream is in `W/reference.rs`, W kernel and mel tests and `W/bench/kernel.rs`. `bits`, compute builders, protobuf writers and synthetic scores are repeated. The reference model
 uses the real dequantizer and spectrogram, though it says it shares nothing. `assert_close` fails on all-zero results and lets large values hide small errors. Tests of
-kernels run mostly on the best level found. `Box::leak` keeps each test decoder. Six of 25 bench kernels are run by the test named "every kernel". Share the
+kernels run mostly on the best level found. `Box::leak` keeps each test decoder. Six of 25 bench kernels are run by `small_cases_give_the_same_output_on_more_threads`. Share the
 stream, keep oracles independent, and run each level. *Hold it with* golden bits and tests over all variants.

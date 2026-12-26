@@ -63,6 +63,10 @@ they include whisper.cpp to compare the engine with, which needs a C++ compiler,
 cargo test -p roest-whisper -p roest -p roest-dictation --all-features
 ```
 
+The ignored microphone and playback tests in `roest-dictation` require `ROST_TEST_INPUT` and
+`ROST_TEST_OUTPUT` respectively. Set each to a device name, a matching substring or `default`
+to use the server default. Without its setting a test fails before it opens a device.
+
 The tests that need model files are ignored by default. Those of `roest` run with:
 
 ```bash

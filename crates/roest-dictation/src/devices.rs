@@ -124,3 +124,20 @@ fn matching<'d>(
     found.sort_by_key(|d| Some(&d.name) != previous);
     found
 }
+
+/// The device a hardware test may use. A broad test filter must not open the server default by
+/// accident. These tests are ignored, so one that runs was asked for, and passing without a device
+/// would say that the hardware works.
+#[cfg(test)]
+pub(crate) fn test_device(setting: &str) -> Result<DeviceChoice> {
+    let Some(value) = crate::env::var(setting) else {
+        anyhow::bail!(
+            "No device was opened. Set {setting} to a device name, or to \"default\", to run this test"
+        );
+    };
+    let name = value
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("{setting} must be UTF-8"))?;
+    anyhow::ensure!(!name.trim().is_empty(), "Blank device in {setting}");
+    Ok(DeviceChoice::from(name))
+}

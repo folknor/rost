@@ -210,6 +210,41 @@ fn gaps_are_refused() {
 }
 
 #[test]
+fn each_destination_identifies_its_layer_head_and_roles() {
+    for isa in Isa::all().filter(|isa| matches!(isa, Isa::Vector(_))) {
+        let compute = compute(isa, 3);
+        let mut caches = [(); 2].map(|()| {
+            compute.audio_cache(
+                CacheShape {
+                    heads: 2,
+                    state: 4,
+                    capacity: 1,
+                },
+                CacheFormat::F32,
+            )
+        });
+        assert!(AudioCache::write_heads(
+            &mut caches,
+            1,
+            compute.pool(),
+            |dst| {
+                let key = [[11., 12.], [21., 22.]][dst.layer][dst.head];
+                dst.write(0, 0, true, &[key; 2]);
+                dst.write(0, 0, false, &[-key; 2]);
+            }
+        ));
+        assert_eq!(
+            read(caches[0].all(1), 0),
+            [11., 11., 12., 12., -11., -11., -12., -12.]
+        );
+        assert_eq!(
+            read(caches[1].all(1), 0),
+            [21., 21., 22., 22., -21., -21., -22., -22.]
+        );
+    }
+}
+
+#[test]
 fn audio_strips_can_start_inside_a_line_and_leave_padding() {
     const WIDTH: usize = 51;
     const HEADS: usize = 2;
@@ -233,7 +268,9 @@ fn audio_strips_can_start_inside_a_line_and_leave_padding() {
                 std::slice::from_mut(&mut cache),
                 COUNT,
                 compute.pool(),
-                |h, dst| {
+                |dst| {
+                    assert_eq!(dst.layer, 0);
+                    let h = dst.head;
                     for (position, row) in rows.as_chunks::<{ 2 * STATE }>().0.iter().enumerate() {
                         for (offset, key) in [(0, true), (STATE, false)] {
                             let head = &row[offset + h * WIDTH..][..WIDTH];

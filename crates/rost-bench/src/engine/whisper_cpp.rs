@@ -139,13 +139,13 @@ fn parameters(options: &TranscribeOptions, threads: i32) -> Result<FullParams<'s
 mod tests {
     use super::*;
     use roest::transcribe::policy;
-    use roest_whisper::TemperatureLadder;
+    use roest_whisper::{SAMPLE_RATE, TemperatureLadder};
 
     #[test]
     fn comparison_accepts_the_current_policy_with_or_without_fallback() {
         let mut options = policy::Policy {
             audio_context: AudioContext::Fixed(
-                crate::cli::Window::Fit.fixed(policy::CONTEXT_MARGIN, 16000),
+                crate::cli::Window::Fit.fixed(policy::CONTEXT_MARGIN, SAMPLE_RATE),
             ),
             ..Default::default()
         }

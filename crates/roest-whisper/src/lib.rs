@@ -119,3 +119,4 @@ pub const WINDOW_POSITIONS: Positions = Positions::covering(Frames::from_secs(30
 const MAX_LETTERS_PER_SECOND: usize = 20;
 
 const FRAMES_PER_SECOND: usize = SAMPLE_RATE / SAMPLES_PER_FRAME;
+const _: () = assert!(SAMPLE_RATE.is_multiple_of(SAMPLES_PER_FRAME));

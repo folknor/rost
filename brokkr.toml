@@ -186,6 +186,17 @@ test_code = "skip"
 pattern = '\bfs::read(?:_to_string)?\(|\bread_to_(?:end|string)\('
 message = "Use roest::input::read, which refuses what is no regular file or too long"
 
+# The engine has no dependencies and roest can be built without it, so each declares the rate, and an
+# assertion in audio.rs ties the two. Tests may spell it out, as independent fixtures should.
+[[textlint]]
+name = "one-sample-rate"
+paths = ["crates/**/*.rs"]
+exclude = ["crates/roest-whisper/src/lib.rs", "crates/roest/src/audio.rs"]
+region = "code"
+test_code = "skip"
+pattern = '\b16(?:_?000|e3)(?:_?[iuf](?:8|16|32|64|128|size))?\b'
+message = "Use SAMPLE_RATE from roest::audio or roest_whisper"
+
 [[textlint]]
 name = "one-fnv1a-offset-basis"
 paths = ["crates/**/*.rs"]

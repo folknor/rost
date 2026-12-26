@@ -1,16 +1,11 @@
 use std::path::Path;
 
 use super::error::{Context, Error, Result};
-use super::{Embedding, HOP, SAMPLES, embedding::Encoder, file, mel::Mel};
+use super::{Embedding, HISTORY, HOP, SAMPLES, embedding::Encoder, file, mel::Mel};
 use crate::audio::to_pcm16;
 
 pub const MEL_FILE: &str = "melspectrogram.onnx";
 pub const ENCODER_FILE: &str = "embedding_model.onnx";
-
-/// Earlier samples sent along with each hop. The mel model has a 512-sample
-/// window, a 160-sample stride and no padding, so a bare hop yields only 5 of
-/// its 8 frames. These 3 strides of history supply the rest.
-const HISTORY: usize = SAMPLES - HOP;
 
 /// The shared mel and embedding stages of openWakeWord.
 ///

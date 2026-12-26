@@ -93,7 +93,7 @@ the final text does not depend on that.
 The root `Cargo.toml` is a virtual workspace manifest. Version and shared metadata are in its `[workspace.package]`, and every crate inherits them.
 
 - **crates/roest-dictation/** - The program, package `roest-dictation`, binary `rost`. Everything is in its library target `roest_dictation` (`src/lib.rs`, not an API); `src/main.rs` only calls `roest_dictation::run()`. Targets are declared, not discovered
-- **crates/roest-whisper/** - Whisper speech-to-text library in pure Rust, shared with a second program on a CPU without AVX2. No dependencies, no C. Its modules are private: programs use what `lib.rs` exports, and `rost-bench` gets single stages and kernels from `src/bench.rs` through the feature `bench`
+- **crates/roest-whisper/** - Whisper speech-to-text library in pure Rust, shared with a second program on a CPU without AVX2. No dependencies, no C. Its modules are private: programs use what `lib.rs` exports, and `rost-bench` gets single stages and fixed kernel cases from `src/bench.rs` through the feature `bench`
 - **crates/roest/** - The rest of the library, one module per Cargo feature of the same name. Depends only on `roest-whisper` (for `transcribe` and thus `live`)
   - `src/audio.rs` - The sample rate, conversion to and from 16-bit samples, and time in a stream, for every module
   - `src/input.rs`, `src/diagnostic.rs` - Files read up to a limit, and errors, paths and foreign names on one line. For every module and the program. A text rule in `brokkr.toml` refuses other whole-file reads

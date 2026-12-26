@@ -116,30 +116,32 @@ mod tests {
         player.thread = Some(std::thread::spawn(move || {
             stop.finish(|| {
                 entered.send(()).expect("test waiting");
-                blocked.recv().expect("release writer");
+                blocked
+                    .recv_timeout(crate::TEST_TIMEOUT * 2)
+                    .expect("release writer");
             });
             Target::Default
         }));
-        writing.recv().expect("report started");
+        writing
+            .recv_timeout(crate::TEST_TIMEOUT)
+            .expect("report started");
         let (done, dropped) = std::sync::mpsc::sync_channel(1);
         let worker = std::thread::spawn(move || {
             drop(player);
             done.send(()).expect("test waiting");
         });
-        let result = dropped.recv_timeout(std::time::Duration::from_secs(2));
+        let result = dropped.recv_timeout(crate::TEST_TIMEOUT);
         release.send(()).expect("writer waiting");
-        worker.join().expect("drop thread");
         result.expect("drop waited for reporting");
+        crate::wait_until(|| worker.is_finished());
+        worker.join().expect("drop thread");
     }
 
     /// Against a real sound server, like the one in `audio::tests`.
     #[test]
-    #[ignore = "needs a sound server"]
+    #[ignore = "needs a sound server and a speaker named in ROST_TEST_OUTPUT"]
     fn a_real_server_plays() -> Result<()> {
-        let output = crate::env::var("ROST_TEST_OUTPUT")
-            .and_then(|value| value.into_string().ok())
-            .map(DeviceChoice::from)
-            .unwrap_or_default();
+        let output = devices::test_device("ROST_TEST_OUTPUT")?;
         let tone: Vec<f32> = (0..66_150)
             .map(|i| 0.5 * (i as f32 * std::f32::consts::TAU / 50.0).sin())
             .collect();
@@ -151,8 +153,13 @@ mod tests {
             let sink = devices::choose(&mut connection, Direction::Playback, &output, None)?;
             connection.play(&sink, samples, 22_050, &mut None)?;
             let sound = samples.len() as f32 / 22_050.0;
-            println!("{sound:.2}s of sound took {:?}", started.elapsed());
-            assert!(started.elapsed().as_secs_f32() >= sound * 0.9);
+            let took = started.elapsed();
+            println!("{sound:.2}s of sound took {took:?}");
+            // A sound that was cut off ends early, and a busy machine only makes this longer.
+            // The short one is over within one buffer of the server, so its time says nothing.
+            if sound > 1.0 {
+                assert!(took.as_secs_f32() >= sound * 0.9, "the sound was cut off");
+            }
         }
         Ok(())
     }

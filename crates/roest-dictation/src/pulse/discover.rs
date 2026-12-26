@@ -253,9 +253,9 @@ mod tests {
 
     #[test]
     fn an_explicit_cookie_read_error_preserves_its_path_and_cause() {
-        let path = PathBuf::from("Cargo.toml").join("cookie");
+        let path = PathBuf::from("/dev/null").join("cookie");
         let error = cookie(std::slice::from_ref(&path), true)
-            .expect_err("cannot open a cookie inside a regular file");
+            .expect_err("cannot open a cookie below what is no folder");
         assert!(error.to_string().contains(&path.display().to_string()));
         assert!(error.downcast_ref::<std::io::Error>().is_some());
     }

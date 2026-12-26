@@ -23,6 +23,16 @@ fn audio(positions: usize, seed: u32) -> EncoderState {
     state
 }
 
+fn extend_context(tiny: &mut Tiny, text_context: usize, seed: u32) {
+    let layout = crate::model::Layout::synthetic(crate::model::Dims {
+        text_context,
+        ..*tiny.decoder.layout.dims()
+    });
+    tiny.encoder.layout = layout;
+    tiny.decoder.layout = layout;
+    tiny.decoder.positions = reference::noise(text_context * STATE, seed);
+}
+
 fn decoder<'a>(tiny: &'a Tiny, compute: &'a Compute, audio: &EncoderState) -> Decoder<'a> {
     with_storage(tiny, compute, fresh(), audio, 3)
 }
@@ -242,7 +252,7 @@ fn independent_streams_match_alone_even_when_one_restarts_or_stops() {
     let compute = compute(3);
     for (format, _) in TestWeights::WITH_TOLERANCE {
         let mut tiny = Tiny::new(&compute, format);
-        tiny.decoder.positions = reference::noise(56 * STATE, 51);
+        extend_context(&mut tiny, 56, 51);
         for cache in [F32, crate::kernels::CacheFormat::Bf16] {
             let make = || {
                 [
@@ -304,7 +314,7 @@ fn sampling_rows_match_single_paths_when_other_rows_drop_out() {
     let compute = compute(3);
     for (format, _) in TestWeights::WITH_TOLERANCE {
         let mut tiny = Tiny::new(&compute, format);
-        tiny.decoder.positions = reference::noise(64 * STATE, 12);
+        extend_context(&mut tiny, 64, 12);
         let make = || {
             let mut model = decoder(&tiny, &compute, &audio(7, 53));
             prefill(&mut model, &[1, 3, 5], &[2]);
@@ -335,7 +345,7 @@ fn causal_draft_and_rewound_suffix_match_greedy_bit_for_bit() {
     let compute = compute(4);
     for (format, _) in TestWeights::WITH_TOLERANCE {
         let mut tiny = Tiny::new(&compute, format);
-        tiny.decoder.positions = reference::noise(64 * STATE, 6);
+        extend_context(&mut tiny, 64, 6);
         let make = || decoder(&tiny, &compute, &audio(9, 22));
         let mut draft = make();
         let mut greedy = make();

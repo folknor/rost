@@ -6,7 +6,7 @@ use crate::beams::BeamCache;
 use crate::cancel::Cancel;
 use crate::encoder::{Audio, EncoderState};
 use crate::error::Result;
-use crate::kernels::{CacheFormat, CacheShape, Compute, Epilogue, Rows};
+use crate::kernels::{CacheFormat, Compute, Epilogue, Rows};
 use crate::model::DecoderWeights;
 use crate::token_model::scoring::{Output, Tiles};
 use crate::token_model::{Scored, Selection, Step, TokenModel};
@@ -59,14 +59,8 @@ impl<'a> Decoder<'a> {
         cancel: Cancel<'_>,
     ) -> Result<Self> {
         assert!(max_beams > 0, "no beams");
-        let state = weights.norm.gain.len();
-        let (layers, heads) = (weights.layers.len(), weights.heads);
-        let capacity = weights.positions.len() / state;
-        let shape = CacheShape {
-            heads,
-            state,
-            capacity,
-        };
+        let layers = weights.layout.dims().text_layers;
+        let shape = weights.layout.text_cache();
         let fits = |text: &BeamCache| text.fits(compute, layers, shape);
         match &mut storage.text {
             Some(text) if fits(text) => text.prepare(max_beams),
@@ -191,12 +185,13 @@ impl<'a> Decoder<'a> {
     ) -> Result<()> {
         let weights = models[0].weights;
         let compute = models[0].compute;
-        let state = weights.norm.gain.len();
-        let vocab = weights.embedding.weight.rows();
+        let state = weights.layout.dims().state;
+        let vocab = weights.layout.dims().vocab;
         let total = inputs.iter().map(|t| t.len()).sum::<usize>();
         // Borrow the first stream's scratch for the whole batch.
         let mut activations = std::mem::take(&mut models[0].storage.activations);
-        let result = activations.forward(weights, compute, models, inputs, cancel);
+        let block = weights.layout.block(total);
+        let result = activations.forward(weights, compute, block, models, inputs, cancel);
         models[0].storage.activations = activations;
         result?;
 
@@ -217,9 +212,9 @@ impl<'a> Decoder<'a> {
                 let indices: Vec<_> = (0..inputs.len())
                     .flat_map(|i| positions.iter().map(move |p| i * inputs[0].len() + p))
                     .collect();
-                activations.finish_some(compute, &weights.norm, indices.into_iter())
+                activations.finish_some(compute, &weights.norm, block, indices.into_iter())
             } else {
-                activations.finish_some(compute, &weights.norm, 0..total)
+                activations.finish_some(compute, &weights.norm, block, 0..total)
             };
             let rows = Rows::dense(rows, state);
             fused = compute
@@ -317,7 +312,7 @@ impl<'a> Decoder<'a> {
 
 impl Decoder<'_> {
     fn vocab_size(&self) -> usize {
-        self.weights.embedding.weight.rows()
+        self.weights.layout.dims().vocab
     }
 }
 
@@ -327,7 +322,7 @@ impl TokenModel for Decoder<'_> {
     }
 
     fn context_limit(&self) -> usize {
-        self.text_ref().capacity()
+        self.weights.layout.dims().text_context
     }
 
     fn max_beams(&self) -> usize {

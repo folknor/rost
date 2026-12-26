@@ -23,13 +23,18 @@ pub use error::{Error, Result};
 pub use front_end::{ENCODER_FILE, FrontEnd, MEL_FILE};
 pub use threshold::ThresholdSource;
 
-/// Audio per call, including the 480 samples retained from the previous hop.
-const SAMPLES: usize = 1760;
+const WINDOW: usize = 512;
+const STRIDE: usize = 160;
+const FRAMES: usize = 8;
+// Retain whole strides so the first window of the next hop stays on the mel grid.
+const HISTORY: usize = (WINDOW - 1) / STRIDE * STRIDE;
+const SAMPLES: usize = HISTORY + HOP;
+const _: () = assert!((SAMPLES - WINDOW) / STRIDE + 1 == FRAMES);
+
 /// Samples between consecutive embeddings. The first takes longer, see
 /// [`FrontEnd::FIRST_EMBEDDING_SAMPLES`], so dividing a duration by this does not count them.
-pub const HOP: usize = 1280;
+pub const HOP: usize = FRAMES * STRIDE;
 const BINS: usize = 32;
-const FRAMES: usize = 8;
 pub const DIM: usize = 96;
 pub type Embedding = [f32; DIM];
 

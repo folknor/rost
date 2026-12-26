@@ -6,6 +6,13 @@ use crate::audio::from_pcm16;
 use std::{fs, io::ErrorKind};
 
 #[test]
+fn exported_mel_grid_and_embedding_clock() {
+    assert_eq!((WINDOW, STRIDE, FRAMES), (512, 160, 8));
+    assert_eq!((HISTORY, HOP, SAMPLES), (480, 1280, 1760));
+    assert_eq!(FrontEnd::FIRST_EMBEDDING_SAMPLES, 13_280);
+}
+
+#[test]
 fn unrelated_files_are_refused() {
     for file in [&b"RIFF"[..], &[], &[0x3a, 0]] {
         assert!(Mel::read(file).is_err());
@@ -141,7 +148,6 @@ fn wake_word_chunking_and_reset_preserve_the_embedding_windows() {
         return;
     };
     let first = FrontEnd::FIRST_EMBEDDING_SAMPLES;
-    assert_eq!(first, 13_280);
     let audio: Vec<_> = (0..first + 4 * HOP + 17)
         .map(|i| (i % 179) as f32 / 90.0 - 1.0)
         .collect();

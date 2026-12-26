@@ -1,7 +1,6 @@
 use super::error::{Result, ensure};
-use crate::wake::{BINS, FRAMES, SAMPLES, accumulate, file};
+use crate::wake::{BINS, FRAMES, SAMPLES, STRIDE, WINDOW, accumulate, file};
 
-const WINDOW: usize = 512;
 const FREQ: usize = WINDOW / 2 + 1;
 
 /// STFT and mel filters. Only compute frequencies used by the filter bank.
@@ -50,7 +49,9 @@ impl Mel {
     pub fn compute(&self, pcm: &[f32; SAMPLES]) -> Result<[[f32; BINS]; FRAMES]> {
         let mut frames = [[0.0f32; BINS]; FRAMES];
         let mut peak = f32::NEG_INFINITY;
-        for (frame, samples) in frames.iter_mut().zip(pcm.windows(WINDOW).step_by(160)) {
+        for (index, frame) in frames.iter_mut().enumerate() {
+            let start = index * STRIDE;
+            let samples = &pcm[start..start + WINDOW];
             let mut spectrum = [0.0; 2 * FREQ];
             let used = self.basis.len() / WINDOW;
             accumulate(&mut spectrum[..used], samples, &self.basis);
@@ -83,7 +84,7 @@ mod tests {
         };
         mel.basis[0] = 1.0;
         let mut input = [0.0; SAMPLES];
-        input[7 * 160] = 1000.0;
+        input[(FRAMES - 1) * STRIDE] = 1000.0;
         let frames = mel.compute(&input).expect("mel");
         assert!((frames[7][0] - 60.0).abs() < 1e-4);
         assert!((frames[0][0] + 20.0).abs() < 1e-4);

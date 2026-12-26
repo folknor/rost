@@ -102,7 +102,8 @@ impl Tail {
             Self::Three => (300, false),
             Self::ThreeForce => (300, true),
         };
-        bench::set_tail_policy(engine, Frames::new(below), force);
+        let known = bench::set_tail_policy(engine, Frames::new(below), force);
+        assert!(known, "the engine does not take a tail of {below} frames");
     }
 }
 

@@ -365,7 +365,10 @@ fn the_benchmark_can_switch_boundaries_and_observe_real_frames() {
     observe_windows(&mut engine, Some(record_window));
     observe_cuts(&mut engine, Some(|_, _, depth| assert!(depth.is_none())));
     for (limit, force, cut) in [(0, false, 3000), (100, false, 3000), (100, true, 2000)] {
-        set_tail_policy(&mut engine, Frames::new(limit), force);
+        assert!(set_tail_policy(&mut engine, Frames::new(limit), force));
+        assert!(!set_tail_policy(&mut engine, Frames::new(99), !force));
+        assert_eq!(engine.tail.below, Frames::new(limit));
+        assert_eq!(engine.tail.force, force);
         let report = engine
             .transcribe(&samples, &prepared, Cancel::never())
             .expect("clip");

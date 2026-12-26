@@ -347,7 +347,8 @@ words = { text = "Anna, Bjørn, Kari, Ola, Ingrid, Lars, Sigrid, Magnus, Astrid,
 # `count` is how many times a process runs the kernel, per thread where it shares its work: a minute
 # or so on bygg with avx2, and several minutes with the scalar kernels or on kdbrain. It is set here
 # and not in the program, so that a comparison between commits gives them all the same count.
-# crates/rost-bench/src/kernel.rs has the rest.
+# The shapes, input, seeds and what is timed are in crates/roest-whisper/src/bench/kernel.rs.
+# crates/rost-bench/src/kernel.rs maps the names here to those cases and reports the times.
 [data.kernels]
 expand-q5_0 = { count = 2500 }
 expand-f32 = { count = 1300 }

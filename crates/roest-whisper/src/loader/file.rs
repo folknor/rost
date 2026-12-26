@@ -8,8 +8,8 @@ use std::path::Path;
 use super::plan::{LIMIT, Plan};
 use crate::error::{Error, ModelError, Result};
 use crate::kernels::{Q5_0_BLOCK, Q5_0_BLOCK_BYTES, f16_to_f32, nonfinite_scale};
-use crate::mel::{FFT_SIZE, MelFilters};
-use crate::model::Dims;
+use crate::mel::{FREQUENCIES, MelFilters};
+use crate::model::{Dims, Layout};
 use crate::vocab::{SpecialTokens, Vocab};
 
 /// `ggml` as a number, so the bytes are in the opposite order.
@@ -84,7 +84,7 @@ struct Record {
 
 /// A model file whose weights have been located but not read.
 pub(crate) struct ModelFile<'p, R> {
-    pub dims: Dims,
+    pub layout: Layout,
     mel_filters: MelFilters,
     vocab: Vocab,
     records: HashMap<String, Record>,
@@ -98,8 +98,9 @@ impl<'p, R: Read + Seek> ModelFile<'p, R> {
 
     pub(super) fn with_limit(input: R, path: &'p Path, limit: u64) -> Result<Self> {
         let mut input = Input::new(input, path)?;
-        let (dims, special, quantization_version) = read_header(&mut input)?;
-        let mut plan = Plan::new(&dims, limit).map_err(|source| input.invalid(source))?;
+        let (layout, special, quantization_version) = read_header(&mut input)?;
+        let dims = layout.dims();
+        let mut plan = Plan::new(dims, limit).map_err(|source| input.invalid(source))?;
         let mel_filters = read_mel_filters(&mut input, dims.mel_bins)?;
         let vocab = read_vocab(&mut input, dims.vocab, special)?;
         let mut records = HashMap::new();
@@ -130,7 +131,7 @@ impl<'p, R: Read + Seek> ModelFile<'p, R> {
             }
         }
         Ok(Self {
-            dims,
+            layout,
             mel_filters,
             vocab,
             records,
@@ -229,7 +230,7 @@ fn without_final_ones(extents: &[usize]) -> &[usize] {
 }
 
 /// The sizes, and the version of the quantized formats.
-fn read_header(input: &mut Input<'_, impl Read + Seek>) -> Result<(Dims, SpecialTokens, u32)> {
+fn read_header(input: &mut Input<'_, impl Read + Seek>) -> Result<(Layout, SpecialTokens, u32)> {
     match input.array("the header")? {
         MAGIC => {}
         [b'G', b'G', b'U', b'F'] => {
@@ -266,13 +267,13 @@ fn read_header(input: &mut Input<'_, impl Read + Seek>) -> Result<(Dims, Special
         state: audio_state,
         mel_bins,
     };
-    let special = dims.validate().map_err(|source| input.invalid(source))?;
-    Ok((dims, special, file_type / VERSION_FACTOR))
+    let (layout, special) = dims.validate().map_err(|source| input.invalid(source))?;
+    Ok((layout, special, file_type / VERSION_FACTOR))
 }
 
 fn read_mel_filters(input: &mut Input<'_, impl Read + Seek>, bins: usize) -> Result<MelFilters> {
     let what = "the mel filter bank";
-    let frequencies = FFT_SIZE / 2 + 1;
+    let frequencies = FREQUENCIES;
     let found = (input.count(what)?, input.count(what)?);
     let expected = (bins, frequencies);
     if found != expected {

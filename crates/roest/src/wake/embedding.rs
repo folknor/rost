@@ -10,6 +10,9 @@ use crate::wake::{BINS, DIM, Embedding, FRAMES, accumulate, file};
 const MEL_SCALE_DIVISOR: f32 = 10.0;
 const MEL_OFFSET: f32 = 2.0;
 const INITIAL_MEL_FRAMES_TO_SKIP: usize = 4;
+const RECEPTIVE_FIELD: usize = 76;
+const FIRST_ROWS: usize = INITIAL_MEL_FRAMES_TO_SKIP + RECEPTIVE_FIELD;
+const _: () = assert!(INITIAL_MEL_FRAMES_TO_SKIP < FRAMES && FIRST_ROWS.is_multiple_of(FRAMES));
 
 pub(super) struct Encoder {
     layers: Vec<Layer>,
@@ -22,9 +25,7 @@ enum Layer {
 }
 
 impl Encoder {
-    // The fixed export has a receptive field of 76 rows. After the initial
-    // skip the first result lands exactly at the end of a hop.
-    pub const HOPS_TO_FIRST_EMBEDDING: usize = (INITIAL_MEL_FRAMES_TO_SKIP + 76) / FRAMES;
+    pub const HOPS_TO_FIRST_EMBEDDING: usize = FIRST_ROWS / FRAMES;
 
     pub fn read(file: &[u8]) -> Result<Self> {
         // The fingerprint pins the operations and attributes, including
@@ -54,6 +55,24 @@ impl Encoder {
                 _ => {}
             }
         }
+        // Walk back from one output row. Each paired pool needs two rows per
+        // output and each convolution needs its extra history only once.
+        let mut rows = 1;
+        let mut stride = 1;
+        for layer in layers.iter().rev() {
+            match layer {
+                Layer::Conv(conv) => rows += conv.height - 1,
+                Layer::Pool(pool) if pool.pair => {
+                    rows *= 2;
+                    stride *= 2;
+                }
+                Layer::Pool(_) => {}
+            }
+        }
+        ensure!(
+            rows == RECEPTIVE_FIELD && stride == FRAMES,
+            "unexpected embedding time grid"
+        );
         Ok(Self {
             layers,
             first_hop: true,

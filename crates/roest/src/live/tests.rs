@@ -17,6 +17,20 @@ fn dictation() -> DictationId {
     DictationId::first()
 }
 
+/// Three units are called frames or positions: 32 ms here, 10 and 20 ms in the engine.
+#[test]
+fn detector_boundaries_on_the_whisper_grids() {
+    let detector = crate::vad::Frames::ONE;
+    assert_eq!(detector.duration(), Duration::from_millis(32));
+    let mel = roest_whisper::Frames::whole_in(detector.samples());
+    assert_eq!(mel.get(), 3);
+    assert_eq!(detector.samples() - mel.samples(), 32);
+    let aligned = crate::vad::Frames::new(5);
+    let positions = roest_whisper::Positions::new(8);
+    assert_eq!(aligned.samples(), positions.samples());
+    assert_eq!(aligned.duration(), positions.frames().duration());
+}
+
 /// Feed the listener's open-ended recording with scripted scores.
 struct Script {
     recording: Recording,

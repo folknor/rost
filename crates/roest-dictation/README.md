@@ -191,7 +191,8 @@ inherited by røst. Typing needs Linux `memfd_create` for stdin. Success means a
 shared file position reaching the end. Check the receiving window to see which letters arrived.
 If `ydotool` is not done after 10 seconds plus 80 ms per input byte, twice what it normally needs, røst takes
 it to be hanging and kills its process group, then goes on with the next text. The same limit holds after
-Ctrl+C. Already queued keystrokes can still arrive. If the wait thread cannot start, restart røst to resume typing.
+Ctrl+C or SIGTERM. For 5000 bytes that can mean waiting up to 410 seconds from dispatch.
+Already queued keystrokes can still arrive. If the wait thread cannot start, restart røst to resume typing.
 
 ## Configuration
 

@@ -242,7 +242,10 @@ mod tests {
                     Ok(std::thread::Builder::new())
                 },
                 move |texts| {
-                    assert!(texts.recv().is_err());
+                    assert!(matches!(
+                        texts.recv_timeout(crate::TEST_TIMEOUT),
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+                    ));
                     done.send(()).expect("test is waiting");
                 },
                 |_, _| panic!("output cannot run"),
@@ -269,7 +272,7 @@ mod tests {
             Err(TrySendError::Full(_))
         ));
         for id in 1..=WAITING as u64 {
-            assert_eq!(receiver.recv().expect("in order").id, id);
+            assert_eq!(receiver.try_recv().expect("in order").id, id);
         }
     }
 }

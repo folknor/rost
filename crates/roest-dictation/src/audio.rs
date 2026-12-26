@@ -209,6 +209,14 @@ impl Capture {
     }
 
     fn recv(&mut self, shutdown: &AtomicBool) -> Result<Vec<f32>, AudioError> {
+        self.recv_with(shutdown, std::thread::park_timeout)
+    }
+
+    fn recv_with(
+        &mut self,
+        shutdown: &AtomicBool,
+        mut wait: impl FnMut(Duration),
+    ) -> Result<Vec<f32>, AudioError> {
         loop {
             if shutdown.load(Ordering::SeqCst) {
                 self.socket.stop();
@@ -218,7 +226,7 @@ impl Capture {
                 Ok(chunk) => return Ok(chunk),
                 // Both Stop and the producer unpark the opening thread. The
                 // timeout also covers a producer panic before the last wake.
-                Err(TryRecvError::Empty) => std::thread::park_timeout(NO_AUDIO_TIMEOUT),
+                Err(TryRecvError::Empty) => wait(NO_AUDIO_TIMEOUT),
                 Err(TryRecvError::Disconnected) => {
                     if let Some((tail, reason)) = self.join() {
                         self.ended = Some(reason);

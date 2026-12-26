@@ -1,14 +1,12 @@
 //! The audio encoder.
 
+use crate::ContextLength;
 use crate::cancel::Cancel;
 use crate::error::{Error, Result};
-use crate::kernels::{
-    AudioCache, CacheFormat, CacheShape, Compute, Inputs, RowLayout, Rows, WindowCache,
-};
+use crate::kernels::{AudioCache, CacheFormat, Compute, Inputs, Rows, WindowCache};
 use crate::layers::{self, EncoderScratch};
 use crate::mel::MelSection;
-use crate::model::{CONV_KERNEL, DecoderWeights, EncoderWeights};
-use crate::{ContextLength, FRAMES_PER_POSITION};
+use crate::model::{CONV_PAD, DecoderWeights, EncoderWeights};
 
 /// The encoded window, and buffers to reuse for the next one.
 #[derive(Debug, Default)]
@@ -25,8 +23,6 @@ pub struct EncoderState {
     scratch: EncoderScratch,
     /// The keys and values of one layer at a time, with room for the model's whole audio context.
     keys_values: Option<WindowCache>,
-    /// The model's audio context, once a window was encoded.
-    context: usize,
 }
 
 /// Reusable destinations for the encoder. The caller selects the format
@@ -48,17 +44,13 @@ impl EncoderState {
         cancel: Cancel<'_>,
     ) -> Result<()> {
         cancel.check()?;
-        let (heads, layers) = (weights.heads, weights.layers.len());
-        let state = weights.norm.gain.len();
-        let context = self.context();
+        let dims = weights.layout.dims();
+        let layers = dims.text_layers;
+        let state = dims.state;
         let length = self.length.expect("no encoded window");
         assert_eq!(self.rows.len(), length.positions().get() * state);
         assert_eq!(weights.audio.norm.gain.len(), state);
-        let shape = CacheShape {
-            heads,
-            state,
-            capacity: context,
-        };
+        let shape = weights.layout.audio_cache();
         let fits = |c: &AudioCache| c.fits(compute, shape, format);
         if audio.layers.len() != layers || !audio.layers.iter().all(fits) {
             audio.layers.clear();
@@ -70,19 +62,13 @@ impl EncoderState {
             &mut audio.inputs,
             compute,
             &weights.audio,
+            weights.layout.block(length.positions().get()),
             &self.rows,
             &mut audio.layers,
         ) {
             return Err(Error::NonFiniteAudio);
         }
         cancel.check()
-    }
-
-    /// The most positions a window of this model can have, as far as this state knows: at least
-    /// those of its window.
-    pub fn context(&self) -> usize {
-        let encoded = self.length.map_or(0, |length| length.positions().get());
-        self.context.max(encoded)
     }
 }
 
@@ -107,75 +93,63 @@ pub fn encode(
 ) -> Result<()> {
     state.length = None;
     let positions = length.positions().get();
-    let width = weights.conv2.weight.rows();
-    let bins = mel.bins();
-    let most = weights.positions.len() / width;
+    let dims = weights.layout.dims();
+    let width = dims.state;
+    let bins = dims.mel_bins;
+    let most = dims.audio_context;
     assert!(
         positions <= most,
         "{positions} positions, where the model takes at most {most}"
     );
-    assert_eq!(weights.conv1.weight.cols(), CONV_KERNEL * bins, "mel bins");
+    assert_eq!(mel.bins(), bins, "mel bins");
     cancel.check()?;
 
-    let frames = length.frames().get();
+    let [first, second] = weights.layout.convolutions(length);
+    let frames = first.count;
     mel.copy_to(between_zeros(&mut state.frames, frames, bins));
     layers::convolve(
         compute,
         &weights.conv1,
-        Rows::strided(
-            &state.frames,
-            RowLayout {
-                count: frames,
-                width: CONV_KERNEL * bins,
-                stride: bins,
-            },
-        ),
+        Rows::strided(&state.frames, first),
         between_zeros(&mut state.convolved, frames, width),
     );
     state.rows.resize(positions * width, 0.0);
     let rows = &mut state.rows;
-    let stride = FRAMES_PER_POSITION * width;
     layers::convolve(
         compute,
         &weights.conv2,
-        Rows::strided(
-            &state.convolved,
-            RowLayout {
-                count: positions,
-                width: CONV_KERNEL * width,
-                stride,
-            },
-        ),
+        Rows::strided(&state.convolved, second),
         rows,
     );
-    for (x, position) in rows.iter_mut().zip(&weights.positions) {
+    for (x, position) in rows.iter_mut().zip(&weights.positions[..positions * width]) {
         *x += position;
     }
 
-    state.context = most;
-    let shape = CacheShape {
-        heads: weights.heads,
-        state: width,
-        capacity: most,
-    };
+    let shape = weights.layout.window_cache();
     let fits = |cache: &WindowCache| cache.fits(compute, shape);
     if !state.keys_values.as_ref().is_some_and(fits) {
         // Reserved, not touched: only what windows write is ever initialized.
         state.keys_values = Some(compute.window_cache(shape));
     }
     let keys_values = state.keys_values.as_mut().expect("made above");
+    let block = weights.layout.block(positions);
     for layer in &weights.layers {
         cancel.check()?;
         state.scratch.self_attention(
             compute,
             &layer.attention_norm,
+            block,
             &layer.attention,
             rows,
             keys_values,
         );
-        state
-            .scratch
-            .feed_forward(compute, &layer.feed_forward_norm, &layer.feed_forward, rows);
+        state.scratch.feed_forward(
+            compute,
+            &layer.feed_forward_norm,
+            block,
+            &layer.feed_forward,
+            rows,
+        );
     }
 
     if rows.iter().any(|x| !x.is_finite()) {
@@ -188,8 +162,8 @@ pub fn encode(
 /// Makes `buffer` hold `count` rows between two rows of zeros, and returns the ones between, which
 /// hold whatever was there before.
 fn between_zeros(buffer: &mut Vec<f32>, count: usize, width: usize) -> &mut [f32] {
-    buffer.resize((count + 2) * width, 0.0);
-    let (before, rest) = buffer.split_at_mut(width);
+    buffer.resize((count + 2 * CONV_PAD) * width, 0.0);
+    let (before, rest) = buffer.split_at_mut(CONV_PAD * width);
     let (rows, after) = rest.split_at_mut(count * width);
     before.fill(0.0);
     after.fill(0.0);
@@ -326,12 +300,21 @@ mod tests {
                     state.finish(&compute, weights, format, audio, Cancel::never())
                 };
             for heads in [1, 4] {
-                tiny.decoder.heads = heads;
+                tiny.decoder.layout = crate::model::Layout::synthetic(crate::model::Dims {
+                    text_heads: heads,
+                    ..*tiny.decoder.layout.dims()
+                });
                 if heads == 4 {
                     // Also exercise the shared input and a failure in a later stack.
                     tiny.decoder.audio.stacks = vec![
-                        kernels::quantized(&compute, 2 * STATE, STATE),
-                        kernels::floats(&compute, 2 * STATE, STATE),
+                        crate::model::AudioStack {
+                            layers: 1,
+                            projection: kernels::quantized(&compute, 2 * STATE, STATE),
+                        },
+                        crate::model::AudioStack {
+                            layers: 1,
+                            projection: kernels::floats(&compute, 2 * STATE, STATE),
+                        },
                     ];
                 }
                 encoded(&tiny, &compute, 0, AUDIO_CONTEXT, &mut state);
@@ -344,7 +327,7 @@ mod tests {
                 encoded(&tiny, &compute, 0, AUDIO_CONTEXT, &mut state);
                 let index = tiny.decoder.audio.stacks.len() - 1;
                 let stack = &mut tiny.decoder.audio.stacks[index];
-                let bias = stack.bias.as_mut().expect("projection bias");
+                let bias = stack.projection.bias.as_mut().expect("projection bias");
                 let last = bias.len() - 1;
                 let saved = bias[last];
                 bias[last] = f32::MAX;
@@ -354,6 +337,7 @@ mod tests {
                     Err(Error::NonFiniteAudio)
                 ));
                 tiny.decoder.audio.stacks[index]
+                    .projection
                     .bias
                     .as_mut()
                     .expect("bias")[last] = saved;

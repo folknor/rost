@@ -141,9 +141,9 @@ fn audio_rows(
     caches: &mut [AudioCache],
     write: impl Fn(usize, usize, &mut [f32]),
 ) -> bool {
-    let width = layer.weight.rows();
-    let kv = Kv(layer.weight.cols());
-    assert_eq!(kv.layers(width), caches.len());
+    let kv = Kv(caches[0].shape().state());
+    let width = kv.width() * caches.len();
+    assert_eq!(layer.weight.rows(), width);
     for first in (0..positions).step_by(LINE) {
         let count = LINE.min(positions - first);
         let finite = buffer::with_floats(count * width, |out| {
@@ -192,10 +192,10 @@ impl<'a> VectorGemm<'a> {
     /// both K and V, for the whole window. The only f32 intermediate
     /// is a strip of sums, even when the caches are bf16.
     fn audio(&self, caches: &mut [AudioCache]) -> bool {
-        let state = self.layer.weight.cols();
-        let kv = Kv(state);
-        assert_eq!(kv.layers(self.layer.weight.rows()), caches.len());
         let shape = caches[0].shape();
+        let state = shape.state();
+        let kv = Kv(state);
+        assert_eq!(self.layer.weight.rows(), kv.width() * caches.len());
         let width = shape.head_width;
         if !width.is_multiple_of(STRIP) {
             return audio_rows(self.layer, self.count, caches, |first, count, out| {
@@ -217,8 +217,8 @@ impl<'a> VectorGemm<'a> {
                 .write(out, Epilogue::Store);
             });
         }
-        AudioCache::write_heads(caches, self.count, self.pool, |i, dst| {
-            let (key, value) = kv.head(shape, i);
+        AudioCache::write_heads(caches, self.count, self.pool, |dst| {
+            let (key, value) = kv.head(shape, dst.layer, dst.head);
             for (first, is_key) in [(key, true), (value, false)] {
                 for col in (0..width).step_by(STRIP) {
                     self.strip(first + col, |pos, sums, bias| {

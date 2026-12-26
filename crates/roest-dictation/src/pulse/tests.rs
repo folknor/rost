@@ -149,7 +149,7 @@ fn only_named_streams_are_pinned_and_capture_asks_for_one_frame() -> Result<()> 
         connection.record(&source)?;
         let body = finish(server)?;
         let mut values = Reader(&body);
-        values.expect_format(SampleSpec::mono_float(16_000))?;
+        values.expect_format(SampleSpec::mono_float(u32::try_from(crate::SAMPLE_RATE)?))?;
         assert_eq!(values.index()?, None);
         assert_eq!(
             values.string()?.as_deref(),
@@ -188,17 +188,18 @@ fn an_event_while_the_stream_is_set_up_is_not_missed() -> Result<()> {
 fn a_server_that_hangs_is_given_up() -> Result<()> {
     let (mut connection, server) = connected(Ok)?;
     let fake = finish(server)?;
-    let started = Instant::now();
+    let deadline = connection.setup_deadline;
+    let command = Command::GetSourceInfoList;
+    connection.now = Some(deadline - SERVER_LIMIT);
+    let sequence = connection.send_command(deadline, command, Ok)?;
+    connection.now = Some(deadline);
+    let error = connection
+        .wait_reply(deadline, dispatch::Phase::Setup(command, sequence))
+        .expect_err("silent server");
     assert!(
-        connection
-            .request(
-                started + Duration::from_millis(50),
-                Command::GetSourceInfoList,
-                Ok
-            )
-            .is_err()
+        format!("{error:#}").contains("does not answer"),
+        "{error:#}"
     );
-    assert!(started.elapsed() < SERVER_LIMIT);
     drop(fake);
     Ok(())
 }
@@ -206,40 +207,45 @@ fn a_server_that_hangs_is_given_up() -> Result<()> {
 /// All three end the same way, so the causes have to tell them apart.
 #[test]
 fn a_failed_handshake_says_where_and_why() -> Result<()> {
-    type Answer = fn(Sequence) -> Option<Writer>;
+    type Answer = fn(Sequence) -> Writer;
     let refused = SetupCause::Refused(Refusal::AccessDenied);
-    let cases: [(Answer, &str, Option<SetupCause>); 3] = [
-        (|_| None, "does not answer", None),
+    let cases: [(Option<Answer>, &str, Option<SetupCause>); 3] = [
+        (None, "does not answer", None),
         (
-            |seq| Some(Writer::new(Command::Reply, seq).u32(wire::VERSION - 1)),
+            Some(|seq| Writer::new(Command::Reply, seq).u32(wire::VERSION - 1)),
             "too old",
             None,
         ),
         (
-            |seq| Some(Writer::new(Command::Error, seq).u32(Refusal::AccessDenied.details().0)),
+            Some(|seq| Writer::new(Command::Error, seq).u32(Refusal::AccessDenied.details().0)),
             "access denied",
             Some(refused),
         ),
     ];
     for (answer, why, cause) in cases {
         let (ours, mut fake) = unauthenticated()?;
-        let thread = std::thread::spawn(move || {
-            let (sequence, _) = fake.read_command(Command::Auth)?;
-            if let Some(reply) = answer(sequence) {
-                fake.send(reply)?;
-            }
-            // Stay until the client gives up, or this would be a closed connection.
-            fake.read().map(drop)
-        });
+        // A silent peer must outlive login even if the client expires before
+        // sending Auth. Only servers with a reply need a worker. Option::map
+        // would move the silent peer into its closure and drop it.
+        #[allow(clippy::manual_map)]
+        let thread = if let Some(reply) = answer {
+            Some(std::thread::spawn(move || {
+                let (sequence, _) = fake.read_command(Command::Auth)?;
+                fake.send(reply(sequence))?;
+                fake.read().map(drop)
+            }))
+        } else {
+            None
+        };
         let server = Server {
             paths: Vec::new(),
             cookie: vec![0; COOKIE_LENGTH],
             cookie_paths: vec!["/first/cookie".into(), "/second/cookie".into()],
         };
-        let limit = if cause.is_none() && why.contains("answer") {
-            Duration::from_millis(50)
-        } else {
+        let limit = if thread.is_some() {
             SERVER_LIMIT
+        } else {
+            Duration::from_millis(50)
         };
         let path = Path::new("/run/pulse/native");
         let error = Connection::login(ours, path, &server, Instant::now() + limit)
@@ -255,7 +261,9 @@ fn a_failed_handshake_says_where_and_why() -> Result<()> {
         }
         let whole = format!("{error:#}");
         assert!(whole.contains(why), "{whole}");
-        finish(thread)?;
+        if let Some(thread) = thread {
+            finish(thread)?;
+        }
     }
     Ok(())
 }

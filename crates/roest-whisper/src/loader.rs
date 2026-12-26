@@ -22,11 +22,12 @@ use std::path::Path;
 
 use crate::error::{Error, ModelError, Result};
 use crate::kernels::{
-    Compute, LayerNorm, Linear, Matrix, MatrixError, Q5_0_BLOCK, Q5_0_BLOCK_BYTES, dequantize,
+    Compute, LayerNorm, Linear, Matrix, MatrixError, Projection, Q5_0_BLOCK, Q5_0_BLOCK_BYTES,
+    dequantize,
 };
 use crate::model::{
-    AudioProjection, CONV_KERNEL, CrossAttention, DecoderLayer, DecoderWeights, Dims, EncoderLayer,
-    EncoderWeights, FeedForward, Model, SelfAttention,
+    AudioProjection, AudioStack, CONV_KERNEL, CrossAttention, DecoderLayer, DecoderWeights, Dims,
+    EncoderLayer, EncoderWeights, FeedForward, Layout, Model, SelfAttention,
 };
 
 pub(crate) use file::ModelFile;
@@ -120,27 +121,37 @@ pub(crate) fn build(
     encoder_weights: WeightFormat,
     decoder_weights: WeightFormat,
 ) -> Result<Model> {
-    let dims = file.dims;
+    let layout = file.layout;
     let encoder = Weights {
         file: &mut file,
         compute,
         format: encoder_weights,
     }
-    .encoder(&dims)?;
+    .encoder(layout)?;
     let decoder = Weights {
         file: &mut file,
         compute,
         format: decoder_weights,
     }
-    .decoder(&dims)?;
+    .decoder(layout)?;
     let (mel_filters, vocab) = file.finish()?;
     Ok(Model {
-        dims,
         mel_filters,
         vocab,
         encoder,
         decoder,
     })
+}
+
+impl Projection {
+    fn name(self, block: &str) -> String {
+        let role = match self {
+            Self::Query => "query",
+            Self::Key => "key",
+            Self::Value => "value",
+        };
+        format!("{block}.{role}")
+    }
 }
 
 /// Builds the parts of a model from the tensors of a file.
@@ -151,10 +162,11 @@ struct Weights<'a, 'p, R> {
 }
 
 impl<R: Read + Seek> Weights<'_, '_, R> {
-    fn encoder(mut self, dims: &Dims) -> Result<EncoderWeights> {
+    fn encoder(mut self, layout: Layout) -> Result<EncoderWeights> {
+        let dims = layout.dims();
         let state = dims.state;
         Ok(EncoderWeights {
-            heads: dims.audio_heads,
+            layout,
             conv1: self.convolution("encoder.conv1", state, dims.mel_bins)?,
             conv2: self.convolution("encoder.conv2", state, state)?,
             positions: self.floats("encoder.positional_embedding", &[state, dims.audio_context])?,
@@ -173,11 +185,12 @@ impl<R: Read + Seek> Weights<'_, '_, R> {
         })
     }
 
-    fn decoder(mut self, dims: &Dims) -> Result<DecoderWeights> {
+    fn decoder(mut self, layout: Layout) -> Result<DecoderWeights> {
+        let dims = layout.dims();
         let state = dims.state;
         let embedding = self.matrix(&["decoder.token_embedding.weight"], dims.vocab, state)?;
         Ok(DecoderWeights {
-            heads: dims.text_heads,
+            layout,
             audio: self.audio(dims)?,
             embedding: Linear {
                 weight: embedding,
@@ -200,18 +213,21 @@ impl<R: Read + Seek> Weights<'_, '_, R> {
         // The plan checked each pair. Adjacent pairs may differ in format.
         let kinds: Vec<_> = names
             .iter()
-            .map(|name| self.file.quantized(&format!("{name}.key.weight")))
+            .map(|name| {
+                self.file
+                    .quantized(&format!("{}.weight", Projection::Key.name(name)))
+            })
             .collect();
         let mut first = 0;
         for group in kinds.chunk_by(|a, b| a == b) {
             let end = first + group.len();
-            let parts = names[first..end].iter().flat_map(|name| {
-                [
-                    (format!("{name}.key"), false),
-                    (format!("{name}.value"), true),
-                ]
+            let parts = names[first..end]
+                .iter()
+                .flat_map(|name| Projection::KV.map(|role| (role.name(name), role)));
+            stacks.push(AudioStack {
+                layers: group.len(),
+                projection: self.projections(parts, state)?,
             });
-            stacks.push(self.projections(parts, state)?);
             first = end;
         }
         Ok(AudioProjection {
@@ -228,7 +244,7 @@ impl<R: Read + Seek> Weights<'_, '_, R> {
             self_attention: self.self_attention(&format!("{name}.attn"), state)?,
             cross_attention_norm: self.layer_norm(&format!("{name}.cross_attn_ln"), state)?,
             cross_attention: CrossAttention {
-                query: self.linear(&format!("{cross}.query"), state, state)?,
+                query: self.linear(&Projection::Query.name(&cross), state, state)?,
                 out: self.linear(&format!("{cross}.out"), state, state)?,
             },
             feed_forward_norm: self.layer_norm(&format!("{name}.mlp_ln"), state)?,
@@ -238,10 +254,8 @@ impl<R: Read + Seek> Weights<'_, '_, R> {
 
     fn self_attention(&mut self, name: &str, state: usize) -> Result<SelfAttention> {
         Ok(SelfAttention {
-            query_key_value: self.projections(
-                ["query", "key", "value"].map(|part| (format!("{name}.{part}"), part != "key")),
-                state,
-            )?,
+            query_key_value: self
+                .projections(Projection::QKV.map(|role| (role.name(name), role)), state)?,
             out: self.linear(&format!("{name}.out"), state, state)?,
         })
     }
@@ -271,16 +285,16 @@ impl<R: Read + Seek> Weights<'_, '_, R> {
     /// The layout follows wavo, see `THIRD-PARTY-NOTICES.md`.
     fn projections(
         &mut self,
-        parts: impl IntoIterator<Item = (String, bool)>,
+        parts: impl IntoIterator<Item = (String, Projection)>,
         state: usize,
     ) -> Result<Linear> {
         let mut names = Vec::new();
         let mut bias = Vec::new();
-        for (name, has_bias) in parts {
+        for (name, role) in parts {
             bias.try_reserve(state)
                 .map_err(|_| self.file.invalid(ModelError::Allocation))?;
             names.push(format!("{name}.weight"));
-            if has_bias {
+            if role.has_bias() {
                 bias.extend(self.floats(&format!("{name}.bias"), &[state])?);
             } else {
                 bias.resize(bias.len() + state, 0.0);

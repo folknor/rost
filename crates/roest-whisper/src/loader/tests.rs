@@ -357,7 +357,7 @@ fn check(sample: &Sample, model: &Model) {
     check_linear(sample, &cross.query, &[&name("cross_attn.query")]);
     check_linear(
         sample,
-        &decoder.audio.stacks[0],
+        &decoder.audio.stacks[0].projection,
         &[&name("cross_attn.key"), &name("cross_attn.value")],
     );
     check_linear(sample, &cross.out, &[&name("cross_attn.out")]);
@@ -406,11 +406,13 @@ fn every_tensor_goes_to_its_place() {
             let quantized = matrix == TYPE_Q5_0 && format == AsStored;
             for part in [
                 &model.encoder.layers[0].attention.query_key_value,
-                &model.decoder.audio.stacks[0],
+                &model.decoder.audio.stacks[0].projection,
             ] {
                 assert_eq!(part.weight.is_quantized(), quantized);
             }
-            assert_eq!((model.encoder.heads, model.decoder.heads), (2, 4));
+            let dims = model.encoder.layout.dims();
+            assert_eq!(dims, model.decoder.layout.dims());
+            assert_eq!((dims.audio_heads, dims.text_heads), (2, 4));
             assert_same(model.mel_filters.weights(), &sample.filters());
             assert_eq!(model.vocab.text(&[12, 50_256, 50_257]), "\x0c<50256>");
         }
@@ -477,9 +479,10 @@ fn stacks_stop_at_changes_of_cross_attention_format() {
     let model = sample.load(AsStored).expect("mixed layers");
     let stacks = &model.decoder.audio.stacks;
     assert_eq!(stacks.len(), 2);
+    assert_eq!((stacks[0].layers, stacks[1].layers), (2, 1));
     check_linear(
         &sample,
-        &stacks[0],
+        &stacks[0].projection,
         &[
             "decoder.blocks.0.cross_attn.key",
             "decoder.blocks.0.cross_attn.value",
@@ -489,7 +492,7 @@ fn stacks_stop_at_changes_of_cross_attention_format() {
     );
     check_linear(
         &sample,
-        &stacks[1],
+        &stacks[1].projection,
         &[
             "decoder.blocks.2.cross_attn.key",
             "decoder.blocks.2.cross_attn.value",
@@ -515,7 +518,12 @@ fn each_side_has_its_own_weight_format() {
     let decoder = &model.decoder.layers[0].feed_forward.expand.weight;
     assert!(!encoder.is_quantized());
     assert!(decoder.is_quantized());
-    assert!(model.decoder.audio.stacks[0].weight.is_quantized());
+    assert!(
+        model.decoder.audio.stacks[0]
+            .projection
+            .weight
+            .is_quantized()
+    );
 }
 
 #[test]
@@ -821,12 +829,13 @@ fn check_norwegian_model(
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join(format!("../../models/stt/nb-whisper-{size}-q5_0.bin"));
     let Model {
-        dims,
         vocab,
         encoder,
         decoder,
         mel_filters,
     } = load(&path, &compute(), AsStored, AsStored).expect("a good file");
+    let dims = encoder.layout.dims();
+    assert_eq!(dims, decoder.layout.dims());
     // OpenAI's tokens for these, from its ranks.
     let names = " Horpestad, Pollestad, Vigrestad, Undheim, Nærbø, Jæren.";
     let mixed = "Det er'ke 12 kr  i  hjørnet\n";
@@ -861,7 +870,7 @@ fn check_norwegian_model(
         out[col].to_bits()
     };
     let last = &encoder.layers[layers - 1].attention.query_key_value;
-    let cross = &decoder.audio.stacks[0];
+    let cross = &decoder.audio.stacks[0].projection;
     assert_eq!(cross.weight.rows(), layers * 2 * width);
     let offset = 4 * 2 * width;
     let found = [

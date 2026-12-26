@@ -11,7 +11,7 @@ The program's sources are in `crates/roest-dictation/src/`, written `cli/` below
 | Typing timeouts | `cli/ydotool.rs` sets `BASE_LIMIT`, `LIMIT_PER_BYTE`, `POLL_INTERVAL` and `REAP_LIMIT`. |
 | Wake classifier | `[words]` sets the shared model directory. `[words.wake]`, `[words.submit]` and `[words.cancel]` each set a model and an optional fallback threshold. A `probability_cutoff` at the top level of the classifier's JSON sidecar wins over the setting. The cutoffs below which the probes leave a score out are in `cli/commands/probe.rs`. They do not follow the config, so that weak scores show, but every frame judged as speech and every rise of a word is printed whatever its score. |
 | Lost microphone | `cli/audio/recovery.rs` tries at once after a second of sound, then every `FIRST_PAUSE` while there is no microphone to open. One that opens but gives no lasting sound is tried at twice the pause each time, up to `MAX_PAUSE`. `cli/audio.rs` sets how long a microphone may be silent (`FIRST_AUDIO_TIMEOUT` and `NO_AUDIO_TIMEOUT`), and `cli/pulse.rs` how long the sound server has for everything from connecting to a running stream (`SERVER_LIMIT`). |
-| Wake model input | `crates/roest/src/wake/embedding.rs` sets the openWakeWord mel normalization and initial frames to skip. These values follow the model's input convention. |
+| Wake model input | `crates/roest/src/wake/embedding.rs` sets the openWakeWord mel normalization, initial frames to skip and the rows the network sees. `wake/mod.rs` beside it has the mel window, stride and rows per hop. These values follow the model's input convention. |
 
 ## Recording times and ending words
 
