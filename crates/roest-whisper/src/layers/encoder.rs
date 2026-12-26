@@ -1,4 +1,5 @@
 //! Keep both product inputs across layers, including quantized activations.
+use super::ProductScratch;
 use crate::kernels::{
     AudioWrite, BlockShape, Compute, Epilogue, Inputs, LayerNorm, Linear, Rows, WindowBand,
     WindowHeads, WindowWrite,
@@ -54,14 +55,7 @@ pub struct EncoderScratch {
     found: Inputs,
     /// One for each band that is worked on at the same time. They belong to the encoder and not to
     /// threads, whose number is not bounded: any thread can call it.
-    bands: Vec<BandScratch>,
-}
-
-/// A product needs its input while the next one's is written. The wider one holds the hidden activations.
-#[derive(Debug, Default)]
-struct BandScratch {
-    narrow: Inputs,
-    wide: Inputs,
+    bands: Vec<ProductScratch>,
 }
 
 /// Some consecutive positions on their way from one attention to the next.
@@ -70,7 +64,7 @@ struct Band<'a> {
     first: usize,
     shape: BlockShape,
     rows: &'a mut [f32],
-    scratch: &'a mut BandScratch,
+    scratch: &'a mut ProductScratch,
 }
 
 impl EncoderScratch {
@@ -140,7 +134,7 @@ impl EncoderScratch {
 /// any. The loops that `task` starts are shared with threads that find no more bands.
 fn in_bands(
     window: WindowContext<'_>,
-    scratch: &mut Vec<BandScratch>,
+    scratch: &mut Vec<ProductScratch>,
     mut rows: &mut [f32],
     mut heads: Option<&mut WindowWrite<'_>>,
     task: impl Fn(&mut Band<'_>, Option<&mut WindowBand<'_>>) + Sync,
@@ -157,7 +151,7 @@ fn in_bands(
         cancel.check()?;
         let counts = compute.bands(count);
         if scratch.len() < counts.len() {
-            scratch.resize_with(counts.len(), BandScratch::default);
+            scratch.resize_with(counts.len(), ProductScratch::default);
         }
         let mut bands: Vec<Band<'_>> = counts
             .clone()
@@ -194,11 +188,8 @@ fn in_bands(
 impl Band<'_> {
     /// Normalizes the rows, expands them with GELU, then adds the contracted activations.
     fn feed_forward(&mut self, compute: &Compute, norm: &LayerNorm, layer: &FeedForward) {
-        let FeedForward { expand, contract } = layer;
-        let BandScratch { narrow, wide } = &mut *self.scratch;
-        let input = narrow.normalize(compute, norm, self.shape, self.rows, expand);
-        let hidden = wide.gelu(compute, &input, contract, self.shape);
-        hidden.write(self.rows, Epilogue::Add);
+        self.scratch
+            .expand_contract(compute, norm, self.shape, layer, self.rows);
     }
 
     /// Normalizes the rows and makes the queries, keys and values of `layer` from them.

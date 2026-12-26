@@ -48,6 +48,43 @@ after removing the copies. The clearest gains were at beam five. For medium with
 beam the pairs split evenly. Separate runs varied by several times even on small, so
 these numbers say little about other clips or machines.
 
+## Decoder prompt length
+
+On plantasjen, Ryzen 5900X, 27 December 2026, working tree based on b9bd769,
+AVX2, nb-whisper q5_0 as stored, f32 audio cache. A temporary decoder test
+through `brokkr test` alternated the order of ten pairs in one process. Both
+paths used the same pool and weights. Encoded rows were deterministic noise
+(seed 21), projected before timing. Each pass started a fresh prompt with
+token IDs from zero up and asked for raw logits at its last position. The
+digest of those logits agreed in every pair.
+
+The old path divided long prompts into independent blocks of rows. The new
+one gives each strip of quantized weights all rows above 12, and keeps the
+team together on attention tiles of up to 24 queries. Times are median ms
+per prompt, including scoring. Saved is the median of paired differences.
+
+| Model | Threads | Audio positions | Rows | Old | New | Saved | Faster pairs |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| small | 6 | 300 | 36 | 11.03 | 9.20 | 1.93 | 10 |
+| small | 6 | 300 | 37 | 16.61 | 9.54 | 7.26 | 10 |
+| small | 6 | 300 | 97 | 42.21 | 21.90 | 20.12 | 10 |
+| small | 6 | 300 | 192 | 62.20 | 44.53 | 15.70 | 10 |
+| small | 12 | 1372 | 36 | 13.84 | 12.26 | 1.47 | 9 |
+| small | 12 | 1372 | 37 | 15.07 | 13.42 | 1.50 | 10 |
+| small | 12 | 1372 | 96 | 39.31 | 33.02 | 6.28 | 10 |
+| small | 12 | 1372 | 97 | 43.33 | 34.27 | 9.89 | 10 |
+| small | 12 | 1372 | 192 | 69.26 | 62.28 | 6.16 | 9 |
+| medium | 12 | 1372 | 36 | 48.00 | 42.37 | 5.56 | 10 |
+| medium | 12 | 1372 | 37 | 46.01 | 37.62 | 6.69 | 10 |
+| medium | 12 | 1372 | 96 | 112.91 | 94.53 | 16.47 | 9 |
+| medium | 12 | 1372 | 97 | 125.88 | 101.01 | 23.42 | 10 |
+| medium | 12 | 1372 | 192 | 183.01 | 188.58 | -5.56 | 4 |
+
+At 13 rows the new path won at least nine pairs in all three configurations.
+At four and ten rows both used direct products, with median differences under
+0.2 ms. The gain at 97 rows did not carry over to 192 on medium. These times
+exclude the encoder and tell little about a whole transcription.
+
 ## How many parents a final needs
 
 On plantasjen, Ryzen 5900X, 26 December 2026, a working tree based on 1efd470, AVX2, 12 threads,

@@ -22,9 +22,9 @@
 //! In the projection of audio for the decoder it owns a whole head of one layer for the window,
 //! unless the head is too narrow for a strip.
 //! The decoder usually has only a few input rows. Its threads divide each
-//! product by weight rows and attention by heads and position ranges. With a long prompt the
-//! threads take separate blocks of input rows through several operations,
-//! since a loop of the pool inside a task runs in place.
+//! product by weight rows and attention by heads and position ranges. In a wide pass a task owns
+//! a strip of outputs for the whole quantized product. Attention still tiles queries,
+//! with the whole team on each tile so the heads share the causal work.
 //!
 //! # Sizes
 //!
@@ -184,6 +184,11 @@ impl Compute {
 
     pub(crate) fn pool(&self) -> &Pool {
         &self.pool
+    }
+
+    /// Above the direct product limit, all six vector products use strips.
+    pub(crate) fn wide_pass(&self, count: usize) -> bool {
+        self.schedule.wide_pass(count)
     }
 
     pub(crate) fn product_rows(&self) -> usize {

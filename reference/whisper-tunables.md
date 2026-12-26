@@ -35,16 +35,16 @@ relative to `crates/`. A new constant has to be added by hand.
 | `TASK_FRAMES` | `16` | `roest-whisper/src/mel.rs` | Mel frames per task. Up to two tasks run on the caller alone |
 | `BATCH_FRAMES` | `1024` | `roest-whisper/src/mel.rs` | Mel frames computed or scaled between two cancellation checks |
 | `BLOCK` | `32` | `roest-whisper/src/kernels/q5_0.rs` | Weights in a q5_0 block |
-| `DEFAULT.encoder_rows` | `48` | `roest-whisper/src/kernels/schedule.rs` | Rows processed together per input slice of an encoder product. Also the most output rows in a task writing a float product to rows, including each convolution |
-| `DEFAULT.linear_rows` | `48` | `roest-whisper/src/kernels/schedule.rs` | Decoder rows that share one read of the weights |
-| `DEFAULT.encoder_blocks` | `16` | `roest-whisper/src/kernels/schedule.rs` | q5_0 blocks at a time in the encoder |
-| `DEFAULT.decoder_blocks` | `32` | `roest-whisper/src/kernels/schedule.rs` | q5_0 blocks at a time in the decoder |
+| `DEFAULT.encoder_rows` | `48` | `roest-whisper/src/kernels/schedule.rs` | Rows per input slice in encoder and wide decoder products. Also the most output rows in a task writing a float product to rows, including each convolution |
+| `DEFAULT.linear_rows` | `48` | `roest-whisper/src/kernels/schedule.rs` | Row limit for standalone linear blocks, including scalar vocabulary scoring |
+| `DEFAULT.encoder_blocks` | `16` | `roest-whisper/src/kernels/schedule.rs` | q5_0 blocks at a time in encoder and wide decoder strips |
+| `DEFAULT.decoder_blocks` | `32` | `roest-whisper/src/kernels/schedule.rs` | q5_0 blocks at a time in direct decoder and vocabulary products |
 | `DEFAULT.float_depth` | `256` | `roest-whisper/src/kernels/schedule.rs` | Columns of a float panel |
 | `DEFAULT.window_queries` | `24` | `roest-whisper/src/kernels/schedule.rs` | Queries in a tile of encoder attention. Taking 96 of them, 24 at a time, through each tile of keys and values before the next one saved at most 0.7% of the encoder on a Ryzen 5900X |
 | `DEFAULT.decoder_queries` | `24` | `roest-whisper/src/kernels/schedule.rs` | Queries in a tile of decoder attention |
 | `DEFAULT.value_positions` | `4 * LINE` | `roest-whisper/src/kernels/schedule.rs` | Text positions visited for all queries before moving on. Audio reads each value strip through the whole piece |
-| `DEFAULT.product_rows` | `12` | `roest-whisper/src/kernels/schedule.rs` | Rows of a product with intermediate values. Also the most positions per task adding positional embeddings |
-| `DEFAULT.row_step` | `4` | `roest-whisper/src/kernels/schedule.rs` | Blocks of rows that threads share are multiples of this |
+| `DEFAULT.product_rows` | `12` | `roest-whisper/src/kernels/schedule.rs` | Most rows using direct products in a decoder layer. Also the most positions per task adding positional embeddings |
+| `DEFAULT.row_step` | `4` | `roest-whisper/src/kernels/schedule.rs` | Row increment for standalone linear blocks and positional embedding tasks |
 | `DEFAULT.norm_rows` | `4` | `roest-whisper/src/kernels/schedule.rs` | Rows per normalization task |
 | `DEFAULT.norm_serial` | `12` | `roest-whisper/src/kernels/schedule.rs` | Most rows that one thread normalizes alone |
 | `DEFAULT.scalar_outputs` | `256` | `roest-whisper/src/kernels/schedule.rs` | Outputs at a time in the scalar kernels |

@@ -66,7 +66,7 @@ fn an_overflow_in_one_hidden_unit_survives_gelu_and_quantization() {
             .expect("not cancelled");
         assert!(rows.iter().all(|x| x.is_nan()));
         rows.fill(0.0);
-        feed_forward(&compute, &norm, shape, &layer, &mut rows);
+        ProductScratch::default().feed_forward(&compute, &norm, shape, &layer, &mut rows);
         assert!(rows.iter().all(|x| x.is_nan()));
     }
 }
@@ -87,7 +87,7 @@ fn feed_forward_is_its_steps_one_by_one() {
         compute.linear(&contract, input, &mut expected, Epilogue::Add);
 
         let mut got = before;
-        feed_forward(
+        ProductScratch::default().feed_forward(
             compute,
             &norm(),
             BlockShape {
@@ -131,7 +131,7 @@ fn split_heads_feed_a_quantized_projection_in_position_order() {
                     Epilogue::Add,
                 );
                 team.pool()
-                    .region(|| add_attention(&team, queries, &runs, &out, &mut got));
+                    .region(|| team.add_attention(queries, &runs, &out, &mut got));
                 assert_eq!(bits(&got), bits(&expected));
             }
         }
@@ -175,11 +175,18 @@ fn projection_and_attention_are_their_steps_one_by_one() {
         compute.linear(&out, input, &mut expected, Epilogue::Add);
 
         let mut stacked = vec![0.; 3 * count * STATE];
-        let qkv = project(compute, &norm(), block(count), &wide, &before, &mut stacked);
+        let qkv = ProductScratch::default().project(
+            compute,
+            &norm(),
+            block(count),
+            &wide,
+            &before,
+            &mut stacked,
+        );
         joined.store(3, qkv.keys_values);
         let mut got = before;
         let queries = qkv.queries;
-        add_attention(compute, queries, &[joined.causal(3, count)], &out, &mut got);
+        compute.add_attention(queries, &[joined.causal(3, count)], &out, &mut got);
         assert_eq!(bits(&got), bits(&expected));
     });
 }
@@ -205,7 +212,7 @@ fn projections_go_to_the_right_text_and_leave_old_positions() {
                 cache
             });
             let mut stacked = vec![0.; 3 * 5 * each * STATE];
-            let qkv = project(
+            let qkv = ProductScratch::default().project(
                 &compute,
                 &norm(),
                 block(5 * each),
@@ -338,7 +345,13 @@ fn layers_in_bands_are_their_steps_one_by_one() {
                         serial.window_attention(&heads, &mut found);
                         let input = Rows::dense(&found, STATE);
                         serial.linear(&attention.out, input, &mut expected, Epilogue::Add);
-                        feed_forward(&serial, &layer.feed_forward_norm, shape, ff, &mut expected);
+                        ProductScratch::default().feed_forward(
+                            &serial,
+                            &layer.feed_forward_norm,
+                            shape,
+                            ff,
+                            &mut expected,
+                        );
                     }
                     for (team, scratch) in teams.iter().zip(&mut scratch) {
                         let mut got = before.clone();
@@ -380,7 +393,7 @@ fn single_tile_window_layers_match_the_decoder_operations_bit_for_bit() {
                             state: STATE,
                             capacity: count,
                         });
-                        let qkv = project(
+                        let qkv = ProductScratch::default().project(
                             &serial,
                             &layer.attention_norm,
                             block(count),
@@ -390,8 +403,7 @@ fn single_tile_window_layers_match_the_decoder_operations_bit_for_bit() {
                         );
                         old.store(0, qkv.keys_values);
                         let run = old.first(count, count);
-                        add_attention(
-                            &serial,
+                        serial.add_attention(
                             qkv.queries,
                             &[run],
                             &layer.attention.out,
@@ -402,7 +414,13 @@ fn single_tile_window_layers_match_the_decoder_operations_bit_for_bit() {
                             ..block(count)
                         };
                         let ff = &layer.feed_forward;
-                        feed_forward(&serial, &layer.feed_forward_norm, shape, ff, &mut expected);
+                        ProductScratch::default().feed_forward(
+                            &serial,
+                            &layer.feed_forward_norm,
+                            shape,
+                            ff,
+                            &mut expected,
+                        );
                         let mut got = before;
                         let context = uncancelled(&parallel, shape);
                         let layers = std::slice::from_ref(&layer);
@@ -551,7 +569,7 @@ fn layers_across_threads() {
                 let mut text = team.text_cache(shape);
                 let mut rows = noise(31 * STATE, 25);
                 let mut stacked = vec![0.; 3 * rows.len()];
-                let qkv = project(
+                let qkv = ProductScratch::default().project(
                     team,
                     &norm(),
                     block(31),
@@ -563,15 +581,14 @@ fn layers_across_threads() {
                 for i in 0..qkv.queries.count() {
                     result.extend_from_slice(qkv.queries.row(i));
                 }
-                add_attention(
-                    team,
+                team.add_attention(
                     qkv.queries,
                     &[text.causal(0, 31)],
                     &attention.out,
                     &mut rows,
                 );
                 result.extend_from_slice(&rows);
-                feed_forward(
+                ProductScratch::default().feed_forward(
                     team,
                     &norm(),
                     BlockShape {

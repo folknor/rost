@@ -1,4 +1,4 @@
-//! One product over the positions of an audio window, or of a band of it. A task owns a strip of
+//! A product over an encoder band, an audio window or a wide decoder pass. A task owns a strip of
 //! weight rows for some or all positions. For each slice of K, bring those weights in once and pass all
 //! positions over them before advancing. Only the task's sums survive from one slice to the
 //! next. Each sum follows the decoder kernel's K order, including across slices.

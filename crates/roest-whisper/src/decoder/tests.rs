@@ -1070,3 +1070,43 @@ fn bad_calls_panic_and_change_nothing() {
         intact(&mut decoder);
     }
 }
+
+/// Two direct passes together need strips, and one query tile straddles
+/// the change of audio and causal origin. Check the stored histories too.
+#[test]
+fn paired_prefill_matches_direct_products_and_continues_both_histories() {
+    for isa in Isa::all() {
+        let team = crate::kernels::tests::finely_cut(isa, 3);
+        for (format, _) in TestWeights::WITH_TOLERANCE {
+            let tiny = Tiny::new(&team, format);
+            let clips = [audio(9, 31), audio(4, 32)];
+            let prompts: [&[u32]; 2] = [&[2, 4, 6, 8], &[9, 7, 5, 3, 1]];
+            let mut storage = [(); 4].map(|()| Storage::default());
+            let mut models: Vec<_> = storage
+                .iter_mut()
+                .zip(clips.iter().cycle())
+                .map(|(slot, clip)| with_storage(&tiny, &team, slot, clip, 1))
+                .collect();
+            let (pair, singles) = models.split_at_mut(2);
+            let want = raw_after(&[3, 0, 1]);
+            together(
+                &mut *pair,
+                prompts.map(|tokens| Feed::Prompt {
+                    tokens,
+                    want: &want,
+                }),
+                Cancel::never(),
+            )
+            .expect("paired prompts");
+            for ((paired, single), tokens) in pair.iter_mut().zip(singles).zip(prompts) {
+                prefill(single, tokens, &[3, 0, 1]);
+                for i in 0..3 {
+                    assert_eq!(bits(paired.logits(i)), bits(single.logits(i)));
+                }
+                step(paired, &[0], &[11]);
+                step(single, &[0], &[11]);
+                assert_eq!(bits(paired.logits(0)), bits(single.logits(0)));
+            }
+        }
+    }
+}

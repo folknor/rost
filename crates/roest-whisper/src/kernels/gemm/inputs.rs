@@ -1,4 +1,4 @@
-//! Whole-window operations for the encoder. Quantize at the producer, in
+//! Inputs for encoder bands and wide decoder passes. Quantize at the producer, in
 //! small scratch, only when the next matrix wants blocks. GGML can mix
 //! float and quantized matrices within a layer.
 

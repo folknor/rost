@@ -28,9 +28,9 @@ impl Schedule {
     pub const DEFAULT: Self = Self {
         // Reuse each input across the panels in an encoder strip.
         encoder_rows: 48,
-        // Decoder rows sharing one read of the weights.
+        // Row limit for standalone linear products, including the scalar vocabulary.
         linear_rows: 48,
-        // Unpack four panels in the encoder, one in the decoder.
+        // Unpack four panels for strips, one for direct decoder products.
         encoder_blocks: 16,
         decoder_blocks: 32,
         // Columns of a float panel, 16 KiB at this depth.
@@ -39,7 +39,7 @@ impl Schedule {
         decoder_queries: 24,
         // Visit a few cache lines for all queries before moving on.
         value_positions: 4 * LINE,
-        // 144 KiB of intermediate values at hidden width 3072.
+        // Largest direct decoder pass. Also bounds the positional embedding tasks.
         product_rows: 12,
         row_step: 4,
         norm_rows: 4,
@@ -90,11 +90,15 @@ impl Schedule {
     }
     .checked();
 
+    pub(super) fn wide_pass(&self, count: usize) -> bool {
+        count > self.product_rows
+    }
+
     const fn checked(self) -> Self {
         assert!(self.row_step > 0);
         for_blocks(self.linear_rows, self.row_step);
         for_blocks(self.product_rows, self.row_step);
-        for_blocks(self.decoder_queries, self.row_step);
+        assert!(self.decoder_queries > 0);
         assert!(self.encoder_blocks > 0 && self.decoder_blocks > 0 && self.float_depth > 0);
         assert!(self.norm_rows > 0 && self.norm_serial > 0);
         assert!(self.scalar_outputs > 0 && self.ranges_per_thread > 0);

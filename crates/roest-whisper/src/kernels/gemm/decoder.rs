@@ -91,6 +91,10 @@ impl encoder::BlockWeights<'_> {
         );
         buffer::with_inputs(Blocks::covering(count * width), |blocks| {
             fill(blocks);
+            if product.schedule.wide_pass(count) {
+                self.with(blocks, width).write(out, Epilogue::Add);
+                return;
+            }
             let input = BlockRows::new(blocks, width);
             product.spread(out, Epilogue::Add, GROUP, &|to| {
                 integers(product.schedule.decoder_blocks, weights, input, to);

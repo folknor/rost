@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use super::pass::Stream;
 use crate::beams::Step;
-use crate::kernels::{BlockShape, Compute, Epilogue, LayerNorm, Qkv, Rows, Run, unwritten};
+use crate::kernels::{BlockShape, Compute, LayerNorm, Qkv, Rows, Run, unwritten};
 use crate::layers;
 use crate::model::{CrossAttention, DecoderWeights, SelfAttention};
 use crate::{Cancel, Result};
@@ -19,6 +19,7 @@ pub struct Activations {
     projections: Vec<f32>,
     /// `[count][state]`
     normed: Vec<f32>,
+    scratch: layers::ProductScratch,
 }
 
 impl std::fmt::Debug for Activations {
@@ -153,7 +154,7 @@ impl Activations {
                 &layer.cross_attention,
                 audio.as_slice(),
             );
-            layers::feed_forward(
+            self.scratch.feed_forward(
                 compute,
                 &layer.feed_forward_norm,
                 shape,
@@ -174,7 +175,7 @@ impl Activations {
         texts: impl Iterator<Item = (&'a mut Step<'b>, Range<usize>)>,
     ) {
         let products = part(&mut self.projections, shape.count * Qkv::width(shape.state));
-        let qkv = layers::project(
+        let qkv = self.scratch.project(
             compute,
             norm,
             shape,
@@ -187,13 +188,7 @@ impl Activations {
         let runs = Streams::collect(
             texts.map(|(text, own)| text.layer(layer, qkv.keys_values.slice(own.start, own.len()))),
         );
-        layers::add_attention(
-            compute,
-            qkv.queries,
-            runs.as_slice(),
-            &weights.out,
-            &mut self.rows,
-        );
+        compute.add_attention(qkv.queries, runs.as_slice(), &weights.out, &mut self.rows);
     }
 
     /// A single run per audio, however many texts share it.
@@ -206,13 +201,11 @@ impl Activations {
         audio: &[Run<'_>],
     ) {
         let state = shape.state;
-        let normed = part(&mut self.normed, self.rows.len());
-        compute.layer_norm(norm, shape, &self.rows, normed);
         let queries = part(&mut self.projections, self.rows.len());
-        let input = Rows::dense(normed, state);
-        compute.linear(&weights.query, input, queries, Epilogue::Store);
+        self.scratch
+            .normalized_product(compute, norm, shape, &weights.query, &self.rows, queries);
         let queries = Rows::dense(queries, state);
-        layers::add_attention(compute, queries, audio, &weights.out, &mut self.rows);
+        compute.add_attention(queries, audio, &weights.out, &mut self.rows);
     }
 
     /// The rows numbered in `want`, normalized. They can come in any order and repeat.
