@@ -24,7 +24,8 @@ in the code and remove it here.
   came `c53e1c4` on cancelling, `e5f5223` on the thread pool, `980adbf` on the decoder's rows, `004fdfd` on the full-context
   retry and `84c2233` on the caches. They were meant to keep every word, so compare the digests of `transcribe` across them, and the speed, which nobody
   has measured. `3a17b24` on bad samples also makes the pause search compute in `f64`, which can change a cut, and so words,
-  in rare close cases.
+  in rare close cases. `db376ff` on clocks changed the checks in the thread pool's waits, and gave the `live` benchmark a new
+  version that measures differently, so its results from before and after that commit are not the same thing.
 - **A real sound server, PulseAudio and PipeWire.** The code that reads its messages was rewritten and has only met the fake
   server. Try `rost devices`, a dictation, the wake sound, a chosen speaker, unplugging the microphone, and restarting the server.
 - **The submit word with a live microphone.** Say it after a pause, straight after speech, and alone right after the wake

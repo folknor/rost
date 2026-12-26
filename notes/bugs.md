@@ -26,3 +26,15 @@ the display of `live-test` is stuck writing to a blocked terminal it never comes
 wait ends: 2 seconds while receiving or opening the microphone, up to 16 seconds in the pause of `Recovery::reopen` for a
 flapping microphone. It takes a crash, a blocked terminal and a missing microphone at once. Found by reasoning in review,
 not seen. Proposed: register the thread to unpark with the driver's stop state.
+
+## BUG-035 - The `live` benchmark can print a busy share above 100 percent
+
+Reported by the work on clocks and waits.
+
+`report` in `crates/rost-bench/src/live/mod.rs` divides the time of all transcription jobs by the time until the final text
+was there, or by the length of the recording if that is longer. `replay` in `live/clock.rs` waits for the driver before it
+adds up the jobs, on purpose, so that a preview that is still stopping is counted too. Such a job can go on after the final
+text, and its time is then in the sum but not in the span it is divided by. It takes a preview that is cancelled late and is
+slow to stop, close to the end, on a machine that is busy nearly all the time. Found by reading in review, not seen. Only the
+line printed without `--json` has the share; the JSON record gives `busy_us` alone, which is right. Proposed: measure the
+span until the last job has ended.
