@@ -1,4 +1,3 @@
-#[cfg(test)]
 use std::ops::Range;
 
 use super::Snapshot;
@@ -17,12 +16,21 @@ pub(super) struct TextState {
     id: DictationId,
     inputs: Inputs,
     pieces: Vec<Piece>,
+    /// How many pieces have their result before the first that has none.
+    resolved: usize,
+    /// The text of those, as a view without anything tentative.
+    committed: Snapshot,
     preview: Preview,
     /// A possible upcoming cut or submit boundary, never published on a guess.
     candidate: Option<Piece>,
     submit: bool,
     /// None disables preview jobs. Piece cuts and speculation are independent.
     preview_wait: Option<Frames>,
+    /// The last view given, exactly as it was. One that looks the same but
+    /// covers other audio does not replace it.
+    shown: Option<Snapshot>,
+    /// The view may have changed for another reason than the preview.
+    changed: bool,
 }
 
 impl TextState {
@@ -31,10 +39,14 @@ impl TextState {
             id,
             inputs: Inputs::default(),
             pieces: Vec::new(),
+            resolved: 0,
+            committed: Snapshot::default(),
             preview: Preview::default(),
             candidate: None,
             submit,
             preview_wait,
+            shown: None,
+            changed: false,
         }
     }
 
@@ -45,13 +57,14 @@ impl TextState {
 
     /// Of the pieces so far. More can come until the recording ends.
     pub fn has_all_results(&self) -> bool {
-        self.pieces.iter().all(|piece| piece.result().is_some())
+        self.resolved == self.pieces.len()
     }
 
-    /// Called only after the finished recording has been taken from the queue.
-    pub fn into_final_text(self) -> FinalText {
+    /// The final text, and what was last shown. Called only after the finished
+    /// recording has been taken from the queue.
+    pub fn into_text(self) -> (FinalText, Option<Snapshot>) {
         let pieces = self.pieces.into_iter().map(Piece::into_result).collect();
-        FinalText { pieces }
+        (FinalText { pieces }, self.shown)
     }
 
     /// Apply the cut before considering candidates in the remaining audio.
@@ -76,6 +89,7 @@ impl TextState {
     // One clip cannot justify changing the cut or stitching the texts.
     fn seal(&mut self, Sealed { range, kind }: Sealed) {
         self.preview = Preview::default();
+        self.changed = true;
         // Dropping a discarded candidate revokes its request.
         let candidate = self.candidate.take();
         if kind == Seal::Quiet {
@@ -86,37 +100,76 @@ impl TextState {
             _ => Piece::new(range),
         };
         self.pieces.push(piece);
+        // A prediction can have its result already.
+        self.resolve();
+    }
+
+    /// Go on over the pieces that have got their result. Independent of the
+    /// display: a recording that has ended is never shown again, and still
+    /// has to know when its last result is there.
+    fn resolve(&mut self) {
+        while let Some(piece) = self.pieces.get(self.resolved)
+            && let Some(result) = piece.result()
+        {
+            // Put together anew once per piece, not once per view.
+            let committed = &mut self.committed;
+            match result {
+                PieceText::Text(text) if text.is_empty() => {}
+                PieceText::Text(text) => {
+                    let mut all = String::with_capacity(committed.committed.len() + 1 + text.len());
+                    all.push_str(&committed.committed);
+                    join(&mut all, text);
+                    committed.committed = all.into();
+                    committed.committed_range = Some(piece.range.clone());
+                }
+                PieceText::Failed(_) => {
+                    let gap = committed.committed.len();
+                    committed.gaps = committed.gaps.iter().copied().chain([gap]).collect();
+                }
+            }
+            self.resolved += 1;
+            self.changed = true;
+        }
     }
 
     /// The recording ended with `piece`. Nothing is shown from here on but
-    /// the final text. The driver has kept what it showed last.
+    /// the final text.
     pub fn end(&mut self, piece: Sealed) {
         self.seal(piece);
     }
 
-    /// Cut pieces and possible finals take priority over a fresh preview.
-    pub fn job(&mut self, boundary: &Boundary) -> Option<Job> {
-        // A quiet cut leaves no piece, so this is the index in the final text.
-        let open = self.pieces.len();
-        let about = |piece, phase| JobInfo {
+    fn about(&self, piece: usize, phase: Phase) -> JobInfo {
+        JobInfo {
             dictation: self.id,
             piece,
             phase,
-        };
-        let sealed = self.pieces.iter_mut().map(|piece| (piece, Phase::Final));
-        let candidate = self.candidate.iter_mut();
-        let wanted = sealed.chain(candidate.map(|piece| (piece, Phase::Speculative)));
-        for (index, (piece, phase)) in wanted.enumerate() {
-            let job = piece.job(about(index, phase), &mut self.inputs, boundary.audio());
-            if job.is_some() {
-                return job;
-            }
+        }
+    }
+
+    /// The final of a piece that has been cut. No later audio changes what it covers.
+    pub fn certain_job(&mut self, boundary: &Boundary) -> Option<Job> {
+        // A quiet cut leaves no piece, so this is the index in the final text.
+        (self.resolved..self.pieces.len()).find_map(|index| {
+            let about = self.about(index, Phase::Final);
+            self.pieces[index].job(about, &mut self.inputs, boundary.audio())
+        })
+    }
+
+    /// Work that the next frame can make useless, for when there is nothing
+    /// certain to do. A possible final takes priority over a fresh preview.
+    pub fn guess(&mut self, boundary: &Boundary) -> Option<Job> {
+        let open = self.pieces.len();
+        let about = self.about(open, Phase::Speculative);
+        if let Some(candidate) = &mut self.candidate
+            && let Some(job) = candidate.job(about, &mut self.inputs, boundary.audio())
+        {
+            return Some(job);
         }
         if boundary.ended() || self.preview_wait.is_none() {
             return None;
         }
-        self.preview
-            .job(about(open, Phase::Preview), &mut self.inputs, boundary)
+        let about = self.about(open, Phase::Preview);
+        self.preview.job(about, &mut self.inputs, boundary)
     }
 
     /// Deliver an answer only to its original request. A revoked job
@@ -134,59 +187,76 @@ impl TextState {
                 }
             }
             Reply::Final(request, result) => {
-                if let Some(piece) = states
-                    .flat_map(|state| state.pieces.iter_mut().chain(&mut state.candidate))
-                    .find(|piece| piece.matches(&request))
-                {
-                    piece.complete(result.map(|cleaned| cleaned.text));
+                for state in states {
+                    let waiting = &mut state.pieces[state.resolved..];
+                    if let Some(piece) = waiting
+                        .iter_mut()
+                        .chain(&mut state.candidate)
+                        .find(|piece| piece.matches(&request))
+                    {
+                        piece.complete(result.map(|cleaned| cleaned.text));
+                        state.resolve();
+                        return;
+                    }
                 }
             }
         }
     }
 
-    /// What to show while the recording goes on.
-    pub fn snapshot(&self, boundary: &Boundary, previous: Option<&Snapshot>) -> Snapshot {
+    /// What to show while the recording goes on, if it is not what was last
+    /// given. It then counts as given, though a stop can still keep it from
+    /// being sent, and the consumer can be gone. After either, nobody is told
+    /// what was last shown.
+    pub fn changed(&mut self, boundary: &Boundary) -> Option<Snapshot> {
         debug_assert!(!boundary.ended());
         // Uncertain frames and detector failures warrant a final even
-        // when no frame has yet qualified the recording for display.
+        // when no frame has yet qualified the recording for display. What
+        // has changed until then is shown with the first speech.
         if !boundary.heard_speech() {
-            return Snapshot::default();
+            return None;
         }
+        // Nothing else that a view is made of changes with more audio.
+        let preview = self.preview.take_changed();
+        if !(std::mem::take(&mut self.changed) || preview) {
+            return None;
+        }
+        let view = self.view(boundary)?;
+        if !view.changed_from(self.shown.as_ref()) {
+            return None;
+        }
+        self.shown = Some(view.clone());
+        Some(view)
+    }
+
+    /// `None` to keep what is shown, until there is something to replace it with.
+    fn view(&self, boundary: &Boundary) -> Option<Snapshot> {
+        let waiting = self.pieces.get(self.resolved);
         // Several cuts can pass before the worker catches up. Only the
-        // published snapshot tells us what needs replacing. A quiet cut
+        // published view tells us what needs replacing. A quiet cut
         // leaves no piece, but can still reset the preview over speech.
-        let held = previous.and_then(|view| Some((view, view.tentative_range.as_ref()?.end)));
-        if let Some((view, end)) = held
-            && self.preview.missing(end, boundary)
+        if let Some(shown) = &self.shown
+            && let Some(Range { end, .. }) = shown.tentative_range
+            && (self.preview.missing(end, boundary)
+                || waiting.is_some_and(|piece| piece.range.start < end))
         {
-            return view.clone();
+            return None;
         }
-        let mut next = Snapshot::default();
-        for piece in &self.pieces {
-            match piece.result() {
-                None => {
-                    if let Some((view, end)) = held
-                        && piece.range.start < end
-                    {
-                        return view.clone();
-                    }
-                    return next;
-                }
-                Some(PieceText::Text(text)) => {
-                    if !text.is_empty() {
-                        join(&mut next.committed, text);
-                        next.committed_range = Some(piece.range.clone());
-                    }
-                }
-                Some(PieceText::Failed(_)) => next.gaps.push(next.committed.len()),
-            }
+        let mut view = self.committed.clone();
+        // What follows a piece without its text cannot be shown yet.
+        if waiting.is_none()
+            && let Some((range, text, gaps)) = self.preview.shown()
+        {
+            view.tentative_range = Some(range);
+            view.tentative = text;
+            view.tentative_gaps = gaps;
         }
-        if let Some((range, text, gaps)) = self.preview.shown() {
-            next.tentative_range = Some(range);
-            next.tentative = text;
-            next.tentative_gaps = gaps;
-        }
-        next
+        Some(view)
+    }
+
+    /// The last view given, whether or not it has changed since.
+    #[cfg(test)]
+    pub fn shown(&self) -> Snapshot {
+        self.shown.clone().unwrap_or_default()
     }
 
     #[cfg(test)]

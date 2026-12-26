@@ -251,11 +251,6 @@ impl<T> Listening<T> {
         self.active.take_if(|a| a.id == id).is_some()
     }
 
-    pub fn recording(&self) -> Option<(&T, &Boundary)> {
-        let a = self.active.as_ref()?;
-        Some((&a.state, a.recording.boundary()))
-    }
-
     pub fn recording_mut(&mut self) -> Option<(&mut T, &Boundary)> {
         let a = self.active.as_mut()?;
         Some((&mut a.state, a.recording.boundary()))

@@ -36,14 +36,12 @@ struct Script {
     recording: Recording,
     partial: FrameBuffer,
     text: TextState,
-    shown: Option<Snapshot>,
 }
 
 fn live() -> Script {
     Script {
         recording: Recording::open_ended(Threshold::default()),
         partial: FrameBuffer::default(),
-        shown: None,
         text: TextState::new(dictation(), false, Some(PreviewPolicy::default().agreement)),
     }
 }
@@ -98,15 +96,15 @@ impl Script {
     }
 
     fn job(&mut self) -> Option<Job> {
-        self.text.job(self.recording.boundary())
+        let boundary = self.recording.boundary();
+        self.text
+            .certain_job(boundary)
+            .or_else(|| self.text.guess(boundary))
     }
 
     fn snapshot(&mut self) -> Snapshot {
-        let view = self
-            .text
-            .snapshot(self.recording.boundary(), self.shown.as_ref());
-        self.shown = Some(view.clone());
-        view
+        self.text.changed(self.recording.boundary());
+        self.text.shown()
     }
 
     fn apply(&mut self, job: &Job, transcript: &Transcript) {
@@ -125,7 +123,8 @@ impl Script {
         let done = self.recording.boundary().ended() && self.text.has_all_results();
         done.then(|| {
             std::mem::replace(&mut self.text, TextState::new(dictation(), false, None))
-                .into_final_text()
+                .into_text()
+                .0
                 .render("[?]")
         })
     }
@@ -174,7 +173,7 @@ fn even_an_exact_preview_is_replaced_by_a_full_decode() {
     assert_eq!(ran.iter().map(frames).collect::<Vec<_>>(), [(0, 25)]);
     let snapshot = live.snapshot();
     assert_eq!(
-        (snapshot.committed.as_str(), snapshot.tentative.as_str()),
+        (&*snapshot.committed, snapshot.tentative.as_str()),
         ("", "0-25")
     );
     // Nothing new, nothing to do.
@@ -261,7 +260,7 @@ fn a_full_piece_is_cut_at_its_longest_late_pause_and_committed() {
     live.apply(&rest, &said(&rest.range()));
     assert_eq!(live.snapshot().tentative, shown.tentative);
     run_all(&mut live);
-    assert_eq!(live.snapshot().committed, "0-410");
+    assert_eq!(&*live.snapshot().committed, "0-410");
     live.end();
     assert_eq!(
         run_all(&mut live).iter().map(frames).collect::<Vec<_>>(),
@@ -333,7 +332,7 @@ fn a_cut_interrupts_previews_but_keeps_a_matching_final_in_flight() {
     live.apply(&preview, &said(&preview.range()));
     assert_eq!(live.snapshot().tentative, "");
     live.apply(&exact, &said(&exact.range()));
-    assert_eq!(live.snapshot().committed, said(&exact.range()).text());
+    assert_eq!(*live.snapshot().committed, *said(&exact.range()).text());
 }
 
 #[test]
@@ -460,7 +459,7 @@ fn a_held_preview_belongs_to_its_piece_even_when_it_skipped_the_start() {
     live.apply(&cut, &said(&cut.range()));
     assert_eq!(live.snapshot().tentative_range, expected);
     run_all(&mut live);
-    assert_eq!(live.snapshot().committed, said(&cut.range()).text());
+    assert_eq!(*live.snapshot().committed, *said(&cut.range()).text());
     assert_eq!(
         live.snapshot().tentative_range,
         Some(610 * FRAME_SAMPLES..PIECE_FRAMES * FRAME_SAMPLES)
@@ -574,7 +573,7 @@ fn a_cut_piece_waits_for_its_text_before_later_text_is_shown() {
     live.apply(&rest, &said(&rest.range()));
     let snapshot = live.snapshot();
     assert_eq!(
-        (snapshot.committed.as_str(), snapshot.tentative.as_str()),
+        (&*snapshot.committed, snapshot.tentative.as_str()),
         ("", "")
     );
     live.apply(&piece, &said(&piece.range()));
@@ -805,27 +804,34 @@ fn a_recording_shorter_than_one_frame_has_no_job_without_a_detector() {
 
 #[test]
 fn a_quiet_cut_keeps_the_preview_until_the_remaining_speech_is_replaced() {
-    let mut live = live();
-    live.push_frames(&[QUIET; 640]);
-    live.push_frames(&[SPEECH; PIECE_FRAMES - 641]);
-    run_all(&mut live);
-    let before = live.snapshot();
-    assert!(!before.tentative.is_empty());
+    // A preview without words covers the speech as well.
+    for blank in [false, true] {
+        let mut live = live();
+        live.push_frames(&[QUIET; 640]);
+        live.push_frames(&[SPEECH; PIECE_FRAMES - 641]);
+        run_all(&mut live);
+        let before = live.snapshot();
+        assert!(!before.tentative.is_empty());
 
-    live.push_frames(&[SPEECH]);
-    assert_eq!(live.recording.boundary().open(), 320 * FRAME_SAMPLES);
-    assert!(live.text.pieces().next().is_none());
-    let held = live.snapshot();
-    assert_eq!(held.tentative, before.tentative);
-    assert_eq!(held.tentative_range, before.tentative_range);
+        live.push_frames(&[SPEECH]);
+        assert_eq!(live.recording.boundary().open(), 320 * FRAME_SAMPLES);
+        assert!(live.text.pieces().next().is_none());
+        let held = live.snapshot();
+        assert_eq!(held.tentative, before.tentative);
+        assert_eq!(held.tentative_range, before.tentative_range);
 
-    let replacement = live.job().expect("the speech after the quiet cut");
-    assert!(replacement.is_preview());
-    live.apply(&replacement, &said(&replacement.range()));
-    assert_eq!(live.snapshot().tentative, said(&replacement.range()).text());
-    live.end();
-    let speech = 320 * FRAME_SAMPLES..PIECE_FRAMES * FRAME_SAMPLES;
-    assert_eq!(run_all(&mut live), std::slice::from_ref(&speech));
+        let replacement = live.job().expect("the speech after the quiet cut");
+        assert!(replacement.is_preview());
+        let mut result = said(&replacement.range());
+        if blank {
+            result.segments.clear();
+        }
+        live.apply(&replacement, &result);
+        assert_eq!(live.snapshot().tentative, result.text());
+        live.end();
+        let speech = 320 * FRAME_SAMPLES..PIECE_FRAMES * FRAME_SAMPLES;
+        assert_eq!(run_all(&mut live), std::slice::from_ref(&speech));
+    }
 }
 
 #[test]
@@ -915,6 +921,35 @@ fn a_failed_catch_up_window_is_passed_over_and_never_repeated() {
     let replaced = live.snapshot();
     assert_eq!(replaced.tentative, said(&replacement.range()).text());
     assert!(replaced.tentative_gaps.is_empty());
+}
+
+#[test]
+fn a_view_is_given_once_and_keeps_the_audio_it_was_given_for() {
+    let mut live = live();
+    let changed = |live: &mut Script| live.text.changed(live.recording.boundary());
+    live.push_frames(&[SPEECH; PIECE_FRAMES]);
+    assert!(changed(&mut live).is_none());
+    run_all(&mut live);
+    let first = changed(&mut live).expect("committed and tentative text");
+    assert!(!first.committed.is_empty() && !first.tentative.is_empty());
+    live.push_frames(&[SPEECH; 5]);
+    assert!(changed(&mut live).is_none());
+    let window = live.job().expect("a new window");
+    live.apply(&window, &said(&window.range()));
+    let second = changed(&mut live).expect("a longer preview");
+    assert!(Arc::ptr_eq(&first.committed, &second.committed));
+    // The same words for more audio. The reader is told nothing, so what it has
+    // seen still ends where it did.
+    live.push_frames(&[SPEECH; 9]);
+    let longer = live.job().expect("the same window");
+    assert_eq!(longer.range().start, window.range().start);
+    assert!(longer.range().end > window.range().end);
+    live.apply(&longer, &said(&window.range()));
+    assert!(changed(&mut live).is_none());
+    live.end();
+    run_all(&mut live);
+    let (_, shown) = live.text.into_text();
+    assert_eq!(shown, Some(second));
 }
 
 #[test]

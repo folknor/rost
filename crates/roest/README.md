@@ -142,8 +142,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-If you feed a file yourself with `feed`, read the updates at the same time. Those that nobody reads
-pile up, and beyond 8 MiB of text the dictation is abandoned.
+If you feed a file yourself with `feed`, you can read the updates at the same time or afterwards.
 
 ## Dictation from a microphone
 
@@ -240,7 +239,11 @@ What to know when you build on it:
 - `push` never blocks, so you can call it from the thread that records. Up to 30 seconds can
   wait, counting each nonempty chunk as at least 20 ms.
 - Every dictation that starts ends once, with `Done` or `Abandoned`. The next one can start while
-  the text of the last is still being made, and texts come in the order the dictations ended.
+  the text of the last is still being made, and final texts come in the order the dictations ended.
+- Read the updates at any pace. The driver does not wait until one is read, and a dictation is never
+  lost because its updates were not. `Text` is always the whole text so far. If you have not read one
+  before the next of the same dictation comes, you only get the newer one. All other updates wait for
+  you, so drop the `Updates` if you stop reading for good.
 - `Done` also has the text last shown before the end. The final text can differ from it, since it
   comes from a more thorough search.
 - `Dictation::cancel` drops a dictation by its `id`, until its `Done` is sent, also when audio is
@@ -273,9 +276,9 @@ What to know when you build on it:
   an observer on `Listener::open_ended` instead if you cannot afford to miss any.
 - Nothing is logged. `Listener::with_observer` gives you every wake word score and speech
   probability, for finding out why a word is not heard. Do not follow dictations by it. It is called
-  before the updates for the same audio are sent, and a dictation that ends by `Dictation::cancel`, by a
-  stop or because its updates were not read can have a `RecordingStarted` without a `RecordingEnded`.
-  `Update::Done` and `Update::Abandoned` are the endings to follow.
+  before the updates for the same audio are sent, and a dictation that ends by `Dictation::cancel` or by
+  a stop can have a `RecordingStarted` without a `RecordingEnded`. `Update::Done` and
+  `Update::Abandoned` are the endings to follow.
 - A submit word keeps the dictation however short the speech in it is. The word itself is left out
   if it can be told apart: what follows the last pause of a third of a second counts as the word if
   it is at most about two seconds long, and if the word is heard in that alone but no longer when

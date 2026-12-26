@@ -43,7 +43,7 @@ fn frames(range: &Range<usize>) -> String {
 
 /// The final text, with failed pieces marked.
 fn final_text(finished: Finished) -> String {
-    finished.into_final_text().render("[?]")
+    finished.into_text().0.render("[?]")
 }
 
 /// Exercise the production frame assembly, state transitions and text together.
@@ -218,7 +218,7 @@ fn cancelling_after_a_piece_revokes_the_pending_final() {
     assert!(script.live.active().is_none());
     assert!(candidate.cancelled());
     script.live.complete(candidate.answer("late".into()));
-    assert!(script.live.snapshot(None).is_none());
+    assert!(script.live.changed_text().is_none());
     assert!(script.live.job().is_none());
     // No more audio of it reaches anything, and the next wake starts afresh.
     script.feed(&[SPEECH]);
@@ -263,7 +263,7 @@ fn an_outstanding_final_survives_the_end_and_a_new_wake() {
     assert_eq!(finished.dictation_id.get(), 1);
     assert_eq!(final_text(finished), "one");
     assert!(!second.cancelled());
-    assert!(script.live.snapshot(None).is_some());
+    assert!(script.live.active().is_some());
 }
 
 #[test]
@@ -336,7 +336,7 @@ fn abandoning_revokes_every_job_and_rejects_late_results() {
     );
     let jobs = [sealed, speculative, preview];
     assert!(jobs.iter().all(Job::cancelled));
-    assert!(script.live.snapshot(None).is_none());
+    assert!(script.live.changed_text().is_none());
     assert!(script.live.job().is_none());
 
     // The results come late, while another dictation goes on.
@@ -345,8 +345,7 @@ fn abandoning_revokes_every_job_and_rejects_late_results() {
     for job in &jobs {
         script.live.complete(job.answer("late".into()));
     }
-    let snapshot = script.live.snapshot(None).expect("the new dictation");
-    assert!(snapshot.committed.is_empty());
+    assert!(script.live.changed_text().is_none());
     assert!(script.live.pop_finished().is_none());
 }
 
@@ -391,14 +390,7 @@ fn a_failed_preview_waits_for_changed_audio_and_does_not_block_the_final() {
     assert!(preview.is_preview());
     script.live.complete(preview.failed());
     assert!(!preview.cancelled());
-    assert!(
-        script
-            .live
-            .snapshot(None)
-            .expect("going on")
-            .tentative
-            .is_empty()
-    );
+    assert!(script.live.changed_text().is_none());
     assert!(script.live.job().is_none());
     script.feed(&[SPEECH]);
     let next = script.live.job().expect("a longer preview");
@@ -436,7 +428,7 @@ fn a_failed_final_leaves_a_gap_and_completes_the_text() {
 fn a_failed_piece_is_a_gap_in_the_live_text_where_the_final_text_has_it() {
     let mut script = Script::new();
     script.wake();
-    let mut previous = None;
+    let mut shown = Snapshot::default();
     let pieces = [
         (None, "[...]"),
         (Some("a"), "[...] a"),
@@ -454,16 +446,11 @@ fn a_failed_piece_is_a_gap_in_the_live_text_where_the_final_text_has_it() {
         assert!(!piece.is_preview());
         let reply = said.map_or_else(|| piece.failed(), |text| piece.answer(text.into()));
         script.live.complete(reply);
-        let view = script.live.snapshot(previous.as_ref()).expect("still open");
-        assert!(view.changed_from(previous.as_ref()));
-        assert_eq!(view.committed_with("[...]"), expected);
-        previous = Some(view);
+        (_, shown) = script.live.changed_text().expect("a new text");
+        assert_eq!(shown.committed_with("[...]"), expected);
+        assert!(script.live.changed_text().is_none());
     }
-    let shown = script.live.snapshot(None).expect("going on");
-    assert_eq!(
-        (shown.committed.as_str(), &shown.gaps[..]),
-        ("a", &[0, 1, 1][..])
-    );
+    assert_eq!((&*shown.committed, &shown.gaps[..]), ("a", &[0, 1, 1][..]));
     script.lost(0);
     let rest = script.live.job().expect("the rest");
     script.live.complete(rest.answer("b".into()));
@@ -476,7 +463,7 @@ fn a_failed_piece_is_a_gap_in_the_live_text_where_the_final_text_has_it() {
 fn gaps_are_marked_where_the_pieces_were() {
     let snapshot = |committed: &str, gaps: &[usize]| Snapshot {
         committed: committed.into(),
-        gaps: gaps.to_vec(),
+        gaps: gaps.into(),
         ..Snapshot::default()
     };
     assert_eq!(snapshot("a b", &[1]).committed_with("_"), "a _ b");
@@ -561,7 +548,6 @@ fn the_public_loop_divides_chunked_audio_and_keeps_the_tail_at_a_loss() {
             }
         ]
     );
-    assert!(live.snapshot(None).is_some());
 
     assert_eq!(
         live.audio_lost(Lost::Interrupted),
@@ -570,7 +556,7 @@ fn the_public_loop_divides_chunked_audio_and_keeps_the_tail_at_a_loss() {
             reason: Kept::AudioLost(Lost::Interrupted)
         })
     );
-    assert!(live.snapshot(None).is_none());
+    assert!(live.changed_text().is_none());
     let rest = cut.end..spoken * FRAME_SAMPLES + TAIL;
     let recording = &audio[FRAME_SAMPLES..];
     for range in [cut, rest] {

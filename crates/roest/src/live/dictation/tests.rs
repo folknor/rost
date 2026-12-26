@@ -1,3 +1,5 @@
+use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+
 use super::*;
 use crate::listen::Heard;
 use crate::vad::{EndpointOptions, FRAME_SAMPLES, Score};
@@ -50,27 +52,27 @@ struct ByHand {
 
 impl ByHand {
     fn new(listener: Listener) -> Self {
+        Self::with(Arc::default(), listener)
+    }
+
+    fn with(control: Arc<Control>, listener: Listener) -> Self {
         let (mailbox, messages) = mpsc::sync_channel(MAILBOX);
-        let (send_updates, updates) = mpsc::channel();
+        let (outbox, updates) = outbox();
         let (notify, room) = mpsc::sync_channel(1);
-        let control = Arc::new(Control::default());
         control.attach(mailbox.clone(), notify.clone());
-        let queued_updates = Arc::new(AtomicUsize::new(0));
         let queued = Arc::new(AtomicUsize::new(0));
         let dropped = Arc::new(AtomicUsize::new(0));
         Self {
             owner: Owner {
                 live: LiveListener::new(listener, Some(Frames::ZERO)),
-                mailbox: mailbox.clone(),
                 control: Arc::clone(&control),
-                updates: send_updates,
-                queued_updates: Arc::clone(&queued_updates),
+                updates: outbox,
                 queued_audio: Arc::clone(&queued),
                 notify,
                 dropped: Arc::clone(&dropped),
                 diagnostics: None,
                 busy: false,
-                open: BTreeMap::new(),
+                open: BTreeSet::new(),
                 input_ended: false,
             },
             handle: Dictation {
@@ -85,10 +87,21 @@ impl ByHand {
                 worker: std::thread::current().id(),
             },
             messages,
-            updates: Updates {
-                updates,
-                queued: queued_updates,
-            },
+            updates,
+        }
+    }
+
+    /// Push `frames` as one chunk, and let the owner handle all that waits.
+    fn push(&mut self, frames: usize, jobs: &SyncSender<Job>) {
+        self.handle
+            .push(&vec![0.0; frames * FRAME_SAMPLES])
+            .expect("audio");
+        self.handle_all(jobs);
+    }
+
+    fn handle_all(&mut self, jobs: &SyncSender<Job>) {
+        for message in self.messages.try_iter() {
+            assert!(self.owner.handle(message, jobs).is_continue());
         }
     }
 
@@ -765,11 +778,10 @@ fn a_stop_leaves_the_rest_of_a_long_chunk_unheard() {
     });
     let (mut driver, updates) = start(listener, settings, |job| job.failed());
     driver.push(&[0.0; 100 * FRAME_SAMPLES]).expect("audio");
-    // The second start was refused, so it is owed no ending. The first had ended, but texts
-    // are only handed over after the chunk.
+    // The second start was refused, so it is owed no ending. The first had its text before that.
     let all = drain(&updates);
     assert!(
-        matches!(all.as_slice(), [Update::Started { id }, Update::Ended { .. }, Update::Abandoned { id: gone, reason: Dropped::Shutdown }] if id == gone),
+        matches!(all.as_slice(), [Update::Started { id }, Update::Ended { .. }, Update::Done { id: done, .. }] if id == done),
         "{all:?}"
     );
     assert_eq!(heard.load(Ordering::SeqCst), 3);
@@ -907,7 +919,9 @@ fn the_last_decision_on_a_text_is_when_it_is_sent() {
             forced: false,
         });
         let text = FinalText { pieces: Vec::new() };
-        by_hand.owner.end_unless_stopped(id, Ending::Done(text));
+        by_hand
+            .owner
+            .end_unless_stopped(id, Ending::Done { text, shown: None });
         // Ends only what a stop has left.
         by_hand.owner.abandon_all(Dropped::WorkerDied);
         let all = by_hand.sent();
@@ -940,39 +954,223 @@ fn the_last_decision_on_a_text_is_when_it_is_sent() {
     }
 }
 
+fn reply(reply: Reply) -> Completion {
+    Completion {
+        reply,
+        took: Duration::ZERO,
+    }
+}
+
+/// The third dictation of one chunk goes on after it.
 #[test]
-fn a_text_that_nobody_reads_is_not_sent_after_a_stop_and_loses_to_a_cancel() {
-    for (cancel, stop, expected) in [
-        (false, false, Some(Dropped::ConsumerLag)),
-        (true, false, Some(Dropped::Cancelled)),
-        (false, true, None),
-        (true, true, None),
-    ] {
-        let mut by_hand = ByHand::new(speech());
-        by_hand.owner.audio(&[0.0; 20 * FRAME_SAMPLES]);
-        let id = by_hand.owner.live.active().expect("recording");
-        let job = by_hand.owner.live.job().expect("preview");
-        by_hand.owner.live.complete(job.answer("Hei".into()));
-        by_hand
-            .owner
-            .queued_updates
-            .store(UPDATE_BUDGET, Ordering::SeqCst);
-        if cancel {
-            by_hand.handle.cancel(id);
+fn finished_work_and_the_next_job_never_wait_for_the_rest_of_a_chunk() {
+    // No pause, so the submit word stays and there is a final to make.
+    const SAID: usize = 100;
+    const ROUND: usize = SAID + 3;
+
+    let control = Arc::new(Control::default());
+    let worker = Arc::clone(&control);
+    let (jobs, work) = mpsc::sync_channel::<Job>(1);
+    let mut frame = 0;
+    let listener = Listener::scripted(
+        move || {
+            let (round, at) = (frame / ROUND, frame % ROUND);
+            frame += 1;
+            if round < 2 && at == ROUND - 1 {
+                // Started at the end of its recording, in the frame before this one.
+                let job = work.try_recv().expect("the final");
+                assert_eq!(job.request().about.phase, crate::live::Phase::Final);
+                worker.complete(reply(job.answer(round.to_string())));
+            } else if round < 2 {
+                assert!(work.try_recv().is_err(), "a guess in the middle of a chunk");
+            }
+            let heard = Heard {
+                wake: at == 0,
+                submit: round < 2 && at == SAID + 1,
+                ..Heard::default()
+            };
+            (heard, Score::heard(0.9))
+        },
+        EndpointOptions::default(),
+    );
+    let mut by_hand = ByHand::with(control, listener);
+    let audio = vec![0.0; (2 * ROUND + 20) * FRAME_SAMPLES];
+    by_hand.handle.push(&audio).expect("audio");
+    let chunk = by_hand.messages.try_recv().expect("chunk");
+    assert!(by_hand.owner.handle(chunk, &jobs).is_continue());
+    let all = by_hand.sent();
+    let [
+        Update::Started { .. },
+        Update::Ended { .. },
+        Update::Done { text: first, .. },
+        Update::Started { .. },
+        Update::Ended { .. },
+        Update::Done { text: second, .. },
+        Update::Started { id },
+    ] = all.as_slice()
+    else {
+        panic!("{all:?}")
+    };
+    assert_eq!(
+        (first.render(""), second.render("")),
+        ("0".into(), "1".into())
+    );
+    assert_eq!(by_hand.owner.live.active(), Some(*id));
+    // The guess at the end of the chunk.
+    assert!(by_hand.owner.busy);
+    // Both were announced by one message, since the owner took them before it.
+    let waiting: Vec<_> = by_hand.messages.try_iter().collect();
+    assert!(matches!(waiting.as_slice(), [Message::Look]));
+    for look in waiting {
+        assert!(by_hand.owner.handle(look, &jobs).is_continue());
+    }
+    // An old announcement says nothing of the job going on.
+    assert!(by_hand.owner.busy);
+}
+
+#[test]
+fn a_cancel_in_the_middle_of_a_chunk_lets_the_next_word_wake() {
+    use crate::listen::Observation;
+
+    let control = Arc::new(Control::default());
+    let cancel = Arc::clone(&control);
+    let mut first = true;
+    // Every frame has the wake word.
+    let listener = speech().with_observer(move |_, event| {
+        if let Observation::RecordingStarted { id } = event
+            && std::mem::take(&mut first)
+        {
+            cancel.cancel(id);
         }
+    });
+    let mut by_hand = ByHand::with(control, listener);
+    let (jobs, _work) = mpsc::sync_channel(1);
+    by_hand.push(2, &jobs);
+    let all = by_hand.sent();
+    assert!(
+        matches!(all.as_slice(), [
+            Update::Started { id },
+            Update::Abandoned { id: gone, reason: Dropped::Cancelled },
+            Update::Started { id: next },
+        ] if id == gone && id != next),
+        "{all:?}"
+    );
+}
+
+#[test]
+fn a_reader_that_falls_behind_loses_no_dictation_and_gets_the_newest_text() {
+    let mut by_hand = ByHand::new(speech());
+    let (jobs, work) = mpsc::sync_channel::<Job>(1);
+    by_hand.push(5, &jobs);
+    let finish = |by_hand: &mut ByHand, text: String| {
+        let job = work.try_recv().expect("job");
+        by_hand.handle.control.complete(reply(job.answer(text)));
+        by_hand.handle_all(&jobs);
+    };
+    // Far more text than anyone would let wait, if none replaced another.
+    let long = "a".repeat(1 << 20);
+    for _ in 0..20 {
+        finish(&mut by_hand, long.clone());
+        by_hand.push(1, &jobs);
+        finish(&mut by_hand, "newest".into());
+        by_hand.push(1, &jobs);
+    }
+    by_hand.handle.lost();
+    by_hand.handle_all(&jobs);
+    // The preview going on, which nobody wants any more.
+    finish(&mut by_hand, "late".into());
+    finish(&mut by_hand, "Hei".into());
+    let all = by_hand.sent();
+    let [
+        Update::Started { .. },
+        Update::Text { view, .. },
+        Update::Ended { .. },
+        Update::Done { text, shown, .. },
+    ] = all.as_slice()
+    else {
+        panic!("{all:?}")
+    };
+    assert_eq!(view.tentative, "newest");
+    assert_eq!(shown.as_ref(), Some(view));
+    assert_eq!(text.render(""), "Hei");
+}
+
+/// Without previews each view still has all the committed text.
+#[test]
+fn committed_text_that_nobody_reads_costs_no_dictation() {
+    let mut by_hand = ByHand::new(speech());
+    by_hand.owner.live = LiveListener::new(speech(), None);
+    let (jobs, work) = mpsc::sync_channel::<Job>(1);
+    let work_off = |by_hand: &mut ByHand| {
+        while let Ok(job) = work.try_recv() {
+            let text = "a".repeat(1 << 19);
+            by_hand.handle.control.complete(reply(job.answer(text)));
+            by_hand.handle_all(&jobs);
+        }
+    };
+    for _ in 0..10 {
+        by_hand.push(800, &jobs);
+        work_off(&mut by_hand);
+    }
+    by_hand.handle.lost();
+    by_hand.handle_all(&jobs);
+    work_off(&mut by_hand);
+    let all = by_hand.sent();
+    let mut texts = all.iter().filter_map(|update| match update {
+        Update::Text { view, .. } => Some(view),
+        _ => None,
+    });
+    let view = texts.next().expect("the newest text");
+    assert!(texts.next().is_none());
+    // One view that is this large was once too much by itself.
+    assert!(view.committed.len() > 8 << 20);
+    let Some(Update::Done { text, shown, .. }) = all.last() else {
+        panic!("{all:?}")
+    };
+    assert_eq!(shown.as_ref(), Some(view));
+    assert!(text.render("").len() > view.committed.len());
+}
+
+/// Or its diagnostic would be missing.
+#[test]
+fn the_driver_waits_for_a_job_that_nobody_wants_any_more() {
+    let (send, events) = mpsc::sync_channel(1);
+    let mut by_hand = ByHand::new(speech());
+    by_hand.owner.diagnostics = Some(send);
+    let (jobs, work) = mpsc::sync_channel::<Job>(1);
+    by_hand.push(20, &jobs);
+    let job = work.try_recv().expect("preview");
+    by_hand
+        .handle
+        .cancel(by_hand.owner.live.active().expect("recording"));
+    by_hand.handle.end_of_input();
+    by_hand.handle_all(&jobs);
+    assert!(job.cancelled());
+    assert!(by_hand.owner.live.is_empty());
+    by_hand.handle.control.complete(reply(job.failed()));
+    let look = by_hand.messages.try_recv().expect("announced");
+    assert!(by_hand.owner.handle(look, &jobs).is_break());
+    assert!(matches!(events.try_recv(), Ok(Diagnostic::Job { .. })));
+}
+
+#[test]
+fn a_text_is_not_sent_after_a_stop() {
+    for stop in [false, true] {
+        let mut by_hand = ByHand::new(speech());
+        let (jobs, work) = mpsc::sync_channel::<Job>(1);
+        by_hand.push(20, &jobs);
+        let job = work.try_recv().expect("preview");
+        by_hand.owner.live.complete(job.answer("Hei".into()));
         if stop {
             by_hand.handle.control.stop();
         }
         by_hand.owner.publish();
-        // Or the next text would be of a dictation that has ended.
-        assert!(by_hand.owner.live.active().is_none());
         let all = by_hand.sent();
-        let ending = match all.as_slice() {
-            [Update::Started { .. }] => None,
-            [Update::Started { .. }, Update::Abandoned { reason, .. }] => Some(*reason),
+        match all.as_slice() {
+            [Update::Started { .. }] => assert!(stop),
+            [Update::Started { .. }, Update::Text { .. }] => assert!(!stop),
             _ => panic!("{all:?}"),
-        };
-        assert_eq!(ending, expected);
+        }
     }
 }
 
@@ -1020,7 +1218,7 @@ fn the_mailbox_has_exactly_the_room_that_is_reserved() {
         messages,
         updates: _updates,
     } = ByHand::new(speech());
-    owner.audio(&[0.0; 20 * FRAME_SAMPLES]);
+    owner.live.process(&[0.0; 20 * FRAME_SAMPLES], |_| {});
     let id = owner.live.active().expect("recording");
     let job = owner.live.job().expect("preview");
     handle.lost();
@@ -1033,7 +1231,7 @@ fn the_mailbox_has_exactly_the_room_that_is_reserved() {
     let (jobs, work) = mpsc::sync_channel(1);
     jobs.send(job).expect("job");
     drop(jobs);
-    worker(|job| job.failed(), &work, &handle.mailbox, &handle.control);
+    worker(|job| job.failed(), &work, &handle.control);
     handle.end_of_input();
     // The feeder gets its wake even if the owner never takes a message.
     let room = handle.room.get_mut().expect("room");
@@ -1042,10 +1240,17 @@ fn the_mailbox_has_exactly_the_room_that_is_reserved() {
     handle.control.stop();
     assert_eq!(room.try_recv(), Ok(()));
     assert!(matches!(
-        handle.mailbox.try_send(Message::Shutdown),
+        handle.mailbox.try_send(Message::Look),
         Err(TrySendError::Full(_))
     ));
     assert_eq!(messages.try_iter().count(), MAILBOX);
+    // What comes once that request to look has been received is announced again.
+    handle.cancel(id);
+    assert_eq!(messages.try_iter().count(), 0);
+    handle.control.look_received();
+    handle.cancel(id);
+    assert!(handle.control.take_reply().is_some());
+    assert!(matches!(messages.try_recv(), Ok(Message::Look)));
 }
 
 #[test]

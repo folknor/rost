@@ -79,12 +79,12 @@ pub(crate) trait Presentation {
     }
 }
 
-// A dead thread or unread updates cost a dictation. Ordinary cancellations
-// are expected. The listener already warns about audio loss and VAD faults.
+// A dead thread costs a dictation. Ordinary cancellations are expected. The
+// listener already warns about audio loss and VAD faults.
 fn log_abandonment(dictation_id: u64, reason: roest::live::Dropped) {
     use roest::live::Dropped;
     match reason {
-        Dropped::OwnerDied | Dropped::WorkerDied | Dropped::ConsumerLag => {
+        Dropped::OwnerDied | Dropped::WorkerDied => {
             tracing::error!(dictation_id, %reason, "Dictation abandoned");
         }
         _ => tracing::info!(dictation_id, %reason, "Dictation abandoned"),
@@ -152,16 +152,15 @@ fn the_probe_shows_only_completed_text_when_asked() {
 }
 
 #[test]
-fn failed_consumers_and_workers_are_visible_at_warn() {
+fn dictations_lost_to_a_dead_thread_are_visible_at_warn() {
     use roest::live::Dropped;
     let log = crate::sink::capture(tracing::Level::WARN, || {
         log_abandonment(1, Dropped::Cancelled);
         log_abandonment(2, Dropped::WorkerDied);
-        log_abandonment(3, Dropped::ConsumerLag);
-        log_abandonment(4, Dropped::OwnerDied);
+        log_abandonment(3, Dropped::OwnerDied);
     });
-    assert_eq!(log.lines().count(), 3, "{log}");
-    for (line, id) in log.lines().zip(2..=4) {
+    assert_eq!(log.lines().count(), 2, "{log}");
+    for (line, id) in log.lines().zip(2..=3) {
         assert!(
             line.contains("ERROR") && line.contains(&format!("dictation_id={id}")),
             "{line}"

@@ -1,12 +1,12 @@
-//! What one driver is asked from outside its input: to stop, and to cancel a dictation.
-//! Both take part in the owner's decision to send an update, through one mutex.
+//! What reaches one driver beside its input: stops, cancels and finished jobs. None of them waits
+//! behind audio. They share one mutex with the owner's decision to send an update.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use super::Message;
+use super::{Completion, Message};
 use crate::listen::DictationId;
 
 /// Stops one driver from any thread, also before it starts. Get it from
@@ -46,20 +46,24 @@ pub struct Control {
     /// Set before `decisions` is locked, so that whoever only looks at it sees it at once.
     stopped: AtomicBool,
     decisions: Mutex<Decisions>,
-    /// A [`Message::Cancel`] is on its way, which there is never more than one of.
-    announced: AtomicBool,
 }
 
 /// Locked while the owner decides on an update and sends it. Never while audio is handled, a
-/// text is put together or a caller's code runs.
+/// text is put together or a caller's code runs, which may itself stop the driver.
 #[derive(Default)]
 pub struct Decisions {
     /// Stays here until the dictation has its ending, so that a panic loses none. A set, so
     /// that asking again takes no more room.
     pub cancels: BTreeSet<DictationId>,
-    /// Taken by the first stop, which is thus the only one to send [`Message::Shutdown`].
+    /// The finished job, until the owner takes it. The worker has one job at a time.
+    reply: Option<Completion>,
+    /// A [`Message::Look`] is in the mailbox, which there is never more than one of. Only
+    /// receiving it clears this. The owner often finds what it announced before that, between
+    /// two frames of audio, and must then leave this alone: the message still takes its room.
+    announced: bool,
+    /// Whom to wake, while there is a driver.
     wake: Option<Wake>,
-    /// Nothing is owed an ending any more, so no cancel is kept.
+    /// Nothing is owed an ending any more, so nothing is kept.
     over: bool,
 }
 
@@ -68,11 +72,23 @@ struct Wake {
     feeder: SyncSender<()>,
 }
 
-impl Wake {
-    fn send(self) {
-        super::send(&self.owner, Message::Shutdown);
-        // Full means that a wake already waits.
-        self.feeder.try_send(()).ok();
+impl Decisions {
+    /// Make the owner look here, also if no audio comes.
+    fn announce(&mut self) {
+        if let Some(wake) = &self.wake
+            && !self.announced
+        {
+            self.announced = true;
+            super::send(&wake.owner, Message::Look);
+        }
+    }
+
+    fn announce_stop(&mut self) {
+        self.announce();
+        if let Some(wake) = &self.wake {
+            // Full means that a wake already waits.
+            wake.feeder.try_send(()).ok();
+        }
     }
 }
 
@@ -91,46 +107,53 @@ impl Control {
     /// flag was set is then sent before this returns.
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
-        let mut decisions = self.decide();
-        if let Some(wake) = decisions.wake.take() {
-            wake.send();
-        }
+        self.decide().announce_stop();
     }
 
-    /// From here on a stop wakes these two. One that came before does so now.
+    /// From here on these two are woken. A stop that came before wakes them now.
     pub fn attach(&self, owner: SyncSender<Message>, feeder: SyncSender<()>) {
-        let wake = Wake { owner, feeder };
         let mut decisions = self.decide();
+        decisions.wake = Some(Wake { owner, feeder });
         if self.stopped() {
-            wake.send();
-        } else {
-            decisions.wake = Some(wake);
+            decisions.announce_stop();
         }
     }
 
     /// The driver is over. A handle can be kept for long after it.
     pub fn detach(&self) {
-        *self.decide() = Decisions {
+        let over = Decisions {
             over: true,
             ..Decisions::default()
         };
+        // What was left is dropped once the lock is free.
+        let _left = std::mem::replace(&mut *self.decide(), over);
     }
 
-    pub fn cancel(&self, id: DictationId, owner: &SyncSender<Message>) {
+    pub fn cancel(&self, id: DictationId) {
         let mut decisions = self.decide();
-        if decisions.over {
-            return;
-        }
-        decisions.cancels.insert(id);
-        drop(decisions);
-        // The owner clears this before it looks, so whoever finds it set has
-        // added its cancel in time to be seen.
-        if !self.announced.swap(true, Ordering::SeqCst) {
-            super::send(owner, Message::Cancel);
+        if !decisions.over {
+            decisions.cancels.insert(id);
+            decisions.announce();
         }
     }
 
-    pub fn cancel_received(&self) {
-        self.announced.store(false, Ordering::SeqCst);
+    /// From the worker, which gets no other job until the owner has taken this one.
+    pub fn complete(&self, completion: Completion) {
+        let mut decisions = self.decide();
+        if !decisions.over {
+            debug_assert!(decisions.reply.is_none(), "one job at a time");
+            decisions.reply = Some(completion);
+            decisions.announce();
+        }
+    }
+
+    /// The owner got the [`Message::Look`]. It must look after this, not before: what comes from
+    /// here on is announced again.
+    pub fn look_received(&self) {
+        self.decide().announced = false;
+    }
+
+    pub fn take_reply(&self) -> Option<Completion> {
+        self.decide().reply.take()
     }
 }

@@ -25,6 +25,8 @@ pub(super) struct Preview {
     from: Range<usize>,
     pending: Option<Pending>,
     failed: Option<Range<usize>>,
+    /// The text, its gaps or its coverage may have changed since this was last taken.
+    changed: bool,
 }
 
 impl Preview {
@@ -37,6 +39,10 @@ impl Preview {
     /// No text and no gap comes before the current window.
     fn at_start(&self) -> bool {
         self.prefix.is_empty() && self.gaps.is_empty()
+    }
+
+    pub fn take_changed(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
     }
 
     /// The text, the audio it covers and the offsets where words are missing.
@@ -89,6 +95,8 @@ impl Preview {
             return;
         };
         self.failed = None;
+        // Even an empty or equal text can cover what the display waits for.
+        self.changed = true;
         let roll = range.start >= self.range.end;
         if roll {
             self.freeze();
@@ -130,6 +138,7 @@ impl Preview {
             }
             // Only a gap: which mark shows it is for the program to choose.
             self.gaps.push(self.prefix.len());
+            self.changed = true;
             self.prefix_range.end = range.end;
             self.visible_end = range.end;
             self.from = std::mem::replace(&mut range, after);

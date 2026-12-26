@@ -5,31 +5,35 @@
 //! and returns the handle that takes audio and the [`Updates`] that give the
 //! text. Every dictation that starts ends exactly once, with
 //! [`Update::Done`] or [`Update::Abandoned`]. While it is spoken,
-//! [`Update::Text`] gives the text so far each time it changes, and `Done`
+//! [`Update::Text`] gives the text so far when it changes, and `Done`
 //! gives both the final text and the text as it was last given before the
 //! dictation ended, since the two can differ.
 //!
-//! One owner thread holds the state. Audio, losses, the end of the input and
-//! finished jobs reach it through one mailbox, in the order they came, so a
-//! final that is ready is handed over even while no audio comes. Cancels and
-//! the request to stop are kept beside the mailbox, so that none is ever
-//! refused or waits behind audio. The owner looks at a stop each time it sends
-//! an update, and at both each time a dictation ends, so neither can lose to a
+//! One owner thread holds the state. Audio, losses and the end of the input
+//! reach it through one mailbox, in the order they came. Finished jobs, cancels
+//! and the request to stop are kept beside the mailbox, so that none waits
+//! behind audio. A message wakes the owner for them while no audio comes, and
+//! with audio it looks after every detector frame. So a final that is ready is
+//! handed over, and the next one started, however much audio is waiting. The
+//! owner also looks at a stop each time it sends an update, and at both a stop
+//! and the cancels each time a dictation ends, so neither can lose to a
 //! text that is ready. One worker thread
 //! runs one transcription at a time, the finals of dictations that are over
 //! first, in the order they ended, then the jobs of the one going on.
+//!
+//! The driver never waits for an update to be read, and a slow consumer costs no
+//! dictation.
 
 mod control;
+mod outbox;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::io;
 use std::ops::{ControlFlow, Range};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{
-    self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, TrySendError,
-};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{Builder, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
@@ -40,6 +44,7 @@ use roest_whisper::{
 };
 
 use self::control::{Control, Decisions};
+use self::outbox::{Outbox, outbox};
 use super::job::{JobInfo, Reply};
 use crate::audio::SAMPLE_RATE;
 use crate::listen::{DictationId, Dropped, Kept, Listener, Lost};
@@ -48,6 +53,7 @@ use crate::transcribe::{Cleaned, Cleaner, FinalText, Note, policy, preview_text}
 use crate::vad::{FRAME_SAMPLES, Frames, Stream, Threshold};
 
 pub use self::control::StopHandle;
+pub use self::outbox::Updates;
 
 /// Audio waiting in the mailbox before [`Dictation::push`] refuses more: 30 s.
 const AUDIO_BUDGET: usize = 30 * SAMPLE_RATE;
@@ -55,13 +61,8 @@ const AUDIO_BUDGET: usize = 30 * SAMPLE_RATE;
 // Charge at least 20 ms per allocation, even for a single sample.
 const MIN_CHARGE: usize = SAMPLE_RATE / 50;
 // At most one gap between chunks and one before the first. Leave room for end
-// of input, the single job's reply, the one announcement of waiting cancels
-// and the one shutdown.
-const MAILBOX: usize = 2 * (AUDIO_BUDGET / MIN_CHARGE) + 1 + 4;
-
-/// Bytes of text updates waiting for the consumer. A dictation whose text
-/// would go past it is abandoned, since updates are never merged or dropped.
-const UPDATE_BUDGET: usize = 8 << 20;
+// of input and the one request to look beside the mailbox.
+const MAILBOX: usize = 2 * (AUDIO_BUDGET / MIN_CHARGE) + 1 + 2;
 
 /// How much work to spend on tentative text and when to show corrections.
 /// Neither setting changes piece boundaries or the search for final text.
@@ -96,6 +97,10 @@ pub struct Decoders {
 impl Decoders {
     /// Pass `Some(PreviewPolicy::default())` for tentative text or `None`
     /// for committed text alone. Both give the same final text.
+    /// A consumer that only wants finals passes `None` and ignores
+    /// [`Update::Text`]. There is no switch to turn that off too: committed text
+    /// is only put together when a piece is done, which costs next to nothing
+    /// beside its transcription.
     /// The engine can be shared, such as by decoders with other options.
     pub fn new(
         engine: Arc<Engine>,
@@ -156,7 +161,10 @@ pub enum Source {
 pub enum Update {
     /// A dictation began.
     Started { id: DictationId },
-    /// The text of the dictation going on changed.
+    /// The text of the dictation going on changed. `view` is all of it, not what
+    /// was added. If the one before of the same dictation has not been read
+    /// yet, this one replaces it, so a slow consumer does not see every step.
+    /// The last one before [`Self::Ended`] always comes.
     Text { id: DictationId, view: Snapshot },
     /// A piece was cut off the dictation going on, which goes on.
     Cut {
@@ -267,11 +275,8 @@ enum Message {
     /// Audio was refused here, or lost before it came.
     Lost(Lost),
     EndOfInput,
-    /// Wakes the owner to look at the cancels in [`Control`].
-    Cancel,
-    Completed(Completion),
-    /// Wakes the owner to see that it was stopped.
-    Shutdown,
+    /// Wakes the owner to look for a stop, cancels and a finished job in [`Control`].
+    Look,
 }
 
 /// Space for each kind of message is reserved in [`MAILBOX`]. False if the
@@ -332,54 +337,6 @@ pub struct Dictation {
     worker: ThreadId,
 }
 
-/// The updates, in order. The stream ends when the driver stops.
-pub struct Updates {
-    updates: Receiver<Update>,
-    queued: Arc<AtomicUsize>,
-}
-
-impl Updates {
-    fn taken(&self, update: &Update) {
-        if let Update::Text { view, .. } = update {
-            self.queued.fetch_sub(cost(view), Ordering::SeqCst);
-        }
-    }
-
-    /// The next update, `None` once the driver has stopped.
-    pub fn recv(&self) -> Option<Update> {
-        let update = self.updates.recv().ok()?;
-        self.taken(&update);
-        Some(update)
-    }
-
-    pub fn recv_timeout(&self, timeout: Duration) -> std::result::Result<Update, RecvTimeoutError> {
-        let update = self.updates.recv_timeout(timeout)?;
-        self.taken(&update);
-        Ok(update)
-    }
-
-    pub fn try_recv(&self) -> std::result::Result<Update, TryRecvError> {
-        let update = self.updates.try_recv()?;
-        self.taken(&update);
-        Ok(update)
-    }
-}
-
-impl Iterator for &Updates {
-    type Item = Update;
-
-    fn next(&mut self) -> Option<Update> {
-        self.recv()
-    }
-}
-
-fn cost(view: &Snapshot) -> usize {
-    view.committed.len()
-        + view.tentative.len()
-        + (view.gaps.len() + view.tentative_gaps.len()) * size_of::<usize>()
-        + size_of::<Update>()
-}
-
 fn audio_charge(audio: &[f32]) -> usize {
     audio.len().max(MIN_CHARGE)
 }
@@ -436,24 +393,21 @@ impl Dictation {
     ) -> io::Result<(Self, Updates)> {
         let (mailbox, messages) = mpsc::sync_channel(MAILBOX);
         let (ready, started) = mpsc::sync_channel(1);
-        let (send_updates, updates) = mpsc::channel();
+        let (outbox, updates) = outbox();
         let queued = Arc::new(AtomicUsize::new(0));
-        let queued_updates = Arc::new(AtomicUsize::new(0));
         let (notify, room) = mpsc::sync_channel(1);
         let control = Arc::clone(&settings.control);
         control.attach(mailbox.clone(), notify.clone());
         let owner = Owner {
             live,
-            mailbox: mailbox.clone(),
-            updates: send_updates,
-            queued_updates: Arc::clone(&queued_updates),
+            updates: outbox,
             queued_audio: Arc::clone(&queued),
             notify,
             control: Arc::clone(&control),
             dropped: Arc::clone(&dropped),
             diagnostics: settings.diagnostics,
             busy: false,
-            open: BTreeMap::new(),
+            open: BTreeSet::new(),
             input_ended: false,
         };
         let owner = builder("dictation")
@@ -480,14 +434,11 @@ impl Dictation {
                 dropped,
                 owner: Some(owner),
             },
-            Updates {
-                updates,
-                queued: queued_updates,
-            },
+            updates,
         ))
     }
 
-    /// Run all of `samples` through a driver of its own and hand every update
+    /// Run all of `samples` through a driver of its own and hand the updates
     /// to `each`, which runs on the calling thread. For audio that is all
     /// there already, such as a file with [`Source::Whole`].
     ///
@@ -576,8 +527,8 @@ impl Dictation {
     }
 
     /// Wait for room and return the number of samples accepted into the
-    /// mailbox, a shorter prefix if the driver stopped. Read the updates
-    /// concurrently or use [`Self::run`], which does.
+    /// mailbox, a shorter prefix if the driver stopped. The updates wait
+    /// meanwhile. [`Self::run`] reads them while it feeds.
     pub fn feed(&mut self, audio: &[f32]) -> usize {
         let mut accepted = 0;
         for chunk in audio.chunks(SAMPLE_RATE) {
@@ -656,7 +607,7 @@ impl Dictation {
     /// already sent, or it never will be. Does nothing for a dictation of
     /// another driver, or one that is over.
     pub fn cancel(&self, id: DictationId) {
-        self.control.cancel(id, &self.mailbox);
+        self.control.cancel(id);
     }
 
     /// Diagnostics that found no room.
@@ -722,26 +673,28 @@ impl Drop for StopOnPanic {
 
 struct Owner {
     live: LiveListener,
-    mailbox: SyncSender<Message>,
     control: Arc<Control>,
-    updates: Sender<Update>,
-    queued_updates: Arc<AtomicUsize>,
+    updates: Outbox,
     queued_audio: Arc<AtomicUsize>,
     notify: SyncSender<()>,
     dropped: Arc<AtomicUsize>,
     diagnostics: Option<SyncSender<Diagnostic>>,
-    /// A job is on the worker.
+    /// The worker has a job whose reply has not been taken yet, also if nobody
+    /// wants the reply any more.
     busy: bool,
     /// Exactly the dictations whose Started was sent and that are still owed a
-    /// Done or Abandoned, whatever the listener has of them. The value is the
-    /// last published text. Only [`Self::begin`] adds and [`Self::end`] removes.
-    open: BTreeMap<DictationId, Option<Snapshot>>,
+    /// Done or Abandoned, whatever the listener has of them.
+    /// Only [`Self::begin`] adds and [`Self::end`] removes.
+    open: BTreeSet<DictationId>,
     input_ended: bool,
 }
 
 /// How a dictation ends, unless a cancel came first.
 enum Ending {
-    Done(FinalText),
+    Done {
+        text: FinalText,
+        shown: Option<Snapshot>,
+    },
     Abandoned(Dropped),
 }
 
@@ -766,14 +719,13 @@ impl Owner {
         // The worker must also stop and be joined if the listener panics.
         std::thread::scope(move |scope| {
             let (jobs, work) = mpsc::sync_channel(1);
-            let mailbox = self.mailbox.clone();
             let control = Arc::clone(&self.control);
             let spawn = builder("dictation-stt").and_then(|b| {
                 b.spawn_scoped(scope, move || {
                     // Stops input even if the owner has a backlog. If it is
                     // sleeping instead, this wakes it to join us.
                     let stop = StopOnPanic(control);
-                    worker(decode, &work, &mailbox, &stop.0);
+                    worker(decode, &work, &stop.0);
                 })
             });
             let worker = match spawn {
@@ -801,61 +753,82 @@ impl Owner {
     /// already be taken.
     fn drive(&mut self, messages: &Receiver<Message>, jobs: &SyncSender<Job>) {
         while let Ok(message) = messages.recv() {
-            if self.control.stopped() {
-                return;
-            }
-            match message {
-                Message::Audio(audio) => {
-                    self.queued_audio
-                        .fetch_sub(audio_charge(&audio), Ordering::SeqCst);
-                    // One wake suffices: the sole producer rechecks capacity.
-                    self.notify.try_send(()).ok();
-                    if !self.input_ended {
-                        self.audio(&audio);
-                    }
-                }
-                Message::Lost(reason) => self.lost(reason),
-                Message::EndOfInput => {
-                    if !self.input_ended {
-                        self.input_ended = true;
-                        self.lost(Lost::EndOfInput);
-                    }
-                }
-                // Applied by finish, like those that come with any other message.
-                Message::Cancel => self.control.cancel_received(),
-                Message::Completed(completion) => self.complete(completion),
-                Message::Shutdown => return,
-            }
-            // A dictation whose Started was refused by a stop is only in the
-            // listener, so nothing below may see it.
-            if self.control.stopped() {
-                return;
-            }
-            self.publish();
-            self.finish();
-            if self.control.stopped() {
-                return;
-            }
-            self.schedule(jobs);
-            if self.input_ended && self.live.is_empty() && !self.busy {
+            if self.control.stopped() || self.handle(message, jobs).is_break() {
                 return;
             }
         }
     }
 
-    /// At most one whole frame at a time, so that a stop does not wait for the
-    /// rest of a long chunk. How audio is divided changes nothing else.
-    fn audio(&mut self, audio: &[f32]) {
+    fn handle(&mut self, message: Message, jobs: &SyncSender<Job>) -> ControlFlow<()> {
+        match message {
+            Message::Audio(audio) => {
+                self.queued_audio
+                    .fetch_sub(audio_charge(&audio), Ordering::SeqCst);
+                // One wake suffices: the sole producer rechecks capacity.
+                self.notify.try_send(()).ok();
+                if !self.input_ended {
+                    self.audio(&audio, jobs)?;
+                }
+            }
+            Message::Lost(reason) => self.lost(reason),
+            Message::EndOfInput => {
+                if !self.input_ended {
+                    self.input_ended = true;
+                    self.lost(Lost::EndOfInput);
+                }
+            }
+            // Before looking, or what comes in between would wake nobody.
+            Message::Look => self.control.look_received(),
+        }
+        self.settle(jobs, LiveListener::job)
+    }
+
+    /// At most one whole frame at a time, so that neither a stop, a cancel nor
+    /// a finished job waits for the rest of a long chunk. Only guesses do: the
+    /// rest is here already, and can prove them wrong.
+    fn audio(&mut self, audio: &[f32], jobs: &SyncSender<Job>) -> ControlFlow<()> {
         let mut events = Vec::new();
         for part in audio.chunks(FRAME_SAMPLES) {
-            if self.control.stopped() {
-                return;
-            }
             self.live.process(part, |event| events.push(event));
             for event in events.drain(..) {
                 self.event(event);
             }
+            self.settle(jobs, LiveListener::certain_job)?;
         }
+        ControlFlow::Continue(())
+    }
+
+    /// Everything that can follow from what just happened, and from what has
+    /// come beside the mailbox. Breaks at a stop and once nothing more can come.
+    fn settle(
+        &mut self,
+        jobs: &SyncSender<Job>,
+        next: fn(&mut LiveListener) -> Option<Job>,
+    ) -> ControlFlow<()> {
+        // A dictation whose Started was refused by a stop is only in the
+        // listener, so nothing below may see it.
+        if self.control.stopped() {
+            return ControlFlow::Break(());
+        }
+        self.apply_cancels();
+        if let Some(completion) = self.control.take_reply() {
+            self.complete(completion);
+        }
+        self.publish();
+        self.finish();
+        if self.control.stopped() {
+            return ControlFlow::Break(());
+        }
+        if !self.busy
+            && let Some(job) = next(&mut self.live)
+        {
+            // It fails only if the worker panicked, which has stopped us.
+            self.busy = jobs.send(job).is_ok();
+        }
+        if self.input_ended && self.live.is_empty() && !self.busy {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
     }
 
     fn lost(&mut self, reason: Lost) {
@@ -877,18 +850,13 @@ impl Owner {
         }
     }
 
-    fn send(&self, update: Update) {
-        // A consumer that hung up wants nothing more.
-        self.updates.send(update).ok();
-    }
-
     /// Announce a dictation, which is then owed an ending. Not after a stop.
     fn begin(&mut self, id: DictationId) {
         let control = Arc::clone(&self.control);
         let _decisions = control.decide();
         if !control.stopped() {
-            self.open.insert(id, None);
-            self.send(Update::Started { id });
+            self.open.insert(id);
+            self.updates.send(Update::Started { id });
         }
     }
 
@@ -896,7 +864,7 @@ impl Owner {
     fn tell(&self, update: Update) {
         let _decisions = self.control.decide();
         if !self.control.stopped() {
-            self.send(update);
+            self.updates.send(update);
         }
     }
 
@@ -904,16 +872,16 @@ impl Owner {
     /// how. Does nothing for one that is not owed an ending. Nothing in here
     /// may panic once the debt is gone.
     fn end(&mut self, decisions: &mut Decisions, id: DictationId, ending: Ending) {
-        let Some(shown) = self.open.remove(&id) else {
+        if !self.open.remove(&id) {
             return;
-        };
+        }
         let cancelled = decisions.cancels.remove(&id);
-        self.send(match ending {
+        self.updates.send(match ending {
             _ if cancelled => Update::Abandoned {
                 id,
                 reason: Dropped::Cancelled,
             },
-            Ending::Done(text) => Update::Done { id, text, shown },
+            Ending::Done { text, shown } => Update::Done { id, text, shown },
             Ending::Abandoned(reason) => Update::Abandoned { id, reason },
         });
     }
@@ -931,49 +899,28 @@ impl Owner {
     fn abandon_all(&mut self, reason: Dropped) {
         let control = Arc::clone(&self.control);
         let mut decisions = control.decide();
-        while let Some((&id, _)) = self.open.first_key_value() {
+        while let Some(&id) = self.open.first() {
             self.end(&mut decisions, id, Ending::Abandoned(reason));
         }
     }
 
     /// Give the text of the dictation going on if it changed.
     fn publish(&mut self) {
-        let Some(id) = self.live.active() else {
-            return;
-        };
-        let previous = self.open.get(&id).expect("started dictation").as_ref();
-        let Some(view) = self.live.snapshot(previous) else {
-            return;
-        };
-        if !view.changed_from(previous) {
-            return;
-        }
-        let cost = cost(&view);
-        if self.queued_updates.load(Ordering::SeqCst) + cost > UPDATE_BUDGET {
-            self.end_unless_stopped(id, Ending::Abandoned(Dropped::ConsumerLag));
-            self.live.cancel(id);
-            return;
-        }
-        let shown = view.clone();
-        let _decisions = self.control.decide();
-        if !self.control.stopped() {
-            self.open.insert(id, Some(shown));
-            self.queued_updates.fetch_add(cost, Ordering::SeqCst);
-            self.send(Update::Text { id, view });
+        if let Some((id, view)) = self.live.changed_text() {
+            self.tell(Update::Text { id, view });
         }
     }
 
-    /// Apply the waiting cancels, and hand over the final text of dictations
-    /// whose text is all there, in the order they ended.
+    /// Hand over the final text of dictations whose text is all there, in the
+    /// order they ended.
     fn finish(&mut self) {
-        self.apply_cancels();
         while !self.control.stopped()
             && let Some(finished) = self.live.pop_finished()
         {
             let id = finished.dictation_id;
             // A cancel or a stop can still come while the text is put together.
-            let text = finished.into_final_text();
-            self.end_unless_stopped(id, Ending::Done(text));
+            let (text, shown) = finished.into_text();
+            self.end_unless_stopped(id, Ending::Done { text, shown });
         }
     }
 
@@ -996,16 +943,6 @@ impl Owner {
         }
     }
 
-    /// Give the worker its next job.
-    fn schedule(&mut self, jobs: &SyncSender<Job>) {
-        if !self.busy
-            && let Some(job) = self.live.job()
-        {
-            // It fails only if the worker panicked, which has stopped us.
-            self.busy = jobs.send(job).is_ok();
-        }
-    }
-
     fn complete(&mut self, completion: Completion) {
         self.busy = false;
         if self.diagnostics.is_some() {
@@ -1015,25 +952,17 @@ impl Owner {
     }
 }
 
-fn worker(
-    mut decode: impl FnMut(Job) -> Reply,
-    jobs: &Receiver<Job>,
-    mailbox: &SyncSender<Message>,
-    control: &Control,
-) {
+fn worker(mut decode: impl FnMut(Job) -> Reply, jobs: &Receiver<Job>, control: &Control) {
     for job in jobs {
         if control.stopped() {
             return;
         }
         let started = Instant::now();
         let reply = decode(job);
-        let message = Message::Completed(Completion {
+        control.complete(Completion {
             reply,
             took: started.elapsed(),
         });
-        if !send(mailbox, message) {
-            return;
-        }
     }
 }
 

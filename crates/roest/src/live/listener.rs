@@ -47,7 +47,7 @@ impl Finished {
     }
 
     fn job(&mut self) -> Option<Job> {
-        self.text.job(&self.boundary)
+        self.text.certain_job(&self.boundary)
     }
 
     /// No more pieces come, so the text is final once all have theirs.
@@ -55,8 +55,9 @@ impl Finished {
         self.text.has_all_results()
     }
 
-    pub fn into_final_text(self) -> FinalText {
-        self.text.into_final_text()
+    /// The final text, and what was last shown.
+    pub fn into_text(self) -> (FinalText, Option<Snapshot>) {
+        self.text.into_text()
     }
 }
 
@@ -117,17 +118,28 @@ impl LiveListener {
         self.sessions.finished.len() != before
     }
 
-    pub fn snapshot(&self, previous: Option<&Snapshot>) -> Option<Snapshot> {
-        let (text, boundary) = self.listener.recording()?;
-        Some(text.snapshot(boundary, previous))
+    /// The text of the dictation going on, if it is not what was last given.
+    pub fn changed_text(&mut self) -> Option<(DictationId, Snapshot)> {
+        let id = self.active()?;
+        let (text, boundary) = self.listener.recording_mut()?;
+        Some((id, text.changed(boundary)?))
     }
 
-    pub fn job(&mut self) -> Option<Job> {
+    /// The next final that is needed whatever is said next.
+    pub fn certain_job(&mut self) -> Option<Job> {
         if let Some(job) = self.sessions.finished.iter_mut().find_map(Finished::job) {
             return Some(job);
         }
         let (text, boundary) = self.listener.recording_mut()?;
-        text.job(boundary)
+        text.certain_job(boundary)
+    }
+
+    /// The next job of any kind.
+    pub fn job(&mut self) -> Option<Job> {
+        self.certain_job().or_else(|| {
+            let (text, boundary) = self.listener.recording_mut()?;
+            text.guess(boundary)
+        })
     }
 
     pub fn complete(&mut self, reply: Reply) {

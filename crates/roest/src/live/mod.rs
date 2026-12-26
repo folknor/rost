@@ -6,6 +6,10 @@
 //! that will not change any more and words that still may. For audio that is all there already,
 //! [`Dictation::run`] feeds and reads in one call.
 //!
+//! Read the updates at any pace. The driver never waits for one to be read, and a slow reader
+//! misses only texts that a newer one of the same dictation has replaced. All else waits for it,
+//! so a reader that has stopped for good should drop its [`Updates`].
+//!
 //! [`Update::Ended`] means recording has stopped. Every dictation that starts ends exactly once,
 //! with [`Update::Done`] or [`Update::Abandoned`]. `Done` gives the
 //! [`FinalText`](crate::transcribe::FinalText) and the last snapshot shown, if any. The two can differ.
@@ -47,8 +51,8 @@
 //!   A preview that fails is not repeated on the same audio. The next one covers more, or
 //!   goes on after it if the worker is catching up. Each window skipped this way leaves an offset
 //!   in [`Snapshot::tentative_gaps`] until the piece is replaced, and [`Snapshot::tentative_with`]
-//!   marks it. The gap is known when the next window starts, so it shows with the update after
-//!   that. At either kind of rollover the display keeps the visible guess and discards
+//!   marks it. The gap is known when the next window starts, so it can show from the update
+//!   after that. At either kind of rollover the display keeps the visible guess and discards
 //!   unconfirmed corrections.
 //!   All of it can change at the final decode.
 //!   When a cut falls inside that text, the display holds it until the cut and the
@@ -57,6 +61,7 @@
 //! - Without previews ([`Decoders::new`]), only committed text is shown. The final text is the same.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 mod dictation;
 mod inputs;
@@ -83,13 +88,13 @@ use text::TextState;
 /// The text of a dictation while it is spoken. [`Update::Done`] has the final text.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Snapshot {
-    /// Text that will not change any more.
-    pub committed: String,
+    /// Text that will not change any more. All views until it grows share it.
+    pub committed: Arc<str>,
     /// The sample range of the newest piece contributing committed text.
     pub committed_range: Option<Range<usize>>,
     /// Where in `committed` each piece whose final failed belongs, as byte
     /// offsets in order. Consecutive failures repeat an offset.
-    pub gaps: Vec<usize>,
+    pub gaps: Arc<[usize]>,
     /// Text that may still change. It follows `committed`.
     pub tentative: String,
     /// Where in `tentative` words are missing because their preview failed, as
@@ -117,7 +122,9 @@ impl std::fmt::Debug for Snapshot {
 impl Snapshot {
     // The screen starts blank. Coverage alone does not change what it shows.
     fn changed_from(&self, previous: Option<&Self>) -> bool {
-        fn visible(view: &Snapshot) -> (&str, &[usize], &str, &[usize]) {
+        // Comparing two of the same `Arc` does not read the text.
+        type Visible<'a> = (&'a Arc<str>, &'a Arc<[usize]>, &'a str, &'a [usize]);
+        fn visible(view: &Snapshot) -> Visible<'_> {
             (
                 &view.committed,
                 &view.gaps,
