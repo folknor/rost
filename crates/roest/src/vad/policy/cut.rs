@@ -35,6 +35,10 @@ pub fn cut_point(scores: &[Score], threshold: Threshold, earliest: Frames) -> Cu
 }
 
 /// The middle of the longest pause that is not too early, the last of equals.
+/// A closed winner is safe against later pauses once it beats even
+/// the trailing quiet plus all frames still to come. Equality can move it.
+/// That settles a choice for a full window only. A recording that stops
+/// short can still need the whole window in one transcription.
 fn longest_pause(scores: &[Score], threshold: Threshold, earliest: usize) -> Option<usize> {
     let is_quiet = |p| threshold.verdict(p) == Verdict::Quiet;
     let mut best: Option<(usize, usize)> = None;

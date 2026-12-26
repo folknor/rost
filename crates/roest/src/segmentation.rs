@@ -21,7 +21,10 @@ const MIN_WINDOW: Frames = Frames::new(SHORTEST_CLIP.div_ceil(FRAME_SAMPLES));
 /// with more to go on.
 const MIN_PIECE_FRAMES: Frames = Frames::floor(Duration::from_secs(10));
 
-// Speculate only once the cut search has a full candidate piece.
+// A closed pause guaranteed to win with more than 62 frames left would
+// have to outlast the default silence endpoint. Even then the recording
+// can end short of a cut. Earlier guesses competed with more later pauses
+// in the recordings (reference/whisper-omissions.md).
 const CUT_HEAD_START: Frames = Frames::floor(Duration::from_secs(2));
 
 // Round up before accepting a pause, down for the two upper bounds.
@@ -347,6 +350,9 @@ impl Boundary {
 
     /// Cut a full piece, keeping its audio for jobs, and remember any pause
     /// that straddled the cut. Nothing while the piece is still growing.
+    /// Cutting at the first long pause changed which words survived even
+    /// with a further two seconds of audio to start the next piece. Keep
+    /// one context until the window fills (reference/whisper-omissions.md).
     pub(crate) fn cut(&mut self) -> Option<Sealed> {
         if self.frames() < PIECE_FRAMES {
             return None;
@@ -407,6 +413,13 @@ impl Boundary {
     /// first sound after the last clear pause. Something else may have been said
     /// between that and the word. The frames before it, back through a pause
     /// that a cut has divided, are quiet.
+    ///
+    /// A removable word already under way when a piece fills has its gap
+    /// in the cut search. Even if quiet from frame zero, its midpoint is
+    /// at least (875 - 62) / 2 frames in. Its ten or more frames beat any
+    /// pause inside the word (another ten would itself be the last gap).
+    /// So the cut can divide the gap, but cannot seal part of that word.
+    /// A policy that cuts at shorter pauses would need this check again.
     pub(crate) fn last_word(&self) -> Result<usize, NoWord> {
         self.last_word_start().map(|start| self.sample_of(start))
     }
@@ -561,6 +574,25 @@ mod tests {
             // The quiet before the word stays.
             let left = SAID + gap + if cut { 0 } else { 5 };
             assert_eq!(boundary.audio().len(), left * FRAME_SAMPLES);
+        }
+    }
+
+    #[test]
+    fn a_cut_leaves_even_the_longest_submit_word_removable() {
+        let full = PIECE_FRAMES.get();
+        let start = full + 1 - MAX_WORD_FRAMES.get();
+        for gap in [MIN_WORD_GAP.get(), start] {
+            let mut boundary = spoken(full);
+            boundary.scores[start - gap..start].fill(Score::heard(0.0));
+            // A pause inside the word, just too short to set a new word apart.
+            boundary.scores[start + 10..start + 19].fill(Score::heard(0.0));
+            let cut = boundary.cut().expect("full piece");
+            assert!(cut.range.end <= start * FRAME_SAMPLES);
+            boundary.release_cut(Frames::ZERO);
+            boundary.push_frame(&[0.0; FRAME_SAMPLES], Score::heard(0.9));
+            assert_eq!(boundary.last_word(), Ok(start * FRAME_SAMPLES));
+            assert!(boundary.remove_last_word());
+            assert_eq!(boundary.len(), start * FRAME_SAMPLES);
         }
     }
 

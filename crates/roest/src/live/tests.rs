@@ -278,6 +278,25 @@ fn a_full_piece_is_cut_at_its_longest_late_pause_and_committed() {
 }
 
 #[test]
+fn an_unbeatable_pause_does_not_commit_a_short_recording() {
+    let mut live = live();
+    let mut scores = [SPEECH; PIECE_FRAMES - 19];
+    scores[400..420].fill(QUIET);
+    live.push_frames(&scores);
+    // Even if every remaining frame were quiet, 19 could not tie 20.
+    let prediction = live.job().expect("predicted cut");
+    assert_eq!(frames(&prediction.range()), (0, 410));
+    live.apply(&prediction, &said(&prediction.range()));
+    live.end();
+    let ran = run_all(&mut live);
+    assert_eq!(
+        ran.iter().map(frames).collect::<Vec<_>>(),
+        [(0, scores.len())]
+    );
+    assert_eq!(live.text(), Some(format!("0-{}", scores.len())));
+}
+
+#[test]
 fn a_job_says_what_it_is_for() {
     let mut live = live();
     live.push_frames(&vec![SPEECH; PIECE_FRAMES - 1]);

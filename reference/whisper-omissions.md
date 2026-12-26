@@ -260,6 +260,47 @@ for every window it decodes. Sharing encoder products
 across recovery halves would only help when a split actually runs and
 would still require separate attention for each half.
 
+## Why the driver waits for a full piece before cutting
+
+An earlier cut can settle words sooner, but changes the context on both sides. On plantasjen
+(Ryzen 5900X), a trial on a working tree based on 1efd470 took the first completed pause of at
+least ten quiet frames with midpoint at or after frame 312. From frame 380 on, it cut at that midpoint when 62 more
+frames had arrived after the pause, including some clear speech. That leaves room for a submit
+word and avoids a tiny next piece. At frame 875 the usual cut still took precedence.
+
+With `rost-bench score --clean --live`, default threshold, beam 5, fallback on, q5_0 models, 12
+threads, 11 of 31 clips got early cuts (22 standard, four dialect and five NPSC clips tested).
+Counts are wrong / missing / invented words against the same human keys.
+
+| Model | Usual cuts | Earlier cuts |
+|---|---|---|
+| small | 62 / 28 / 23 | 64 / 24 / 28 |
+| medium | 47 / 27 / 22 | 55 / 24 / 24 |
+
+Both models missed fewer words overall but made more errors. On standard clip 15 medium went
+from zero errors to one wrong and three invented words. On npsc-long the first window had no
+eligible ten-frame pause. Splitting the remaining audio cost medium one omission and saved
+small one. Keep the full context and independent pieces. The trial gives no evidence for
+overlapping forced cuts or guessing which words to discard at a join.
+
+Starting the work sooner is a separate decision. At each of three distances from a full piece,
+take the current best pause if there is audible sound on both sides. Count a hit if the window
+fills and the actual cut agrees. The nine files were npsc-long, npsc-window, standard and second
+20 and 21, dialect 24 and 27, and `recordings/s-mem2.wav`. The last file accounts for 40 of
+the 43 cuts. These are opportunities from Silero scores, independent of worker timing.
+
+| Frames left | Predictions | Hits |
+|---|---|---|
+| 187 | 33 | 19 |
+| 125 | 32 | 23 |
+| 62 | 28 | 25 |
+
+The last equal pause wins. To rule out a tie, a completed pause must beat the trailing quiet
+plus the remaining frames. To improve on the current 62-frame lead this way takes at least
+64 quiet frames, longer than the default silence endpoint. Only one of the 43 cuts had such
+a pause with sound after it by frame 812. Even a certain winner cannot be committed then.
+If input ends before the window fills the driver still transcribes the piece as one.
+
 ## When a scrap is left at the end
 
 A clip just longer than a whole number of windows can leave a last window with a fraction of a second,
