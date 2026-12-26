@@ -79,12 +79,14 @@ impl Recording {
         Progress::Ended(outcome)
     }
 
+    // The live test harness keeps the recording to schedule jobs after the end.
+    #[cfg(test)]
     pub(crate) fn seal_rest(&mut self, tail: &[f32]) -> Sealed {
         self.boundary.finish(tail)
     }
 
     pub(crate) fn finish(mut self, tail: &[f32]) -> (Boundary, Sealed) {
-        let rest = self.seal_rest(tail);
+        let rest = self.boundary.finish(tail);
         (self.boundary, rest)
     }
 }

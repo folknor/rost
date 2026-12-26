@@ -806,10 +806,7 @@ impl Owner {
                     // One wake suffices: the sole producer rechecks capacity.
                     self.notify.try_send(()).ok();
                     if !self.input_ended {
-                        self.live.process(&audio, |event| {
-                            events.push(event);
-                            true
-                        });
+                        self.live.process(&audio, |event| events.push(event));
                     }
                 }
                 Message::Lost(reason) => events.extend(self.live.audio_lost(reason)),

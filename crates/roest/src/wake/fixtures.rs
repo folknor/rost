@@ -1,42 +1,18 @@
-use super::{ENCODER_FILE, FrontEnd, MEL_FILE};
-use std::{
-    env,
-    path::{Path, PathBuf},
-};
+use super::FrontEnd;
+use std::path::{Path, PathBuf};
 
 pub(crate) const JARVIS: &str = "hey_jarvis_v0.1.onnx";
 
-// This crate is also used without the app environment helper.
-#[allow(clippy::disallowed_methods)]
 pub(crate) fn model_dir() -> PathBuf {
-    env::var_os("ROST_TEST_WAKE_MODEL_DIR")
-        .filter(|value| !value.is_empty())
-        .map_or_else(
-            || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/wake_word"),
-            PathBuf::from,
-        )
+    crate::fixtures::model_dir("ROST_TEST_WAKE_MODEL_DIR", "wake_word")
 }
 
-fn installed(dir: &Path, name: &str) -> Option<PathBuf> {
+pub(crate) fn model(dir: &Path, name: &str) -> Vec<u8> {
     let path = dir.join(name);
-    if path.try_exists().expect("model path") {
-        Some(path)
-    } else {
-        eprintln!("skipping: {path:?} is missing (set ROST_TEST_WAKE_MODEL_DIR)");
-        None
-    }
+    crate::input::read(&path, crate::onnx::MAX_BYTES)
+        .unwrap_or_else(|err| panic!("{path:?}: {err}"))
 }
 
-pub(crate) fn model(dir: &Path, name: &str) -> Option<Vec<u8>> {
-    let path = installed(dir, name)?;
-    Some(
-        crate::input::read(&path, crate::onnx::MAX_BYTES)
-            .unwrap_or_else(|err| panic!("{path:?}: {err}")),
-    )
-}
-
-pub(crate) fn front_end(dir: &Path) -> Option<FrontEnd> {
-    installed(dir, MEL_FILE)?;
-    installed(dir, ENCODER_FILE)?;
-    Some(FrontEnd::load(dir).expect("base models"))
+pub(crate) fn front_end(dir: &Path) -> FrontEnd {
+    FrontEnd::load(dir).unwrap_or_else(|err| panic!("{dir:?}: {err}"))
 }

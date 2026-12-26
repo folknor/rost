@@ -2,11 +2,11 @@ use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use roest::wav;
 use roest_whisper::Language;
 use serde::{Deserialize, Deserializer, de::Error as _};
 
 use crate::digest::Digest;
-use crate::wav;
 
 /// Two bytes a sample, for as many as the WAV reader takes, and room for the chunks around them.
 const MAX_CLIP_BYTES: usize = (256 << 20) + (1 << 20);

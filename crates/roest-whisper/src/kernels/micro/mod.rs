@@ -5,8 +5,8 @@
 //! the call. So rows can be cut up in any way without changing a bit of the result. A sum over one
 //! long row can go on from one call to the next, where a kernel says so.
 //!
-//! Matrices and caches keep [`LINE`] rows of weights, or positions, side by side. One input value is
-//! multiplied with all of them at once, so products need no sums across a vector.
+//! Float panels and caches keep 16 rows or positions side by side, q5_0 groups keep 8.
+//! Each input multiplies all lanes at once, so products need no sums across a vector.
 
 mod finish;
 mod floats;

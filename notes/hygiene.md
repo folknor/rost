@@ -68,7 +68,7 @@ wait policy. *Hold it with* a text rule on `Instant::now` and `sleep` outside na
 ## HYG-042 - A caller's code runs while the pool is held
 
 Decoder step, search, threads, live, files, encoder. `Cancel::check` runs inside the region between layers while workers spin, and inside the spectrogram cache's lock. A callback that waits for another
-thread using the same engine deadlocks. (Two engines calling each other is filed as a bug.) The advice to be quick is only advice. The contended cache
+thread using the same engine deadlocks. (Two engines calling each other no longer do.) The advice to be quick is only advice. The contended cache
 computes everything again. Read a flag inside, and call the caller's code outside. *Hold it with* a type for the inner token, and a test with two callers.
 
 ## HYG-043 - The pool's safety argument spans three files
@@ -114,39 +114,7 @@ All scopes but tooling. `Transcript`, `Segment`, `Update`, `Snapshot`, `FinalTex
 Nobody logs them today: ordinary logs have counts and lengths only, and `WindowReport` is logged field by field. Dropping memory does not erase it.
 Redact `Debug` and log allowed fields. *Hold it with* a marker text through success, failure and cancel, searched for in all output.
 
-# Code nobody needs
-
-## HYG-056 - Dead or test-only parts
-
-By the scopes in parentheses. External users of the libraries cannot be seen from here, so public items need a check with the second program first.
-
-- The second `Devices` branch in `A/lib.rs`, the unread rolling rise count, and the reaper's unused exit status (program).
-- `AudioError::NotOpen` and a cached open error, never seen in normal running (always-on).
-- The refusal answers of `RecordingHook`, used only by tests, and `seal_rest`, a wrapper (live, always-on).
-- `Model.opsets`, read but never checked. That is part of a filed bug, so use it rather than remove it (always-on, files).
-- `load` and `Model` in `W/bench.rs`, with no bench user. `observe_cuts`, `CutObserver` and `depth_db`, used only by tests (search, files, tooling, encoder).
-- `Decoder::next_window` outside `new`, `Streams::Many` beyond two, `convolve` for quantized weights and the impossible scalar rounded branch in
-  `split_heads` (decoder step, encoder).
-- `B/wav.rs`, which only forwards, and `live.lua` over `live_replay.lua` (files, tooling).
-- `R/lib.rs` silences dead code and unused imports for the whole ONNX module (files, tooling).
-
-Not dead, though they look it: the old kernel case beside `attention-encoder-v2`, the version 1 report adapter, scalar, bf16, `decoder_weights`, the old
-cookie path and older Silero networks. *Hold it with* dead-code checks across feature sweeps.
-
 # Tests, benchmark and shipping
-
-## HYG-061 - Tests write into the build folder and the sources
-
-All scopes. `W/engine/tests.rs::load` writes `../../target/whisper-PID-thread.bin` by a guessed layout, overwrites, and leaves it after a panic. In an unpacked crate that can be Cargo's own
-folder. WAV writer, config, dump and clip tests write in the crate folders and may ignore a failed cleanup. Cargo owns `target`. Use memory where possible, else a new folder per run under one ignored folder of ours, handed in by the runner. The hunters
-propose different names for it. CI can use its own temporary folder. *Hold it with* a text rule on `target` and manifest paths, and a run from read-only
-sources.
-
-## HYG-062 - Tests that pass without testing
-
-Always-on, tooling, files, decoder step, program. Wake and Silero tests succeed when models are missing, with a hidden message, even when asked for by name. The Whisper loader tests fail instead, and no workflow runs them.
-Golden comparisons accept short, long or repeated rows. Two helpers resolve the model folder by themselves, and STT has no
-override. Text rules cover four files. Make selected fixtures required, with one resolver per crate. *Hold it with* a count of cases that ran and a wider text rule.
 
 ## HYG-063 - Tests that depend on time, luck or the desk
 
@@ -156,7 +124,5 @@ brokkr already stops a test after 20 s.
 
 ## HYG-064 - Test helpers copied, and an oracle that shares code
 
-Encoder, decoder step, threads, live, files, tooling. The same random stream is in `W/reference.rs`, W kernel and mel tests and `W/bench/kernel.rs`. `bits`, compute builders, protobuf writers and synthetic scores are repeated. The reference model
-uses the real dequantizer and spectrogram, though it says it shares nothing. `assert_close` fails on all-zero results and lets large values hide small errors. Tests of
-kernels run mostly on the best level found. `Box::leak` keeps each test decoder. Six of 25 bench kernels are run by `small_cases_give_the_same_output_on_more_threads`. Share the
-stream, keep oracles independent, and run each level. *Hold it with* golden bits and tests over all variants.
+Encoder, decoder step, files. What remains: `W/beams.rs` and `W/token_model/scoring/tests.rs` build their own `Compute`, protobuf `field` writers stand in both `R/onnx/graph.rs` and
+`R/vad/file.rs`, and nobody has checked whether synthetic scores are repeated.

@@ -6,7 +6,7 @@ use crate::model::{AudioProjection, FeedForward, SelfAttention};
 
 /// The final norm feeds all decoder layers. The usual single stack
 /// can consume blocks directly. For mixed stacks normalize once and
-/// quantize at most once, on the first request for blocks.
+/// reuse quantized blocks on vector paths. Scalar products quantize per stack.
 /// On false, discard the partial projection. The caches can be reused.
 #[must_use]
 pub(crate) fn audio(
@@ -88,8 +88,7 @@ impl EncoderScratch {
     }
 }
 
-/// Loaded convolutions use floats and read overlapping windows directly.
-/// A model built by hand can also use q5_0, as the reference tests do.
+/// Both convolutions use float weights and read overlapping windows directly.
 pub(crate) fn convolve(compute: &Compute, layer: &Linear, input: Rows<'_>, out: &mut [f32]) {
     compute.window_linear(layer, input, out, Epilogue::Gelu);
 }

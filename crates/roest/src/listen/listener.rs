@@ -12,17 +12,16 @@ use crate::vad::{EndpointOptions, FRAME_SAMPLES, FrameBuffer, Score, Stream, Thr
 const _: () = assert!(FRAME_SAMPLES <= crate::wake::HOP);
 
 /// The listener keeps the reader's state with the recording it belongs to.
-/// Refusing a start or a cut drops both before the next frame.
 pub(crate) trait RecordingHook {
     type State;
-    fn started(&mut self, id: DictationId) -> Option<Self::State>;
+    fn started(&mut self, id: DictationId) -> Self::State;
     fn continued(
         &mut self,
         id: DictationId,
         state: &mut Self::State,
         boundary: &Boundary,
         cut: Option<Sealed>,
-    ) -> bool;
+    );
     fn finished(
         &mut self,
         id: DictationId,
@@ -256,10 +255,10 @@ impl<T> Listening<T> {
             .map_or_else(DictationId::first, DictationId::next);
         self.last_id = Some(id);
         (self.listener.observer)(at, Observation::RecordingStarted { id });
-        self.active = hook.started(id).map(|state| Active {
+        self.active = Some(Active {
             id,
             recording,
-            state,
+            state: hook.started(id),
         });
     }
 
@@ -309,14 +308,13 @@ impl<T> Listening<T> {
                 if cut.as_ref().is_some_and(|piece| piece.kind == Seal::Forced) {
                     (self.listener.observer)(at, Observation::ForcedCut { id: active.id });
                 }
-                if hook.continued(
+                hook.continued(
                     active.id,
                     &mut active.state,
                     active.recording.boundary(),
                     cut,
-                ) {
-                    self.active = Some(active);
-                }
+                );
+                self.active = Some(active);
             }
             Progress::Ended(outcome) => self.end(active, at, &[], outcome, hook),
         }

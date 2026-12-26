@@ -3,7 +3,7 @@ use std::path::Path;
 
 use super::{ModelFile, frames_first, load, read};
 use crate::error::{Error, ModelError, Result, chain};
-use crate::kernels::{Compute, Isa, LayerNorm, Linear, Matrix, dequantize, f16_to_f32};
+use crate::kernels::{Compute, LayerNorm, Linear, Matrix, dequantize, f16_to_f32};
 use crate::loader::WeightFormat::{self, AsStored, F32};
 use crate::model::{Model, SelfAttention};
 
@@ -255,7 +255,7 @@ pub(crate) fn sample_model() -> Vec<u8> {
 }
 
 fn compute() -> Compute {
-    Compute::new(Isa::detect(), std::num::NonZeroUsize::MIN).expect("no workers")
+    crate::reference::compute(1)
 }
 
 fn parse(bytes: &[u8], format: WeightFormat) -> Result<Model> {
@@ -815,6 +815,27 @@ fn a_file_that_cannot_be_read_is_not_a_bad_model() {
         let result = load(&path, &compute(), AsStored, AsStored);
         assert!(matches!(result, Err(Error::Io { path: named, .. }) if named == path));
     }
+    // A real file is opened and read, and only then found to be no model.
+    let path = directory.join("Cargo.toml");
+    let result = load(&path, &compute(), AsStored, AsStored);
+    assert!(matches!(result, Err(Error::ModelFile { .. })));
+}
+
+/// The one place in this crate that says where the installed models are.
+#[allow(clippy::disallowed_methods)] // The engine reads no other settings from the environment.
+fn installed_model(name: &str) -> std::path::PathBuf {
+    let path = std::env::var_os("ROST_TEST_STT_MODEL_DIR")
+        .filter(|value| !value.is_empty())
+        .map_or_else(
+            || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/stt"),
+            std::path::PathBuf::from,
+        )
+        .join(name);
+    assert!(
+        path.is_file(),
+        "missing {path:?}, set ROST_TEST_STT_MODEL_DIR"
+    );
+    path
 }
 
 /// Expected bit patterns come from a separate reader of the original GGML files.
@@ -826,8 +847,7 @@ fn check_norwegian_model(
     bins: usize,
     expected: [u32; 12],
 ) {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(format!("../../models/stt/nb-whisper-{size}-q5_0.bin"));
+    let path = installed_model(&format!("nb-whisper-{size}-q5_0.bin"));
     let Model {
         vocab,
         encoder,

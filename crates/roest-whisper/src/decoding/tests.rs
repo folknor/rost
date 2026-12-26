@@ -399,7 +399,7 @@ fn rules_overrule_the_model() {
 }
 
 #[test]
-fn every_segment_takes_time() {
+fn a_closing_timestamp_must_advance_from_zero() {
     // The model wants to close at the start, with and without an opening timestamp.
     for opening in [&[][..], &[t(0)]] {
         let script = |text: &[u32]| match text.len() - opening.len().min(text.len()) {

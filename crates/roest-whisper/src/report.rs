@@ -178,7 +178,8 @@ impl Transcript {
     }
 }
 
-/// A stretch of text between two timestamps.
+/// A stretch of text between two timestamps. Its start and end can coincide,
+/// for example when an opening timestamp is clamped to the clip end.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Segment {
     /// From the start of the clip.
@@ -186,10 +187,11 @@ pub struct Segment {
     pub end: Duration,
     /// As the model wrote it, so usually with a space in front.
     pub text: String,
-    /// The probability that the segment's window holds no speech, from the model's output at the
-    /// start of the transcript. All segments of a window share it.
+    /// Probability that the audio decoded in this pass contains no speech, scored at the
+    /// start of the transcript.
+    /// Recovery halves have separate scores. The window report omits the split point.
     pub no_speech_prob: f32,
-    /// The average log-probability per token of the segment's window.
+    /// The average log-probability per token of the pass that produced this segment.
     pub avg_logprob: f32,
 }
 

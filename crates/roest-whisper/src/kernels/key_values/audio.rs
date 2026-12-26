@@ -195,7 +195,8 @@ impl Write<'_, AudioData> {
         }));
         let heads = &mut out[first..];
         match &mut self.cache.data {
-            AudioData::Floats(data) | AudioData::Rounded(data) => {
+            AudioData::Rounded(_) => unreachable!("rounded floats require scalar layout"),
+            AudioData::Floats(data) => {
                 for chunk in data.chunks_exact_mut(shape.chunk().0).take(chunks) {
                     for (head, part) in heads.iter_mut().zip(chunk.chunks_exact_mut(shape.part().0))
                     {

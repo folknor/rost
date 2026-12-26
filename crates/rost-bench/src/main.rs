@@ -22,7 +22,6 @@ mod release;
 mod report;
 mod score;
 mod transcribe;
-mod wav;
 mod windows;
 
 use anyhow::Result;
@@ -66,6 +65,24 @@ fn main() -> Result<()> {
             out::line(format_args!("{}", report::schema()?.trim_end()))
         }
     }
+}
+
+/// The one place in this crate that says where the installed model is.
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)] // Only tests read it.
+fn test_model() -> std::path::PathBuf {
+    let model = std::env::var_os("ROST_TEST_STT_MODEL_DIR")
+        .filter(|value| !value.is_empty())
+        .map_or_else(
+            || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/stt"),
+            std::path::PathBuf::from,
+        )
+        .join("nb-whisper-small-q5_0.bin");
+    assert!(
+        model.is_file(),
+        "missing {model:?}, set ROST_TEST_STT_MODEL_DIR"
+    );
+    model
 }
 
 #[cfg(test)]

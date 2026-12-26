@@ -1,5 +1,7 @@
 # Rust
 target
+# Where tests write
+/target-tests/
 .brokkr
 # Where brokkr bench keeps the files of a running iteration
 /data

@@ -15,7 +15,7 @@
 
 Found while reading the code for performance, and extended by the defect hunt where it found the same problem. None was
 reproduced. The later entries come from the hygiene hunt. Each entry names the scopes that reported it. The rest of the
-defect hunt is in `notes/bugs-engine.md` and `notes/bugs-dictation.md`.
+defect hunt is in `notes/bugs-dictation.md`.
 
 ## BUG-002 - Finished text can wait behind queued audio
 

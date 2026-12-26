@@ -20,6 +20,7 @@ use anyhow::{Context, Result, ensure};
 use roest::live::{Decoders, PreviewPolicy};
 use roest::transcribe::FinalText;
 use roest::vad::{Frames, Silero};
+use roest::wav;
 use roest_whisper::{Engine, EngineOptions, Positions};
 
 mod clock;
@@ -32,7 +33,6 @@ use self::{
 use crate::cli;
 use crate::out::say;
 use crate::report as reports;
-use crate::wav;
 
 #[derive(clap::Args)]
 pub struct Args {

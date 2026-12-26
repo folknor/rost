@@ -196,7 +196,7 @@ impl Compute {
         let fewest = self.schedule.row_step;
         assert!(most >= fewest);
 
-        // Two blocks or more for each thread, so that none waits long for the others at the end.
+        // Aim for two blocks per thread before rounding to the row step.
         let share = (data.len() / width).div_ceil(2 * self.threads());
         if share >= fewest {
             let rows = share.min(most) / fewest * fewest;
@@ -259,8 +259,9 @@ impl Compute {
 }
 
 impl Isa {
-    /// The exact GELU, `x * (1 + erf(x / sqrt(2))) / 2`, which Whisper was trained with. ggml uses
-    /// the `tanh` approximation instead, so its activations differ slightly.
+    /// Approximate the erf form of GELU, `x * (1 + erf(x / sqrt(2))) / 2`.
+    /// Vector kernels can flush tiny tails to zero, as at -14.
+    /// ggml uses a tanh approximation to GELU.
     ///
     /// The engine only applies it to products, as an [`Epilogue`].
     #[cfg(any(test, feature = "bench"))]

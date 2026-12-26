@@ -21,9 +21,9 @@ struct Log {
 impl RecordingHook for Log {
     type State = DictationId;
 
-    fn started(&mut self, id: DictationId) -> Option<DictationId> {
+    fn started(&mut self, id: DictationId) -> DictationId {
         self.starts.push(id.get());
-        Some(id)
+        id
     }
 
     fn continued(
@@ -32,9 +32,8 @@ impl RecordingHook for Log {
         state: &mut DictationId,
         _: &Boundary,
         _: Option<Sealed>,
-    ) -> bool {
+    ) {
         assert_eq!(*state, id);
-        true
     }
 
     fn finished(

@@ -12,12 +12,12 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use roest::wav;
 use roest_whisper::bench::FirstWindow;
 use roest_whisper::{BeamWidth, Engine, EngineOptions, Positions, WeightFormat};
 
 use crate::cli::{self, Cache, Weights, Window};
 use crate::report::micros;
-use crate::wav;
 
 pub fn weight_name(format: WeightFormat) -> &'static str {
     match format {

@@ -24,23 +24,18 @@ fn engine(threads: usize) -> Engine {
 }
 
 fn load(threads: usize, level: Option<KernelLevel>) -> Engine {
-    // Exercise the public loader, including packing the fixture for this engine.
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
-    std::fs::create_dir_all(&dir).expect("test directory");
-    let path = dir.join(format!(
-        "whisper-{}-{:?}.bin",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    std::fs::write(&path, sample_model()).expect("write test model");
+    // All of the public loader but opening a file, which the loader's own tests cover.
+    let model = std::io::Cursor::new(sample_model());
+    let file = loader::ModelFile::open(model, Path::new("sample")).expect("open test model");
     let options = EngineOptions {
         threads: NonZeroUsize::new(threads),
         level,
         ..EngineOptions::default()
     };
-    let result = Engine::load(&path, &options);
-    std::fs::remove_file(path).expect("remove test model");
-    let loaded = result.expect("load test model");
+    let isa = level.map_or_else(Isa::detect, |level| {
+        Isa::new(level).expect("a supported level")
+    });
+    let loaded = Engine::build(file, isa, &options).expect("load test model");
     let best = || Isa::detect().level();
     assert_eq!(loaded.level(), level.unwrap_or_else(best));
     assert_eq!(loaded.threads(), threads);
@@ -234,7 +229,7 @@ fn sound_with_pause() -> Vec<f32> {
 }
 
 #[test]
-fn a_full_context_planned_window_cannot_hear_the_later_audio() {
+fn a_planned_window_excludes_later_mel_rows() {
     let mut engine = engine(1);
     engine.observe_window = Some(record_window);
     let mut options = options(AudioContext::Full);
@@ -259,6 +254,7 @@ fn a_full_context_planned_window_cannot_hear_the_later_audio() {
         (next, segments)
     };
 
+    // Edge frames still read up to 200 samples across the cut.
     // Duplicate a frame-aligned stretch, with silence on both sides wider than the FFT.
     // Erasing just the copy cannot change the peak used to scale the whole clip.
     let s = crate::SAMPLE_RATE;
@@ -354,7 +350,7 @@ fn a_planned_end_applies_only_to_recover_and_stays_inside_the_requested_range() 
 #[cfg(feature = "bench")]
 #[test]
 fn the_benchmark_can_switch_boundaries_and_observe_real_frames() {
-    use crate::bench::{observe_cuts, observe_windows, set_tail_policy};
+    use crate::bench::{observe_windows, set_tail_policy};
 
     let mut engine = engine(1);
     let mut options = options(FIT);
@@ -363,7 +359,6 @@ fn the_benchmark_can_switch_boundaries_and_observe_real_frames() {
     let total = Frames::new(3025);
     let samples = vec![0.; total.samples()];
     observe_windows(&mut engine, Some(record_window));
-    observe_cuts(&mut engine, Some(|_, _, depth| assert!(depth.is_none())));
     for (limit, force, cut) in [(0, false, 3000), (100, false, 3000), (100, true, 2000)] {
         assert!(set_tail_policy(&mut engine, Frames::new(limit), force));
         assert!(!set_tail_policy(&mut engine, Frames::new(99), !force));

@@ -155,18 +155,19 @@ mod tests {
 
     #[test]
     fn no_dump_until_the_first_samples() -> std::io::Result<()> {
-        let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let folder = crate::test_folder()?;
         let path = folder.path().join("dump.wav");
         WavDump::create(&path)?.write_samples(&[]);
         assert_eq!(fs::read_dir(folder.path())?.count(), 0);
         WavDump::create(&path)?.write_samples(&[0.5]);
         assert_eq!(fs::metadata(path)?.len(), 46);
+        folder.close()?;
         Ok(())
     }
 
     #[test]
     fn a_dump_never_replaces_a_file_or_link() -> std::io::Result<()> {
-        let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let folder = crate::test_folder()?;
         let input = folder.path().join("input");
         let alias = folder.path().join("alias");
         let mut dump = WavDump::create(&input)?;
@@ -186,6 +187,7 @@ mod tests {
         WavDump::create(&alias)?.write_samples(&[0.5]);
         assert_eq!(fs::read_link(&alias)?, input);
         assert_eq!(fs::read_dir(folder.path())?.count(), 1);
+        folder.close()?;
         Ok(())
     }
 }

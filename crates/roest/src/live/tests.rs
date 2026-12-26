@@ -636,8 +636,8 @@ fn short_audible_finals_start_a_whisper_window() {
 
     use crate::transcribe::{Cleaner, policy::Policy};
 
-    let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../models/stt/nb-whisper-small-q5_0.bin");
+    let model = crate::fixtures::model_dir("ROST_TEST_STT_MODEL_DIR", "stt")
+        .join("nb-whisper-small-q5_0.bin");
     let engine = Engine::load(&model, &EngineOptions::default()).expect("model");
     let cleaner = Cleaner::new(&engine, Policy::default().options()).expect("options");
     for frames in [1, 2, 3, PIECE_FRAMES] {

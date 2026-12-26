@@ -49,7 +49,8 @@ fn attention_gives_each_run_its_own_view() {
 #[test]
 #[should_panic(expected = "of 2 positions")]
 fn attention_cannot_see_unwritten_positions() {
-    let compute = compute(Isa::detect(), 1);
+    // The bounds check runs before dispatch to a kernel.
+    let compute = compute(Isa::Scalar, 1);
     let mut cache = compute.text_cache(CacheShape {
         heads: 1,
         state: 2,

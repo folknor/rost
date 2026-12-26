@@ -246,7 +246,8 @@ mod tests {
 
     #[test]
     fn small_cases_give_the_same_output_on_more_threads() {
-        // The large ones take too long without optimization.
+        // The engine's own test runs every case on small shapes. This runs some at the size that is
+        // measured, through the public interface. The large ones take too long here.
         let kernels = [
             Kernel::AttentionText,
             Kernel::AttentionAudio,

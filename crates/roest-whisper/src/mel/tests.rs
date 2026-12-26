@@ -1,10 +1,9 @@
 use std::cell::Cell;
 use std::f64::consts::PI;
-use std::num::NonZeroUsize;
 
 use super::*;
 use crate::error::Error;
-use crate::kernels::Isa;
+use crate::reference::compute;
 
 /// Samples in 30 s.
 const WINDOW: usize = 480_000;
@@ -38,28 +37,13 @@ fn filters() -> MelFilters {
     MelFilters::new(bins.into(), FREQUENCIES, weights).expect("valid filters")
 }
 
-fn compute(threads: usize) -> Compute {
-    Compute::new(Isa::detect(), NonZeroUsize::new(threads).expect("not zero"))
-        .expect("threads start")
-}
-
 fn mel_of(samples: &[f32]) -> Mel {
     log_mel(&filters(), &compute(4), samples, Cancel::never()).expect("a spectrogram")
 }
 
 /// Numbers from -1 to 1 that look random and are always the same.
 fn noise(count: usize) -> Vec<f32> {
-    let mut state = 2_654_435_761u32;
-    (0..count)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            let [_, _, low, high] = state.to_le_bytes();
-            // Reference PCM uses a signed 16-bit scale: -32768 maps to -1.0.
-            f32::from(i16::from_le_bytes([low, high])) / 32768.0
-        })
-        .collect()
+    crate::stimulus::noise(count, 1)
 }
 
 /// The definition, with 30 s of actual zeros after the clip and a plain Fourier sum.

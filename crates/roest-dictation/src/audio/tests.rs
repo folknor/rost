@@ -372,7 +372,7 @@ fn dropping_a_silent_capture_does_not_hang() -> Result<()> {
 
 #[test]
 fn the_dump_is_a_wav_file_of_what_was_heard() -> Result<()> {
-    let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+    let folder = crate::test_folder()?;
     let path = folder.path().join("dump.wav");
     use std::os::unix::fs::MetadataExt;
     let (mut stream, mut server) = stream()?;
@@ -391,6 +391,7 @@ fn the_dump_is_a_wav_file_of_what_was_heard() -> Result<()> {
     assert_eq!(roest::wav::parse(&file)?.len(), samples);
     assert_eq!(file[44..46], i16::MAX.to_le_bytes());
     assert_eq!(file[file.len() - 2..], (-16384i16).to_le_bytes());
+    folder.close()?;
     Ok(())
 }
 

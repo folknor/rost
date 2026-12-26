@@ -81,6 +81,8 @@ mod pool;
 #[cfg(test)]
 mod reference;
 mod report;
+#[cfg(any(test, feature = "bench"))]
+mod stimulus;
 mod token_model;
 pub mod transcript;
 mod units;

@@ -15,8 +15,8 @@ Paths in the table are relative to `crates/roest-whisper/src`.
 | Kernel schedule | Blocks, tiles and tasks that can change without changing a bit of any result | `kernels/schedule.rs`, `Schedule::DEFAULT` |
 | Attention rounding | Position tiles of 64 in a window, and three pieces beyond 256 positions of text. These are part of how a result is rounded | `kernels/attention/encoder.rs`, `POSITIONS`, and `kernels/attention/decoder.rs`, `PIECES` and `WHOLE` |
 | Search repetition | Last 32 tokens, repeated phrases up to 8 tokens | `decoding/search.rs`, `TAIL` and `LONGEST_PHRASE` |
-| Latest first timestamp | 50 encoder positions (1 s) | `token_model/scoring/rules.rs`, `LATEST_FIRST` |
-| Minimum window | 10 frames or fewer produce no text | `token_model/window.rs`, `TOO_SHORT` |
+| Latest first timestamp | 50 encoder positions (1 s) only if the first generated token is a timestamp | `token_model/scoring/rules.rs`, `LATEST_FIRST` |
+| Minimum remainder | Stop when the clip has 10 frames or fewer left. A fixed context can decode as few as two frames while more remain | `token_model/window.rs`, `TOO_SHORT` |
 | Draft verification | Up to 32 candidate tokens per pass | `decoding/draft.rs`, `DRAFT_TOKENS` |
 | Omission recovery | Enabled by default. The selection constants and their rationale are in [Omissions](whisper-omissions.md) | `options.rs`, `Timing::Recover`, and `engine/recovery.rs` |
 | Short last window | With `Timing::Recover` and no fixed context, a window that would leave 11 to 99 frames ends at a pause 20 to 26 s in, if there is one. See [Omissions](whisper-omissions.md) | `engine/windows.rs`, `TailPolicy`, and `engine/pause.rs` |

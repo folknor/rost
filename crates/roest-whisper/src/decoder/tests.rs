@@ -33,15 +33,6 @@ fn extend_context(tiny: &mut Tiny, text_context: usize, seed: u32) {
     tiny.decoder.positions = reference::noise(text_context * STATE, seed);
 }
 
-fn decoder<'a>(tiny: &'a Tiny, compute: &'a Compute, audio: &EncoderState) -> Decoder<'a> {
-    with_storage(tiny, compute, fresh(), audio, 3)
-}
-
-/// Storage of its own for one decoder of a test.
-fn fresh() -> &'static mut Storage {
-    Box::leak(Box::default())
-}
-
 fn with_storage<'a>(
     tiny: &'a Tiny,
     compute: &'a Compute,
@@ -122,37 +113,40 @@ impl Checked<'_> {
 
 #[test]
 fn prompts_and_branching_beams_match_the_reference() {
-    let compute = compute(3);
-    for (format, tolerance) in TestWeights::WITH_TOLERANCE {
-        let tiny = Tiny::new(&compute, format);
-        for positions in [AUDIO_CONTEXT, 5, 1] {
-            let audio = audio(positions, 21);
-            let (rows, _) = audio.rows.as_chunks::<STATE>();
-            let mut t = Checked {
-                decoder: decoder(&tiny, &compute, &audio),
-                tiny: &tiny,
-                audio: rows
-                    .iter()
-                    .map(|row| row.iter().copied().map(f64::from).collect())
-                    .collect(),
-                texts: Vec::new(),
-                tolerance,
-            };
-            t.prefill(&[39, 7, 0, 23], &[3, 0, 3, 1]);
-            t.step(&[0, 0, 0], &[1, 2, 38]);
-            // Only the order changes, while the texts already differ.
-            t.step(&[2, 0, 1], &[5, 6, 7]);
-            t.step(&[1, 1, 0], &[8, 9, 10]);
-            t.step(&[2, 0], &[11, 11]);
-            t.step(&[1, 0, 1], &[12, 13, 14]);
-            t.step(&[2], &[15]);
-            // Full: the scores are good, but nothing can follow.
-            assert_eq!(t.texts[0].len(), TEXT_CONTEXT);
-            let full = catch_unwind(AssertUnwindSafe(|| step(&mut t.decoder, &[0], &[1])));
-            assert!(full.is_err());
-            // The same audio with another text.
-            t.prefill(&[4], &[0]);
-            t.step(&[0, 0], &[30, 31]);
+    for isa in crate::kernels::Isa::all() {
+        let compute = crate::kernels::tests::compute(isa, 3);
+        for (format, tolerance) in TestWeights::WITH_TOLERANCE {
+            let tiny = Tiny::new(&compute, format);
+            for positions in [AUDIO_CONTEXT, 5, 1] {
+                let audio = audio(positions, 21);
+                let (rows, _) = audio.rows.as_chunks::<STATE>();
+                let mut slot = Storage::default();
+                let mut t = Checked {
+                    decoder: with_storage(&tiny, &compute, &mut slot, &audio, 3),
+                    tiny: &tiny,
+                    audio: rows
+                        .iter()
+                        .map(|row| row.iter().copied().map(f64::from).collect())
+                        .collect(),
+                    texts: Vec::new(),
+                    tolerance,
+                };
+                t.prefill(&[39, 7, 0, 23], &[3, 0, 3, 1]);
+                t.step(&[0, 0, 0], &[1, 2, 38]);
+                // Only the order changes, while the texts already differ.
+                t.step(&[2, 0, 1], &[5, 6, 7]);
+                t.step(&[1, 1, 0], &[8, 9, 10]);
+                t.step(&[2, 0], &[11, 11]);
+                t.step(&[1, 0, 1], &[12, 13, 14]);
+                t.step(&[2], &[15]);
+                // Full: the scores are good, but nothing can follow.
+                assert_eq!(t.texts[0].len(), TEXT_CONTEXT);
+                let full = catch_unwind(AssertUnwindSafe(|| step(&mut t.decoder, &[0], &[1])));
+                assert!(full.is_err());
+                // The same audio with another text.
+                t.prefill(&[4], &[0]);
+                t.step(&[0, 0], &[30, 31]);
+            }
         }
     }
 }
@@ -166,7 +160,8 @@ fn a_single_stream_can_request_both_ranked_and_raw_rows() {
 
     let compute = compute(2);
     let tiny = Tiny::new(&compute, TestWeights::F32);
-    let mut model = decoder(&tiny, &compute, &audio(4, 22));
+    let mut slot = Storage::default();
+    let mut model = with_storage(&tiny, &compute, &mut slot, &audio(4, 22), 3);
     let special = SpecialTokens {
         end_of_text: 20,
         start_of_transcript: 21,
@@ -224,7 +219,8 @@ fn a_single_stream_can_request_both_ranked_and_raw_rows() {
 fn a_prompt_can_go_unscored() {
     let compute = compute(2);
     let tiny = Tiny::new(&compute, TestWeights::F32);
-    let mut decoder = decoder(&tiny, &compute, &audio(4, 22));
+    let mut slot = Storage::default();
+    let mut decoder = with_storage(&tiny, &compute, &mut slot, &audio(4, 22), 3);
     prefill(&mut decoder, &[1, 2], &[]);
     assert!(catch_unwind(AssertUnwindSafe(|| decoder.logits(0).len())).is_err());
     step(&mut decoder, &[0], &[3]);
@@ -254,14 +250,13 @@ fn independent_streams_match_alone_even_when_one_restarts_or_stops() {
         let mut tiny = Tiny::new(&compute, format);
         extend_context(&mut tiny, 56, 51);
         for cache in [F32, crate::kernels::CacheFormat::Bf16] {
-            let make = || {
+            let mut storage = [(); 2].map(|_| [Storage::default(), Storage::default()]);
+            let [mut models, mut alone] = storage.each_mut().map(|[left, right]| {
                 [
-                    in_format(&tiny, &compute, fresh(), &audio(4, 50), 3, cache),
-                    in_format(&tiny, &compute, fresh(), &audio(11, 55), 3, cache),
+                    in_format(&tiny, &compute, left, &audio(4, 50), 3, cache),
+                    in_format(&tiny, &compute, right, &audio(11, 55), 3, cache),
                 ]
-            };
-            let mut models = make();
-            let mut alone = make();
+            });
             let prompt = [2, 4, 1];
             Decoder::prefill_batch(&mut models, &prompt, &[2, 0], cancel).expect("prompt");
             for (batch, single) in models.iter().zip(&mut alone) {
@@ -315,13 +310,13 @@ fn sampling_rows_match_single_paths_when_other_rows_drop_out() {
     for (format, _) in TestWeights::WITH_TOLERANCE {
         let mut tiny = Tiny::new(&compute, format);
         extend_context(&mut tiny, 64, 12);
-        let make = || {
-            let mut model = decoder(&tiny, &compute, &audio(7, 53));
+        let mut storage = [(); 4].map(|_| Storage::default());
+        let [mut batch, a, b, c] = storage.each_mut().map(|slot| {
+            let mut model = with_storage(&tiny, &compute, slot, &audio(7, 53), 3);
             prefill(&mut model, &[1, 3, 5], &[2]);
             model
-        };
-        let mut batch = make();
-        let mut singles = vec![make(), make(), make()];
+        });
+        let mut singles = vec![a, b, c];
         for i in 0..40 {
             let mut parents: Vec<_> = (0..singles.len()).collect();
             if i == 0 {
@@ -346,9 +341,10 @@ fn causal_draft_and_rewound_suffix_match_greedy_bit_for_bit() {
     for (format, _) in TestWeights::WITH_TOLERANCE {
         let mut tiny = Tiny::new(&compute, format);
         extend_context(&mut tiny, 64, 6);
-        let make = || decoder(&tiny, &compute, &audio(9, 22));
-        let mut draft = make();
-        let mut greedy = make();
+        let mut storage = [Storage::default(), Storage::default()];
+        let [mut draft, mut greedy] = storage
+            .each_mut()
+            .map(|slot| with_storage(&tiny, &compute, slot, &audio(9, 22), 3));
         let tokens: Vec<_> = (0..37).collect();
         prefill(&mut draft, &tokens, &(2..37).collect::<Vec<_>>());
         prefill(&mut greedy, &tokens[..3], &[2]);
@@ -373,7 +369,14 @@ fn the_threads_do_not_change_a_bit() {
         let run = |threads| {
             let compute = compute(threads);
             let tiny = Tiny::new(&compute, format);
-            scores(&mut decoder(&tiny, &compute, &audio(9, 23)))
+            let mut slot = Storage::default();
+            scores(&mut with_storage(
+                &tiny,
+                &compute,
+                &mut slot,
+                &audio(9, 23),
+                3,
+            ))
         };
         assert_eq!(run(1), run(5));
     }
@@ -383,18 +386,18 @@ fn the_threads_do_not_change_a_bit() {
 fn the_next_window_leaves_nothing_of_the_last() {
     let compute = compute(2);
     let tiny = Tiny::new(&compute, TestWeights::F32);
-    let mut used = decoder(&tiny, &compute, &audio(7, 24));
+    let mut storage = Storage::default();
+    let mut first = with_storage(&tiny, &compute, &mut storage, &audio(7, 24), 3);
+    scores(&mut first);
     // Shorter, then longer than any before.
     for (positions, seed) in [(3, 25), (AUDIO_CONTEXT, 26)] {
-        scores(&mut used);
         let audio = audio(positions, seed);
-        used = used
-            .next_window(&audio, Cancel::never())
-            .expect("not cancelled");
+        let mut used = with_storage(&tiny, &compute, &mut storage, &audio, 3);
         let early = catch_unwind(AssertUnwindSafe(|| step(&mut used, &[0], &[1])));
         assert!(early.is_err(), "the last window's text went on");
         assert!(catch_unwind(AssertUnwindSafe(|| used.logits(0).len())).is_err());
-        let mut fresh = decoder(&tiny, &compute, &audio);
+        let mut slot = Storage::default();
+        let mut fresh = with_storage(&tiny, &compute, &mut slot, &audio, 3);
         assert_eq!(scores(&mut used), scores(&mut fresh));
     }
 }
@@ -427,7 +430,7 @@ fn storage_that_was_used_changes_nothing() {
                 three_beams(&mut in_format(
                     &tiny,
                     &compute,
-                    fresh(),
+                    &mut Storage::default(),
                     &audio,
                     beams,
                     audio_cache,
@@ -436,7 +439,7 @@ fn storage_that_was_used_changes_nothing() {
                 scores(&mut in_format(
                     &tiny,
                     &compute,
-                    fresh(),
+                    &mut Storage::default(),
                     &audio,
                     beams,
                     audio_cache,
@@ -477,7 +480,7 @@ fn storage_that_was_used_changes_nothing() {
         let expected = three_beams(&mut in_format(
             &tiny,
             &compute,
-            fresh(),
+            &mut Storage::default(),
             &short,
             3,
             audio_cache,
@@ -517,11 +520,13 @@ fn after_a_cancel_only_a_new_prompt_works() {
     let tiny = Tiny::new(&compute, TestWeights::F32);
     let audio = audio(6, 27);
     let made = stop_everywhere(|cancel| {
-        Decoder::new(&tiny.decoder, &compute, fresh(), &audio, 2, F32, cancel).map(drop)
+        let mut slot = Storage::default();
+        Decoder::new(&tiny.decoder, &compute, &mut slot, &audio, 2, F32, cancel).map(drop)
     });
     assert!(made > 0);
 
-    let mut decoder = decoder(&tiny, &compute, &audio);
+    let mut slot = Storage::default();
+    let mut decoder = with_storage(&tiny, &compute, &mut slot, &audio, 3);
     let expected = scores(&mut decoder);
     for prompt in [true, false] {
         let stops = stop_everywhere(|cancel| {
@@ -548,14 +553,16 @@ fn bad_calls_panic_and_change_nothing() {
     let compute = compute(1);
     let tiny = Tiny::new(&compute, TestWeights::F32);
     let audio = audio(6, 28);
-    let mut other = decoder(&tiny, &compute, &audio);
+    let mut slot = Storage::default();
+    let mut other = with_storage(&tiny, &compute, &mut slot, &audio, 3);
     scores(&mut other);
     let before = bits(other.logits(1));
     step(&mut other, &[1, 0], &[6, 7]);
     let after = bits(other.logits(0));
 
     // The texts and scores from before the bad call are still there, and can go on.
-    let mut decoder = decoder(&tiny, &compute, &audio);
+    let mut slot = Storage::default();
+    let mut decoder = with_storage(&tiny, &compute, &mut slot, &audio, 3);
     let intact = |decoder: &mut Decoder<'_>| {
         assert_eq!(bits(decoder.logits(1)), before);
         step(decoder, &[1, 0], &[6, 7]);

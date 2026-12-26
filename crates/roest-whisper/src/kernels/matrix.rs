@@ -57,7 +57,7 @@ impl std::error::Error for MatrixError {}
 ///
 /// A block whose largest value is below [`Self::SMALLEST_ACTIVATION`] counts as zero, so that no
 /// scale underflows. A nonfinite activation makes the block scale NaN. For finite activations
-/// above `1e25` the result is unspecified.
+/// above `1e25` the result is unspecified. Even below that limit the sum must fit in f32.
 #[derive(Debug)]
 pub struct Matrix {
     rows: usize,
@@ -132,7 +132,8 @@ impl Matrix {
     /// See the note on q5_0 above.
     pub const SMALLEST_ACTIVATION: f32 = 1e-30;
 
-    /// See the note on q5_0 above. Up to here nothing overflows, whatever the weights.
+    /// See the note on q5_0 above. Test input for short products.
+    /// Even at this magnitude a sufficiently wide sum can overflow.
     #[cfg(test)]
     pub const LARGEST_ACTIVATION: f32 = 1e25;
 }
@@ -379,6 +380,7 @@ fn check(rows: usize, cols: usize, got: usize, expected: Option<usize>) -> Resul
 mod tests {
     use super::*;
     use crate::kernels::q5_0;
+    use crate::reference::bits;
 
     #[test]
     fn wrong_sizes_are_errors() {
@@ -484,9 +486,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    fn bits(x: &[f32]) -> Vec<u32> {
-        x.iter().map(|x| x.to_bits()).collect()
     }
 }

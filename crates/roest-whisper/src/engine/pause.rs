@@ -47,7 +47,7 @@ impl Power {
         self.energy(centre) / (2 * PAUSE_HALF_WIDTH) as f32
     }
 
-    #[cfg(feature = "bench")]
+    #[cfg(test)]
     pub fn depth_db(&self, centre: Frames) -> Option<f32> {
         let mean = self.mean_power(centre.get());
         (self.loud > 0. && self.loud.is_finite() && mean.is_finite())

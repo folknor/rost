@@ -79,7 +79,9 @@ impl<'a> BlockWeights<'a> {
 }
 
 impl Consumer<'_> {
-    /// Already materialized rows, possibly overlapping as in a convolution.
+    /// Rows that are already there, possibly overlapping as in a convolution. Loaded convolutions
+    /// have float weights. Only the tests of the kernels bring q5_0 here, to compare it with blocks
+    /// that a producer wrote.
     pub(super) fn write_rows(self, input: Rows<'_>, out: &mut [f32], op: Epilogue) {
         match self {
             Self::Floats(w) => w.with(input).write(out, op),

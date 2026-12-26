@@ -21,6 +21,8 @@ pub(crate) use recovery::Recovery;
 
 #[derive(Clone, Debug)]
 pub(crate) enum AudioError {
+    /// Holds the place of the capture while it is opened. Success and failure both replace it, so
+    /// `recv` never gives it in normal running.
     NotOpen,
     Open(OpenError),
     Lost(Arc<anyhow::Error>),

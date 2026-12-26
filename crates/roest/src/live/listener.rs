@@ -80,8 +80,7 @@ impl LiveListener {
         }
     }
 
-    /// Refusing an event drops the dictation and revokes its jobs.
-    pub fn process(&mut self, audio: &[f32], handle: impl FnMut(ListenerEvent) -> bool) {
+    pub fn process(&mut self, audio: &[f32], handle: impl FnMut(ListenerEvent)) {
         self.listener.process(
             audio,
             &mut Driver {
@@ -99,7 +98,6 @@ impl LiveListener {
                 sessions: &mut self.sessions,
                 handle: |event| {
                     out = Some(event);
-                    true
                 },
             },
         );
@@ -168,18 +166,12 @@ struct Driver<'a, F> {
     handle: F,
 }
 
-impl<F: FnMut(ListenerEvent) -> bool> RecordingHook for Driver<'_, F> {
+impl<F: FnMut(ListenerEvent)> RecordingHook for Driver<'_, F> {
     type State = TextState;
 
-    fn started(&mut self, id: DictationId) -> Option<TextState> {
-        if !(self.handle)(ListenerEvent::Started { id }) {
-            return None;
-        }
-        Some(TextState::new(
-            id,
-            self.sessions.submit,
-            self.sessions.preview_wait,
-        ))
+    fn started(&mut self, id: DictationId) -> TextState {
+        (self.handle)(ListenerEvent::Started { id });
+        TextState::new(id, self.sessions.submit, self.sessions.preview_wait)
     }
 
     fn continued(
@@ -188,7 +180,7 @@ impl<F: FnMut(ListenerEvent) -> bool> RecordingHook for Driver<'_, F> {
         text: &mut TextState,
         boundary: &Boundary,
         cut: Option<Sealed>,
-    ) -> bool {
+    ) {
         // Quiet cuts advance the text without producing a piece event.
         let event = cut.as_ref().and_then(|piece| {
             Some(ListenerEvent::Piece {
@@ -198,7 +190,9 @@ impl<F: FnMut(ListenerEvent) -> bool> RecordingHook for Driver<'_, F> {
             })
         });
         text.continued(boundary, cut);
-        event.is_none_or(&mut self.handle)
+        if let Some(event) = event {
+            (self.handle)(event);
+        }
     }
 
     fn finished(
@@ -210,10 +204,9 @@ impl<F: FnMut(ListenerEvent) -> bool> RecordingHook for Driver<'_, F> {
         reason: Kept,
     ) {
         text.end(rest);
-        if (self.handle)(ListenerEvent::Finished { id, reason }) {
-            let finished = Finished::new(id, boundary, text);
-            self.sessions.finished.push_back(finished);
-        }
+        (self.handle)(ListenerEvent::Finished { id, reason });
+        let finished = Finished::new(id, boundary, text);
+        self.sessions.finished.push_back(finished);
     }
 
     fn abandoned(&mut self, id: DictationId, reason: Dropped) {

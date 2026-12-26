@@ -10,6 +10,7 @@ use crate::kernels::{
 };
 use crate::layers::EncoderScratch;
 use crate::model::{FeedForward, hidden_width};
+use crate::stimulus::{noise, random};
 
 type Result<T> = std::result::Result<T, MatrixError>;
 
@@ -21,29 +22,60 @@ struct Dims {
     state: usize,
 }
 
-const SMALL: Dims = Dims {
-    layers: 12,
-    heads: 12,
-    state: 768,
-};
-const MEDIUM: Dims = Dims {
-    layers: 24,
-    heads: 16,
-    state: 1024,
-};
+#[cfg(not(test))]
+mod workload {
+    use super::Dims;
+
+    pub(super) const SMALL: Dims = Dims {
+        layers: 12,
+        heads: 12,
+        state: 768,
+    };
+    pub(super) const MEDIUM: Dims = Dims {
+        layers: 24,
+        heads: 16,
+        state: 1024,
+    };
+    pub(super) const VOCAB: usize = 51_865;
+    /// Encoder positions of a full window.
+    pub(super) const AUDIO: usize = 1500;
+    pub(super) const BEAMS: usize = 5;
+    /// Tokens that the short decoder case has behind it.
+    pub(super) const TEXT: usize = 32;
+    /// Tokens that the long decoder case has behind it: a long text after a prompt.
+    pub(super) const LONG_TEXT: usize = 400;
+    /// Tokens of a prompt, decoded in one call.
+    pub(super) const PROMPT: usize = 224;
+}
+
+// Exercise the same dispatch on a small model in unoptimized unit tests.
+#[cfg(test)]
+mod workload {
+    use super::Dims;
+
+    pub(super) const SMALL: Dims = Dims {
+        layers: 2,
+        heads: 1,
+        state: 64,
+    };
+    pub(super) const MEDIUM: Dims = Dims {
+        layers: 3,
+        heads: 2,
+        state: 128,
+    };
+    pub(super) const VOCAB: usize = 129;
+    pub(super) const AUDIO: usize = 65;
+    pub(super) const BEAMS: usize = 5;
+    pub(super) const TEXT: usize = 32;
+    pub(super) const LONG_TEXT: usize = 257;
+    pub(super) const PROMPT: usize = 33;
+}
+
+use workload::{AUDIO, BEAMS, LONG_TEXT, MEDIUM, PROMPT, SMALL, TEXT, VOCAB};
+
 const STATE: usize = SMALL.state;
 const HIDDEN: usize = hidden_width(STATE);
 const HEADS: usize = SMALL.heads;
-const VOCAB: usize = 51_865;
-/// Encoder positions of a full window.
-const AUDIO: usize = 1500;
-const BEAMS: usize = 5;
-/// Tokens that the short decoder case has behind it.
-const TEXT: usize = 32;
-/// Tokens that the long decoder case has behind it: a long text after a prompt.
-const LONG_TEXT: usize = 400;
-/// Tokens of a prompt, decoded in one call.
-const PROMPT: usize = 224;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Kernel {
@@ -372,70 +404,50 @@ fn q5_0(compute: &Compute, rows: usize, cols: usize, seed: u32) -> Result<Matrix
     compute.matrix_q5_0(rows, cols, &bytes)
 }
 
-/// Numbers from -1 to 1 that look random and are always the same.
-fn noise(count: usize, seed: u32) -> Vec<f32> {
-    random(seed)
-        .map(|bits| {
-            let [_, _, low, high] = bits.to_le_bytes();
-            // Map the signed high word to [-1, 1) in exact steps of 1/32768.
-            f32::from(i16::from_le_bytes([low, high])) / 32768.0
-        })
-        .take(count)
-        .collect()
-}
-
-/// Marsaglia's xorshift.
-fn random(seed: u32) -> impl Iterator<Item = u32> {
-    let mut state = seed.wrapping_mul(2_654_435_761) | 1;
-    std::iter::repeat_with(move || {
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
-        state
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::num::NonZeroU16;
-
-    fn compute(threads: NonZeroU16) -> Compute {
-        Compute::new(crate::kernels::Isa::detect(), threads.into()).expect("threads start")
-    }
+    use crate::kernels::{Isa, tests::compute};
+    use crate::reference::bits;
 
     #[test]
-    fn encoder_feed_forward_restarts_from_the_same_window() {
-        for weight in [floats, q5_0] {
-            let [one, three] = [1, 3].map(|count| {
-                let threads = NonZeroU16::new(count).expect("not zero");
-                let compute = compute(threads);
-                feed_forward_encoder(&compute, count.into(), 65, 96, weight)
-                    .expect("it runs")
-                    .out
-            });
-            assert_eq!(one.len(), 65 * 96);
-            assert!(one.iter().any(|&x| x.abs() > 0.0));
-            for (a, b) in one.iter().zip(three) {
-                assert!(a.is_finite());
-                assert_eq!(a.to_bits(), b.to_bits());
+    fn all_cases_keep_the_same_bits_on_more_threads() {
+        let cases = [
+            Kernel::ExpandQ5_0,
+            Kernel::ExpandF32,
+            Kernel::FeedForwardEncoderQ5_0,
+            Kernel::FeedForwardEncoderF32,
+            Kernel::LogitsQ5_0,
+            Kernel::LogitsOneQ5_0,
+            Kernel::LogitsF32,
+            Kernel::AttentionEncoder,
+            Kernel::AttentionEncoderV2,
+            Kernel::AttentionText,
+            Kernel::AttentionTextLong,
+            Kernel::AttentionPrefill,
+            Kernel::AttentionAudio,
+            Kernel::AttentionAudioSmallBeam1F32,
+            Kernel::AttentionAudioSmallBeam1Bf16,
+            Kernel::AttentionAudioSmallBeam5F32,
+            Kernel::AttentionAudioSmallBeam5Bf16,
+            Kernel::AttentionAudioMediumBeam1F32,
+            Kernel::AttentionAudioMediumBeam1Bf16,
+            Kernel::AttentionAudioMediumBeam5F32,
+            Kernel::AttentionAudioMediumBeam5Bf16,
+            Kernel::LayerNorm,
+            Kernel::Gelu,
+            Kernel::Softmax,
+            Kernel::LogSumExp,
+        ];
+        for isa in Isa::all() {
+            let [one, three] = [1, 3].map(|n| compute(isa, n));
+            for case in cases {
+                let run = |team: &Compute| measure(case, 2, team).expect("valid shapes").out;
+                let expected = run(&one);
+                assert!(expected.iter().all(|x| x.is_finite()), "{case:?} {isa:?}");
+                assert!(expected.iter().any(|&x| x != 0.0), "{case:?} {isa:?}");
+                assert_eq!(bits(&expected), bits(&run(&three)), "{case:?} {isa:?}");
             }
         }
-    }
-
-    #[test]
-    fn encoder_attention_crosses_a_tile_boundary() {
-        let [one, three] = [1, 3].map(|threads| {
-            let threads = NonZeroU16::new(threads).expect("not zero");
-            let compute = compute(threads);
-            attention_encoder(&compute, 1, 65).out
-        });
-        assert_eq!(one.len(), 65 * STATE);
-        assert!(one.iter().any(|&x| x.abs() > 0.0));
-        assert!(
-            one.iter()
-                .zip(three)
-                .all(|(a, b)| a.to_bits() == b.to_bits())
-        );
     }
 }

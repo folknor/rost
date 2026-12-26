@@ -216,16 +216,18 @@ mod tests {
 
     #[test]
     fn windows_of_any_length_match_the_reference() {
-        let compute = compute(3);
-        for (format, tolerance) in TestWeights::WITH_TOLERANCE {
-            let tiny = Tiny::new(&compute, format);
-            // One state for all, so that nothing of a longer window may leak into a shorter one.
-            let mut state = EncoderState::default();
-            let windows = [(0, AUDIO_CONTEXT), (0, 5), (4, 7), (13, 3), (0, 1), (99, 2)];
-            for (first, positions) in windows {
-                encoded(&tiny, &compute, first, positions, &mut state);
-                let expected = tiny.encode(&mel(), first, positions);
-                reference::assert_close(&state.rows, &expected, tolerance);
+        for isa in crate::kernels::Isa::all() {
+            let compute = kernels::compute(isa, 3);
+            for (format, tolerance) in TestWeights::WITH_TOLERANCE {
+                let tiny = Tiny::new(&compute, format);
+                // One state for all, so that nothing of a longer window may leak into a shorter one.
+                let mut state = EncoderState::default();
+                let windows = [(0, AUDIO_CONTEXT), (0, 5), (4, 7), (13, 3), (0, 1), (99, 2)];
+                for (first, positions) in windows {
+                    encoded(&tiny, &compute, first, positions, &mut state);
+                    let expected = tiny.encode(first, positions);
+                    reference::assert_close(&state.rows, &expected, tolerance);
+                }
             }
         }
     }

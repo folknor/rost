@@ -11,16 +11,12 @@ use crate::{AudioContext, Frames, Transcript, WindowReport};
 pub(crate) struct TailPolicy {
     pub below: Frames,
     pub force: bool,
-    #[cfg(feature = "bench")]
-    pub observe_cut: Option<crate::bench::CutObserver>,
 }
 
 impl TailPolicy {
     pub(super) const OFF: Self = Self {
         below: Frames::ZERO,
         force: false,
-        #[cfg(feature = "bench")]
-        observe_cut: None,
     };
 
     pub(super) const DEFAULT: Self = Self {
@@ -43,10 +39,6 @@ impl TailPolicy {
         let Some(span) = power.quietest(centres, self.force) else {
             return window;
         };
-        #[cfg(feature = "bench")]
-        if let Some(observe) = self.observe_cut {
-            observe(window.start, span, power.depth_db(span));
-        }
         Window::new(window.start, context, span)
     }
 }
@@ -262,8 +254,6 @@ mod tests {
                 let policy = TailPolicy {
                     below: Frames::new(limit),
                     force,
-                    #[cfg(feature = "bench")]
-                    observe_cut: None,
                 };
                 for tail in (0..=11).chain([25, limit - 1, limit, limit + 1]) {
                     let clip = &samples[..Frames::new(3000 + tail).samples()];
@@ -312,29 +302,18 @@ mod tests {
         assert_eq!(span(&sound(3025, &[2000, 2600]), normal), 2000);
     }
 
-    #[cfg(feature = "bench")]
     #[test]
     fn cut_depth_is_relative_to_loud_frames_in_the_remaining_audio() {
-        use std::cell::Cell;
-
-        thread_local! {
-            static DEPTH: Cell<Option<f32>> = const { Cell::new(None) };
-        }
-        let policy = TailPolicy {
-            observe_cut: Some(|start, span, depth| {
-                assert_eq!(start, Frames::ZERO);
-                assert_eq!(span, Frames::from_secs(24));
-                DEPTH.set(depth);
-            }),
-            ..TailPolicy::DEFAULT
+        let depth = |samples: &[f32]| {
+            let power = Power::new(samples);
+            let cut = Frames::from_secs(24);
+            power.depth_db(cut).expect("measurable reference")
         };
         let mut samples = sound(3025, &[2400]);
-        first(&samples, FIT, policy);
-        assert!(DEPTH.take().expect("silent pause").is_infinite());
+        assert!(depth(&samples).is_infinite());
         // The loud frames have amplitude 0.1, twenty times that in the pause.
         samples[2390 * SAMPLES_PER_FRAME..2410 * SAMPLES_PER_FRAME].fill(0.005);
-        first(&samples, FIT, policy);
-        let depth = DEPTH.take().expect("measurable pause");
+        let depth = depth(&samples);
         assert!((depth - 26.0206).abs() < 0.001, "{depth} dB");
     }
 

@@ -202,6 +202,7 @@ impl WordDiag {
             failures = self.stats.failures,
             max_audio_peak = peak,
             classifications = self.stats.classifications,
+            rises = self.stats.rises,
             threshold = self.threshold.get(),
             window_samples,
             "Word detector diag"
@@ -348,7 +349,7 @@ mod tests {
 
     #[test]
     fn repeated_models_include_relative_aliases() -> Result<()> {
-        let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let folder = crate::test_folder()?;
         let path = folder.path().join("word.onnx");
         std::fs::write(&path, [])?;
         let mut seen = BTreeMap::new();
@@ -362,6 +363,7 @@ mod tests {
             repeated_model(&mut seen, Role::Cancel, &path),
             Some(Role::Submit)
         );
+        folder.close()?;
         Ok(())
     }
 
@@ -426,7 +428,7 @@ mod tests {
 
     #[test]
     fn sidecar_path_precedence_and_errors() -> Result<()> {
-        let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let folder = crate::test_folder()?;
         let model = folder.path().join("word.v2.onnx");
         let path = folder.path().join("word.v2.json");
         let configured = Probability::new(0.7).expect("configured");
@@ -462,6 +464,7 @@ mod tests {
             let error = load(Some(configured)).expect_err(invalid);
             assert!(error.to_string().contains("word.v2.json"));
         }
+        folder.close()?;
         Ok(())
     }
 }

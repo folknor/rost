@@ -67,15 +67,19 @@ The ignored microphone and playback tests in `roest-dictation` require `ROST_TES
 `ROST_TEST_OUTPUT` respectively. Set each to a device name, a matching substring or `default`
 to use the server default. Without its setting a test fails before it opens a device.
 
+Tests write in `target-tests/` in the checkout, or in the folder named by `ROST_TEST_DIR`. In a crate unpacked
+from crates.io they use the system's temporary folder.
+
 The tests that need model files are ignored by default. Those of `roest` run with:
 
 ```bash
 cargo test -p roest --all-features --lib -- --ignored --nocapture
 ```
 
-They look in `models/wake_word` and `models/vad`, or in the folders named by `ROST_TEST_WAKE_MODEL_DIR` and
-`ROST_TEST_VAD_MODEL_DIR`, and most of them say so and pass if a file is missing. The comparison of Silero VAD with
-ONNX Runtime needs the file from version 6.2.1.
+They look in `models/wake_word`, `models/vad` and `models/stt`, or in the folders named by
+`ROST_TEST_WAKE_MODEL_DIR`, `ROST_TEST_VAD_MODEL_DIR` and `ROST_TEST_STT_MODEL_DIR`, and fail if a file is missing.
+The comparison of Silero VAD with ONNX Runtime needs the file from version 6.2.1. `roest-whisper` and the
+benchmarks have such tests too, which take the Whisper models from the same place.
 
 `brokkr`, which other files here mention, is the author's own build tool.
 

@@ -181,24 +181,11 @@ impl fmt::Debug for Stream {
 mod tests {
     use super::*;
 
-    // This crate is also used without the app environment helper.
-    #[allow(clippy::disallowed_methods)]
-    fn model() -> Option<Vec<u8>> {
-        let dir = std::env::var_os("ROST_TEST_VAD_MODEL_DIR")
-            .filter(|value| !value.is_empty())
-            .map_or_else(
-                || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/vad"),
-                std::path::PathBuf::from,
-            );
+    fn model() -> Vec<u8> {
+        let dir = crate::fixtures::model_dir("ROST_TEST_VAD_MODEL_DIR", "vad");
         let path = dir.join("silero_vad.onnx");
-        match crate::input::read(&path, crate::onnx::MAX_BYTES) {
-            Ok(bytes) => Some(bytes),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                eprintln!("skipping: {path:?} is missing (set ROST_TEST_VAD_MODEL_DIR)");
-                None
-            }
-            Err(err) => panic!("{path:?}: {err}"),
-        }
+        crate::input::read(&path, crate::onnx::MAX_BYTES)
+            .unwrap_or_else(|err| panic!("{path:?}: {err}"))
     }
 
     #[test]
@@ -285,7 +272,7 @@ mod tests {
     #[test]
     #[ignore = "requires an external Silero VAD ONNX file"]
     fn silero_gives_what_onnx_runtime_gave() {
-        let Some(bytes) = model() else { return };
+        let bytes = model();
         let silero = Silero::from_bytes(&bytes).expect("a supported Silero model");
         assert_eq!(
             silero.file_fingerprint(),
@@ -299,6 +286,10 @@ mod tests {
             .map(|(frame, state)| (frame.parse::<usize>().expect("a number"), numbers(state)))
             .collect();
         assert_eq!((probabilities.len(), states.len()), (60, 5));
+        for ((frame, state), expected) in states.iter().zip([0, 1, 12, 27, 59]) {
+            assert_eq!(*frame, expected);
+            assert_eq!(state.len(), state_len());
+        }
         let near = |a: &f32, b: &f32| (a - b).abs() < TOLERANCE;
 
         let signal = signal();
@@ -333,7 +324,7 @@ mod tests {
     #[test]
     #[ignore = "requires an external Silero VAD ONNX file"]
     fn streams_do_not_affect_each_other_and_forget_bad_audio() {
-        let Some(bytes) = model() else { return };
+        let bytes = model();
         let silero = Silero::from_bytes(&bytes).expect("the model");
         let signal = signal();
         let alone = silero.probabilities(&signal).expect("probabilities");

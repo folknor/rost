@@ -393,7 +393,7 @@ mod tests {
 
     #[test]
     fn config_errors_keep_the_location_without_the_word_list() -> Result<()> {
-        let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let folder = crate::test_folder()?;
         let file = folder.path().join("custom.toml");
         for value in [
             "['PrivateOrchid', ' ']",
@@ -410,6 +410,7 @@ mod tests {
                 assert!(report.contains("vocabulary entry 2"), "{report}");
             }
         }
+        folder.close()?;
         Ok(())
     }
 
@@ -458,7 +459,7 @@ mod tests {
 
     #[test]
     fn explicit_config_resolves_paths_and_rejects_unknown_sections() -> Result<()> {
-        let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let folder = crate::test_folder()?;
         let file = folder.path().join("custom.toml");
         let contents = "[audio]\nwake_sound = 'chime.wav'\n[stt]\nmodel_path = '/whisper.bin'\n\
                         [words.wake]\nmodel = 'hey_jarvis_v0.1'";
@@ -482,12 +483,13 @@ mod tests {
         );
         std::fs::write(&file, format!("{contents}\n[wake_word]\nmodel = 'old'"))?;
         assert!(Config::load(Some(&file)).is_err());
+        folder.close()?;
         Ok(())
     }
 
     #[test]
     fn words_share_a_directory_but_allow_absolute_model_paths() -> Result<()> {
-        let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let folder = crate::test_folder()?;
         let file = folder.path().join("custom.toml");
         std::fs::write(
             &file,
@@ -510,6 +512,7 @@ mod tests {
         let cancel = words.cancel.as_ref().context("missing cancel word")?;
         assert_eq!(submit.path_in(dir), dir.join("custom/thank_you.onnx"));
         assert_eq!(cancel.path_in(dir), Path::new("/elsewhere/cancel.onnx"));
+        folder.close()?;
         Ok(())
     }
 
@@ -567,7 +570,7 @@ mod tests {
 
     #[test]
     fn explicit_path_takes_priority_over_installed_config() -> Result<()> {
-        let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let folder = crate::test_folder()?;
         let installed = folder.path().join("installed.toml");
         let explicit = folder.path().join("explicit.toml");
         std::fs::write(&installed, "installed")?;
@@ -581,6 +584,7 @@ mod tests {
             Config::read(Some(&explicit), Some(&installed))?,
             (explicit, "explicit".into())
         );
+        folder.close()?;
         Ok(())
     }
 

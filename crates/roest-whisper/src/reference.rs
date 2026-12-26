@@ -1,11 +1,8 @@
 //! For tests: a tiny model with random weights, and Whisper's forward pass over it written as
-//! plainly as possible, in `f64`, without caches, batches or anything shared with the real one.
+//! plainly as possible, in `f64`, without caches or batches. It unpacks its
+//! own weights and builds its own input rows, so that a fault in the engine's cannot hide in both.
 
-use std::num::NonZeroUsize;
-
-use crate::Frames;
-use crate::kernels::{Compute, Isa, LayerNorm, Linear, Q5_0_BLOCK, Q5_0_BLOCK_BYTES, dequantize};
-use crate::mel::Mel;
+use crate::kernels::{Compute, Isa, LayerNorm, Linear, Q5_0_BLOCK, Q5_0_BLOCK_BYTES};
 use crate::model::{
     AudioProjection, CrossAttention, DecoderLayer, DecoderWeights, EncoderLayer, EncoderWeights,
     FeedForward, SelfAttention,
@@ -30,51 +27,55 @@ pub enum TestWeights {
 }
 
 impl TestWeights {
-    /// The errors allowed, relative to the size of the result. The reference has the same weights
-    /// for both, but q5_0 products round the activations to 8 bits.
-    pub const WITH_TOLERANCE: [(Self, f64); 2] = [(Self::F32, 1e-5), (Self::Q5_0, 0.1)];
+    /// Each error is bounded by tolerance times (1 + the absolute reference value).
+    /// Both use the same weights, but q5_0 products round the activations to 8 bits. That error
+    /// follows the largest activation of a block, not the value it ends up in, so small values get
+    /// most of it for their size. This model rounded that way in `f64` is off by up to 0.106.
+    pub const WITH_TOLERANCE: [(Self, f64); 2] = [(Self::F32, 1e-5), (Self::Q5_0, 0.15)];
 }
 
 pub fn compute(threads: usize) -> Compute {
-    let threads = NonZeroUsize::new(threads).expect("not zero");
-    Compute::new(Isa::detect(), threads).expect("threads start")
+    crate::kernels::tests::compute(Isa::detect(), threads)
 }
 
-/// Numbers from -1 to 1 that look random and are always the same.
-pub fn noise(count: usize, seed: u32) -> Vec<f32> {
-    let mut random = Random::new(seed);
-    (0..count).map(|_| random.number()).collect()
-}
+pub(crate) use crate::stimulus::noise;
 
 pub fn bits(x: &[f32]) -> Vec<u32> {
     x.iter().map(|x| x.to_bits()).collect()
 }
 
+#[test]
+fn zeros_match_exactly() {
+    assert_close(&[0.0], &[vec![0.0]], 0.0);
+}
+
+#[test]
+#[should_panic(expected = "off by")]
+fn a_large_neighbour_cannot_hide_a_wrong_zero() {
+    assert_close(&[1e8, 1.0], &[vec![1e8, 0.0]], 1e-5);
+}
+
 pub fn assert_close(got: &[f32], expected: &[Vec<f64>], tolerance: f64) {
     let expected = expected.concat();
     assert_eq!(got.len(), expected.len());
-    let size = expected.iter().fold(0.0f64, |max, x| max.max(x.abs()));
     for (i, (&got, expected)) in got.iter().zip(&expected).enumerate() {
-        let error = (f64::from(got) - expected).abs() / size;
+        let error = (f64::from(got) - expected).abs();
         assert!(
-            error <= tolerance,
+            expected.is_finite() && error <= tolerance * (1.0 + expected.abs()),
             "{i}: {got} is not {expected}, off by {error}"
         );
     }
 }
 
-struct Random(u32);
+struct Random(crate::stimulus::Random);
 
 impl Random {
     fn new(seed: u32) -> Self {
-        Self(seed.wrapping_mul(2_654_435_761) | 1)
+        Self(crate::stimulus::random(seed))
     }
 
     fn bytes(&mut self) -> [u8; 2] {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 17;
-        self.0 ^= self.0 << 5;
-        let [_, _, low, high] = self.0.to_le_bytes();
+        let [_, _, low, high] = self.0.next().expect("infinite stream").to_le_bytes();
         [low, high]
     }
 
@@ -104,8 +105,16 @@ impl Plain {
             // 1/64 as IEEE binary16, which makes the largest weight 1/4.
             block[..2].copy_from_slice(&0x2400u16.to_le_bytes());
         }
-        let mut weights = vec![0.0; rows * cols];
-        dequantize(&blocks, &mut weights);
+        // These synthetic blocks all have scale 1/64. Read each bit directly
+        // so the reference can catch a mistake in the engine's unpacker.
+        let mut weights = Vec::with_capacity(rows * cols);
+        for block in blocks.as_chunks::<Q5_0_BLOCK_BYTES>().0 {
+            for i in 0..32 {
+                let high = (block[2 + i / 8] >> (i % 8)) & 1;
+                let low = (block[6 + i % 16] >> (4 * (i / 16))) & 15;
+                weights.push((f32::from(high * 16 + low) - 16.0) / 64.0);
+            }
+        }
         Self {
             cols,
             blocks,
@@ -291,8 +300,8 @@ impl Tiny {
         });
         let encoder = EncoderWeights {
             layout,
-            conv1: Plain::pack(compute, format, &[&conv1]),
-            conv2: Plain::pack(compute, format, &[&conv2]),
+            conv1: Plain::pack(compute, TestWeights::F32, &[&conv1]),
+            conv2: Plain::pack(compute, TestWeights::F32, &[&conv2]),
             positions: random.numbers(AUDIO_CONTEXT * STATE, 0.5, 0.0),
             layers: audio_layers
                 .iter()
@@ -343,13 +352,21 @@ impl Tiny {
         }
     }
 
-    /// What the encoder should give for a window of `positions` from frame `first`.
-    pub fn encode(&self, mel: &Mel, first: usize, positions: usize) -> Table {
+    /// What the encoder should give for a window of `positions` from frame `first`, over the sound
+    /// of the encoder's tests: 15 frames of noise, then silence.
+    pub fn encode(&self, first: usize, positions: usize) -> Table {
+        let sound = noise(15 * BINS, 77);
         let frames: Table = (first..first + 2 * positions)
             .map(|frame| {
-                let mut row = vec![0.0; BINS];
-                mel.after(Frames::new(frame)).copy_to(&mut row);
-                row.into_iter().map(f64::from).collect()
+                if frame < 15 {
+                    sound[frame * BINS..(frame + 1) * BINS]
+                        .iter()
+                        .copied()
+                        .map(f64::from)
+                        .collect()
+                } else {
+                    vec![-1.25_f64; BINS]
+                }
             })
             .collect();
         let mut x = convolve(&self.conv1, &frames, 1);

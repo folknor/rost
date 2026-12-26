@@ -1,3 +1,4 @@
+use std::io::{Read, Seek};
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::path::Path;
@@ -95,7 +96,15 @@ impl Engine {
     /// [`source`](std::error::Error::source) says what is wrong.
     pub fn load(path: &Path, options: &EngineOptions) -> Result<Self> {
         let isa = options.level.map_or_else(|| Ok(Isa::detect()), Isa::new)?;
-        let file = loader::open(path)?;
+        Self::build(loader::open(path)?, isa, options)
+    }
+
+    /// `isa` is the level that `options` ask for, checked before the file was opened.
+    fn build(
+        file: loader::ModelFile<'_, impl Read + Seek>,
+        isa: Isa,
+        options: &EngineOptions,
+    ) -> Result<Self> {
         let threads = options.threads.unwrap_or_else(physical_cores);
         let compute = Compute::new(isa, threads)?;
         let model = loader::build(

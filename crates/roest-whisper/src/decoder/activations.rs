@@ -31,6 +31,8 @@ fn part(buffer: &mut Vec<f32>, len: usize) -> &mut [f32] {
 enum Streams<T> {
     One([T; 1]),
     Two([T; 2]),
+    // The batch API accepts arbitrary slices. Keep larger batches working
+    // when callers group more than one recovery pair.
     Many(Vec<T>),
 }
 
@@ -54,6 +56,14 @@ impl<T> Streams<T> {
             Self::Two(two) => two,
             Self::Many(all) => all,
         }
+    }
+}
+
+#[test]
+fn batches_keep_stream_order_across_the_stack_limit() {
+    for n in 1..=4 {
+        let streams = Streams::collect(0..n);
+        assert_eq!(streams.as_slice(), (0..n).collect::<Vec<_>>());
     }
 }
 

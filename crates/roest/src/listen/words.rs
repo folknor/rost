@@ -185,25 +185,22 @@ mod tests {
 
     /// Hey Jarvis, with a threshold that every score reaches, so that exactly
     /// the first after a reset rises. Also gives the samples up to that one.
-    fn jarvis() -> Option<(WakeWords, usize)> {
+    fn jarvis() -> (WakeWords, usize) {
         let dir = fixtures::model_dir();
-        let front_end = fixtures::front_end(&dir)?;
-        let bytes = fixtures::model(&dir, fixtures::JARVIS)?;
-        // Only missing files may skip a test.
+        let front_end = fixtures::front_end(&dir);
+        let bytes = fixtures::model(&dir, fixtures::JARVIS);
         let Some(threshold) = crate::Probability::new(0.0) else {
             panic!("zero is a probability");
         };
         let word = Word::from_bytes("jarvis", &bytes, threshold).expect("classifier");
         let first = FrontEnd::FIRST_EMBEDDING_SAMPLES + (word.window() - 1) * HOP;
-        Some((WakeWords::new(front_end, Words::wake_only(word)), first))
+        (WakeWords::new(front_end, Words::wake_only(word)), first)
     }
 
     #[test]
     #[ignore = "requires the openWakeWord v0.5.1 files"]
     fn word_held_across_a_front_end_error_only_rises_again_after_reset() {
-        let Some((mut words, first)) = jarvis() else {
-            return;
-        };
+        let (mut words, first) = jarvis();
         let audio = vec![0.0; first];
         assert!(words.process(&audio, |_, _| {}).wake);
         let mut failed = false;
@@ -230,9 +227,7 @@ mod tests {
     #[test]
     #[ignore = "requires the openWakeWord v0.5.1 files"]
     fn word_faults_preserve_both_sides_of_a_gap() {
-        let Some((mut words, first)) = jarvis() else {
-            return;
-        };
+        let (mut words, first) = jarvis();
         let mut audio = vec![0.0; first * 2 + 1];
         audio[first] = f32::NAN;
         let mut base = StreamPosition::START;
@@ -284,9 +279,7 @@ mod tests {
         let mut one_way = None;
         // Smaller than a hop, as captured, across several hops, and all at once.
         for size in [160, crate::vad::FRAME_SAMPLES, 2003, audio.len()] {
-            let Some((mut words, first)) = jarvis() else {
-                return;
-            };
+            let (mut words, first) = jarvis();
             let (mut times, mut rises, mut scores) = (Vec::new(), Vec::new(), Vec::new());
             for chunk in audio.chunks(size) {
                 words.process(chunk, |_, event| {
@@ -323,9 +316,7 @@ mod tests {
     #[test]
     #[ignore = "requires the openWakeWord v0.5.1 files"]
     fn word_scores_follow_the_callers_clock_across_resets() {
-        let Some((mut words, first)) = jarvis() else {
-            return;
-        };
+        let (mut words, first) = jarvis();
         let audio = vec![0.0; first + HOP + 13];
 
         words.process(&audio[..7], |_, _| {});

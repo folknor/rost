@@ -50,9 +50,7 @@ fn word_repeated_opset() {
 }
 
 fn rejects(change: impl FnOnce(&mut Model<'_>)) {
-    let Some(bytes) = model(&model_dir(), JARVIS) else {
-        return;
-    };
+    let bytes = model(&model_dir(), JARVIS);
     let mut model = Model::read(&bytes).expect("model");
     assert_eq!(Classifier::from_model(&model).expect("Jarvis").window(), 16);
     change(&mut model);

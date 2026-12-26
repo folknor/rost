@@ -41,8 +41,12 @@ jobs:
       - name: Test the workspace
         run: cargo test --locked --workspace --all-features
 
-      - name: Compare VAD and wake words with ONNX Runtime
+      - name: Run the tests of roest that need the models
         run: cargo test --locked -p roest --all-features --lib -- --ignored
+
+      # The medium and large models are not downloaded.
+      - name: Load the small Whisper model and check its weights
+        run: cargo test --locked -p roest-whisper --all-features --lib -- --ignored --exact loader::tests::the_norwegian_model_loads_small
 
       # One at a time, because crates built together share their features. The manifest has the list.
       - name: Build and test each feature of roest alone

@@ -47,8 +47,8 @@ The three crates share one version. Before 1.0 the API can change in any release
 - Memory that runs out while the weights are packed is `ModelError::Allocation`, and no longer ends the program.
 - `OptionError::PromptLength` gives the fewest tokens the text can have if it is too long however it is split.
 - The feature `bench`, which is not for programs, no longer gives out matrices, caches and single operations.
-  `bench::Compute::measure` runs one of a fixed set of cases instead. `bench::set_tail_policy` returns false for a
-  threshold it does not take, and no longer panics.
+  `bench::Compute::measure` runs one of a fixed set of cases instead. `bench::load` and `bench::Model` are gone.
+  `bench::set_tail_policy` returns false for a threshold it does not take, and no longer panics.
 
 ### roest
 

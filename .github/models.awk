@@ -1,4 +1,4 @@
-# Validate the whole manifest before CI writes any files. Some tests skip absent models.
+# Validate the whole manifest before CI writes any files.
 BEGIN { FS = "\t" }
 { sub(/\r$/, "") }
 $1 == "# role" { next }

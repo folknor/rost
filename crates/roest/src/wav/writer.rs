@@ -187,31 +187,32 @@ impl<F: RecordingFile> Drop for Recording<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures::TestFolder;
     use std::path::PathBuf;
 
-    struct Fixture(PathBuf);
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            std::fs::remove_file(&self.0).ok();
+    struct Fixture(TestFolder);
+
+    impl Fixture {
+        fn path(&self) -> PathBuf {
+            self.0.path().join("dump.wav")
         }
     }
 
     fn recording(name: &str) -> io::Result<(Fixture, Writer)> {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join(format!("{name}-{}.wav", std::process::id()));
-        let file = File::create_new(&path)?;
-        Ok((Fixture(path), Writer::new(file)?))
+        let fixture = Fixture(TestFolder::new(name)?);
+        let file = File::create_new(fixture.path())?;
+        Ok((fixture, Writer::new(file)?))
     }
 
     #[test]
     fn dump_finalizes_at_the_riff_limit() -> io::Result<()> {
-        let (path, mut dump) = recording("limit")?;
+        let (fixture, mut dump) = recording("limit")?;
         // Simulate the preceding samples without writing a multi-gigabyte fixture.
         dump.0.samples_written = MAX_MONO_SAMPLES - 1;
         dump.write_samples(&[1.0, -1.0])?;
         assert!(matches!(dump.0.state, State::Full));
         dump.write_samples(&[0.0])?;
-        let bytes = crate::input::read(&path.0, 46)?;
+        let bytes = crate::input::read(&fixture.path(), 46)?;
         assert_eq!(bytes.len(), 46);
         assert_eq!(bytes[4..8], (u32::MAX - 1).to_le_bytes());
         assert_eq!(bytes[40..44], (MAX_MONO_SAMPLES * 2).to_le_bytes());
@@ -221,7 +222,7 @@ mod tests {
 
     #[test]
     fn dump_recovers_complete_samples_after_a_partial_write() -> io::Result<()> {
-        let (path, mut dump) = recording("partial")?;
+        let (fixture, mut dump) = recording("partial")?;
         let State::Open(writer) = &mut dump.0.state else {
             return Err(io::Error::other("expected open dump"));
         };
@@ -231,10 +232,10 @@ mod tests {
         assert!(dump.write_samples(&[]).is_err());
         assert!(dump.finish().is_err());
 
-        let bytes = crate::input::read(&path.0, 46)?;
+        let bytes = crate::input::read(&fixture.path(), 46)?;
         assert_eq!(bytes.len(), 46);
         assert_eq!(bytes[..44], wav_header(1));
-        let samples = crate::wav::read(&path.0).map_err(io::Error::other)?;
+        let samples = crate::wav::read(&fixture.path()).map_err(io::Error::other)?;
         assert_eq!(samples, [crate::audio::from_pcm16(i16::MAX)]);
         assert_eq!(bytes[44..], i16::MAX.to_le_bytes());
         Ok(())
@@ -242,13 +243,13 @@ mod tests {
 
     #[test]
     fn reject_append_and_displaced_cursor() -> io::Result<()> {
-        let (path, writer) = recording("position")?;
+        let (fixture, writer) = recording("position")?;
         writer.finish()?;
-        assert!(Writer::new(File::options().write(true).open(&path.0)?).is_err());
-        let mut file = File::create(&path.0)?;
+        assert!(Writer::new(File::options().write(true).open(fixture.path())?).is_err());
+        let mut file = File::create(fixture.path())?;
         file.seek(io::SeekFrom::Start(1))?;
         assert!(Writer::new(file).is_err());
-        assert!(Writer::new(File::options().append(true).open(&path.0)?).is_err());
+        assert!(Writer::new(File::options().append(true).open(fixture.path())?).is_err());
         Ok(())
     }
 

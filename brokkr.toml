@@ -205,9 +205,27 @@ region = "code"
 pattern = '(?i)cbf2_?9ce4'
 message = "Use roest::fnv1a for reproducible FNV-1a fingerprints"
 
+# One owner in each crate finds the installed models, for wake words, VAD and Whisper alike. The rest
+# asks it. config.rs is the program's own default, not a test's.
 [[textlint]]
 name = "model-tests-use-directory-overrides"
-paths = ["crates/roest/src/wake/fixtures.rs", "crates/roest/src/listen/words.rs", "crates/roest/src/wake/tests.rs", "crates/roest/src/vad/silero.rs"]
+paths = ["crates/**/*.rs"]
+exclude = [
+  "crates/roest/src/fixtures.rs",
+  "crates/roest-whisper/src/loader/tests.rs",
+  "crates/rost-bench/src/main.rs",
+  "crates/roest-dictation/src/config.rs",
+]
 multiline = true
-pattern = 'env!\("CARGO_MANIFEST_DIR"\)\s*,\s*"/(?:\.\./)*models/(?:wake_word|vad)\b|models/(?:wake_word|vad)/[^"\s]+\.onnx'
-message = "Resolve ONNX fixtures from the overridable test model directory"
+pattern = '(?:\.\./)+models\b|\bjoin\(\s*"models/|models/(?:wake_word|vad)/[^"\s]+\.onnx|\bvar_os\(\s*"ROST_TEST_\w+_MODEL_DIR"'
+message = "Get the model folder from the helper of this crate, which ROST_TEST_WAKE_MODEL_DIR, ROST_TEST_VAD_MODEL_DIR and ROST_TEST_STT_MODEL_DIR override"
+
+# Cargo owns target, and the sources may be read-only. Reading from the sources is fine. This knows
+# the ways it has been done before, not every way there is.
+[[textlint]]
+name = "tests-write-in-the-test-folder"
+paths = ["crates/**/*.rs"]
+exclude = ["crates/roest/src/fixtures.rs", "crates/roest-dictation/src/lib.rs"]
+multiline = true
+pattern = '(?:\.\./)+target["/]|\btemp(?:dir|file)(?:_in)?\(|\btemp_dir\(|"CARGO_MANIFEST_DIR"\)\)?\s*\.join\(\s*&?format!|\b(?:write|create\w*)\(\s*&?(?:std::path::)?Path(?:Buf)?::(?:new|from)\(env!\("CARGO_MANIFEST_DIR"'
+message = "Keep test data in memory, or write in a folder from TestFolder in roest or test_folder in roest-dictation"

@@ -58,7 +58,12 @@ impl SoundClip {
 
 /// The samples, averaged over the channels, and their rate.
 fn decode(path: &Path) -> Result<(Vec<f32>, u32)> {
-    let file = Cursor::new(roest::input::read(path, MAX_CLIP_BYTES).context("Failed to read it")?);
+    let bytes = roest::input::read(path, MAX_CLIP_BYTES).context("Failed to read it")?;
+    decode_bytes(path, bytes)
+}
+
+fn decode_bytes(path: &Path, bytes: Vec<u8>) -> Result<(Vec<f32>, u32)> {
+    let file = Cursor::new(bytes);
     let stream = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
     let mut hint = Hint::new();
     if let Some(extension) = path.extension().and_then(|e| e.to_str()) {
@@ -138,12 +143,10 @@ mod tests {
 
     #[test]
     fn stereo_files_become_mono_at_their_own_rate() -> Result<()> {
-        let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
-        let path = folder.path().join("wake.wav");
-        std::fs::write(&path, wav(2, 44_100, &[16384, 0, -16384, -16384]))?;
-        let clip = SoundClip::load(&path)?;
-        assert_eq!(clip.sample_rate, 44_100);
-        assert_eq!(clip.samples, [0.25, -0.5]);
+        let bytes = wav(2, 44_100, &[16384, 0, -16384, -16384]);
+        let (samples, rate) = decode_bytes(Path::new("wake.wav"), bytes)?;
+        assert_eq!(rate, 44_100);
+        assert_eq!(samples, [0.25, -0.5]);
         Ok(())
     }
 
@@ -170,23 +173,20 @@ mod tests {
 
     #[test]
     fn oversized_wake_sound_is_refused() -> Result<()> {
-        let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
-        let path = folder.path().join("wake.wav");
+        let path = Path::new("wake.wav");
         let mut samples = vec![0; 8_000 * MAX_CLIP_SECONDS];
-        std::fs::write(&path, wav(1, 8_000, &samples))?;
-        let (decoded, _) = decode(&path)?;
+        let (decoded, _) = decode_bytes(path, wav(1, 8_000, &samples))?;
         assert_eq!(decoded.len(), samples.len());
 
         samples.push(0);
-        std::fs::write(&path, wav(1, 8_000, &samples))?;
-        let error = decode(&path).expect_err("oversized wake sound");
+        let error = decode_bytes(path, wav(1, 8_000, &samples)).expect_err("oversized wake sound");
         assert!(error.is::<ClipTooLarge>(), "{error:#}");
         Ok(())
     }
 
     #[test]
     fn wake_sound_must_be_a_bounded_regular_file() -> Result<()> {
-        let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let folder = crate::test_folder()?;
         let path = folder.path().join("large.wav");
         std::fs::File::create(&path)?.set_len(MAX_CLIP_BYTES as u64 + 1)?;
         for (input, kind) in [
@@ -199,16 +199,18 @@ mod tests {
                 .context("I/O error")?;
             assert_eq!(cause.kind(), kind);
         }
+        folder.close()?;
         Ok(())
     }
 
     #[test]
     fn other_files_are_refused() -> Result<()> {
-        let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let folder = crate::test_folder()?;
         let path = folder.path().join("wake.wav");
         std::fs::write(&path, b"not a sound at all")?;
         assert!(SoundClip::load(&path).is_err());
         assert!(SoundClip::load(&folder.path().join("missing.wav")).is_err());
+        folder.close()?;
         Ok(())
     }
 }

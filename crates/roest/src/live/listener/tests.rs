@@ -51,7 +51,6 @@ struct Script {
     live: LiveListener,
     scores: std::sync::mpsc::Sender<(Heard, Score)>,
     events: Vec<ListenerEvent>,
-    refuse_pieces: bool,
     frames: usize,
 }
 
@@ -66,7 +65,6 @@ impl Script {
             live: LiveListener::new(listener, Some(PreviewPolicy::default().agreement)),
             scores,
             events: Vec::new(),
-            refuse_pieces: false,
             frames: 0,
         }
     }
@@ -87,10 +85,7 @@ impl Script {
         self.scores.send((heard, score)).expect("listener");
         self.live
             .process(&[self.frames as f32; FRAME_SAMPLES], |event| {
-                let accepted =
-                    !(self.refuse_pieces && matches!(event, ListenerEvent::Piece { .. }));
                 self.events.push(event);
-                accepted
             });
         self.frames += 1;
     }
@@ -208,10 +203,9 @@ fn a_submit_word_on_the_frame_after_the_cut_ends_the_rest() {
 }
 
 #[test]
-fn a_refused_piece_drops_the_dictation_before_the_next_frame() {
+fn cancelling_after_a_piece_revokes_the_pending_final() {
     let probabilities = pause_at_400(PIECE_FRAMES);
     let mut script = Script::new();
-    script.refuse_pieces = true;
     script.wake();
     script.feed(&probabilities[..PIECE_FRAMES - 1]);
     let candidate = script.live.job().expect("the likely cut");
@@ -219,6 +213,8 @@ fn a_refused_piece_drops_the_dictation_before_the_next_frame() {
     assert_eq!(frames(&candidate.range()), "0-410");
     script.feed(&probabilities[PIECE_FRAMES - 1..]);
     assert_eq!(script.piece_events(), vec![0..410 * FRAME_SAMPLES]);
+    let id = script.live.active().expect("active after the cut");
+    assert!(script.live.cancel(id));
     assert!(script.live.active().is_none());
     assert!(candidate.cancelled());
     script.live.complete(candidate.answer("late".into()));
@@ -226,7 +222,6 @@ fn a_refused_piece_drops_the_dictation_before_the_next_frame() {
     assert!(script.live.job().is_none());
     // No more audio of it reaches anything, and the next wake starts afresh.
     script.feed(&[SPEECH]);
-    script.refuse_pieces = false;
     script.wake();
     script.feed(&[SPEECH; 20]);
     let preview = script.live.job().expect("a new dictation");
@@ -550,10 +545,7 @@ fn the_public_loop_divides_chunked_audio_and_keeps_the_tail_at_a_loss() {
         .collect();
     let mut events = Vec::new();
     for chunk in audio.chunks(333) {
-        live.process(chunk, |event| {
-            events.push(event);
-            true
-        });
+        live.process(chunk, |event| events.push(event));
     }
     let id = live.active().expect("first dictation");
     assert_eq!(id.get(), 1);

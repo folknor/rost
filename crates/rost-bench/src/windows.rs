@@ -18,11 +18,12 @@ use clap::ValueEnum;
 use roest::live::{Decoders, Dictation, Settings, Source, Update};
 use roest::transcribe::{Cleaner, Note, PieceText};
 use roest::vad::{FRAME_SAMPLES, Score, Silero, Threshold, Verdict};
+use roest::wav;
 use roest_whisper::{Cancel, Engine, EngineOptions, SAMPLE_RATE, bench};
 
 use crate::cli::{self, Tail};
 use crate::out::say;
-use crate::{report, wav};
+use crate::report;
 
 /// Audio kept on either side of the speech in a part, in detector frames: 256 ms.
 const ROLL: usize = 8;

@@ -68,37 +68,27 @@ impl<'a> Decoder<'a> {
                 *text = Some(compute.beam_cache(max_beams, layers, shape));
             }
         }
-        let decoder = Self {
+        let mut decoder = Self {
             weights,
             compute,
             storage,
             audio_cache,
         };
-        decoder.next_window(audio, cancel)
-    }
-
-    /// Goes on to another window, with the buffers of this one. No text is live until the next
-    /// [`TokenModel::prefill`].
-    ///
-    /// It takes the decoder, so that none is left with the audio of half a window if this fails.
-    ///
-    /// `audio` is as for [`Self::new`].
-    pub fn next_window(mut self, audio: &EncoderState, cancel: Cancel<'_>) -> Result<Self> {
-        self.storage.rows.clear();
-        self.text().reset();
+        decoder.storage.rows.clear();
+        decoder.text().reset();
         audio
             .finish(
-                self.compute,
-                self.weights,
-                self.audio_cache,
-                &mut self.storage.cross,
+                decoder.compute,
+                decoder.weights,
+                decoder.audio_cache,
+                &mut decoder.storage.cross,
                 cancel,
             )
             .map_err(|error| match error {
                 crate::Error::NonFiniteAudio => crate::Error::NonFiniteProjection,
                 other => other,
             })?;
-        Ok(self)
+        Ok(decoder)
     }
 
     fn text(&mut self) -> &mut BeamCache {

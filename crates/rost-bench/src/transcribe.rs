@@ -4,13 +4,13 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::ValueEnum;
 use roest::transcribe::policy;
+use roest::wav;
 use roest_whisper::{AudioContext, BeamWidth, ContextLength, Positions, Prompt, TranscribeOptions};
 
 use crate::cli::{self, Cache, Switch, Weights, Window};
 use crate::engine::{self, Run};
 use crate::out::say;
 use crate::report::{self, micros};
-use crate::wav;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -243,7 +243,7 @@ mod tests {
         let best = KernelLevel::detect();
         for level in KernelLevel::ALL.into_iter().take_while(|&l| l <= best) {
             let engine = Engine::load(
-                &root.join("models/stt/nb-whisper-small-q5_0.bin"),
+                &crate::test_model(),
                 &EngineOptions {
                     level: Some(level),
                     ..EngineOptions::default()

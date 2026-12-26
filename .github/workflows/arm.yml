@@ -29,7 +29,7 @@ jobs:
       - name: Test the libraries and the program
         run: cargo test --locked -p roest-whisper -p roest -p roest-dictation --all-features
 
-      - name: Compare VAD and wake words with ONNX Runtime
+      - name: Run the tests of roest that need the models
         run: cargo test --locked -p roest --all-features --lib -- --ignored
 
       - name: Transcribe with the program

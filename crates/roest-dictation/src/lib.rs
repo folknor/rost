@@ -242,7 +242,7 @@ fn finish(parsed: std::result::Result<Cli, clap::Error>) -> std::process::ExitCo
             };
         }
     };
-    let result = execute(cli);
+    let result = execute(&cli);
     match report::check().and(result) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -253,35 +253,37 @@ fn finish(parsed: std::result::Result<Cli, clap::Error>) -> std::process::ExitCo
     }
 }
 
-fn execute(cli: Cli) -> Result<()> {
+fn execute(cli: &Cli) -> Result<()> {
     let stop = Stop::new(Arc::default());
     signals::install(&stop)?;
     let quiet = matches!(cli.command, Some(Command::LiveTest { quiet: true }));
     let microphone = matches!(cli.command, None | Some(Command::LiveTest { .. }));
     let _log = init_tracing(if quiet { "warn" } else { "info" }, microphone)?;
 
-    if matches!(cli.command, Some(Command::Devices)) {
-        for device in devices::list_devices()? {
-            report::line(format_args!("{device}"));
-            report::check()?;
-        }
-        return Ok(());
-    }
-    let config = Config::load(cli.config.as_deref())?;
-    // Name a missing section before any model or recording is read.
-    config.validate_for(cli.command.as_ref())?;
-    match cli.command {
-        Some(Command::Transcribe { path }) => commands::transcribe::run_transcribe(&path, &config),
+    let load = || -> Result<Config> {
+        let config = Config::load(cli.config.as_deref())?;
+        // Name a missing section before any model or recording is read.
+        config.validate_for(cli.command.as_ref())?;
+        Ok(config)
+    };
+    match &cli.command {
+        Some(Command::Transcribe { path }) => commands::transcribe::run_transcribe(path, &load()?),
         Some(Command::ProbeWakeword { path }) => {
-            commands::probe::run_probe_wakeword(&path, config.words()?)
+            commands::probe::run_probe_wakeword(path, load()?.words()?)
         }
-        Some(Command::ProbeVad { path }) => commands::probe::run_probe_vad(&path, config.vad()?),
+        Some(Command::ProbeVad { path }) => commands::probe::run_probe_vad(path, load()?.vad()?),
         Some(Command::ProbeDictation { path, show_text }) => {
-            commands::probe::run_probe_dictation(&path, show_text, &config)
+            commands::probe::run_probe_dictation(path, *show_text, &load()?)
         }
-        Some(Command::LiveTest { .. }) => live_test::run(&config, &stop),
-        Some(Command::Devices) => unreachable!("devices needs no config"),
-        None => commands::run(&config, &stop),
+        Some(Command::LiveTest { .. }) => live_test::run(&load()?, &stop),
+        Some(Command::Devices) => {
+            for device in devices::list_devices()? {
+                report::line(format_args!("{device}"));
+                report::check()?;
+            }
+            Ok(())
+        }
+        None => commands::run(&load()?, &stop),
     }
 }
 
@@ -341,6 +343,24 @@ impl Drop for Stop {
     }
 }
 
+/// A new folder for one test. Close it at the end, so that a failed cleanup is seen.
+///
+/// `fixtures.rs` in `roest` has the same rule for that crate, which has no `tempfile`.
+#[cfg(test)]
+fn test_folder() -> std::io::Result<tempfile::TempDir> {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let base = if let Some(path) = env::var("ROST_TEST_DIR") {
+        PathBuf::from(path)
+    } else if manifest.join("../../brokkr.toml").try_exists()? {
+        manifest.join("../../target-tests")
+    } else {
+        // An unpacked crate has no workspace. Use the platform scratch directory.
+        return tempfile::tempdir();
+    };
+    std::fs::create_dir_all(&base)?;
+    tempfile::tempdir_in(base)
+}
+
 // An outer guard for test workers, independent of the deadlines under test.
 #[cfg(test)]
 const TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -360,7 +380,7 @@ mod tests {
 
     #[test]
     fn both_microphone_commands_check_models_before_opening_a_device() -> Result<()> {
-        let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let folder = crate::test_folder()?;
         let path = folder.path().join("config.toml");
         std::fs::write(
             &path,
@@ -388,6 +408,7 @@ mod tests {
                 "{error:#}"
             );
         }
+        folder.close()?;
         Ok(())
     }
 

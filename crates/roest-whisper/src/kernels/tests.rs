@@ -4,20 +4,7 @@ use std::num::NonZeroUsize;
 
 use super::*;
 
-/// Numbers from -1 to 1 that look random and are always the same.
-pub(crate) fn noise(count: usize, seed: u32) -> Vec<f32> {
-    let mut state = seed.wrapping_mul(2_654_435_761) | 1;
-    (0..count)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            let [_, _, low, high] = state.to_le_bytes();
-            // Map the signed high word to [-1, 1) in exact steps of 1/32768.
-            f32::from(i16::from_le_bytes([low, high])) / 32768.0
-        })
-        .collect()
-}
+pub(crate) use crate::reference::{bits, noise};
 
 pub(crate) fn compute(isa: Isa, threads: usize) -> Compute {
     Compute::new(isa, NonZeroUsize::new(threads).expect("not zero")).expect("threads start")
@@ -39,10 +26,6 @@ fn vector_levels() -> impl Iterator<Item = VectorIsa> {
 
 fn vectors() -> impl Iterator<Item = Isa> {
     vector_levels().map(Isa::Vector)
-}
-
-pub(crate) fn bits(x: &[f32]) -> Vec<u32> {
-    x.iter().map(|x| x.to_bits()).collect()
 }
 
 /// A layer whose q5_0 weights use every value, with scales of both signs that differ by block.

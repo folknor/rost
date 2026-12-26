@@ -1,10 +1,10 @@
 //! Single stages of the engine, to measure them. Only this project's own benchmarks need this, and it
 //! changes with the engine's internals: there is no promise that a later version has any of it.
 //!
-//! [`FirstWindow`] is a transcription up to its first token, and [`load`] reads a model without the
-//! rest of an engine. [`set_tail_policy`] and [`observe_windows`] are for comparing window
-//! boundaries. For kernels, [`Compute::measure`] prepares all operands together
-//! so that the shapes and layouts cannot disagree. The operands themselves stay private:
+//! [`FirstWindow`] is a transcription up to its first token. [`set_tail_policy`] and
+//! [`observe_windows`] are for comparing window boundaries. For kernels, [`Compute::measure`]
+//! prepares all operands together so that the shapes and layouts cannot disagree.
+//! The operands themselves stay private:
 //!
 //! ```compile_fail,E0432
 //! use roest_whisper::bench::Rows;
@@ -17,13 +17,11 @@
 mod kernel;
 
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::path::Path;
 
-use crate::{Engine, Frames, KernelLevel, Result, WeightFormat};
+use crate::{Engine, Frames, KernelLevel, Result};
 
 pub use crate::engine::FirstWindow;
 pub use crate::kernels::MatrixError;
-pub use crate::model::Model;
 pub use kernel::{Kernel, Timed};
 
 /// Compare the old boundaries (zero) with a strict threshold of 50, 100 or 300 frames.
@@ -46,27 +44,6 @@ pub fn set_tail_policy(engine: &mut Engine, below: Frames, force: bool) -> bool 
 /// previews and retries by the caller. Recovery halves are internal to their parent.
 pub fn observe_windows(engine: &mut Engine, observe: Option<fn(Frames, Frames, Frames)>) {
     engine.observe_window = observe;
-}
-
-/// Start, chosen span and depth of the pause in dB.
-pub type CutObserver = fn(Frames, Frames, Option<f32>);
-
-/// Called before decoding each window shortened by the tail policy, including forced cuts.
-/// Depth is the 90th percentile of 10 ms powers over the remaining audio relative to the
-/// mean power of the 200 ms centred on the cut. A quiet pause gives a positive depth,
-/// silence gives positive infinity and an unusable reference or power gives `None`.
-pub fn observe_cuts(engine: &mut Engine, observe: Option<CutObserver>) {
-    engine.tail.observe_cut = observe;
-}
-
-/// Pack a model for the selected kernel level without starting a transcription.
-pub fn load(
-    path: &Path,
-    compute: &Compute,
-    encoder_weights: WeightFormat,
-    decoder_weights: WeightFormat,
-) -> Result<Model> {
-    crate::loader::load(path, &compute.0, encoder_weights, decoder_weights)
 }
 
 /// A worker pool and a kernel level. Only fixed cases can supply work to this pool.

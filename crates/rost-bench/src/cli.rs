@@ -284,8 +284,7 @@ mod tests {
     #[test]
     #[ignore = "needs models/stt/nb-whisper-small-q5_0.bin"]
     fn the_stored_word_list_fits_the_model_after_tokenization() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let model = root.join("models/stt/nb-whisper-small-q5_0.bin");
+        let model = crate::test_model();
         let engine = Engine::load(&model, &roest_whisper::EngineOptions::default()).expect("model");
         let config = bench_config();
         let words = config["data"]["prompts"]["words"]["text"]
