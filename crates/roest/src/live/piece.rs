@@ -6,8 +6,8 @@ use roest_whisper::GrowingClip;
 use super::job::{Job, JobInfo, Pending, Request};
 use crate::transcribe::PieceText;
 
-/// A final search can start on a predicted boundary. Its result only
-/// becomes publishable when the listener confirms that exact range.
+/// A final search can start on a predicted boundary. It can supply tentative
+/// text in a pause, and becomes final only when the listener confirms that exact range.
 pub(super) struct Piece {
     pub range: Range<usize>,
     state: State,

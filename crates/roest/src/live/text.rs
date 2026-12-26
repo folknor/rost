@@ -21,7 +21,7 @@ pub(super) struct TextState {
     /// The text of those, as a view without anything tentative.
     committed: Snapshot,
     preview: Preview,
-    /// Finals of the growing piece begun on a guess of where it ends, never published on
+    /// Finals of the growing piece begun on a guess of where it ends, never committed on
     /// that alone. One for each range, whether that is the guess for an end, for a cut or for
     /// both. Only what is wanted now is worked on, but what is done stays until the piece is
     /// cut: a pause that was not the end can later be where the cut falls.
@@ -36,6 +36,8 @@ pub(super) struct TextState {
     pause_owed: bool,
     /// Whether it was silent long enough for an end at the last frame.
     paused: bool,
+    /// Only this exact prediction can replace previews in the current pause.
+    pause_end: Option<Range<usize>>,
     submit: bool,
     /// None disables preview jobs. Piece cuts and speculation are independent.
     preview_wait: Option<Frames>,
@@ -60,6 +62,7 @@ impl TextState {
             preview_owed: false,
             pause_owed: false,
             paused: false,
+            pause_end: None,
             submit,
             preview_wait,
             shown: None,
@@ -104,6 +107,14 @@ impl TextState {
         // If it stays silent, does the recording end before the piece is cut?
         let ends_first = silence_left.map(|left| left <= boundary.frames_left());
         let end = boundary.possible_end(self.submit);
+        let pause_end = end
+            .clone()
+            .filter(|_| paused && self.preview_wait.is_some());
+        if self.pause_end != pause_end {
+            self.pause_end = pause_end;
+            // A search for a cut may have finished before this pause.
+            self.show_pause();
+        }
         let cut = boundary.possible_cut();
         // A cut that is near comes unless the recording ends, while most of what follows a
         // short gap is not the submit word.
@@ -137,13 +148,27 @@ impl TextState {
         }
     }
 
+    fn show_pause(&mut self) {
+        if let Some(range) = &self.pause_end
+            && let Some(piece) = self.predictions.iter().find(|p| p.range == *range)
+            && let Some(PieceText::Text(text)) = piece.result()
+        {
+            self.preview.pause(range.clone(), text);
+        }
+    }
+
     // A forced boundary can split a word. The final contract calls for
     // independent non-overlapping pieces even when a whole long decode
     // would choose other words. On npsc-long at beam 5, small had 16
     // word errors either way and medium had 15 whole, 17 in pieces.
     // One clip cannot justify changing the cut or stitching the texts.
     fn seal(&mut self, boundary: &Boundary, Sealed { range, kind }: Sealed) {
-        self.preview = Preview::default();
+        self.pause_end = None;
+        if boundary.ended() {
+            self.preview = Preview::default();
+        } else {
+            self.preview.cut(boundary);
+        }
         self.preview_owed = false;
         self.pause_owed = false;
         self.paused = false;
@@ -237,7 +262,7 @@ impl TextState {
     /// nothing to gain from keeping an interrupted one to go on with.
     pub fn guess(&mut self, boundary: &Boundary) -> Option<Job> {
         let owed = if self.paused {
-            self.pause_owed
+            self.pause_owed && self.preview_wait.is_some() && self.preview.needs_tail(boundary)
         } else {
             self.preview_owed
         };
@@ -291,6 +316,9 @@ impl TextState {
                         .find(|piece| piece.matches(&request))
                     {
                         piece.complete(result.map(|cleaned| cleaned.text));
+                        if state.pause_end.as_ref() == Some(&request.range) {
+                            state.show_pause();
+                        }
                         state.resolve();
                         return;
                     }
@@ -332,7 +360,7 @@ impl TextState {
         let waiting = self.pieces.get(self.resolved);
         // Several cuts can pass before the worker catches up. Only the
         // published view tells us what needs replacing. A quiet cut
-        // leaves no piece, but can still reset the preview over speech.
+        // leaves no piece, but can still divide a preview window.
         if let Some(shown) = &self.shown
             && let Some(Range { end, .. }) = shown.tentative_range
             && (self.preview.missing(end, boundary)

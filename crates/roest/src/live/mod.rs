@@ -56,16 +56,21 @@
 //!   After 8 s it starts fresh even without a pause. A worker catching up decodes at most
 //!   10 s per preview. Fast guesses may wait for a second reading, by default up to
 //!   the first result covering another eight frames. See [`PreviewPolicy`].
-//!   A preview that fails is not repeated on the same audio. The next one covers more, or
-//!   goes on after it if the worker is catching up. Each window skipped this way leaves an offset
-//!   in [`Snapshot::tentative_gaps`] until the piece is replaced, and [`Snapshot::tentative_with`]
+//!   Once a preview has heard three frames of unbroken silence, further silence
+//!   alone does not refresh it. A preview that fails is not repeated on the same audio.
+//!   The next one covers more, or goes on after it if the worker is catching up.
+//!   Each skipped window leaves an offset in [`Snapshot::tentative_gaps`] until
+//!   a new result replaces that part of the text, and [`Snapshot::tentative_with`]
 //!   marks it. The gap is known when the next window starts, so it can show from the update
 //!   after that. At either kind of rollover the display keeps the visible guess and discards
 //!   unconfirmed corrections. In a pause of 1.2 s the last guess is shown without waiting, since
-//!   more silence gives no other.
-//!   All of it can change at the final decode.
-//!   When a cut falls inside that text, the display holds it until the cut and the
-//!   remaining speech have replacement text or the recording ends.
+//!   more silence gives no other. A successful final search for that pause replaces
+//!   the previews as tentative text. If speech resumes, previews continue after it.
+//!   All of it can change when the piece ends.
+//!   At a cut, whole windows to its right can be reused. Speech between the cut
+//!   and those windows gets a preview of its own if it fits, with a gap on failure.
+//!   Otherwise previews start over. The display holds the old text until the cut
+//!   and remaining speech have replacements or the recording ends.
 //! - Nothing is shown before the detector has heard speech. That does not decide the final text.
 //! - Without previews ([`Decoders::new`]), only committed text is shown. The final text is the same.
 
@@ -109,7 +114,7 @@ pub struct Snapshot {
     /// Where in `tentative` words are missing because their preview failed, as
     /// byte offsets in order. The final text is not affected by these.
     pub tentative_gaps: Vec<usize>,
-    /// Sample span from the first to the last preview window contributing text or
+    /// Sample span from the first to the last tentative result contributing text or
     /// a gap, relative to the recording. Windows may skip silence between them.
     pub tentative_range: Option<Range<usize>>,
 }

@@ -6,15 +6,21 @@ use crate::segmentation::Boundary;
 use crate::transcribe::join;
 use crate::vad::Frames;
 
+/// A rolled window or a finished search in a pause. None marks a failed window.
+/// Keep sample boundaries even for empty answers so a cut can reuse whole windows.
+struct Span {
+    range: Range<usize>,
+    text: Option<String>,
+}
+
 /// Consecutive, disjoint previews of a single growing piece. Keep the text
 /// before the window for display only. Scheduling follows the latest
 /// decode, even while the reader still sees an earlier version.
 #[derive(Default)]
 pub(super) struct Preview {
-    prefix: String,
-    /// Where in `prefix` a window was passed over, as byte offsets in order.
-    gaps: Vec<usize>,
-    prefix_range: Range<usize>,
+    prefix: Vec<Span>,
+    /// Speech between a cut and the first surviving window.
+    repair: Option<Range<usize>>,
     tail: String,
     visible: String,
     // Coverage includes decodes that returned no text.
@@ -33,12 +39,52 @@ impl Preview {
     /// A cut can leave more than one preview window after it. Keep the
     /// earlier display until all the speech it covered has a replacement.
     pub fn missing(&self, through: usize, boundary: &Boundary) -> bool {
-        boundary.has_speech(&(self.visible_end..through))
+        self.repair.is_some() || boundary.has_speech(&(self.visible_end..through))
     }
 
-    /// No text and no gap comes before the current window.
-    fn at_start(&self) -> bool {
-        self.prefix.is_empty() && self.gaps.is_empty()
+    /// An untimed window has no safe word boundary inside it. Keep everything
+    /// wholly to the right and decode just the uncovered speech before it.
+    /// Never guess how many repeated words belonged to the cut.
+    pub fn cut(&mut self, boundary: &Boundary) {
+        self.pending = None;
+        let start = boundary.open();
+        if self.from.start < start {
+            *self = Self::default();
+            return;
+        }
+        self.prefix.retain(|span| span.range.start >= start);
+        let first = self
+            .prefix
+            .first()
+            .map_or(self.from.start, |span| span.range.start);
+        let missing = start..first;
+        if boundary.has_speech(&missing) {
+            if !Boundary::fits_preview(&missing) {
+                // A sliver cannot stand alone, and a pause prediction
+                // can span more than a whole preview. Rebuild in order.
+                *self = Self::default();
+                return;
+            }
+            self.repair = Some(missing);
+        } else {
+            self.repair = None;
+        }
+    }
+
+    /// Replace even failed windows. If speech resumes, start after the
+    /// silence already heard by this search, never with the old greedy text.
+    pub fn pause(&mut self, range: Range<usize>, text: &str) {
+        let end = range.end;
+        *self = Self {
+            prefix: vec![Span {
+                range,
+                text: Some(text.to_owned()),
+            }],
+            from: end..end,
+            visible_end: end,
+            changed: true,
+            ..Self::default()
+        };
     }
 
     pub fn take_changed(&mut self) -> bool {
@@ -47,20 +93,26 @@ impl Preview {
 
     /// The text, the audio it covers and the offsets where words are missing.
     pub fn shown(&self) -> Option<(Range<usize>, String, Vec<usize>)> {
-        if self.at_start() && self.visible.is_empty() {
-            return None;
-        }
-        let mut text = self.prefix.clone();
-        join(&mut text, &self.visible);
-        // A window can skip silence. Its start stays fixed across corrections.
-        let mut range = self.prefix_range.clone();
-        if !self.visible.is_empty() {
-            if self.at_start() {
-                range.start = self.range.start;
+        let mut text = String::new();
+        let mut gaps = Vec::new();
+        let mut coverage: Option<Range<usize>> = None;
+        let prefix = self
+            .prefix
+            .iter()
+            .map(|span| (span.range.clone(), span.text.as_deref()));
+        let tail = (
+            self.range.start..self.visible_end,
+            Some(self.visible.as_str()),
+        );
+        for (range, words) in prefix.chain([tail]) {
+            match words {
+                Some("") => continue,
+                Some(words) => join(&mut text, words),
+                None => gaps.push(text.len()),
             }
-            range.end = self.visible_end;
+            coverage.get_or_insert(range.clone()).end = range.end;
         }
-        Some((range, text, self.gaps.clone()))
+        Some((coverage?, text, gaps))
     }
 
     pub fn matches(&self, request: &Request) -> bool {
@@ -69,20 +121,25 @@ impl Preview {
 
     // A new window cannot confirm a correction to an earlier one.
     fn freeze(&mut self) {
-        if !self.visible.is_empty() {
-            if self.at_start() {
-                self.prefix_range.start = self.range.start;
-            }
-            join(&mut self.prefix, &self.visible);
-            self.prefix_range.end = self.visible_end;
+        if !self.range.is_empty() {
+            self.prefix.push(Span {
+                range: self.range.start..self.visible_end,
+                text: Some(std::mem::take(&mut self.visible)),
+            });
+            self.range = 0..0;
         }
-        self.visible.clear();
         self.tail.clear();
     }
 
     pub fn complete(&mut self, range: Range<usize>, text: Option<String>, wait: Frames) {
         if let Some(mut pending) = self.pending.take() {
             pending.complete();
+        }
+        if let Some(repair) = self.repair.take() {
+            debug_assert_eq!(repair, range);
+            self.prefix.insert(0, Span { range, text });
+            self.changed = true;
+            return;
         }
         // Keep the last successful window for display. The owner asks for work
         // immediately, even without more audio, so remember what not to repeat.
@@ -117,6 +174,12 @@ impl Preview {
         self.range = range;
     }
 
+    /// Repairing an old window does not bring the speaker the last words.
+    /// A successful search for the end will cover that hole too.
+    pub fn needs_tail(&self, boundary: &Boundary) -> bool {
+        boundary.preview(&self.from).is_some()
+    }
+
     /// The next window to decode, and whether the one that failed is passed over for it.
     ///
     /// The same audio would fail the same way. A window that ends with
@@ -124,6 +187,9 @@ impl Preview {
     /// catch up never changes, so go on after it: its words are missing
     /// until the final, but the speaker sees the ones that follow.
     fn next(&self, boundary: &Boundary) -> Option<(Range<usize>, bool)> {
+        if let Some(range) = &self.repair {
+            return Some((range.clone(), false));
+        }
         let range = boundary.preview(&self.from)?;
         if self.failed.as_ref() == Some(&range) {
             Some((boundary.preview(&range)?, true))
@@ -149,13 +215,11 @@ impl Preview {
         let (range, passed) = self.next(boundary)?;
         if let Some(failed) = self.failed.take_if(|_| passed) {
             self.freeze();
-            if self.at_start() {
-                self.prefix_range.start = failed.start;
-            }
-            // Only a gap: which mark shows it is for the program to choose.
-            self.gaps.push(self.prefix.len());
+            self.prefix.push(Span {
+                range: failed.clone(),
+                text: None,
+            });
             self.changed = true;
-            self.prefix_range.end = failed.end;
             self.visible_end = failed.end;
             self.from = failed;
         }

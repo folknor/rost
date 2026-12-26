@@ -361,50 +361,21 @@ that is three audio passes and three prompt evaluations. Try sharing weight read
 parts while keeping lengths, convolution halos, positions and attention domains separate. The
 parent's encoder rows cannot be sliced. Its tokens could serve as proposals only.
 
-## PERF-017 - Live text transcribes old speech again and stalls at a cut
+## PERF-017 - Shorter revision windows during continuous speech and catch-up when behind
 
-Reported by live. High confidence, and the final can stay identical. Helps the program with live text only.
+With live text enabled, `Boundary::preview` still refreshes a growing window after as little as one
+frame of new speech. Until it rolls at 6 to 8 s, refreshing every 256 ms for 8.192 s encodes
+135.168 s of prefixes plus 64 s of margin. Try revising 2 to 3 s with a short overlap. Sweep margin
+and agreement wait on kdbrain first (see `notes/todo.md`). Judge by time to a correct stable word,
+churn and omissions. A shorter context can lose words and the margin and prompt cost work each time.
 
-**Bottleneck.** `Boundary::preview` starts at four frames, refreshes after one more, rolls after 6 s ending quiet or
-8 s, and limits catch-up to 9.984 s. The start is fixed in between, so every refresh repeats the prefix plus the 2 s
-margin. The agreement wait is a display rule and saves no computation. At 28 s a legal cut can leave 18.016 s
-already captured. `TextState::cut` drops the preview and keeps at most one held view, the full cut final has
-priority, and `Preview::missing` and `TextState::view` can hold back both the commit and the fresh tail until
-several decodes catch up. Another cut can overwrite the held view.
-
-**Redesign.** A tentative transcript indexed by sample: an immutable committed prefix, tentative spans with origin and
-overlap anchors, and a latest requested end. Spans survive cuts, and a cut only creates a final obligation. A final
-replaces what it owns and leaves everything to its right. Decode a revision window of about 2 to 3 s with a short
-left overlap, preferring quiet boundaries, and align token or word sequences at the seam. When behind, decode near
-the speaker first, mark the hole and fill it later. Keep one replaceable desired end per tail, dispatch by new
-speech, last visible change and expected service time, and let nearly finished useful guesses land. Cancelling on
-every frame guarantees starvation.
-
-**Payoff.** Refreshing every 256 ms over 8.192 s of speech encodes 135.168 s of prefixes plus 64 s of margin. A 3 s
-cap bounds it at 160 s before dropping redundant jobs. Near rollover, 8 + 2 against 3 + 2 halves positions and
-quarters attention pairs.
-
-**Risks.** Untimed previews do not locate words, so seams need alignment evidence or an occasional timestamped bridge.
-Repeated phrases, spelling, punctuation and split words widen the repair range. Never drop a repeated word merely
-because it is on both sides. The margin and prompt make tiny windows expensive, and too little context makes worse
-guesses. Judge by time to a correct stable word, churn and omissions.
-
-*Related:* `notes/todo.md` wants a sweep of preview margin and wait on kdbrain before shortening the window.
-
-## PERF-033 - A finished final of a pause is not shown until the dictation ends
-
-Reported by the work on starting the final in the pause. Helps the program with live text only.
-
-**Bottleneck.** In a pause the driver runs the final search over everything said so far, and it can finish well
-before the dictation is known to have ended. `TextState::view` in `crates/roest/src/live/text.rs` builds what is shown
-from the committed pieces and the preview alone, so the screen keeps the greedy preview until `Done`, with the better
-text already at hand.
-
-**Redesign.** Show the finished guess (`TextState::guess` and `Piece` in `crates/roest/src/live`) as tentative text in
-the pause. What follows when someone speaks on has to be designed together with the preview windows, so take it with
-PERF-017.
-
-**Risks.** A dropped guess would make shown words change back.
+A cut still waits for its final. When speech between the cut and the first surviving window
+cannot stand alone, or a long pause prediction straddles the cut, several windows may need
+rebuilding in order. A worker far behind the speaker also starts with the oldest missing window.
+Try showing the newest speech first and filling holes later. Distinguish a pending hole from a
+failed preview, keep the latest requested end and let useful work finish. Untimed previews need
+alignment evidence or a timestamped bridge to divide a window. Never drop repeated words on
+spelling alone. Keep all final searches independent of previews.
 
 # From audio to jobs
 

@@ -94,6 +94,9 @@ The three crates share one version. Before 1.0 the API can change in any release
 
 ### roest
 
+- Live text can keep whole preview windows after a cut. Silence stops repeated previews
+  after three silent frames. A finished search for a possible end in a pause shows as
+  tentative text, and previews continue after it if speech resumes.
 - Dictation releases audio as pieces are transcribed. When 30 seconds of sealed pieces await text,
   `feed` waits and `push` reports overflow, even with room in the mailbox. Dropping `Updates` now stops
   the driver and cancels outstanding work.

@@ -317,6 +317,11 @@ impl Boundary {
             .then(|| self.open..self.sample_of(at))
     }
 
+    /// Can the speech left between two fixed boundaries stand alone?
+    pub(crate) fn fits_preview(range: &Range<usize>) -> bool {
+        (MIN_WINDOW.samples()..=LIMIT.samples()).contains(&range.len())
+    }
+
     /// Refresh the last preview window, rolling over at a pause after
     /// 6 seconds or unconditionally after 8. Bound each decode to 10 seconds
     /// when the worker is catching up. Convert the previous sample range
@@ -326,7 +331,12 @@ impl Boundary {
         let through = self.frame_of(previous.end.max(self.open));
         let mut end = self.heard_until(self.frames());
         let last_sound = end - self.silence_until(end);
-        if through >= end || (self.paused() && through >= last_sound) {
+        // Once a preview has heard a clear pause, more silence is
+        // unlikely to help. Even a trace starts the clock again.
+        if through >= end
+            || through >= last_sound + MIN_PAUSE
+            || (self.paused() && through >= last_sound)
+        {
             return None;
         }
         let from = self.frame_of(previous.start.max(self.open));

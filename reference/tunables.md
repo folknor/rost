@@ -163,8 +163,12 @@ VAD policy `cut.rs`, which is also the shortest pause to cut at.
 At 250 frames (8 s) it rolls even during speech. When catching up, one decode
 covers at most 312 frames (10 s rounded down). These are `PREFER`,
 `ROLL` and `LIMIT` in `segmentation.rs`. A preview needs at least 4 frames.
-In a pause of `KEPT_SILENCE`, a preview starts before the final only if none has heard the last sound, and
-only one. Silence alone gives no more previews.
+After a cut, whole preview windows on the right can stay if the speech before them fits
+one preview (4 to 312 frames). A failed repair leaves a gap. Otherwise previews start over.
+Once a preview has heard `MIN_PAUSE` frames of silence without a trace of speech, further silence
+alone gives no refresh. In a pause of `KEPT_SILENCE`, a preview starts before the final only if
+none has heard the last sound, and only one. With previews enabled, the successful search for
+that exact end replaces the tentative text. Resumed speech starts a fresh window after it.
 
 Two finals can be begun on a guess, one for a possible end and one for the cut that is near. They are kept
 apart, so that neither loses the other's work, and one that is done is kept until the piece is cut.

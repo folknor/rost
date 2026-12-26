@@ -264,9 +264,10 @@ fn a_full_piece_is_cut_at_its_longest_late_pause_and_committed() {
     assert_eq!(live.snapshot().tentative, shown.tentative);
     let rest = live.job().expect("the rest");
     assert!(rest.is_preview());
-    assert_eq!(frames(&rest.range()).0, 410);
+    assert_eq!(frames(&rest.range()), (410, 502));
     live.apply(&rest, &said(&rest.range()));
-    assert_eq!(live.snapshot().tentative, shown.tentative);
+    // Both windows on the right survive. No need to hear all 465 frames again.
+    assert_eq!(live.snapshot().tentative, "410-502 502-753 753-874");
     run_all(&mut live);
     assert_eq!(&*live.snapshot().committed, "0-410");
     live.end();
@@ -699,13 +700,11 @@ fn a_pause_shows_the_correction_that_no_later_guess_can_confirm() {
         (shown.tentative, frames(&range).1)
     };
     let mut live = live();
-    let speech = 186 - (KEPT - 11);
-    live.push_frames(&vec![SPEECH; speech]);
-    live.push_frames(&[QUIET; KEPT - 11]);
+    live.push_frames(&[SPEECH; 186]);
     answer(&mut live, "vi såg");
     live.push_frames(&[QUIET; 5]);
     answer(&mut live, "vi så");
-    live.push_frames(&[QUIET; 5]);
+    live.push_frames(&[QUIET; KEPT - 6]);
     // The window is so long that the next one starts in the pause, without speech.
     assert!(live.job().is_none());
     assert_eq!(shown(&mut live), ("vi såg".into(), 186));
@@ -716,10 +715,10 @@ fn a_pause_shows_the_correction_that_no_later_guess_can_confirm() {
 
     // No text is a correction too.
     live.push_frames(&[SPEECH; 50]);
-    live.push_frames(&[QUIET; KEPT - 4]);
     answer(&mut live, "og");
     live.push_frames(&[QUIET; 3]);
     answer(&mut live, "");
+    live.push_frames(&[QUIET; KEPT - 4]);
     assert_eq!(shown(&mut live).0, "vi så og");
     live.push_frames(&[QUIET]);
     assert_eq!(shown(&mut live), ("vi så".into(), first));
@@ -765,15 +764,11 @@ fn a_slow_worker_shows_one_window_and_then_begins_the_final_of_a_pause() {
         Some(job.request().about.phase)
     })
     .collect();
-    assert_eq!(
-        phases,
-        [
-            Phase::Preview,
-            Phase::Speculative,
-            Phase::Preview,
-            Phase::Preview
-        ]
-    );
+    assert_eq!(phases, [Phase::Preview, Phase::Speculative]);
+    let snapshot = live.snapshot();
+    assert_eq!(snapshot.tentative, "0-737");
+    assert!(snapshot.committed.is_empty());
+    assert_eq!(snapshot.tentative_range, Some(0..737 * FRAME_SAMPLES));
 }
 
 #[test]
@@ -898,12 +893,14 @@ fn one_preview_goes_before_both_finals_of_a_pause() {
     live.push_frames(&[SPEECH; PIECE_FRAMES - 460 - KEPT - 24]);
     live.silence_left = Some(crate::vad::Frames::new(25));
     live.push_frames(&[QUIET; KEPT]);
-    let jobs = [(); 4].map(|()| {
+    let jobs = [(); 3].map(|()| {
         let job = live.job().expect("a job");
         live.apply(&job, &said(&job.range()));
         (!job.is_preview()).then(|| frames(&job.range()).1)
     });
-    assert_eq!(jobs, [None, Some(430), Some(PIECE_FRAMES - 24), None]);
+    assert_eq!(jobs, [None, Some(430), Some(PIECE_FRAMES - 24)]);
+    assert!(live.job().is_none());
+    assert_eq!(live.snapshot().tentative, "0-851");
 }
 
 #[test]
@@ -913,7 +910,12 @@ fn a_preview_that_ran_anyway_is_not_owed_again() {
     live.push_frames(&[QUIET; KEPT]);
     let phases = [(); 3].map(|()| {
         let job = live.job().expect("a job");
-        live.apply(&job, &said(&job.range()));
+        if job.is_preview() {
+            live.apply(&job, &said(&job.range()));
+        } else {
+            // A failed search leaves catch-up to the previews.
+            live.fail(&job);
+        }
         job.request().about.phase
     });
     assert_eq!(phases, [Phase::Preview, Phase::Speculative, Phase::Preview]);
@@ -1273,6 +1275,8 @@ fn a_quiet_cut_keeps_the_preview_until_the_remaining_speech_is_replaced() {
         assert_eq!(held.tentative, before.tentative);
         assert_eq!(held.tentative_range, before.tentative_range);
 
+        // The growing window survived the quiet cut, agreement wait included.
+        live.push_frames(&[SPEECH; 7]);
         let replacement = live.job().expect("the speech after the quiet cut");
         assert!(replacement.is_preview());
         let mut result = said(&replacement.range());
@@ -1282,7 +1286,7 @@ fn a_quiet_cut_keeps_the_preview_until_the_remaining_speech_is_replaced() {
         live.apply(&replacement, &result);
         assert_eq!(live.snapshot().tentative, result.text());
         live.end();
-        let speech = 320 * FRAME_SAMPLES..PIECE_FRAMES * FRAME_SAMPLES;
+        let speech = 320 * FRAME_SAMPLES..(PIECE_FRAMES + 7) * FRAME_SAMPLES;
         assert_eq!(run_all(&mut live), std::slice::from_ref(&speech));
     }
 }
@@ -1315,10 +1319,11 @@ fn a_second_cut_cannot_publish_a_partial_replacement() {
     let partial = live.job().expect("part of the remaining speech");
     assert!(partial.is_preview());
     assert!(partial.range().end < 800 * FRAME_SAMPLES);
-    live.apply(&partial, &said(&partial.range()));
     assert_eq!(live.snapshot(), published);
 
     live.push_frames(&vec![SPEECH; first.range().len() / FRAME_SAMPLES]);
+    assert!(partial.cancelled());
+    live.apply(&partial, &said(&partial.range()));
     let second = live.job().expect("second cut");
     assert!(!second.is_preview());
     assert_eq!(live.snapshot(), published);
@@ -1420,4 +1425,125 @@ fn two_quiet_cuts_keep_the_published_speech_without_any_final_jobs() {
     assert_eq!(live.snapshot(), published);
     run_all(&mut live);
     assert_ne!(live.snapshot(), published);
+}
+
+#[test]
+fn a_pause_replaces_the_guess_and_new_speech_keeps_the_correction() {
+    for previews in [None, Some(PreviewPolicy::default().agreement)] {
+        let mut live = live();
+        live.text = TextState::new(dictation(), false, previews);
+        live.push_frames(&[SPEECH; 50]);
+        run_all(&mut live);
+        let before = live.snapshot();
+        live.push_frames(&[QUIET; KEPT]);
+        let pause = live.job().expect("possible end");
+        assert_eq!(pause.request().about.phase, Phase::Speculative);
+        let mut correction = said(&pause.range());
+        correction.segments[0].text = "ja".into();
+        live.apply(&pause, &correction);
+        let fixed = live.snapshot();
+        assert!(fixed.committed.is_empty());
+        if previews.is_some() {
+            assert_eq!(before.tentative, "0-50");
+            assert_eq!(fixed.tentative, "ja");
+            assert_eq!(fixed.tentative_range, Some(pause.range()));
+        } else {
+            assert_eq!(fixed, Snapshot::default());
+        }
+        live.push_frames(&[SPEECH; 20]);
+        assert_eq!(live.snapshot(), fixed);
+        if previews.is_some() {
+            let next = live.job().expect("new words");
+            assert_eq!(next.range().start, pause.range().end);
+            live.apply(&next, &correction);
+            assert_eq!(live.snapshot().tentative, "ja ja");
+        }
+        let shown = live.text.shown();
+        live.end();
+        let whole = 0..(70 + KEPT) * FRAME_SAMPLES;
+        assert_eq!(run_all(&mut live), [whole]);
+        let (done, last) = live.text.into_text();
+        assert_eq!(last, previews.map(|_| shown));
+        assert_eq!(done.render("[?]"), "0-107");
+    }
+}
+
+#[test]
+fn a_submit_prediction_that_finishes_after_speech_resumes_stays_hidden() {
+    let mut live = live().with_submit_word();
+    live.push_frames(&[SPEECH; 50]);
+    run_all(&mut live);
+    let before = live.snapshot();
+    live.push_frames(&[QUIET; KEPT]);
+    let pause = live.job().expect("possible end");
+    live.push_frames(&[SPEECH; 6]);
+    assert!(!pause.cancelled());
+    live.apply(&pause, &said(&pause.range()));
+    assert_eq!(live.snapshot(), before);
+    assert_eq!(live.job().expect("continued preview").range().start, 0);
+}
+
+#[test]
+fn silence_stops_refreshes_until_even_a_trace_of_speech() {
+    let mut live = live();
+    live.push_frames(&[SPEECH; 120]);
+    run_all(&mut live);
+    let mut jobs = Vec::new();
+    for _ in 1..KEPT {
+        live.push_frames(&[QUIET]);
+        jobs.extend(run_all(&mut live));
+    }
+    assert_eq!(
+        jobs.iter().map(frames).collect::<Vec<_>>(),
+        [(0, 121), (0, 122), (0, 123)]
+    );
+    live.push_frames(&[TRACE]);
+    let whole = 0..(120 + KEPT) * FRAME_SAMPLES;
+    assert_eq!(run_all(&mut live), [whole]);
+}
+
+#[test]
+fn a_failed_repair_marks_only_the_missing_speech_before_the_surviving_window() {
+    let mut live = live();
+    live.push_frames(&[SPEECH; 800]);
+    run_all(&mut live);
+    let before = live.snapshot();
+    live.push_frames(&[SPEECH; PIECE_FRAMES - 800]);
+    let cut = live.job().expect("cut");
+    live.apply(&cut, &said(&cut.range()));
+    assert_eq!(live.snapshot(), before);
+    let repair = live.job().expect("repair");
+    assert_eq!(frames(&repair.range()), (313, 502));
+    live.fail(&repair);
+    let view = live.snapshot();
+    assert_eq!(&*view.committed, "0-313");
+    assert_eq!(view.tentative_with("[?]"), "[?] 502-800");
+    assert_eq!(
+        view.tentative_range,
+        Some(cut.range().end..800 * FRAME_SAMPLES)
+    );
+    assert_eq!(
+        live.job().expect("new speech").range().start,
+        800 * FRAME_SAMPLES
+    );
+}
+
+#[test]
+fn an_old_hole_does_not_delay_the_final_in_a_pause() {
+    let mut live = live();
+    live.push_frames(&[SPEECH; 400]);
+    live.push_frames(&[QUIET; 60]);
+    live.push_frames(&[SPEECH; PIECE_FRAMES - 460 - KEPT]);
+    run_all(&mut live);
+    let before = live.snapshot();
+    live.push_frames(&[QUIET; KEPT]);
+    assert_eq!(live.snapshot(), before);
+    let end = live.job().expect("the whole rest");
+    assert_eq!(end.request().about.phase, Phase::Speculative);
+    assert_eq!(frames(&end.range()), (430, PIECE_FRAMES));
+    live.apply(&end, &said(&end.range()));
+    let view = live.snapshot();
+    assert_eq!(&*view.committed, "0-430");
+    assert_eq!(view.tentative, "430-875");
+    assert!(live.job().is_none());
 }
