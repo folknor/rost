@@ -2,7 +2,7 @@
 # `brokkr bench NAME --help` the params. Every bench builds crates/rost-bench, and its Lua is beside
 # this file. bench_tests/ has contract tests for the scripts, which `brokkr check` runs.
 #
-# The benches run on bygg, the development machine, and on kdbrain (Xeon E5-1650). Runs of one
+# The benches run on bygg and plantasjen, where røst is developed, and on kdbrain (Xeon E5-1650). Runs of one
 # `--rounds` invocation are from one machine. With `brokkr results --compare`, look for a `host:`
 # line: it names two runs that are not.
 #
@@ -265,6 +265,32 @@ changelog = [
 target = "rost-bench"
 profile = "release"
 
+# What røst computes all day while it waits: a recording through the front end of openWakeWord and the
+# classifier of one word, on one thread, as often as `passes.wake` says. Before and after a change:
+#
+#   brokkr bench --rounds 3 --commit OLD --commit NEW wake
+#
+# Per pass, `front_end_us` is the time in the spectrogram and the embedding network together, and
+# `word_us` that in the classifier. Divide by the length of the recording, `samples` at 16 kHz, for
+# the share of one core. Every pass starts from nothing, and the first embedding needs 0.83 s of
+# audio, so a short recording has less work per second than a day of listening. The models are
+# worked in a loop here and stay in the cache. While røst waits, 80 ms pass between two embeddings,
+# in which other programs can take the cache, so the real cost is higher.
+#
+# The verdict is a digest of the bits of every embedding and every score, and of the sample each ends
+# at. It differs as soon as any addition is made in another order, which is a reason to compare the
+# scores and not yet an error.
+[bench.wake]
+script_file = "wake.lua"
+description = "Listen for a wake word through a recording many times"
+version = 1
+target = "rost-bench"
+profile = "release"
+params.recording = { from = "data.recordings", default = "window", help = "the speech recording" }
+params.mel = { from = "data.mel", default_only = true, help = "the spectrogram's model" }
+params.embedding = { from = "data.embedding", default_only = true, help = "the embedding model" }
+params.word = { from = "data.words", default = "hey_jarvis", help = "the wake word" }
+
 # One of the engine's kernels, on made-up input: no model or recording needed. Before and after a
 # change:
 #
@@ -301,46 +327,59 @@ xxhash = "d01e8407d8270fb3d474e9775954e6e6"
 file = "models/stt/nb-whisper-medium-q5_0.bin"
 xxhash = "aca06d52318b541abab57e6adf4ee32c"
 
+[data.mel.openwakeword]
+file = "models/wake_word/melspectrogram.onnx"
+xxhash = "b4ab1f016c04f20c308e7a9fa667d03e"
+
+[data.embedding.openwakeword]
+file = "models/wake_word/embedding_model.onnx"
+xxhash = "54b9cd9a96aea6cd084d5ad5e3ab3ece"
+
+[data.words.hey_jarvis]
+file = "models/wake_word/hey_jarvis_v0.1.onnx"
+xxhash = "85e9e4390660d3698708e14c85960344"
+
 [data.vad.silero]
 file = "models/vad/silero_vad.onnx"
 xxhash = "fc0f0c9f559c25fd91107915b1b08d12"
 
 # `passes` is how many times each bench goes through the recording in one process: at least 30 s,
 # and up to a minute or so, on bygg with the small model at the bench_params.speech thread count.
+# For wake, which uses no speech-to-text model, it is about three hours of audio.
 [data.recordings.short]
 file = "brokkr.d/speech/short.wav"
 xxhash = "bb9123e0dd5643210770c02d9d36d6ff"
-passes = { transcribe = 800, encode = 1300, live = 16 }
+passes = { transcribe = 800, encode = 1300, live = 16, wake = 3000 }
 
 [data.recordings.window]
 file = "brokkr.d/speech/window.wav"
 xxhash = "857aa2452572d0bbd18f437c307938ff"
-passes = { transcribe = 50, encode = 130, live = 2 }
+passes = { transcribe = 50, encode = 130, live = 2, wake = 400 }
 
 [data.recordings.long]
 file = "brokkr.d/speech/long.wav"
 xxhash = "be199e167925bcdaf8ddd77b5c1d27cd"
-passes = { transcribe = 36, encode = 120, live = 2 }
+passes = { transcribe = 36, encode = 120, live = 2, wake = 300 }
 
 [data.recordings.counting]
 file = "brokkr.d/speech/counting.wav"
 xxhash = "bd30f8931d4c7f7b19a869080be3cff7"
-passes = { transcribe = 120, encode = 260, live = 4 }
+passes = { transcribe = 120, encode = 260, live = 4, wake = 650 }
 
 [data.recordings.npsc-short]
 file = "brokkr.d/speech/npsc-short.wav"
 xxhash = "5bdd313aa0e1dd6647e24732412b4b0a"
-passes = { transcribe = 700, encode = 1200, live = 14 }
+passes = { transcribe = 700, encode = 1200, live = 14, wake = 2500 }
 
 [data.recordings.npsc-window]
 file = "brokkr.d/speech/npsc-window.wav"
 xxhash = "77a6ba32b6cc8213bbb6f385be2a30aa"
-passes = { transcribe = 80, encode = 135, live = 2 }
+passes = { transcribe = 80, encode = 135, live = 2, wake = 430 }
 
 [data.recordings.npsc-long]
 file = "brokkr.d/speech/npsc-long.wav"
 xxhash = "711b3ea0aa78fde27f783a50a0f73bc9"
-passes = { transcribe = 36, encode = 155, live = 1 }
+passes = { transcribe = 36, encode = 155, live = 1, wake = 240 }
 
 # Text the model reads before the speech. All of it is stored in the clear with every run, so no
 # real word list belongs here. `words` is a made-up list of names and words to listen for,

@@ -3,6 +3,7 @@ return {
     versions = {
         kernel = 2,
         speech = 3,
+        wake = 1,
     },
     encode = {
         audio_cache = true,
@@ -83,6 +84,15 @@ return {
         threads_requested = true,
         threads_used = false,
         work = false,
+    },
+    wake = {
+        embeddings = true,
+        front_end_us = true,
+        load_us = true,
+        output = true,
+        report_schema = true,
+        samples = true,
+        word_us = true,
     },
     work = {
         computed_frames = true,

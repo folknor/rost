@@ -22,6 +22,7 @@ mod release;
 mod report;
 mod score;
 mod transcribe;
+mod wake;
 mod windows;
 
 use anyhow::Result;
@@ -46,6 +47,8 @@ enum Command {
     Kernel(kernel::Args),
     /// Replay recordings as if spoken now, and time the text shown while speaking
     Live(live::Args),
+    /// Listen for one wake word through a recording several times
+    Wake(wake::Args),
     /// Print how parts of a recording become text, window by window
     Windows(windows::Args),
     /// Print the Lua field manifest for the reports
@@ -59,6 +62,7 @@ fn main() -> Result<()> {
         Command::Encode(args) => encode::run(&args),
         Command::Kernel(args) => kernel::run(&args),
         Command::Live(args) => live::run(&args),
+        Command::Wake(args) => wake::run(&args),
         Command::Windows(args) => windows::run(&args),
         Command::Schema => {
             // The manifest ends with a line break of its own.

@@ -47,6 +47,8 @@ local checks = {
     output = digest,
     pass_us = function(v) return array(v, uint) end,
     mel_us = function(v) return array(v, uint) end,
+    front_end_us = function(v) return array(v, uint) end,
+    word_us = function(v) return array(v, uint) end,
     passes = function(v) return array(v, object) end,
     fallback = function(v) return type(v) == "boolean" end,
     build = build,
@@ -69,7 +71,7 @@ function M.decode(stdout, family, older)
     if report.mode ~= nil then
         local modes = { ["isolated-kernel"] = true, ["fixed-context-beam-rows"] = true,
             ["fixed-context"] = true, ["fixed-context-fresh-state"] = true,
-            ["whole-previews"] = true, ["whole-finals"] = true }
+            ["whole-previews"] = true, ["whole-finals"] = true, ["one-wake-word"] = true }
         if not modes[report.mode] then fail("invalid measurement mode") end
         record.mode = report.mode
         if type(report.rustflags) ~= "string" then fail("invalid compiler flags") end

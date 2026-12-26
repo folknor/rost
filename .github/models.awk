@@ -10,7 +10,7 @@ NF != 6 || $1 !~ /^(mel|embedding|wake|vad|small|medium|large)$/ || roles[$1]++ 
     exit 1
 }
 {
-    bench = ($1 == "small" || $1 == "medium" || $1 == "vad")
+    bench = ($1 != "large")
     if (bench ? (length($5) != 32 || $5 !~ /^[0-9a-f]+$/) : $5 != "-") {
         print "Invalid benchmark hash for " $1
         exit 1

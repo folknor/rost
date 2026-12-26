@@ -18,8 +18,10 @@ while IFS=$'\t' read -r role path bytes sha xxh url || [[ -n $role ]]; do
     mel|embedding)
       contains "$lib/wake/front_end.rs" "\"$name\""
       contains crates/roest/THIRD-PARTY-NOTICES.md "$name"
+      contains brokkr.d/bench_tests/wake.lua "\"$name\""
       ;;
     wake)
+      contains brokkr.d/bench_tests/wake.lua "\"$name\""
       contains config.toml "models_dir = \"./models/${path%/*}\""
       contains "$config" "\"models/${path%/*}\""
       contains "$lib/fixtures.rs" '"../../models"'
@@ -53,8 +55,12 @@ while IFS=$'\t' read -r role path bytes sha xxh url || [[ -n $role ]]; do
     contains "$readme" "model_path = \"models/$path\""
   fi
   if [[ $xxh != - ]]; then
-    key=models.${name%.bin}
-    if [[ $role == vad ]]; then key=vad.silero; fi
+    case "$role" in
+      mel|embedding) key=$role.openwakeword ;;
+      wake) key=words.${name%_v*} ;;
+      vad) key=vad.silero ;;
+      *) key=models.${name%.bin} ;;
+    esac
     # Check the pair under its own key, so swapping two hashes fails too.
     diff -u <(printf 'file = "models/%s"\nxxhash = "%s"\n' "$path" "$xxh") \
       <(grep -Fx -A2 "[data.$key]" "$bench" | tail -n +2)
