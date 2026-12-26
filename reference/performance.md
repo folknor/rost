@@ -24,6 +24,51 @@ One round on 21 December 2026 at commit 07d88d9: q5_0 models, 6 threads, beam 5,
 | small | 3.17 |
 | medium | 9.6 |
 
+## How many parents a final needs
+
+On plantasjen, Ryzen 5900X, 26 December 2026, a working tree based on 1efd470, AVX2, 12 threads,
+small and medium q5_0, beam 5, margin 100, fallback on. Temporary counters in the search during
+`rost-bench score --clean --live` over the 22 standard clips counted 50 initial searches across
+both models, including recovery. After the prompt they took 1649 generation steps of five rows
+each. Steps here are per window, even when two windows share a pass. Draws are excluded.
+
+After each step, count all parents whose cumulative log probability was at least the fifth live
+child's. Even with advance knowledge of the cutoff, those parents cannot be skipped by the rule
+that a child's sum never exceeds its parent's. This leaves 8088 of 8245 rows. All five were
+needed by this rule at 1527 steps. Only one adjacent pair of steps in the same search fit in
+five rows together. The zero timestamp led nine openings and only twice could that parent alone
+resolve the next step by this rule. No search could stop sooner by comparing a finished non-loop
+against every live sum divided by the maximum possible final token count.
+
+Another trial kept five places for endings and ranked for five on every row. Until the first
+ending it dropped the least likely live paths whose combined probability was at most a fraction
+of the leader's. At 1% the same 1649 steps took 8204 rows with unchanged word error counts.
+At 50% they took 5253 rows but 1657 steps.
+
+For the 50% trial, one round over all 53 clips with both models in the same binary, full beam
+first in each folder, took 65.8 s in total for full width and 62.1 s with pruning. These are
+whole program times including loading, with row counters on the pruned arm. Only three sets
+of counts changed. Medium on dialect clip 24 had one fewer wrong word and two fewer missing.
+On `npsc-long.wav` small missed two fewer words and medium missed one more. Keep the full beam.
+A word below 1% can win when the leader splits over many timestamps, even when either result
+passes the retry checks.
+
+## Checking a preview after a correction
+
+On plantasjen, Ryzen 5900X, 26 December 2026, 12 threads, q5_0, fitted audio with a margin of 100
+positions. A temporary engine test under `brokkr test` took up to 20 seconds each of recordings 06, 07,
+20 and 21, in clips of up to 10 seconds. It added one whole second at a time and timed two calls to
+`Engine::preview` on the same clip with the same previous draft, alternating which went first. The
+second could reuse mel work. One round, 73 calls per arm per model.
+
+| Model | Stop checking at first mismatch or 32 tokens | Resume checking | Mismatches in 65 nonempty drafts | Within first four tokens |
+|---|---|---|---|---|
+| small | 5.60 s | 5.13 s | 53 | 31 |
+| medium | 17.33 s | 15.89 s | 49 | 38 |
+
+All paired transcripts and window reports agreed. Four small drafts and no medium drafts exceeded
+32 tokens. No matching prefix exceeded 32. The saving here came from resuming after a correction.
+
 ## Waiting for agreement in live text
 
 One round on bygg on 22 December 2026, before the 0.1.0 release: nb-whisper-small, `npsc-window`,
@@ -74,6 +119,31 @@ and the five benchmark clips. On four dialect clips the counts of wrong, missing
 were 28, 5, 3 with f32 and 28, 5, 6 with bf16 for small. For medium they were 25, 7, 4 and 26, 4, 6.
 The extra invented words in both models are why f32 stays the default.
 
+## Encoder convolutions
+
+On plantasjen, a Ryzen 5900X, 12 threads, on 26 December 2026. A temporary test run with
+`brokkr test` compared two paths in one optimized test build. Both started sums in registers.
+One took whole strips through the full window and added positions serially. The other cut strips
+at 48 rows, shortened the constant suffix and restored it while adding positions in parallel.
+These were synthetic inputs with 80 mel bins and 100 positions of constant silence at the end,
+before switching the input and output buffers to aligned storage. Times include test scratch
+overwrites. They cover the two convolutions and positions alone.
+
+Milliseconds per pass, median of three rounds of 100 short or 25 long passes.
+
+| State width | Positions | Whole strips | Short strips and shared silence |
+|---|---|---|---|
+| 768 | 180 | 1.27 | 0.56 |
+| 768 | 1372 | 13.92 | 7.31 |
+| 1024 | 180 | 1.97 | 0.76 |
+| 1024 | 1372 | 19.13 | 11.31 |
+
+For the feed-forward products alone with q5_0 weights, 1372 positions, the same machine and
+thread count, three rounds of 50 passes, changing the loops from 448, 464 and 460 positions
+to 384, 416 and 572 took the median from 6.00 to 5.93 ms at width 768 and from 10.19 to
+10.12 ms at width 1024. The longer interval between cancellation checks in the last loop
+was enough reason to keep the nearly equal cuts.
+
 ## Encoder products in bands
 
 On plantasjen, a Ryzen 5900X, on 26 December 2026, 12 threads, native code, q5_0 weights, `brokkr bench encode`. Before
@@ -95,6 +165,50 @@ less time in all, one round (`e16af76f8ffc45d4aa2f925cc439b1e1`).
 Loops of at most 600 positions, which let a cancel in between, cost about 2% of the encoder on `npsc-window` with small
 against one loop for the window, over three rounds. Buffers owned by each thread instead of by the encoder made no
 difference beyond the spread between rounds.
+
+## Encoder weight panels on AVX2
+
+On plantasjen (Ryzen 5900X), 12 threads, AVX2 with FMA, release, rustc 1.102.0-nightly
+(61893d563), `-Ctarget-cpu=native`, no explicit target features. Temporary tests with
+`brokkr test` in the working tree at 1efd470 used the installed nb-whisper q5_0 models and
+synthetic mel frames. Each time in ms is the median of three means, reversing the order in
+the middle round, one warmup before each mean. Each pair compared the two tiles in one
+binary. Every bit of the encoder rows and projected f32 keys and values matched.
+
+The encoder columns end at the last encoder layer. Projection includes the final norm.
+A single group covers eight outputs and takes four positions at once. A pair interleaves the
+quads of two adjacent groups in scratch and takes two positions, broadcasting each quad once
+for both groups. Both expand the same packed weights once per band.
+
+| Model | Positions | Passes per arm per round | Encoder single | Encoder paired | Projection single | Projection paired |
+|---|---:|---:|---:|---:|---:|---:|
+| small | 192 | 20 | 19.41 | 17.82 | 2.50 | 2.28 |
+| small | 672 | 7 | 77.17 | 72.38 | 9.28 | 8.87 |
+| small | 1500 | 4 | 205.86 | 207.61 | 19.31 | 20.33 |
+| small | 1500 | 16 | 207.80 | 197.76 | 20.09 | 18.62 |
+| medium | 192 | 7 | 61.85 | 58.09 | 8.84 | 8.37 |
+| medium | 672 | 3 | 236.09 | 222.38 | 31.77 | 29.03 |
+| medium | 1500 | 2 | 654.70 | 600.19 | 73.38 | 67.29 |
+
+The short run at 1500 positions with small was inconclusive, so we repeated it with
+16 passes per arm, starting with the paired tile. It won all three pairs in that run.
+
+The compiler spilled vectors when it unrolled all eight quads. With the fixed loop the paired
+tile took 246 ms for the full small encoder and 766 ms for medium. Hiding the trip count of
+the loop over pairs of quads from LLVM let it keep the dots in registers. In a separate trial,
+three positions per pair split the six rounds at 1500 positions evenly with two.
+
+In another trial with the original tile, keeping expanded bytes and f32 scales between calls
+saved 2 to 4% on medium and under 2% on small at the same three lengths. The trial read
+only the expanded copy for the encoder layers and kept the final projection packed.
+Replacing the 176-byte groups by 288-byte groups would cost an extra
+35.44 MiB for small and 126 MiB for medium. We kept the compact format.
+
+With synthetic inputs to one feed-forward layer at 1500 positions, the existing f32 kernel
+took 12.68 ms against 6.47 for single-group q5_0 at width 768 and 22.72 against 11.02 at width 1024.
+These are medians of three means of 20 and 12 calls respectively, with weights already in
+the requested format. This comparison measures speed only. Float weights bypass activation
+quantization and the two benchmark cases generate different weights.
 
 ## Encoder attention by head
 
@@ -121,6 +235,13 @@ chunks of 16 positions for each head, and 343 with products that wrote straight 
 the keys around in the loop saved nothing: its time was moving lines between cores. Not measured on the Xeon.
 
 ## Waiting for the wake word
+
+On plantasjen, Ryzen 5900X, 26 December 2026, one run of
+`brokkr test -p roest-dictation idle_mailbox_sends_at_microphone_speed` with the configured
+models. After three seconds of silence, four more seconds at microphone speed took 50 sends to
+the driver for 125 frames, 12.5 sends per second. The old relay sent every frame, 31.25 per
+second, after a separate send from capture. This counts mailbox sends. The test uses synthetic
+frames and measures neither operating system wakeups nor microphone latency.
 
 On plantasjen, a Ryzen 5900X, on 26 December 2026, one thread, native code, `brokkr bench wake`: 400 passes over
 the 27 s recording `window`. Milliseconds of processor time per second of audio, the median pass, before and
@@ -223,6 +344,26 @@ CPU time sums all threads, in ticks of 10 ms from `/proc/self/stat`.
 Each phase gave each thread its index to pass to `black_box`. This measures polling and
 coordination alone. The short phases give no estimate of transcription speed or the cost
 of waking workers between real decoder steps.
+
+## Short spectrogram updates
+
+26 December 2026, plantasjen, Ryzen 5900X, 12 threads. A temporary test through `brokkr test` compared
+the mel code at 47319a2 with the working tree. Synthetic noise, seed 1, 80 filters of weight 0.2 within
+two frequency bins of twice the filter index, zero elsewhere. Median microseconds per call, one run
+before and the range of three run medians after. A repeat reads the same prefix again, 2400 samples
+short of the stated length, so only the edge needs a transform.
+
+| Request | Calls per run | Before | After |
+|---|---:|---:|---:|
+| Repeat near 10 s | 500 | 25.8 | 17.0 to 17.1 |
+| Repeat near 28 s | 500 | 44.5 | 34.4 to 38.2 |
+| Fresh 2400 samples, 17 frames, after the shorter repeat | 500 | 49.7 | 39.1 to 40.9 |
+| Fresh 10 s | 80 | 328 | 275 to 363 |
+| Fresh 28 s | 80 | 768 | 722 to 788 |
+
+The short calls gained from keeping the Fourier coefficients and filter spans and running up to two
+tasks inline. Workers also find each frame's peak and the caller checks for cancellation more often.
+The spread leaves the cost of full pieces uncertain. These times exclude the encoder and decoder.
 
 ## Against whisper.cpp
 

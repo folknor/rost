@@ -36,21 +36,17 @@ weights again cost about as much as 1.4 positions per band. So there is less to 
 
 **What is left.**
 
-- *Outside the bands.* The convolutions, the final norm and the projection of the audio for the decoder. The first and
-  last are one product each over the whole window, in strips of 32 columns. At width 768 that is 24 strips, which
-  leaves 16 cores 75% occupied, and at 1024 it is 32, which leaves 12 or 6 cores 89% occupied. The last band could carry
-  its rows into the final norm and a packed input that all the audio projections share.
-- *Packing.* Inputs lie row by row and are gathered into panels again for each product. A producer could write panels
-  grouped by K block, for example 24 positions by 32 channels, 960 bytes, with scales and corrections apart.
-- *Shared cache lines.* Quantized blocks are 40 bytes, so threads that write neighboring blocks can share a
-  line, and `Vec<f32>` is not aligned to lines.
-- *Sums.* A product clears its sums and delivers them in a pass of its own. The first K slice could start them and
-  the last deliver them.
+- *Final norm.* The last band could carry its rows into the final norm and a packed input for all audio
+  projections. Today a projection uses a head per task on ordinary models. A window can be encoded without
+  projecting it, and the weights of each stack determine the input format.
+- *Packing.* Kernels read strided rows directly. Try grouping the activations by K block, for example
+  24 positions by 32 channels, 960 bytes with scales and corrections included. Account for reuse across
+  audio heads and for bands that already fit in cache.
+- *Shared cache lines.* Neighbouring quantized blocks of 40 bytes can share a line when helpers write them.
+- *Sums.* The last K slice could deliver the result directly. Today the epilogue gathers a strip of 32
+  from two float panels or four groups after the last slice.
 - *Hidden slabs.* A band keeps all its hidden channels between expansion and contraction. A slab of them at a time
   would bound that to L2, at the price of a wait per slab.
-- *Uneven bands.* Bands meet at multiples of 16 positions, so in one loop some have 32 and others 48. At 1372 positions
-  and 12 threads that holds for all three loops, and helpers make up for it only in part. Loops of 24, 26 and 36 panels in
-  place of 28, 29 and 29 would leave one uneven. Not tried.
 - *Placement.* Nothing keeps a band and its helpers in one L3 group. That belongs to PERF-024.
 - *The Xeon.* Every band unpacks all the weights of its products. Its 12 MB L3 and six cores have not been measured. If
   bands lose there, a larger `band_rows` or weight panels owned across bands are the first things to try. The longest time
@@ -58,41 +54,22 @@ weights again cost about as much as 1.4 positions per band. So there is less to 
 
 **Risks.** Trading activation traffic for repeated weight traffic. Small's two q5 matrices are 3.09 MiB per layer.
 
-## PERF-002 - Encoder arithmetic is tied to how the weights are stored
+## PERF-002 - Encoder arithmetic on the Xeon E5-1650
 
-Reported by encoder. High leverage, with a verdict that depends on the CPU.
+On kdbrain, compare the AVX integer kernel with expanding compact q5_0 panels to floats in scratch.
+The integer kernel takes two positions at a time and runs each byte dot and saturating add on two
+128-bit halves. The Xeon has neither AVX2 nor F16C. Forcing AVX on a Ryzen cannot settle this.
 
-**Bottleneck.** `matrix.rs` stores eight 32-weight blocks in 176 bytes with binary16 scales. `micro/integers.rs`
-expands them to a 288-byte Group and then, per input and group, does eight quad broadcasts, byte pair dots, narrow
-additions, a widening reduction, conversion and scaling. AVX2 takes four positions per tile. AVX takes two, with
-integer operations on two 128-bit halves, saturating adds, and separate multiply and add. The doubled integer work
-is inherent in the formulation. Scale conversion during unpack is amortized over N, so optimizing fifth-bit
-extraction attacks the wrong loop.
+Pair adjacent packed groups into the float kernel's 16-column lines. Decode signed coefficients and
+apply each scale once per K panel, outside the position loop. Feed it unquantized norm, GELU and
+attention outputs. Start with `float_tile` and specialize for separate multiply and add. Check for
+spills with 6 x 16 (12 accumulators) and a narrower tile. Compare short and long windows. Permanent
+`WeightFormat::F32` is an arithmetic control that takes 128 bytes per block instead of 22.
 
-`stt.rs` loads `EngineOptions::default()`: as-stored weights and f32 audio caches. `loader::build` gives
-`Weights::audio` the *decoder* weight policy, so expanding the encoder weights alone leaves the final projection,
-two encoder layers' worth of linear work, unchanged.
-
-**Redesign, Xeon.** Keep compact weights and expand each resident K panel straight to the float kernel's 16-column
-lines: pair adjacent packed groups, decode signed coefficients, apply each scale once, and reuse the panel across
-many position tiles. Feed it unquantized norm, GELU and attention outputs. Start from `float_tile`, then specialize
-AVX for separate multiply and add. A 6 x 16 tile already uses 12 accumulators, so inspect spills and compare a
-narrower one. Include the final stack. This uses full-width AVX without F16C and avoids per-position corrections and
-activation quantization. `WeightFormat::F32` is a useful arithmetic control, but permanently going from 22 to 128
-bytes per block is a different memory trade. Never dequantize inside the position loop.
-
-**Redesign, AVX2.** Keep an integer contender: a window tile that shares a broadcast across adjacent output groups
-and interleaves independent dots, such as two groups by two positions instead of one by four, within 16 registers.
-Pack quads in the order the tile consumes. Keep the correction at the start of each block and the proven i16
-bound: accumulating several blocks before widening can overflow and ignores distinct scales. If banding repeats
-unpacking, compare resident byte groups with f32 scales (64% more weight bytes) against compact panels expanded
-into team scratch. Leave the token-at-a-time decoder weights compact. Float with FMA is also a serious AVX2
-candidate for long windows.
-
-**Risks.** Wider float activations and repeated expansion can erase the win, especially on short clips. Skipping
-activation quantization changes the network numerically, so text must be verified. Select on CPU class and matrix or
-window shape only, never on worker count, cache warmth or preview history. Settle arithmetic before new lossy
-weight formats.
+Include the final audio projection. In `loader.rs`, `Weights::audio` uses the decoder weight policy,
+so setting only the encoder to f32 misses it. Keep the token decoder compact. Verify text because
+skipping activation quantization changes the arithmetic. Select only by CPU class and matrix or
+window shape, independently of worker count, cache warmth and preview history.
 
 ## PERF-004 - Precision of the audio cache and cost of the projection
 
@@ -168,21 +145,20 @@ on small.
 **Risks.** Reusing an old deep prefix in a final would make it depend on preview history. Partly written generations
 must stay invisible.
 
-## PERF-007 - Convolutions, positions and other local encoder work
+## PERF-007 - Remaining local encoder work
 
-Reported by encoder, threads and live. Local changes.
+Reported by encoder, threads and live.
 
-- Carry a halo of first-convolution rows between bands, and add the positional embeddings in the second
-  convolution's output owner. `encode` adds them serially over the whole residual.
-- For constant silence, compute each convolution's identical response once and broadcast it before positions are
-  added. Keep the true-zero edges and the transition from speech explicit. Worth it for short speech with the
-  100-position margin, but the savings stop at positional addition.
-- For mixed audio stacks, `Inputs::shared` normalizes in parallel but the first quantized consumer triggers a serial
-  quantization of the window. Prepare both formats per row.
-- Avoid zeroing full sums before first accumulation. Fuse GELU and quantization in one register-level epilogue if
-  compiled code still spills the temporary 32 floats. Reuse descriptor storage if the layout work is deferred.
-- For ordinary encoder loops claim local batches of adjacent indices, and put hot claim and membership state on
-  separate lines if they contend. Most relevant for four-row normalize tasks and 16-position stores.
+- The first convolution still writes all rows of the shortened input before the second starts.
+  Measure the remaining traffic before carrying the overlapping row between bands. Keep the cancellation
+  check between products. Positional addition runs by blocks of rows and restores the repeated positions
+  there. Compare with adding in the output strip if that pass still costs enough.
+- Inspect generated code for the 32 floats between GELU and quantization in `micro/finish.rs`.
+  Keep the finite check and the existing order if keeping them in registers helps.
+- Measure descriptor allocation in `layers/encoder.rs` and `kernels/window.rs`. The descriptors borrow
+  the window, so reusing their storage must preserve the checks on ownership and completion.
+- Measure contention on ordinary loop claims before batching adjacent tasks, especially four-row
+  normalizations. Check whether claims and membership actually share a cache line.
 
 ## PERF-034 - One thread quantizes the whole attention output for unusual head widths
 
@@ -300,7 +276,7 @@ tiles.
 Q does not depend on audio and can be shared by a recovery pair or cached for the static prompt.
 
 **Payoff.** The strongest evidence of outright repeated work, by decoder step's account. Helps previews with drafts
-and long prompts, and makes speculative blocks a sensible unit for search: see PERF-013.
+and long prompts.
 
 **Risks.** The small row blocks can return to direct packed products, so counting unpacks alone misses the effect.
 Machines may differ in register shapes, not in which terms a row uses.
@@ -333,73 +309,14 @@ search.
 
 # Search
 
-## PERF-013 - A final spends five rows to advance one token
+## PERF-014 - Carry raw proposals across preview rolls and into finals
 
-Reported by search (full rewrite, highest upside), with the decoder interface from decoder step.
-
-**Bottleneck.** With D choices before stopping, a final makes D - 1 generation calls and up to 5(D - 1) rows. At
-D = 200 that is 199 serial traversals of the model and up to 995 rows. `Attempt::pick` always replenishes to five
-live paths, so a dominant continuation drags four along, and a finished text can leave others running. The live
-frontier and the objective that picks the winner differ. Five rows share a weight traversal, but five to one still
-streams the model, so accepted positions per traversal matter as much as rows.
-
-**Redesign.** Change the unit of work from "all live texts, one token each" to "these distinct prefixes need scores".
-
-1. Keep a frontier of scored prefixes and deferred forks. Choose how many continue from child sums, the gap to the
-   leader, mass of alternatives and whether text or timing disagrees: one path through a confident stretch, two on
-   close alternatives, five around unresolved forks. Keep requesting beam candidates even for one row.
-2. Spend spare rows on descendants, such as two competing inputs, two followers of the leader and one of the
-   runner-up in five rows. At the start, score a proposed opening timestamp and its successor together.
-3. Get proposals on a cold final too: a small CPU multi-token predictor on the last decoder state, plus matching
-   suffixes from other paths, a preview or an earlier attempt, such as the one before `Attempt::again_in`. Proposals
-   affect only which rows are computed early.
-4. Replay in token order. Accept a cached child only under its exact parent, token, audio and position, stop at the
-   first missing row, and apply every stop, check and tie break at its logical depth.
-5. Separate the number of live paths from the patience for endings. Reopen forks from a checkpoint on collapsed
-   confidence, a repeating tail, a suspicious early end or a competing boundary. If a narrowed result would trigger
-   a retry, silence or an omission warning, reconstruct the original wide search first.
-
-**Exact parts.** An unevaluated parent strictly below the fifth live sum need not run, with ties and rounding
-handled conservatively, which is useful when some parents are already scored by lookahead. A non-loop incumbent can
-end the search if every live sum over the maximum possible final count is strictly worse. That bound is usually
-loose.
-
-**Decoder work.** Replace the destructive step with an operation on a small forest: each row names a window, a prefix
-or earlier row in the block, a token and an output request, with K/V stored once per node. `BeamCache` has one
-length and commits one position for branches, and `Feed` is either one prompt or one token per text: both must
-change. Descendants attend to ancestors and themselves only.
-Decoder step asks that search supply the continuations and replay normal parent competition at each depth. Different
-parents with the same token generally cannot share.
-
-**Timing.** Keep timed decoding on finals. Carry progress along each proposed edge. Equal words with different time
-tokens never share K/V.
-
-**Payoff.** If a five-row block regularly resolves two depths, 199 calls approach 100. If every block needs a
-correction first, the saving disappears. Without good cold proposals, narrowing mainly cuts rows and not latency.
-
-**Risks.** This is a change of search policy: a confident wrong text can evade every escalation test. Width, patience
-and escalation may depend only on the final input and canonical scores, never on accepted drafts, free CPU or cache
-pressure. Reject it if it loses speech. The fallback plan keeps the block executor with exact frontier resolution.
-
-## PERF-014 - A preview gives up its whole draft at the first changed word
-
-Reported by search. High conviction, exact greedy decisions, independent payoff. Helps live text only.
-
-**Bottleneck.** `Draft::new` keeps at most 32 leading text tokens of the first window. `decode_one` scores them all
-and `Speculation` drops the rest at the first mismatch, so an early punctuation edit serializes a suffix the
-last preview had right. Full agreement on 32 tokens still leaves the rest to single steps.
-
-**Redesign.** Keep the complete bounded token sequence and an index of matching suffixes. Verify a likely stable
-prefix with the prompt. After a mismatch, append the correction and a proposed continuation in the same causal
-extension: try the old next position for a substitution, then realign at unambiguous runs for insertions and
-deletions, and fall back to greedy steps. Grow blocks on agreement and shorten them near the unstable end. A linear
-version can use `prefix.store`, `causal` and `truncate` in `BeamCache` directly. A prompt already asks a question of its
-own at each position (`Opening` in `decoding/draft.rs`). Pass raw token proposals with sample ranges across preview
-rolls and into finals, separate from the audio snapshot. Shown text is filtered and a poor draft.
-
-**Payoff and risks.** The prize is removing serialized suffix steps. If the whole short draft agrees, there is
-little to win. Boundary rolls around 6 to 8 s and catch-up is capped at 10 s, so measure where mismatches fall
-before blaming the 32-token cap. A missing or late preview must give the same final.
+A draft belongs to one engine and start in `GrowingClip`. A rolling preview can get another clip in
+`roest/src/live/inputs.rs`, and finals get no draft. Measure how many tokens would still match across
+those boundaries. Keep the raw token proposals with their sample ranges separate from the audio snapshot.
+Shown text is filtered and untimed words have no exact sample positions. Recheck every proposal against
+the receiving search, including its timestamps and branches. A missing or late preview must give the same
+final.
 
 ## PERF-015 - Retries compute the same prefix once per temperature
 
@@ -491,63 +408,25 @@ PERF-017.
 
 # From audio to jobs
 
-## PERF-020 - Long speech waits for 28 seconds before earlier parts are settled
+## PERF-021 - Copies of samples and spectrogram rows within a piece
 
-Reported by live. The exact part is cheap, the new partition a larger accuracy bet. Helps both programs.
+Reported by live, always-on and threads. The remaining work is within a bounded piece.
 
-**Exact.** `vad/policy/cut.rs` takes the last longest quiet run of at least three frames at or after frame 312. With
-best closed pause B, trailing quiet Q and R frames left to 875, no later run can tie when B > Q + R, so the exact cut
-can start then. Alone this often gives less lead than today's two-second prediction, and the recording may still end
-first. For longer leads, run stable but beatable candidates in slack.
+- The mailbox owns a copy, the listener appends to a contiguous recording and `Input::through` copies
+  into growing clips. A seal can now extend a clip while a shorter preview still holds it. This rebuilds
+  the prefix and loses the cached frames. Measure how often before introducing immutable sample blocks
+  with cheap frozen views. The engine also needs contiguous samples for pauses and recovery.
+- `Spectrogram::section` copies shared rows out of the prefix, computes the edge and rescales.
+  `MelSection::copy_to` copies again. Without previews a final starts cold. Measure whether publishing
+  raw tiles before a request, or scaling them directly into the convolution input, pays. On a Ryzen
+  5900X a repeat request near 28 s including the edge takes about 36 us with synthetic filters.
+- Reuse across starts would change the single-start cache. Detector frames of 512 samples against a
+  hop of 160 give five phases. Only interior rows on the same grid can be shared. Rebuild the reflected
+  and padded edges and take peaks over the requested range only, even after a longer preview. With an
+  unchanged clamp, interior scaled rows and convolution outputs could be shared up to self-attention.
+  Check the memory traffic on the Xeon before caching wide intermediates.
 
-**New partition.** Cut online at the first strong completed pause after about 8 to 12 s, with a short deterministic
-lookahead, a late search for the quietest fallback and a hard cap. Decide from frame scores and sample positions
-only. Avoid a tiny last piece. At forced seams keep an overlap and assign each word once, but start with independent
-pieces at good pauses. Two 12 s inputs cost 28 s of positions against 26 for one of 24 s, but 392 against 676 squared
-seconds of attention. The prize is latency, not throughput.
-
-**Decouple command removal first.** `Boundary::last_word_start` cannot cross a cut, so a cut inside a submit phrase
-could type part of the command or lose speech. Keep the command decision on its own score history and withhold
-commitment of ranges a trim can reach.
-
-**Risks.** Smaller pieces change context, capitalization, punctuation, filtering, speech-rate limits and whether
-recovery is considered (nine seconds at least). Test omissions and repetitions at seams.
-
-## PERF-021 - Sample history and spectrogram are tied to one growing clip
-
-Reported by live (medium alone, mainly enables the rest), always-on and threads.
-
-**Bottleneck.** Audio is copied into a message, appended by `Boundary`, which keeps every sample through `Finished`,
-and copied into growing clips by `Input::through`, which rebuilds the whole clip when it is shared. With one worker
-that fallback is rare. `Spectrogram::section` copies the prefix out of its shared blocks, one per request that added
-frames, computes the edge and rescales a fresh vector, and `MelSection::copy_to` copies again. Without previews the clip starts cold at
-the final. At the 300 s cap the samples alone are 19.2 MB. `feed` waits only for audio the owner has not taken, so
-inference backlog is unbounded.
-
-**Already on our list.** From `notes/todo.md`: an open-ended dictation keeps all its audio, about 230 MB an hour, a
-WAV file is loaded whole, and finished dictations can pile up if the engine falls behind.
-
-**From the defect hunt (live, a resource risk).** The documented 30 s bounds only the mailbox. Each `Finished` keeps its
-whole `Boundary` in an unbounded queue, however promptly updates are read. Once `Updates` has been dropped the driver
-still transcribes everything, though nobody can get the text. Count audio until its last needed decode, release settled
-audio, and report overload or a lost consumer. Unread updates have no limit on purpose: only the newest text of a
-dictation waits, and the rest grows with the number of pieces and dictations.
-
-**Redesign.** Immutable sample blocks with absolute offsets and cheap frozen views, and a producer that publishes
-complete raw spectrogram tiles with peaks. Release blocks when lookback, seams, jobs and repairs no longer need them.
-Bound inference backlog separately: hold back file input, report loss for live input, never block the microphone.
-Rows can be shared across starts: a 512-sample frame and 160-sample hop give five phases, computed on demand, with
-edge rows rebuilt. Scale directly into the convolution input, with a range maximum over tiles. Keep each clip's own
-peak: a shorter range must see nothing from the discarded suffix. With an unchanged clamp, interior scaled rows and
-convolution outputs can be reused. These savings end at self-attention.
-
-**Local.** Build `Spectrum` roots and Hann coefficients once: `transform` rebuilds both for every edge. Run tiny
-updates inline or on a small subset, since 17 fresh frames wake the pool for two tasks. Return per-task peaks
-instead of a serial scan. `cancel.check` runs per 3000-frame batch, so a cold piece runs its whole transform
-between polls. Keep the present transform.
-
-**Risks.** Do not cache many wide intermediates on the Xeon without checking memory traffic. Always-on sees it mainly
-as protection against long stalls.
+File input still loads a whole WAV before feeding the driver.
 
 ## PERF-022 - A second attempt decodes a recovered window again whole
 
@@ -588,28 +467,6 @@ interrupt long ones before keeping more than one spare.
 
 # Always on
 
-## PERF-028 - Three threads wake for every 32 ms of sound
-
-Reported by always-on as a larger ownership change. First priority for wakeups.
-
-**Bottleneck.** Capture sends 31.25 frames a second to a relay that does essentially nothing in normal listening,
-which sends them on to the owner. The channel holds 8.192 s and the owner another 30 s, which can hide growing lag.
-The copies alone would not justify a rewrite.
-
-**Preferred.** The listener's owner runs one readiness loop over the recording socket and a wakeable inbox for
-commands and completions. The program supplies the socket, the library a synchronous state machine. Worker, output
-and typist sleep until needed. Reopening devices, dumps, logging and drawing stay outside. Use a persistent receive
-buffer with a cursor, decode into reusable storage, drain in bounded turns, and keep the watchdog deadlines even
-under a stream of control messages.
-
-**Second choice.** An independent reader writing to one bounded sample ring that wakes the owner only at its next
-decision, about 12.5 times a second idle and 31.25 active. Remove the relay either way. A full ring must still
-report the first refused sample, and arming sleep must recheck the write index.
-
-**Risks.** Losing the independent drain when detection stalls under Whisper load. Require bounded worst-case service
-time and visible server overruns before the preferred version. Keep the 32 ms request at first: 80 ms can delay
-scores, and a smaller one adds wakeups.
-
 ## PERF-031 - Dense layers of the word classifiers
 
 Try keeping a panel of outputs in registers in `wake/classifier.rs`, preserving addition order and supporting
@@ -637,10 +494,10 @@ fallback must stay as they are.
   preview encoder of PERF-005 is separate research.
 - *Decoder step:* The dense products of PERF-008 and PERF-009, PERF-010,
   then PERF-011.
-- *Search:* PERF-013, PERF-014, PERF-015, in that order.
-- *Live:* PERF-017, PERF-020, PERF-021.
+- *Search:* PERF-014, PERF-015, in that order.
+- *Live:* PERF-017, PERF-021.
 - *Threads:* PERF-008, on the runtime of PERF-024.
-- *Always-on:* PERF-028, then PERF-031.
+- *Always-on:* PERF-031.
 
 # How the hunters would judge a result
 

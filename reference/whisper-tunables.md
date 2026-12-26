@@ -32,10 +32,10 @@ relative to `crates/`. A new constant has to be added by hand.
 | `FFT_SIZE` | `400` | `roest-whisper/src/mel.rs` | Samples that one mel frame sees |
 | `ENERGY_FLOOR` | `1e-10` | `roest-whisper/src/mel.rs` | Least energy the logarithm sees |
 | `RANGE` | `8.0` | `roest-whisper/src/mel.rs` | Powers of ten kept below the loudest point |
-| `TASK_FRAMES` | `16` | `roest-whisper/src/mel.rs` | Mel frames per task |
-| `BATCH_FRAMES` | `WINDOW_POSITIONS.frames().get()` | `roest-whisper/src/mel.rs` | Mel frames computed or scaled between two cancellation checks |
+| `TASK_FRAMES` | `16` | `roest-whisper/src/mel.rs` | Mel frames per task. Up to two tasks run on the caller alone |
+| `BATCH_FRAMES` | `1024` | `roest-whisper/src/mel.rs` | Mel frames computed or scaled between two cancellation checks |
 | `BLOCK` | `32` | `roest-whisper/src/kernels/q5_0.rs` | Weights in a q5_0 block |
-| `DEFAULT.encoder_rows` | `48` | `roest-whisper/src/kernels/schedule.rs` | Encoder positions that one thread steps through together for each slice of the inputs of a product |
+| `DEFAULT.encoder_rows` | `48` | `roest-whisper/src/kernels/schedule.rs` | Rows processed together per input slice of an encoder product. Also the most output rows in a task writing a float product to rows, including each convolution |
 | `DEFAULT.linear_rows` | `48` | `roest-whisper/src/kernels/schedule.rs` | Decoder rows that share one read of the weights |
 | `DEFAULT.encoder_blocks` | `16` | `roest-whisper/src/kernels/schedule.rs` | q5_0 blocks at a time in the encoder |
 | `DEFAULT.decoder_blocks` | `32` | `roest-whisper/src/kernels/schedule.rs` | q5_0 blocks at a time in the decoder |
@@ -43,7 +43,7 @@ relative to `crates/`. A new constant has to be added by hand.
 | `DEFAULT.window_queries` | `24` | `roest-whisper/src/kernels/schedule.rs` | Queries in a tile of encoder attention. Taking 96 of them, 24 at a time, through each tile of keys and values before the next one saved at most 0.7% of the encoder on a Ryzen 5900X |
 | `DEFAULT.decoder_queries` | `24` | `roest-whisper/src/kernels/schedule.rs` | Queries in a tile of decoder attention |
 | `DEFAULT.value_positions` | `4 * LINE` | `roest-whisper/src/kernels/schedule.rs` | Text positions visited for all queries before moving on. Audio reads each value strip through the whole piece |
-| `DEFAULT.product_rows` | `12` | `roest-whisper/src/kernels/schedule.rs` | Rows of a product with intermediate values |
+| `DEFAULT.product_rows` | `12` | `roest-whisper/src/kernels/schedule.rs` | Rows of a product with intermediate values. Also the most positions per task adding positional embeddings |
 | `DEFAULT.row_step` | `4` | `roest-whisper/src/kernels/schedule.rs` | Blocks of rows that threads share are multiples of this |
 | `DEFAULT.norm_rows` | `4` | `roest-whisper/src/kernels/schedule.rs` | Rows per normalization task |
 | `DEFAULT.norm_serial` | `12` | `roest-whisper/src/kernels/schedule.rs` | Most rows that one thread normalizes alone |
@@ -65,6 +65,7 @@ relative to `crates/`. A new constant has to be added by hand.
 | `TAIL` | `32` | `roest-whisper/src/decoding/search.rs` | Last tokens searched for repetition |
 | `LONGEST_PHRASE` | `8` | `roest-whisper/src/decoding/search.rs` | Longest repeated phrase in tokens that stops a text |
 | `DRAFT_TOKENS` | `32` | `roest-whisper/src/decoding/draft.rs` | Candidate tokens verified per pass |
+| `RESTART` | `4` | `roest-whisper/src/decoding/draft.rs` | Candidate tokens after a correction or realignment. Double on agreement up to `DRAFT_TOKENS` |
 | `WORDS` | `256` | `roest-whisper/src/token_model/scoring/units.rs` | Vocabulary scores that are summed as one unit, before the last |
 | `LATEST_FIRST` | `Positions::covering(Frames::from_secs(1))` | `roest-whisper/src/token_model/scoring/rules.rs` | Latest first timestamp, only if the first generated token is a timestamp |
 | `TOO_SHORT` | `Frames::new(10)` | `roest-whisper/src/token_model/window.rs` | Stop when no more than this is left of the clip. A fixed context can decode as few as two frames while more remain |

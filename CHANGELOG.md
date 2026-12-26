@@ -11,6 +11,14 @@ The three crates share one version. Before 1.0 the API can change in any release
 
 ### roest-whisper
 
+- On AVX2 the encoder and final audio projection share each input broadcast across
+  two groups of q5_0 weights. The packed model and the results stay the same.
+- The encoder shares convolution work across identical trailing silence and adds positions
+  in parallel. The window keeps its full length and the results stay the same.
+- A spectrogram checks for cancellation every 1024 frames instead of 3000. Short updates of up to
+  32 frames run on the caller alone. Filter spans and Fourier coefficients are prepared once.
+- A preview can check the rest of the previous preview after a word changes or the first 32 tokens
+  agree. It still chooses every token on the new audio.
 - The decoder reads each head of the audio cache contiguously. Both f32 and bf16 keep the same results
   as before for the selected precision.
 - Workers sleep when a decoder phase or an encoder band keeps them waiting. Between loops they
@@ -86,6 +94,9 @@ The three crates share one version. Before 1.0 the API can change in any release
 
 ### roest
 
+- Dictation releases audio as pieces are transcribed. When 30 seconds of sealed pieces await text,
+  `feed` waits and `push` reports overflow, even with room in the mailbox. Dropping `Updates` now stops
+  the driver and cancels outstanding work.
 - `live::Dictation::start` returns a `Result`. It waits until both threads run, and says which one could not start.
 - `live::Dictation::run` is new. It runs audio that is all there, such as a file, and feeds and reads at the same time.
 - `live::Updates` can be read at any pace. A dictation is no longer abandoned because its updates were not read,
@@ -200,6 +211,8 @@ The three crates share one version. Before 1.0 the API can change in any release
 
 ### roest-dictation
 
+- The microphone reader feeds the driver directly. While waiting for a wake word it can send two or
+  three frames together, up to the frame containing the next score. The extra 256-frame queue is gone.
 - `transcribe` prints the text it has and then fails if a part could not be transcribed. `probe-wakeword`
   fails if a configured word never got a score.
 - A suspend ends the recording, also a short one, and what comes after it is not joined to it. Only one shorter than
