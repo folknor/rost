@@ -4,10 +4,10 @@ use crate::error::{Error, Result};
 ///
 /// It is a question the engine asks, rather than a flag it owns, so that any source of
 /// interruption fits: a flag, a counter compared with an expected value, a deadline. It is asked
-/// from the calling thread, between two pieces of work: roughly one product or one attention over
-/// an encoder window, a part of the projection of the audio for the decoder, some layers of a
-/// decoder pass, or the scores of a pass. A pass takes a whole prompt, or one more token of
-/// every text.
+/// from the calling thread, between two pieces of work: one attention over an encoder window, the
+/// products between two of those for up to 12 seconds of audio, a part of the projection of the audio
+/// for the decoder, some layers of a decoder pass, or the scores of a pass. A pass takes a whole
+/// prompt, or one more token of every text.
 ///
 /// The engine holds none of its threads and locks while it asks. The check can use the same engine and
 /// clip, or wait for another thread that does. The transcription waits for the answer, so a quick
@@ -96,6 +96,8 @@ mod tests {
         };
         refused(&|| assert!(pool.region(ask)));
         refused(&|| pool.run(4, &|_| assert!(ask())));
+        refused(&|| pool.for_each_band(&mut [()], &|()| assert!(ask())));
+        refused(&|| pool.for_each_band(&mut [()], &|()| pool.run(4, &|_| assert!(ask()))));
         // Nobody else's code runs for this one.
         assert!(pool.region(|| Cancel::never().check().is_ok()));
         assert!(ask());

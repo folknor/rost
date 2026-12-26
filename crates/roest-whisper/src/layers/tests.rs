@@ -2,7 +2,7 @@ use super::*;
 use crate::Cancel;
 use crate::kernels::tests::*;
 use crate::kernels::*;
-use crate::model::{AudioProjection, AudioStack, FeedForward, SelfAttention};
+use crate::model::{AudioProjection, AudioStack, EncoderLayer, FeedForward, SelfAttention};
 
 const HEADS: usize = 2;
 const STATE: usize = 64;
@@ -231,6 +231,98 @@ fn projections_go_to_the_right_text_and_leave_old_positions() {
     }
 }
 
+/// With norms and biases of its own, so that no layer can stand in for another, nor one norm for the
+/// other.
+fn encoder_layer(
+    compute: &Compute,
+    first: fn(&Compute, usize, usize) -> Linear,
+    second: fn(&Compute, usize, usize) -> Linear,
+    seed: u32,
+) -> EncoderLayer {
+    let norm = |seed| LayerNorm {
+        gain: noise(STATE, seed),
+        bias: noise(STATE, seed + 1),
+    };
+    let linear = |make: fn(&Compute, usize, usize) -> Linear, rows, cols, seed| Linear {
+        bias: Some(noise(rows, seed)),
+        ..make(compute, rows, cols)
+    };
+    EncoderLayer {
+        attention_norm: norm(seed),
+        attention: SelfAttention {
+            query_key_value: linear(first, 3 * STATE, STATE, seed + 2),
+            out: linear(second, STATE, STATE, seed + 3),
+        },
+        feed_forward_norm: norm(seed + 4),
+        feed_forward: FeedForward {
+            expand: linear(first, 544, STATE, seed + 6),
+            contract: linear(second, STATE, 544, seed + 7),
+        },
+    }
+}
+
+/// Bands take their positions through several products in a row. The reference does one operation after
+/// another over the whole window, with the decoder's products.
+#[test]
+fn layers_in_bands_are_their_steps_one_by_one() {
+    const COUNTS: [usize; 5] = [601, 1, 2 * POSITIONS + 1, 31, 65];
+    for isa in Isa::all() {
+        let serial = compute(isa, 1);
+        let teams = [compute(isa, 1), compute(isa, 5), finely_cut(isa, 3)];
+        let mut scratch = [(); 3].map(|()| EncoderScratch::default());
+        for first in LAYERS {
+            for second in LAYERS {
+                // The one in the middle has its formats the other way round.
+                let layers = [
+                    encoder_layer(&serial, first, second, 101),
+                    encoder_layer(&serial, second, first, 111),
+                    encoder_layer(&serial, first, second, 121),
+                ];
+                for count in COUNTS {
+                    let shape = BlockShape {
+                        hidden: 544,
+                        ..block(count)
+                    };
+                    let mut cache = serial.window_cache(CacheShape {
+                        heads: HEADS,
+                        state: STATE,
+                        capacity: 601,
+                    });
+                    let before = noise(count * STATE, 33);
+                    let mut expected = before.clone();
+                    let mut normed = vec![0.0; before.len()];
+                    let mut found = vec![0.0; before.len()];
+                    let mut products = vec![0.0; 3 * before.len()];
+                    for layer in &layers {
+                        let EncoderLayer {
+                            attention,
+                            feed_forward: ff,
+                            ..
+                        } = layer;
+                        serial.layer_norm(&layer.attention_norm, shape, &expected, &mut normed);
+                        let input = Rows::dense(&normed, STATE);
+                        let qkv = &attention.query_key_value;
+                        serial.linear(qkv, input, &mut products, Epilogue::Store);
+                        let qkv = Qkv::new(&products, STATE);
+                        cache.store(&serial, qkv.keys_values);
+                        serial.window_attention(qkv.queries, &cache, &mut found);
+                        let input = Rows::dense(&found, STATE);
+                        serial.linear(&attention.out, input, &mut expected, Epilogue::Add);
+                        feed_forward(&serial, &layer.feed_forward_norm, shape, ff, &mut expected);
+                    }
+                    for (team, scratch) in teams.iter().zip(&mut scratch) {
+                        let mut got = before.clone();
+                        scratch
+                            .layers(uncancelled(team, shape), &layers, &mut got, &mut cache)
+                            .expect("not cancelled");
+                        assert_eq!(bits(&got), bits(&expected), "{isa:?}, {count} positions");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Adjacent matrices can have different weight formats. Include heads
 /// narrower than a quantization block. With one tile even the softmax
 /// rounds as in the decoder. Longer windows are checked separately.
@@ -242,14 +334,7 @@ fn single_tile_window_layers_match_the_decoder_operations_bit_for_bit() {
         let mut window = EncoderScratch::default();
         for first in LAYERS {
             for second in LAYERS {
-                let ff = FeedForward {
-                    expand: first(&serial, 544, STATE),
-                    contract: second(&serial, STATE, 544),
-                };
-                let attention = SelfAttention {
-                    query_key_value: first(&serial, 3 * STATE, STATE),
-                    out: second(&serial, STATE, STATE),
-                };
+                let layer = encoder_layer(&serial, first, second, 101);
                 for heads in [1, 4] {
                     let mut cache = serial.window_cache(CacheShape {
                         heads,
@@ -267,9 +352,9 @@ fn single_tile_window_layers_match_the_decoder_operations_bit_for_bit() {
                         });
                         project(
                             &serial,
-                            &norm(),
+                            &layer.attention_norm,
                             block(count),
-                            &attention.query_key_value,
+                            &layer.attention.query_key_value,
                             &before,
                             &mut queries,
                             |rows| old.store(0, rows),
@@ -279,33 +364,22 @@ fn single_tile_window_layers_match_the_decoder_operations_bit_for_bit() {
                             &serial,
                             Rows::dense(&queries, STATE),
                             &[run],
-                            &attention.out,
+                            &layer.attention.out,
                             &mut expected,
                         );
-                        let mut got = before;
-                        window
-                            .self_attention(
-                                uncancelled(&parallel, block(count)),
-                                &norm(),
-                                &attention,
-                                &mut got,
-                                &mut cache,
-                            )
-                            .expect("not cancelled");
-                        assert_eq!(cache.len(), count);
-                        assert_eq!(bits(&got), bits(&expected));
-
-                        // Start from well-scaled inputs in both paths.
-                        let mut got = noise(count * STATE, 34);
-                        let mut expected = got.clone();
                         let shape = BlockShape {
                             hidden: 544,
                             ..block(count)
                         };
-                        feed_forward(&serial, &norm(), shape, &ff, &mut expected);
+                        let ff = &layer.feed_forward;
+                        feed_forward(&serial, &layer.feed_forward_norm, shape, ff, &mut expected);
+                        let mut got = before;
+                        let context = uncancelled(&parallel, shape);
+                        let layers = std::slice::from_ref(&layer);
                         window
-                            .feed_forward(uncancelled(&parallel, shape), &norm(), &ff, &mut got)
+                            .layers(context, layers, &mut got, &mut cache)
                             .expect("not cancelled");
+                        assert_eq!(cache.len(), count);
                         assert_eq!(bits(&got), bits(&expected));
                     }
                 }
@@ -398,14 +472,12 @@ fn layers_across_threads() {
         let mut scratch = EncoderScratch::default();
         let mut inputs = Inputs::default();
         for make in LAYERS {
-            let attention = SelfAttention {
-                query_key_value: make(team, 3 * STATE, STATE),
-                out: make(team, STATE, STATE),
-            };
-            let ff = FeedForward {
-                expand: make(team, 96, STATE),
-                contract: make(team, STATE, 96),
-            };
+            let layers = [101, 111].map(|seed| encoder_layer(team, make, make, seed));
+            let EncoderLayer {
+                attention,
+                feed_forward: ff,
+                ..
+            } = &layers[0];
             for heads in [1, 4] {
                 let shape = CacheShape {
                     heads,
@@ -416,16 +488,11 @@ fn layers_across_threads() {
                 for count in [shape.capacity, POSITIONS + 1] {
                     let mut rows = noise(count * STATE, 33);
                     let block = BlockShape {
-                        hidden: 96,
+                        hidden: 544,
                         ..block(count)
                     };
-                    let window = uncancelled(team, block);
                     scratch
-                        .self_attention(window, &norm(), &attention, &mut rows, &mut cache)
-                        .expect("not cancelled");
-                    result.extend_from_slice(&rows);
-                    scratch
-                        .feed_forward(window, &norm(), &ff, &mut rows)
+                        .layers(uncancelled(team, block), &layers, &mut rows, &mut cache)
                         .expect("not cancelled");
                     result.extend(rows);
                 }
@@ -476,10 +543,10 @@ fn layers_across_threads() {
                     team,
                     &norm(),
                     BlockShape {
-                        hidden: 96,
+                        hidden: 544,
                         ..block(31)
                     },
-                    &ff,
+                    ff,
                     &mut rows,
                 );
                 result.extend(rows);

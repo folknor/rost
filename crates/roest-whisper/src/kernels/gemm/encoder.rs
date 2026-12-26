@@ -1,6 +1,6 @@
-//! One product over an audio window. A task owns a strip of weight rows for every
-//! position. For each slice of K, bring those weights in once and pass all positions
-//! over them before advancing. Only the task's sums survive from one slice to the
+//! One product over the positions of an audio window, or of a band of it. A task owns a strip of
+//! weight rows for every position. For each slice of K, bring those weights in once and pass all
+//! positions over them before advancing. Only the task's sums survive from one slice to the
 //! next. Each sum follows the decoder kernel's K order, including across slices.
 
 use super::*;
@@ -132,7 +132,7 @@ impl Gemm<'_> {
     }
 
     /// The same weights over `count` of the input rows, from `first` on.
-    fn slice(&self, first: usize, count: usize) -> Self {
+    pub(crate) fn slice(&self, first: usize, count: usize) -> Self {
         match self {
             Self::Scalar(product, rows) => Self::Scalar(*product, rows.slice(first, count)),
             Self::Vector(product) => Self::Vector(product.slice(first, count)),
@@ -324,7 +324,7 @@ fn integers(
     let count = input.data.len() / blocks_per_row;
     let panels = weights.len() / blocks_per_row;
     // Keeping the model packed saves a third of the weight traffic and space.
-    // Unlike unpacking per query batch, this costs one unpack per window.
+    // Unlike unpacking for each block of a few rows, this costs one unpack for each band.
     buffer::with_groups(panels * schedule.encoder_blocks, |scratch| {
         for k in (0..blocks_per_row).step_by(schedule.encoder_blocks) {
             let depth = schedule.encoder_blocks.min(blocks_per_row - k);

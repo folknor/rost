@@ -19,6 +19,11 @@ impl Inputs {
         buffer::unwritten(&mut self.floats[..len])
     }
 
+    /// The first `len` floats, after something has written them.
+    pub(crate) fn written(&self, len: usize) -> &[f32] {
+        &self.floats[..len]
+    }
+
     fn blocks(&mut self, Blocks(count): Blocks) -> &mut [InputBlock] {
         if self.blocks.len() < count {
             self.blocks.resize(count, InputBlock::default());

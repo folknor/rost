@@ -1,6 +1,7 @@
 //! A thread pool for many short parallel loops.
 //!
-//! Ordinary loops hand out work dynamically. A decoder step can instead
+//! Ordinary loops hand out work dynamically. Their tasks can be bands, which start loops of their own
+//! that idle threads help with. A decoder step can instead
 //! keep its workers inside a region and give each a static range per phase.
 //! Between jobs workers spin briefly and then sleep without a timeout.
 //!
@@ -68,12 +69,14 @@ impl Pool {
                 })?;
             pool.workers.push(thread);
         }
+        pool.lender.complete();
         Ok(pool)
     }
 
-    /// How many threads a loop that starts here can use: all of the pool, or one where loops run in
-    /// place, which is inside a task and in a region of another pool. Every thread of a loop gets the
-    /// same answer, so they plan nested work alike.
+    /// How many threads a loop that starts here can count on: all of the pool, or one inside a task and
+    /// in a region of another pool. There loops run in place, but for those of a band, which others
+    /// help with if they have nothing else to do. Every thread of a loop gets the same answer, so they
+    /// plan nested work alike.
     pub fn threads(&self) -> usize {
         self.lender.threads()
     }
@@ -334,6 +337,47 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// The data is plain, so nothing but the pool orders the writes of one loop before the reads of the
+    /// next, whichever thread does them.
+    #[test]
+    fn bands_and_their_loops_cover_the_data_in_order() {
+        const WIDTH: usize = 40;
+        // Depends on the place, on the step and on another place that another thread may have written.
+        let next = |before: &[usize], step: usize, at: usize| {
+            3 * before[(7 * at + step) % WIDTH] + before[at] + at
+        };
+        for threads in [1, 2, 5] {
+            for pool in [pool(threads), drowsy_pool(threads)] {
+                for round in 0..300 {
+                    let count = 1 + round % 9;
+                    let mut data: Vec<usize> = (0..count * WIDTH).map(|i| i + round).collect();
+                    let mut expected = data.clone();
+                    for band in expected.chunks_mut(WIDTH) {
+                        for step in 0..4 {
+                            let before = band.to_vec();
+                            for (at, x) in band.iter_mut().enumerate() {
+                                *x = next(&before, step, at);
+                            }
+                        }
+                    }
+                    let mut bands: Vec<_> = data.chunks_mut(WIDTH).collect();
+                    pool.for_each_band(&mut bands, &|band| {
+                        for step in 0..4 {
+                            let before = band.to_vec();
+                            pool.for_each_chunk(band, 3, &|i, chunk| {
+                                for (j, x) in chunk.iter_mut().enumerate() {
+                                    *x = next(&before, step, 3 * i + j);
+                                }
+                            });
+                        }
+                    });
+                    assert_eq!(data, expected);
+                }
+                pool.for_each_band(&mut [(); 0], &|()| panic!("no bands"));
+            }
+        }
     }
 
     #[test]

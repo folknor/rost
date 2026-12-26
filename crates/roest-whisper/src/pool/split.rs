@@ -1,8 +1,8 @@
 //! Loops over data that is cut into pieces, one for each task.
 //!
-//! Pieces of one slice go to several threads at once. That is sound because `Lender::run` gives
-//! every index to one call at most, also when another call panics, and because no call still runs
-//! when it returns or unwinds. The views below stay in this file, so nothing else can pick a piece.
+//! Pieces of one slice go to several threads at once. That is sound because `Lender::run` and
+//! `Lender::run_bands` give every index to one call at most, also when another call panics, and
+//! because no call still runs when they return or unwind. The views below stay in this file, so nothing else can pick a piece.
 
 use super::Pool;
 use std::marker::PhantomData;
@@ -112,6 +112,18 @@ impl Pool {
             // SAFETY: each `i` comes once, and has a range of its own.
             let chunk = unsafe { whole.piece(start, size.min(len - start)) };
             task(i, chunk);
+        });
+    }
+
+    /// Calls `task` with each of `bands`, spread over the threads. Threads that find no more of them
+    /// help with the loops that `task` starts, so there can be fewer bands than threads.
+    pub fn for_each_band<T: Send>(&self, bands: &mut [T], task: &(dyn Fn(&mut T) + Sync)) {
+        let count = bands.len();
+        let whole = Whole::new(bands);
+        self.lender.run_bands(count, &|i| {
+            // SAFETY: each `i` comes once.
+            let band = unsafe { whole.piece(i, 1) };
+            task(&mut band[0]);
         });
     }
 

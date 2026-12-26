@@ -206,18 +206,7 @@ pub fn encode<'m, 's>(
         shape: layout.block(positions),
         cancel,
     };
-    for layer in &weights.layers {
-        cancel.check()?;
-        scratch.self_attention(
-            window,
-            &layer.attention_norm,
-            &layer.attention,
-            rows,
-            keys_values,
-        )?;
-        cancel.check()?;
-        scratch.feed_forward(window, &layer.feed_forward_norm, &layer.feed_forward, rows)?;
-    }
+    scratch.layers(window, &weights.layers, rows, keys_values)?;
 
     if rows.iter().any(|x| !x.is_finite()) {
         return Err(Error::NonFiniteAudio);
@@ -419,31 +408,35 @@ mod tests {
         }
     }
 
+    /// Also one that is cut into two loops of bands, and stopped with only the first of them done.
     #[test]
     fn a_window_after_a_cancelled_one_is_as_if_that_had_never_been() {
-        let compute = compute(2);
-        let tiny = Tiny::new(&compute, TestWeights::F32);
-        let mut storage = Storage::default();
-        let expected = reference::bits(encoded(&tiny, &compute, 0, 6, &mut storage).rows);
-        let stops = reference::stop_everywhere(|cancel| {
-            let mel = mel();
-            let mel = mel.after(Frames::new(3));
-            let result = encode(
-                &tiny.network,
-                &compute,
-                mel,
-                length(4),
-                &mut storage,
-                cancel,
-            )
-            .map(drop);
-            let next = encoded(&tiny, &compute, 0, 6, &mut storage);
-            assert_eq!(reference::bits(next.rows), expected);
-            result
-        });
-        // Before each convolution, then in each layer before the attention's projection, the attention,
-        // its output, the expansion and the contraction.
-        assert_eq!(stops, 2 + 5 * tiny.network.encoder.layers.len());
+        let fine = || kernels::finely_cut(Isa::detect(), 2);
+        for (compute, stopped, loops) in [(compute(2), 4, 1), (fine(), AUDIO_CONTEXT, 2)] {
+            let tiny = Tiny::new(&compute, TestWeights::F32);
+            let lengths = [6, AUDIO_CONTEXT];
+            let expected = lengths.map(|length| {
+                reference::bits(encoded(&tiny, &compute, 0, length, &mut Storage::default()).rows)
+            });
+            let mut storage = Storage::default();
+            for (next, expected) in lengths.into_iter().zip(&expected) {
+                let stops = reference::stop_everywhere(|cancel| {
+                    let mel = mel();
+                    let mel = mel.after(Frames::new(3));
+                    let length = length(stopped);
+                    let window = &mut storage;
+                    let result =
+                        encode(&tiny.network, &compute, mel, length, window, cancel).map(drop);
+                    let after = encoded(&tiny, &compute, 0, next, &mut storage);
+                    assert_eq!(&reference::bits(after.rows), expected);
+                    result
+                });
+                // Before each convolution and each loop of the first projection, then in each layer before
+                // its keys and values are stored, before the attention and before each loop after it.
+                let layers = tiny.network.encoder.layers.len();
+                assert_eq!(stops, 2 + loops + layers * (2 + loops));
+            }
+        }
     }
 
     /// What the decoder layers read from a projected window, as attention over it.
