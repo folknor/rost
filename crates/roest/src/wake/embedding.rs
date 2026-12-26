@@ -125,7 +125,7 @@ impl Convolution {
         let name = node.inputs[1];
         let tensor = graph.tensor(name).context("missing convolution weights")?;
         let &[outputs, channels, height, width] = tensor.shape.as_slice() else {
-            bail!("invalid convolution {name}");
+            bail!("invalid convolution {}", crate::diagnostic::name(name));
         };
         let raw = file::weights(graph, name, &tensor.shape)?;
         // ONNX (out, in, time, mel) -> (time, mel, in, out).

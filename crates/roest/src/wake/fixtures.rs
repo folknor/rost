@@ -1,6 +1,6 @@
 use super::{ENCODER_FILE, FrontEnd, MEL_FILE};
 use std::{
-    env, fs,
+    env,
     path::{Path, PathBuf},
 };
 
@@ -29,7 +29,10 @@ fn installed(dir: &Path, name: &str) -> Option<PathBuf> {
 
 pub(crate) fn model(dir: &Path, name: &str) -> Option<Vec<u8>> {
     let path = installed(dir, name)?;
-    Some(fs::read(&path).unwrap_or_else(|err| panic!("{path:?}: {err}")))
+    Some(
+        crate::input::read(&path, crate::onnx::MAX_BYTES)
+            .unwrap_or_else(|err| panic!("{path:?}: {err}")),
+    )
 }
 
 pub(crate) fn front_end(dir: &Path) -> Option<FrontEnd> {

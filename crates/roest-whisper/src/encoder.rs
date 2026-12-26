@@ -1,7 +1,7 @@
 //! The audio encoder.
 
 use crate::cancel::Cancel;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::kernels::{
     AudioCache, CacheFormat, CacheShape, Compute, Inputs, RowLayout, Rows, WindowCache,
 };
@@ -66,13 +66,15 @@ impl EncoderState {
                 .layers
                 .resize_with(layers, || compute.audio_cache(shape, format));
         }
-        layers::audio(
+        if !layers::audio(
             &mut audio.inputs,
             compute,
             &weights.audio,
             &self.rows,
             &mut audio.layers,
-        );
+        ) {
+            return Err(Error::NonFiniteAudio);
+        }
         cancel.check()
     }
 
@@ -176,6 +178,9 @@ pub fn encode(
             .feed_forward(compute, &layer.feed_forward_norm, &layer.feed_forward, rows);
     }
 
+    if rows.iter().any(|x| !x.is_finite()) {
+        return Err(Error::NonFiniteAudio);
+    }
     state.length = Some(length);
     Ok(())
 }
@@ -196,7 +201,7 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
-    use crate::error::Error;
+    use crate::kernels::{Isa, tests as kernels};
     use crate::reference::{self, AUDIO_CONTEXT, BINS, STATE, TestWeights, Tiny, compute};
     use crate::{Frames, mel::Mel};
 
@@ -261,6 +266,101 @@ mod tests {
                 reference::bits(&state.rows)
             };
             assert_eq!(run(1), run(5));
+        }
+    }
+
+    #[test]
+    fn an_overflowing_contraction_leaves_no_window() {
+        for isa in Isa::all() {
+            let compute = kernels::compute(isa, 2);
+            let mut tiny = Tiny::new(&compute, TestWeights::Q5_0);
+            let mut state = EncoderState::default();
+            let mut audio = Audio::default();
+            let cancel = Cancel::never();
+            let finish = |state: &EncoderState, audio: &mut Audio| {
+                state.finish(&compute, &tiny.decoder, CacheFormat::F32, audio, cancel)
+            };
+            encoded(&tiny, &compute, 0, AUDIO_CONTEXT, &mut state);
+            finish(&state, &mut audio).expect("first window");
+
+            // Just one hidden unit contributes. GELU(2) * MAX overflows.
+            let ff = &mut tiny.encoder.layers.last_mut().expect("layer").feed_forward;
+            let hidden = 4 * STATE;
+            let mut weights = vec![0.0; hidden * STATE];
+            ff.expand.weight = compute.matrix_f32(hidden, STATE, &weights).expect("expand");
+            let bias = ff.expand.bias.as_mut().expect("expansion bias");
+            bias.fill(0.0);
+            bias[0] = 2.0;
+            weights[0] = f32::MAX;
+            ff.contract.weight = compute
+                .matrix_f32(STATE, hidden, &weights)
+                .expect("contract");
+            let result = encode(
+                &tiny.encoder,
+                &compute,
+                mel().after(Frames::new(0)),
+                length(AUDIO_CONTEXT),
+                &mut state,
+                cancel,
+            );
+            assert!(matches!(result, Err(Error::NonFiniteAudio)));
+            assert_eq!(state.length, None);
+
+            let ff = &mut tiny.encoder.layers.last_mut().expect("layer").feed_forward;
+            ff.expand.bias.as_mut().expect("bias")[0] = 0.0;
+            encoded(&tiny, &compute, 0, 1, &mut state);
+            finish(&state, &mut audio).expect("short retry");
+            assert!(audio.layers.iter().all(|cache| cache.len() == 1));
+        }
+    }
+
+    #[test]
+    fn bad_projections_fail_before_handover_and_allow_a_short_retry() {
+        for isa in Isa::all() {
+            let compute = kernels::compute(isa, 2);
+            let mut tiny = Tiny::new(&compute, TestWeights::Q5_0);
+            let mut state = EncoderState::default();
+            let mut audio = Audio::default();
+            let finish =
+                |state: &EncoderState, weights: &DecoderWeights, audio: &mut Audio, format| {
+                    state.finish(&compute, weights, format, audio, Cancel::never())
+                };
+            for heads in [1, 4] {
+                tiny.decoder.heads = heads;
+                if heads == 4 {
+                    // Also exercise the shared input and a failure in a later stack.
+                    tiny.decoder.audio.stacks = vec![
+                        kernels::quantized(&compute, 2 * STATE, STATE),
+                        kernels::floats(&compute, 2 * STATE, STATE),
+                    ];
+                }
+                encoded(&tiny, &compute, 0, AUDIO_CONTEXT, &mut state);
+                // Only the sum of squares overflows. A zero scale would hide the failure.
+                state.rows[STATE + 1] = 1e21;
+                assert!(matches!(
+                    finish(&state, &tiny.decoder, &mut audio, CacheFormat::F32),
+                    Err(Error::NonFiniteAudio)
+                ));
+                encoded(&tiny, &compute, 0, AUDIO_CONTEXT, &mut state);
+                let index = tiny.decoder.audio.stacks.len() - 1;
+                let stack = &mut tiny.decoder.audio.stacks[index];
+                let bias = stack.bias.as_mut().expect("projection bias");
+                let last = bias.len() - 1;
+                let saved = bias[last];
+                bias[last] = f32::MAX;
+                finish(&state, &tiny.decoder, &mut audio, CacheFormat::F32).expect("fits f32");
+                assert!(matches!(
+                    finish(&state, &tiny.decoder, &mut audio, CacheFormat::Bf16),
+                    Err(Error::NonFiniteAudio)
+                ));
+                tiny.decoder.audio.stacks[index]
+                    .bias
+                    .as_mut()
+                    .expect("bias")[last] = saved;
+                encoded(&tiny, &compute, 0, 1, &mut state);
+                finish(&state, &tiny.decoder, &mut audio, CacheFormat::Bf16).expect("short retry");
+                assert!(audio.layers.iter().all(|cache| cache.len() == 1));
+            }
         }
     }
 

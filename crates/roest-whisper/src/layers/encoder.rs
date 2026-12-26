@@ -7,27 +7,31 @@ use crate::model::{AudioProjection, FeedForward, SelfAttention};
 /// The final norm feeds all decoder layers. The usual single stack
 /// can consume blocks directly. For mixed stacks normalize once and
 /// quantize at most once, on the first request for blocks.
+/// On false, discard the partial projection. The caches can be reused.
+#[must_use]
 pub(crate) fn audio(
     inputs: &mut Inputs,
     compute: &Compute,
     projection: &AudioProjection,
     rows: &[f32],
     mut caches: &mut [AudioCache],
-) {
+) -> bool {
     let norm = &projection.norm;
     let state = norm.gain.len();
     if let [stack] = projection.stacks.as_slice() {
-        inputs.normalize(compute, norm, rows, stack).audio(caches);
-        return;
+        return inputs.normalize(compute, norm, rows, stack).audio(caches);
     }
     let mut shared = inputs.shared(compute, norm, rows);
     for stack in &projection.stacks {
         let layers = Kv(state).layers(stack.weight.rows());
         let (group, rest) = caches.split_at_mut(layers);
         caches = rest;
-        shared.product(stack).audio(group);
+        if !shared.product(stack).audio(group) {
+            return false;
+        }
     }
     assert!(caches.is_empty());
+    true
 }
 
 /// A layer needs two inputs at once. The wider one holds QKV first, then

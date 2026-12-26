@@ -1,7 +1,8 @@
 name: ARM
 
 # The libraries and the program on 64-bit ARM Linux, where the engine has only its scalar kernels.
-# rost-bench is left out: it needs whisper.cpp, and an OpenBLAS folder that is set for x86_64.
+# rost-bench is left out: with all features it needs whisper.cpp, and an OpenBLAS folder that is set
+# for x86_64.
 
 on:
   workflow_dispatch:
@@ -11,10 +12,6 @@ permissions:
   contents: read
 
 env:
-  RUSTFLAGS: -Dwarnings
-  RUSTDOCFLAGS: -Dwarnings
-  # As brokkr runs them. Some tests measure time.
-  RUST_TEST_THREADS: 1
   ROST_TEST_KERNEL_LEVEL: scalar
 
 jobs:

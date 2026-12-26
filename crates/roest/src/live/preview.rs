@@ -12,6 +12,8 @@ use crate::vad::Frames;
 #[derive(Default)]
 pub(super) struct Preview {
     prefix: String,
+    /// Where in `prefix` a window was passed over, as byte offsets in order.
+    gaps: Vec<usize>,
     prefix_range: Range<usize>,
     tail: String,
     visible: String,
@@ -32,8 +34,14 @@ impl Preview {
         boundary.has_speech(&(self.visible_end..through))
     }
 
-    pub fn shown(&self) -> Option<(Range<usize>, String)> {
-        if self.prefix.is_empty() && self.visible.is_empty() {
+    /// No text and no gap comes before the current window.
+    fn at_start(&self) -> bool {
+        self.prefix.is_empty() && self.gaps.is_empty()
+    }
+
+    /// The text, the audio it covers and the offsets where words are missing.
+    pub fn shown(&self) -> Option<(Range<usize>, String, Vec<usize>)> {
+        if self.at_start() && self.visible.is_empty() {
             return None;
         }
         let mut text = self.prefix.clone();
@@ -41,12 +49,12 @@ impl Preview {
         // A window can skip silence. Its start stays fixed across corrections.
         let mut range = self.prefix_range.clone();
         if !self.visible.is_empty() {
-            if self.prefix.is_empty() {
+            if self.at_start() {
                 range.start = self.range.start;
             }
             range.end = self.visible_end;
         }
-        Some((range, text))
+        Some((range, text, self.gaps.clone()))
     }
 
     pub fn revoke(&mut self) {
@@ -55,6 +63,19 @@ impl Preview {
 
     pub fn matches(&self, request: &Request) -> bool {
         self.pending.as_ref().is_some_and(|p| p.matches(request))
+    }
+
+    // A new window cannot confirm a correction to an earlier one.
+    fn freeze(&mut self) {
+        if !self.visible.is_empty() {
+            if self.at_start() {
+                self.prefix_range.start = self.range.start;
+            }
+            join(&mut self.prefix, &self.visible);
+            self.prefix_range.end = self.visible_end;
+        }
+        self.visible.clear();
+        self.tail.clear();
     }
 
     pub fn complete(&mut self, range: Range<usize>, text: Option<String>, wait: Frames) {
@@ -69,12 +90,8 @@ impl Preview {
         };
         self.failed = None;
         let roll = range.start >= self.range.end;
-        if roll && !self.tail.is_empty() {
-            if self.prefix.is_empty() {
-                self.prefix_range.start = self.range.start;
-            }
-            join(&mut self.prefix, &self.tail);
-            self.prefix_range.end = self.range.end;
+        if roll {
+            self.freeze();
         }
         // Fast jobs can replace a sentence every frame. Prefer a
         // complete guess that survived one more decode. Count audio
@@ -107,6 +124,14 @@ impl Preview {
             // catch up never changes, so go on after it: its words are missing
             // until the final, but the speaker sees the ones that follow.
             let after = boundary.preview(&range)?;
+            self.freeze();
+            if self.at_start() {
+                self.prefix_range.start = range.start;
+            }
+            // Only a gap: which mark shows it is for the program to choose.
+            self.gaps.push(self.prefix.len());
+            self.prefix_range.end = range.end;
+            self.visible_end = range.end;
             self.from = std::mem::replace(&mut range, after);
         }
         let clip = inputs.preview(boundary, &range);

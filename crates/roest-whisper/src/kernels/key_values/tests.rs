@@ -43,6 +43,14 @@ fn bf16_rounds_to_nearest_even_and_preserves_nan() {
     assert_eq!(Bf16::from(f32::MAX), Bf16(0x7f80));
     assert!(f32::from(Bf16::from(f32::from_bits(0x7f80_0001))).is_nan());
     assert!(f32::from(Bf16::from(f32::NAN)).is_nan());
+    for bits in [0x7f7f_7fff, 0x7f7f_8000, 0x7f80_0000, 0x7f80_0001] {
+        for x in [f32::from_bits(bits), -f32::from_bits(bits)] {
+            assert_eq!(
+                CacheFormat::Bf16.keeps_finite(&[x]),
+                f32::from(Bf16::from(x)).is_finite()
+            );
+        }
+    }
     let mut line = Bf16Line::default();
     line.set(3, Bf16(0x1234));
     line.set(11, Bf16(0xabcd));
@@ -221,7 +229,7 @@ fn audio_strips_can_start_inside_a_line_and_leave_padding() {
                 },
                 format,
             );
-            AudioCache::write_heads(
+            assert!(AudioCache::write_heads(
                 std::slice::from_mut(&mut cache),
                 COUNT,
                 compute.pool(),
@@ -234,7 +242,7 @@ fn audio_strips_can_start_inside_a_line_and_leave_padding() {
                         }
                     }
                 },
-            );
+            ));
             let run = cache.all(1);
             let get = |line: usize, lane: usize| match run.source {
                 Source::Rows(_) => panic!("expected panels"),

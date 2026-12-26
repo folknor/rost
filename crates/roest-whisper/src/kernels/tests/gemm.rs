@@ -209,6 +209,25 @@ fn packed_and_scratch_tiles_agree_at_the_integer_limits() {
 }
 
 #[test]
+fn nonfinite_activations_survive_quantization() {
+    for isa in Isa::all() {
+        let compute = compute(isa, 1);
+        let layer = quantized(&compute, 5, Q5_0_BLOCK);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut rows = [[1.0; Q5_0_BLOCK]; Q5_0_BLOCK + 1];
+            for (i, row) in rows.iter_mut().enumerate().take(Q5_0_BLOCK) {
+                row[i] = bad;
+            }
+            rows[Q5_0_BLOCK].fill(bad);
+            let input = Rows::dense(rows.as_flattened(), Q5_0_BLOCK);
+            let mut out = vec![0.0; input.count() * 5];
+            compute.linear(&layer, input, &mut out, Epilogue::Store);
+            assert!(out.iter().all(|x| x.is_nan()), "{isa:?} {bad}");
+        }
+    }
+}
+
+#[test]
 fn every_kernel_quantizes_activations_alike() {
     let mut row = noise(6 * Q5_0_BLOCK, 27);
     let (blocks, _) = row.as_chunks_mut::<Q5_0_BLOCK>();

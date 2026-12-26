@@ -178,6 +178,13 @@ pub(super) fn quantize_body<S: Simd>(s: S, row: &[f32], out: &mut [InputBlock]) 
     let (blocks, rest) = row.as_chunks::<BLOCK>();
     assert!(rest.is_empty() && blocks.len() == out.len());
     for (block, out) in blocks.iter().zip(out) {
+        if !Matrix::finite_block(block) {
+            *out = InputBlock {
+                scale: f32::NAN,
+                ..InputBlock::default()
+            };
+            continue;
+        }
         let (parts, _) = block.as_chunks::<LANES>();
         let mut x = [s.splat(0.0); 4];
         let mut largest = s.splat(0.0);

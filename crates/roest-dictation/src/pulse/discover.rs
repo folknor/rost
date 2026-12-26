@@ -1,12 +1,16 @@
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use roest::{diagnostic, input};
 use tracing::debug;
 
 use crate::env;
 
 pub(super) const COOKIE_LENGTH: usize = 256;
+
+/// An ID has 32 digits and a line break.
+const MACHINE_ID_LIMIT: usize = 1024;
 
 pub(super) struct Server {
     pub(super) paths: Vec<PathBuf>,
@@ -21,7 +25,8 @@ impl Server {
         let machine_id = ["/etc/machine-id", "/var/lib/dbus/machine-id"]
             .into_iter()
             .find_map(|path| {
-                let id = std::fs::read_to_string(path).ok()?;
+                let id = input::read(Path::new(path), MACHINE_ID_LIMIT).ok()?;
+                let id = String::from_utf8(id).ok()?;
                 let id = id.trim();
                 (!id.is_empty()).then(|| id.to_owned())
             });
@@ -77,12 +82,12 @@ fn socket_paths(
 /// that by itself. Servers that do still want something of this length.
 fn cookie(env: impl Fn(&str) -> Option<OsString>) -> Result<(Vec<u8>, Vec<PathBuf>)> {
     if let Some(path) = env("PULSE_COOKIE").map(PathBuf::from) {
-        let bytes = std::fs::read(&path)
-            .with_context(|| format!("Cannot read PULSE_COOKIE at {}", path.display()))?;
+        let bytes = input::read(&path, COOKIE_LENGTH)
+            .with_context(|| format!("Cannot read PULSE_COOKIE at {}", diagnostic::path(&path)))?;
         ensure!(
             bytes.len() == COOKIE_LENGTH,
             "PULSE_COOKIE at {} has {} bytes, expected {COOKIE_LENGTH}",
-            path.display(),
+            diagnostic::path(&path),
             bytes.len()
         );
         return Ok((bytes, vec![path]));
@@ -97,7 +102,7 @@ fn cookie(env: impl Fn(&str) -> Option<OsString>) -> Result<(Vec<u8>, Vec<PathBu
     .into_iter()
     .flatten()
     {
-        let bytes = std::fs::read(&path);
+        let bytes = input::read(&path, COOKIE_LENGTH);
         tried.push(path);
         if let Ok(bytes) = bytes
             && bytes.len() == COOKIE_LENGTH

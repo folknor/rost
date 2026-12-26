@@ -52,7 +52,7 @@ impl GrowingClip {
             .unwrap_or_default()
     }
 
-    /// Of previews at the same time, the one that ends last is remembered.
+    /// Concurrent previews that decoded a window replace one another in publication order.
     pub(super) fn remember(&self, engine: &Arc<()>, start: usize, draft: Draft) {
         *self.preview() = Some(Remembered {
             engine: Arc::clone(engine),

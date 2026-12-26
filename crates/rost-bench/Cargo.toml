@@ -12,6 +12,9 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+comparison = ["dep:whisper-rs"]
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
@@ -20,7 +23,7 @@ roest-whisper = { workspace = true, features = ["bench"] }
 serde.workspace = true
 serde_json.workspace = true
 # whisper.cpp, to compare with. Only this crate needs it, and the C++ compiler and OpenBLAS behind it.
-whisper-rs = { version = "0.16", features = ["openblas"] }
+whisper-rs = { version = "0.16", optional = true, features = ["openblas"] }
 
 [dev-dependencies]
 toml.workspace = true

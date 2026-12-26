@@ -18,15 +18,23 @@ use crate::wakeword::WakeDiag;
 /// `ready` is called on the driver's thread each time the wake word can be
 /// heard: after the start, and again after audio was lost.
 pub fn new(config: &ListenConfig<'_>, ready: impl FnMut() + Send + 'static) -> Result<Listener> {
-    let words = crate::wakeword::load(config.words)
-        .context("Failed to initialize wake, submit and cancel word detection")?;
+    let words =
+        crate::wakeword::load(config.words).context("Failed to initialize word detection")?;
     let vad = crate::vad::load(config.vad)
         .context("Failed to initialize Silero VAD")?
         .stream();
+    let endpoint = config.vad.endpoint().effective();
+    info!(
+        min_speech_ms = endpoint.min_speech.as_millis(),
+        silence_ms = endpoint.silence.as_millis(),
+        no_speech_timeout_ms = endpoint.no_speech_timeout.as_millis(),
+        max_ms = endpoint.max.as_millis(),
+        "Effective recording times"
+    );
     let mut diag = ListenerDiag::new(&words);
     let mut readiness = Readiness::new(ready);
     Ok(
-        Listener::new(words, vad, config.vad.endpoint()).with_observer(move |_, observation| {
+        Listener::new(words, vad, endpoint).with_observer(move |_, observation| {
             if let Observation::Words(words) = observation {
                 readiness.observe(words);
             }

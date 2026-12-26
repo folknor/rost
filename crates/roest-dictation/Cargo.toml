@@ -59,7 +59,7 @@ symphonia = { version = "0.6", default-features = false, features = [
 # The engine comes with it, as roest::roest_whisper.
 roest.workspace = true
 
-# Stopping a process group, and telling the sound server who we are
+# Signals, stopping a process group, and telling the sound server who we are
 libc = "0.2.186"
 
 # Concurrency
@@ -75,8 +75,7 @@ anyhow.workspace = true
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-# Signal handling
-ctrlc = "3"
+# Command line
 clap.workspace = true
 
 tempfile = "3"

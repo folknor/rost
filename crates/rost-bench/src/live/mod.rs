@@ -30,6 +30,7 @@ use self::{
     screen::Change,
 };
 use crate::cli;
+use crate::out::say;
 use crate::report as reports;
 use crate::wav;
 
@@ -49,6 +50,9 @@ pub struct Args {
     /// How many times faster than real time the audio arrives
     #[arg(long)]
     slowdown: f64,
+    /// Generate tentative text during replay
+    #[arg(long, default_value = "on")]
+    previews: cli::Switch,
     /// Silence after preview audio in 20 ms encoder positions
     #[arg(long)]
     preview_margin: u16,
@@ -124,33 +128,35 @@ pub fn run(args: &Args) -> Result<()> {
         },
     )?;
     let silero = Silero::load(&args.silero)?;
-    let previews = PreviewPolicy {
+    let previews = (args.previews == cli::Switch::On).then_some(PreviewPolicy {
         margin: Positions::new(usize::from(args.preview_margin)),
         agreement: Frames::new(usize::from(args.preview_wait)),
-    };
-    let decoders = Arc::new(Decoders::new(
-        Arc::new(engine),
-        cli::live_options(),
-        Some(previews),
-    )?);
+    });
+    let decoders = Decoders::new(Arc::new(engine), cli::live_options(), previews)?;
+    let decoders = Arc::new(decoders);
     if args.json {
         return json_report(args, &decoders, &silero);
     }
-    println!(
-        "model {}, slowdown {}, preview margin {} positions, wait {} frames, compute {}",
+    say!(
+        "model {}, slowdown {}, whole recording, previews {}, margin {} positions, wait {} frames, compute {}",
         args.model.display(),
         args.slowdown,
+        if args.previews == cli::Switch::On {
+            "on"
+        } else {
+            "off"
+        },
         args.preview_margin,
         args.preview_wait,
         reports::compute(decoders.engine()),
-    );
+    )?;
     for path in &args.recording {
         let samples = wav::read(path)?;
         for _ in 0..args.passes.get() {
             let replay = replay(args.slowdown, args.show_text, &decoders, &silero, &samples)?;
-            report(path, &replay);
+            report(path, &replay)?;
             if args.show_text {
-                println!("  final: {:?}", replay.text);
+                say!("  final: {:?}", replay.text)?;
             }
         }
     }
@@ -205,21 +211,26 @@ fn json_report(args: &Args, decoders: &Arc<Decoders>, silero: &Silero) -> Result
         threads_requested: usize::from(args.threads.get()),
         threads_used: decoders.engine().threads(),
         slowdown: args.slowdown,
+        previews: Some(args.previews == cli::Switch::On),
         preview_margin: args.preview_margin,
         preview_wait: args.preview_wait,
         samples: samples.len(),
         passes,
         text: reports::Verdict::of(&text),
     };
-    reports::print(&report)
+    let mode = match args.previews {
+        cli::Switch::On => "whole-previews",
+        cli::Switch::Off => "whole-finals",
+    };
+    reports::print(mode, &report)
 }
 
-fn report(path: &Path, replay: &Replay) {
+fn report(path: &Path, replay: &Replay) -> Result<()> {
     let (mut gaps, mut ages) = (replay.gaps(), replay.ages());
     let live = replay.live();
     let seconds = |time: Option<ClockTime>| time.map_or(f64::NAN, ClockTime::seconds);
     let first = seconds(live.first().map(|u| u.at));
-    println!(
+    say!(
         "{}: {:.1} s, {} jobs ({} cancelled), {} updates while speaking, first at {first:.2} s\n\
          gap median {:.2} max {:.2} s, age of newest shown audio median {:.2} max {:.2} s\n\
          final {:.2} s after the end, busy {:.0}%, {} pieces, {} withdrawals",
@@ -236,7 +247,7 @@ fn report(path: &Path, replay: &Replay) {
         100.0 * replay.busy_on_clock.seconds() / replay.done.max(replay.length).seconds(),
         replay.pieces,
         replay.withdrawals(),
-    );
+    )
 }
 
 /// The text of a dictation without gaps. A failed piece leaves no words, so measuring one that has

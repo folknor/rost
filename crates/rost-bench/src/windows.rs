@@ -21,6 +21,7 @@ use roest::vad::{FRAME_SAMPLES, Score, Silero, Threshold, Verdict};
 use roest_whisper::{Cancel, Engine, EngineOptions, SAMPLE_RATE, bench};
 
 use crate::cli::{self, Tail};
+use crate::out::say;
 use crate::{report, wav};
 
 /// Audio kept on either side of the speech in a part, in detector frames: 256 ms.
@@ -67,11 +68,11 @@ pub fn run(args: &Args) -> Result<()> {
     let silero = Silero::load(&args.silero)?;
     let samples = wav::read(&args.recording)?;
     let cleaner = Cleaner::new(&engine, cli::live_options())?;
-    println!(
+    say!(
         "model {}, default dictation options, {}",
         args.model.display(),
         report::compute(&engine)
-    );
+    )?;
     let mut parts = Vec::new();
     let length = cli::sample_count(args.length)?;
     for &start in &args.start {
@@ -80,7 +81,7 @@ pub fn run(args: &Args) -> Result<()> {
         let to = from + length.min(samples.len() - from);
         let Speech { kept, heard } = speech(&silero, &samples[from..to])?;
         let seconds = |samples: usize| samples as f64 / SAMPLE_RATE as f64;
-        println!(
+        say!(
             "{start} s: kept {:.3}-{:.3} s, {} samples, {:.3} s of them before the first \
              speech and {:.3} s after the last",
             seconds(from + kept.start),
@@ -88,25 +89,27 @@ pub fn run(args: &Args) -> Result<()> {
             kept.len(),
             seconds(heard.start - kept.start),
             seconds(kept.end - heard.end),
-        );
+        )?;
         parts.push((start, &samples[from..to][kept]));
     }
     bench::observe_windows(
         &mut engine,
         Some(|start, span, advance| {
-            println!(
+            say!(
                 "  window at {:.2} s, {:.2} s of sound, moved on {:.2} s",
                 start.duration().as_secs_f64(),
                 span.duration().as_secs_f64(),
                 advance.duration().as_secs_f64()
-            );
+            )
+            // The next line that is not in an observer returns the same error.
+            .ok();
         }),
     );
     for tail in &args.tail {
         tail.set(&mut engine);
         let name = tail.to_possible_value().context("a name")?;
         for (start, part) in &parts {
-            println!("\n=== {start} s, tail {}", name.get_name());
+            say!("\n=== {start} s, tail {}", name.get_name())?;
             whole(&engine, &cleaner, part)?;
             cleaned(&engine, &cleaner, part)?;
         }
@@ -116,7 +119,7 @@ pub fn run(args: &Args) -> Result<()> {
         Tail::Off.set(&mut engine);
         let decoders = Arc::new(Decoders::new(Arc::new(engine), cli::live_options(), None)?);
         for (start, part) in &parts {
-            println!("\n=== {start} s, pieces (tail off, independent of --tail)");
+            say!("\n=== {start} s, pieces (tail off, independent of --tail)")?;
             pieces(&decoders, &silero, part)?;
         }
     }
@@ -152,22 +155,22 @@ fn speech(silero: &Silero, samples: &[f32]) -> Result<Speech> {
 fn whole(engine: &Engine, cleaner: &Cleaner, samples: &[f32]) -> Result<()> {
     let started = Instant::now();
     let report = engine.transcribe(samples, cleaner.options(), Cancel::never())?;
-    println!(
+    say!(
         "whole, not cleaned: {:.2} s. Windows, then segments:",
         started.elapsed().as_secs_f64()
-    );
+    )?;
     for window in &report.windows {
-        println!("  {window:?}");
+        say!("  {window:?}")?;
     }
     for segment in &report.transcript.segments {
-        println!(
+        say!(
             "  {:6.2}-{:6.2} logprob {:.2} no speech {:.2} {:?}",
             segment.start.as_secs_f64(),
             segment.end.as_secs_f64(),
             segment.avg_logprob,
             segment.no_speech_prob,
             segment.text
-        );
+        )?;
     }
     Ok(())
 }
@@ -179,10 +182,10 @@ fn cleaned(engine: &Engine, cleaner: &Cleaner, samples: &[f32]) -> Result<()> {
         retried |= matches!(note, Note::TooLong);
         cli::report_retry(note);
     })?;
-    println!(
+    say!(
         "whole, cleaned: {:.2} s, second try at the full context {retried}\n  {text:?}",
         started.elapsed().as_secs_f64()
-    );
+    )?;
     Ok(())
 }
 
@@ -206,22 +209,22 @@ fn pieces(decoders: &Arc<Decoders>, silero: &Silero, samples: &[f32]) -> Result<
     let mut done = false;
     for update in &updates {
         match update {
-            Update::Cut { range, forced, .. } => println!(
+            Update::Cut { range, forced, .. } => say!(
                 "  cut {:.2}-{:.2}, forced {forced}",
                 seconds(range.start),
                 seconds(range.end)
-            ),
+            )?,
             Update::Done { text, .. } => {
-                println!("pieces, cleaned: {:.2} s", started.elapsed().as_secs_f64());
+                say!("pieces, cleaned: {:.2} s", started.elapsed().as_secs_f64())?;
                 if let Some((i, error)) = text.failures().next() {
                     bail!("piece {i} failed to transcribe: {error}");
                 }
                 for piece in &text.pieces {
                     if let PieceText::Text(text) = piece {
-                        println!("  {text:?}");
+                        say!("  {text:?}")?;
                     }
                 }
-                println!("  joined: {:?}", text.render(""));
+                say!("  joined: {:?}", text.render(""))?;
                 done = true;
             }
             Update::Abandoned { reason, .. } => bail!("the dictation was abandoned: {reason}"),

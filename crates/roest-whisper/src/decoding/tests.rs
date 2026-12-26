@@ -261,6 +261,80 @@ fn finished_segments_and_where_the_next_window_starts() {
 }
 
 #[test]
+fn timestamps_preserve_the_bytes_and_spacing_between_words() {
+    let vocab = Vocab::scripted(
+        [b" ".as_slice(), b"A", b"B", b"\xc3", b"\xa5"]
+            .map(<[u8]>::to_vec)
+            .to_vec(),
+        SPECIAL,
+    );
+    let run = |tokens: &[u32]| {
+        let mut model = Scripted::new(says(tokens));
+        decode_window(&mut model, &vocab, &options(), whole(), Cancel::never()).expect("decode")
+    };
+    let joined =
+        |decoded: &DecodedWindow| crate::transcript::join(decoded.segments.iter().map(|s| &s.text));
+    let spaced = run(&[A, t(40), t(40), BLANK, t(80), t(80), B, t(120)]);
+    assert_eq!(pieces(&spaced), [(0, 40, "A"), (80, 120, " B")]);
+    assert_eq!(joined(&spaced), "A B");
+
+    let split = run(&[A, C, t(40), t(60), D, B, t(90)]);
+    assert_eq!(pieces(&split), [(0, 40, "Aå"), (60, 90, "B")]);
+    assert_eq!(joined(&split), "AåB");
+
+    // A continuation left for the next window cannot complete a letter here.
+    let deferred = run(&[A, C, t(40), t(60), D, B]);
+    assert_eq!(pieces(&deferred), [(0, 40, "A")]);
+    assert_eq!(deferred.advance.get(), 40);
+    let trailing = run(&[A, t(40), t(40), BLANK, t(80)]);
+    assert_eq!(pieces(&trailing), [(0, 40, "A ")]);
+}
+
+#[test]
+fn end_token_and_clip_end_keep_the_same_complete_characters() {
+    for (bytes, expected) in [
+        (b"\xc3".as_slice(), ""),
+        (b"A\xc3", "A"),
+        (b"\xef\xbf\xbd", "\u{fffd}"),
+        (b"\xef\xbf\xbd\xe2\x99", "\u{fffd}"),
+        (b"A\xff", "A\u{fffd}"),
+        (b"\xc3B\xe2", "\u{fffd}B"),
+    ] {
+        let vocab = Vocab::scripted(vec![vec![b' '], bytes.to_vec()], SPECIAL);
+        // End immediately after the bytes, or after an earlier closing timestamp.
+        for tokens in [
+            &[A, END][..],
+            &[A, t(300)],
+            &[A, t(40), END],
+            &[A, t(40), t(300)],
+        ] {
+            let mut model = Scripted::new(says(tokens));
+            let decoded = decode_window(&mut model, &vocab, &options(), whole(), Cancel::never())
+                .expect("decode");
+            assert_eq!(decoded.tokens, tokens);
+            assert_eq!(decoded.advance.get(), 300);
+            assert_eq!(decoded.segments.len(), usize::from(!expected.is_empty()));
+            assert_eq!(
+                crate::transcript::join(decoded.segments.iter().map(|s| &s.text)),
+                expected,
+                "{bytes:?} with {tokens:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_blank_after_an_opening_does_not_rank_as_speech() {
+    let script = |text: &[u32]| match text {
+        [] => vec![(t(0), 1.0)],
+        [_] => vec![(BLANK, 0.55), (A, 0.45)],
+        _ => vec![(END, 1.0)],
+    };
+    let decoded = decode(&mut Scripted::new(script), &beam(2), whole());
+    assert_eq!(decoded.tokens, [t(0), A, END]);
+}
+
+#[test]
 fn a_timestamp_at_the_end_of_the_clip_ends_the_text() {
     let window = window(300, 61);
     for (said, kept, end) in [

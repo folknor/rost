@@ -41,7 +41,11 @@
 //!   10 s per preview. Fast guesses may wait for a second reading, by default up to
 //!   the first result covering another eight frames. See [`PreviewPolicy`].
 //!   A preview that fails is not repeated on the same audio. The next one covers more, or
-//!   goes on after it if the worker is catching up. Its words are then missing until the piece is final.
+//!   goes on after it if the worker is catching up. Each window skipped this way leaves an offset
+//!   in [`Snapshot::tentative_gaps`] until the piece is replaced, and [`Snapshot::tentative_with`]
+//!   marks it. The gap is known when the next window starts, so it shows with the update after
+//!   that. At either kind of rollover the display keeps the visible guess and discards
+//!   unconfirmed corrections.
 //!   All of it can change at the final decode.
 //!   When a cut falls inside that text, the display holds it until the cut and the
 //!   remaining speech have replacement text or the recording ends.
@@ -83,36 +87,61 @@ pub struct Snapshot {
     pub gaps: Vec<usize>,
     /// Text that may still change. It follows `committed`.
     pub tentative: String,
-    /// Sample span from the first to the last preview window contributing text,
-    /// relative to the recording. Windows may skip silence between them.
+    /// Where in `tentative` words are missing because their preview failed, as
+    /// byte offsets in order. The final text is not affected by these.
+    pub tentative_gaps: Vec<usize>,
+    /// Sample span from the first to the last preview window contributing text or
+    /// a gap, relative to the recording. Windows may skip silence between them.
     pub tentative_range: Option<Range<usize>>,
 }
 
 impl Snapshot {
+    // The screen starts blank. Coverage alone does not change what it shows.
+    fn changed_from(&self, previous: Option<&Self>) -> bool {
+        fn visible(view: &Snapshot) -> (&str, &[usize], &str, &[usize]) {
+            (
+                &view.committed,
+                &view.gaps,
+                &view.tentative,
+                &view.tentative_gaps,
+            )
+        }
+        visible(self) != visible(previous.unwrap_or(&Self::default()))
+    }
+
     /// `committed` with `mark` in each gap, joined like the texts of pieces.
     /// Never panics: offsets out of order, past the end or inside a character
     /// are moved to the nearest place that is not.
     pub fn committed_with(&self, mark: &str) -> String {
-        let mut with = String::new();
-        let mut from = 0;
-        for &at in &self.gaps {
-            // Past the end goes to the end, before the last gap to that gap,
-            // and inside a character to its start. `from` is a boundary.
-            let mut at = at.clamp(from, self.committed.len());
-            while !self.committed.is_char_boundary(at) {
-                at -= 1;
-            }
-            join(&mut with, after(&self.committed[from..at], from));
-            join(&mut with, mark);
-            from = at;
-        }
-        join(&mut with, after(&self.committed[from..], from));
-        with
+        marked(&self.committed, &self.gaps, mark)
+    }
+
+    /// `tentative` with `mark` in each gap, like [`Self::committed_with`].
+    pub fn tentative_with(&self, mark: &str) -> String {
+        marked(&self.tentative, &self.tentative_gaps, mark)
     }
 }
 
-/// The committed text from offset `from` on, without the space that joined
-/// it to the text before.
+fn marked(text: &str, gaps: &[usize], mark: &str) -> String {
+    let mut with = String::new();
+    let mut from = 0;
+    for &at in gaps {
+        // Past the end goes to the end, before the last gap to that gap,
+        // and inside a character to its start. `from` is a boundary.
+        let mut at = at.clamp(from, text.len());
+        while !text.is_char_boundary(at) {
+            at -= 1;
+        }
+        join(&mut with, after(&text[from..at], from));
+        join(&mut with, mark);
+        from = at;
+    }
+    join(&mut with, after(&text[from..], from));
+    with
+}
+
+/// The text from offset `from` on, without the space that joined it to the
+/// text before.
 fn after(part: &str, from: usize) -> &str {
     if from > 0 {
         part.strip_prefix(' ').unwrap_or(part)

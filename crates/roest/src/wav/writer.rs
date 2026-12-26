@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::io::{self, BufWriter, Seek, Write};
+use std::sync::Arc;
 
 use super::{MAX_MONO_SAMPLES, wav_header};
 use crate::audio::to_pcm16;
@@ -16,7 +17,49 @@ struct Recording<F: RecordingFile> {
 enum State<F: Write> {
     Open(BufWriter<F>),
     Full,
-    Failed(io::Error),
+    Failed(WriteFailure),
+}
+
+/// A failure retained across calls to the writer. For a write followed by
+/// a failed repair, both errors are available through [`io::Error::get_ref`]
+/// by downcasting to this type.
+#[derive(Clone, Debug)]
+pub struct WriteFailure {
+    pub primary: Arc<io::Error>,
+    pub repair: Option<Arc<io::Error>>,
+}
+
+impl WriteFailure {
+    fn report(&self) -> io::Error {
+        if self.repair.is_none()
+            && let Some(code) = self.primary.raw_os_error()
+        {
+            return io::Error::from_raw_os_error(code);
+        }
+        io::Error::new(self.primary.kind(), self.clone())
+    }
+}
+
+impl std::fmt::Display for WriteFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.primary)?;
+        if let Some(repair) = &self.repair {
+            write!(
+                f,
+                " (WAV repair also failed: {})",
+                crate::diagnostic::chain(repair.as_ref())
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for WriteFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        // The outer io::Error already displays the primary error. Both
+        // original io::Errors remain accessible through get_ref().
+        self.primary.source()
+    }
 }
 
 trait RecordingFile: Write + Seek {
@@ -73,7 +116,7 @@ impl<F: RecordingFile> Recording<F> {
         let writer = match &mut self.state {
             State::Open(writer) => writer,
             State::Full => return Ok(self.samples_written),
-            State::Failed(error) => return Err(io::Error::new(error.kind(), error.to_string())),
+            State::Failed(error) => return Err(error.report()),
         };
         let remaining = (MAX_MONO_SAMPLES - self.samples_written) as usize;
         let count = remaining.min(samples.len());
@@ -93,27 +136,31 @@ impl<F: RecordingFile> Recording<F> {
         let mut writer = match std::mem::replace(&mut self.state, State::Full) {
             State::Open(writer) => writer,
             State::Full => return Ok(()),
-            State::Failed(error) => return self.failed(error),
+            State::Failed(error) => {
+                let report = error.report();
+                self.state = State::Failed(error);
+                return Err(report);
+            }
         };
         let failure = failure.or_else(|| writer.flush().err());
         // Never retry buffered bytes after sizing the header to the file.
         let (mut file, _) = writer.into_parts();
         if let Some(error) = failure {
-            return match self.recover(&mut file) {
-                Ok(()) => self.failed(error),
-                Err(repair) => self.failed(io::Error::new(
-                    error.kind(),
-                    format!("{error} (WAV repair also failed: {repair})"),
-                )),
-            };
+            let repair = self.recover(&mut file).err();
+            return self.failed(error, repair);
         }
         self.write_header(&mut file)
-            .or_else(|error| self.failed(error))
+            .or_else(|error| self.failed(error, None))
     }
 
-    fn failed(&mut self, error: io::Error) -> io::Result<()> {
-        self.state = State::Failed(io::Error::new(error.kind(), error.to_string()));
-        Err(error)
+    fn failed(&mut self, primary: io::Error, repair: Option<io::Error>) -> io::Result<()> {
+        let failure = WriteFailure {
+            primary: Arc::new(primary),
+            repair: repair.map(Arc::new),
+        };
+        let report = failure.report();
+        self.state = State::Failed(failure);
+        Err(report)
     }
 
     fn recover(&mut self, file: &mut F) -> io::Result<()> {
@@ -164,7 +211,7 @@ mod tests {
         dump.write_samples(&[1.0, -1.0])?;
         assert!(matches!(dump.0.state, State::Full));
         dump.write_samples(&[0.0])?;
-        let bytes = std::fs::read(&path.0)?;
+        let bytes = crate::input::read(&path.0, 46)?;
         assert_eq!(bytes.len(), 46);
         assert_eq!(bytes[4..8], (u32::MAX - 1).to_le_bytes());
         assert_eq!(bytes[40..44], (MAX_MONO_SAMPLES * 2).to_le_bytes());
@@ -184,9 +231,11 @@ mod tests {
         assert!(dump.write_samples(&[]).is_err());
         assert!(dump.finish().is_err());
 
-        let bytes = std::fs::read(&path.0)?;
+        let bytes = crate::input::read(&path.0, 46)?;
         assert_eq!(bytes.len(), 46);
         assert_eq!(bytes[..44], wav_header(1));
+        let samples = crate::wav::read(&path.0).map_err(io::Error::other)?;
+        assert_eq!(samples, [crate::audio::from_pcm16(i16::MAX)]);
         assert_eq!(bytes[44..], i16::MAX.to_le_bytes());
         Ok(())
     }
@@ -251,7 +300,14 @@ mod tests {
                 } else {
                     dump.finalize(None)
                 };
-                let message = first.expect_err("injected failure").to_string();
+                let error = first.expect_err("injected failure");
+                let detail = error
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<WriteFailure>())
+                    .expect("both errors");
+                assert_eq!(detail.primary.to_string(), primary);
+                assert_eq!(detail.repair.as_ref().expect("repair").to_string(), repair);
+                let message = error.to_string();
                 assert!(message.starts_with(primary));
                 assert!(message.contains(repair));
                 assert_eq!(

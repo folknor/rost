@@ -54,24 +54,6 @@ first but reports it, while `stt::run_file` and the score path read at the same 
 handle abandonment, and document the consumer's duty and the limit for one view. A view larger than the budget fails even
 with an empty queue, so the description "the updates were not read" is not accurate.
 
-## BUG-006 - A gap in the sound server's stream would go unseen
-
-Reported by always-on.
-
-`take_frame` in `crates/roest-dictation/src/pulse/wire.rs` reads length and channel and ignores the other header
-bytes, offset and flags among them. `Recording::next` joins payloads and ignores unknown commands, and the command
-table has no overflow. The hunter could not establish from the code what either server sends on an overrun, only that
-an offset showing a gap would be discarded. Proposed: validate contiguous framing, surface loss signals and test
-noncontiguous packets, before relying more on server buffering.
-
-Defect hunt, always-on, medium, for unexpected server data: a second frame with its relative offset changed to four bytes
-gives output identical to no gap, an unsupported flag is accepted, and `Recording::decode` even joins half a float across
-the frames. `dictation.lost()` is never called. Reject unsupported offsets and flags before decoding, also while waiting for
-the uncork reply. The hunter read the servers' sources: PulseAudio's normal sender uses offset zero, and there is no sign that
-it routinely sends such frames. PipeWire's PulseAudio server skips to the latest fragment on an overrun, logs it locally and
-sends ordinary audio, so the client cannot see that gap at all. The promise of continuity should be limited to losses that
-can be observed.
-
 ## BUG-010 - Merged endings can hide missed speech from recovery
 
 Reported by search as a blind spot worth a scripted test.
@@ -89,8 +71,8 @@ starts sampling. The same happens beyond 32 when a dropped token crosses the thr
 only against other loops. Proposed: judge each ending, with its counted tail and quality, before choosing one to represent
 equals. Keep one per outcome, so that many timestamps cannot end a beam. Test 32 and 33 tokens with retries on and off.
 
-That merged endings can also render differently is in `notes/bugs-engine.md`, with segment cutting. The search now supplies
-enough candidates for two distinct endings and one repetition stop per parent.
+Merged endings now render the same. The search supplies enough candidates for two distinct endings and one repetition stop per
+parent.
 
 ## BUG-013 - Joining the driver, or only setting its shutdown flag, can wait forever
 
@@ -108,11 +90,3 @@ Hygiene hunt: live, threads, always-on, program, files, tooling.
 `run_file` in `stt.rs` and `transcribe` in the bench's `score/run.rs` start theirs with `scope.spawn`, which also panics. The
 engine's pool, capture and output return errors. In `output.rs`, if the second thread fails to start, the first is not joined.
 Proposed: fallible start with the role and the system's reason, a ready signal, and cleanup of a partial start. Test a failure at each.
-
-## BUG-024 - A recording that never had enough speech can be kept
-
-Hygiene hunt: always-on, program.
-
-With a shortest speech longer than the longest recording, which the config accepts, `Limit` keeps the recording without the
-speech check. So does a submit word at any setting. Faults and a lost microphone do check it. Refuse contradictory settings, and
-decide what submit should do. Test limit, submit, cancel and loss on the same frame.

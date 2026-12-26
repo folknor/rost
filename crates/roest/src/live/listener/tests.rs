@@ -441,7 +441,14 @@ fn a_failed_final_leaves_a_gap_and_completes_the_text() {
 fn a_failed_piece_is_a_gap_in_the_live_text_where_the_final_text_has_it() {
     let mut script = Script::new();
     script.wake();
-    for (cuts, said) in [None, Some("a"), None, None].into_iter().enumerate() {
+    let mut previous = None;
+    let pieces = [
+        (None, "[...]"),
+        (Some("a"), "[...] a"),
+        (None, "[...] a [...]"),
+        (None, "[...] a [...] [...]"),
+    ];
+    for (cuts, (said, expected)) in pieces.into_iter().enumerate() {
         for _ in 0..PIECE_FRAMES {
             if script.piece_events().len() == cuts {
                 script.feed(&[SPEECH]);
@@ -452,6 +459,10 @@ fn a_failed_piece_is_a_gap_in_the_live_text_where_the_final_text_has_it() {
         assert!(!piece.is_preview());
         let reply = said.map_or_else(|| piece.failed(), |text| piece.answer(text.into()));
         script.live.complete(reply);
+        let view = script.live.snapshot(previous.as_ref()).expect("still open");
+        assert!(view.changed_from(previous.as_ref()));
+        assert_eq!(view.committed_with("[...]"), expected);
+        previous = Some(view);
     }
     let shown = script.live.snapshot(None).expect("going on");
     assert_eq!(

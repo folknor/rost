@@ -28,6 +28,31 @@ fn joined(check: impl Fn(&Compute, fn(&Compute, usize, usize) -> Linear, usize))
 }
 
 #[test]
+fn an_overflow_in_one_hidden_unit_survives_gelu_and_quantization() {
+    const WIDTH: usize = 32;
+    const HIDDEN: usize = 4 * WIDTH;
+    for isa in Isa::all() {
+        let compute = compute(isa, 2);
+        let norm = LayerNorm {
+            gain: vec![1.0; WIDTH],
+            bias: vec![2.0; WIDTH],
+        };
+        let mut weights = vec![0.0; HIDDEN * WIDTH];
+        weights[0] = f32::MAX;
+        let layer = FeedForward {
+            expand: Linear {
+                weight: compute.matrix_f32(HIDDEN, WIDTH, &weights).expect("expand"),
+                bias: None,
+            },
+            contract: quantized(&compute, WIDTH, HIDDEN),
+        };
+        let mut rows = [0.0; WIDTH];
+        EncoderScratch::default().feed_forward(&compute, &norm, &layer, &mut rows);
+        assert!(rows.iter().all(|x| x.is_nan()));
+    }
+}
+
+#[test]
 fn feed_forward_is_its_steps_one_by_one() {
     joined(|compute, layer, count| {
         let expand = layer(compute, 160, STATE);
@@ -279,7 +304,7 @@ fn stacked_audio_matches_independent_products_bit_for_bit() {
                     let mut got: Vec<_> = expected.iter().map(|_| cache()).collect();
                     let mut inputs = Inputs::default();
                     for compute in [&serial, &parallel] {
-                        audio(&mut inputs, compute, &projection, &rows, &mut got);
+                        assert!(audio(&mut inputs, compute, &projection, &rows, &mut got));
                         for (actual, reference) in got.iter().zip(&expected) {
                             assert_eq!(actual.len(), count);
                             assert_eq!(actual.bits(), reference.bits());
@@ -326,13 +351,13 @@ fn layers_across_threads() {
                 };
                 let mut audio_cache = team.audio_cache(shape, CacheFormat::Bf16);
                 let before = noise(51 * STATE, 43);
-                audio(
+                assert!(audio(
                     &mut inputs,
                     team,
                     &projection,
                     &before,
                     std::slice::from_mut(&mut audio_cache),
-                );
+                ));
                 result.extend(audio_cache.bits().into_iter().map(f32::from_bits));
 
                 let mut text = team.text_cache(shape);

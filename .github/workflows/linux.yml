@@ -11,10 +11,6 @@ permissions:
   contents: read
 
 env:
-  RUSTFLAGS: -Dwarnings
-  RUSTDOCFLAGS: -Dwarnings
-  # As brokkr runs them. Some tests measure time.
-  RUST_TEST_THREADS: 1
   ROST_TEST_KERNEL_LEVEL: avx2
 
 jobs:

@@ -1,7 +1,7 @@
 //! Tensor declarations on graph inputs and outputs.
 
 use super::wire::{Field, Fields};
-use super::{Result, error};
+use super::{Budget, MAX_RANK, Result, error};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ValueInfo<'a> {
@@ -25,7 +25,7 @@ fn visit<'a>(message: &'a [u8], mut read: impl FnMut(u64, Field<'a>) -> Result<(
 }
 
 impl<'a> ValueInfo<'a> {
-    pub(super) fn read(message: &'a [u8]) -> Result<Self> {
+    pub(super) fn read(message: &'a [u8], budget: &mut Budget) -> Result<Self> {
         let mut info = Self::default();
         visit(message, |number, field| {
             match number {
@@ -33,7 +33,7 @@ impl<'a> ValueInfo<'a> {
                 2 => visit(field.bytes()?, |kind, value| {
                     match kind {
                         1 if info.tensor.is_none() => {
-                            info.tensor = Some(TensorType::read(value.bytes()?)?);
+                            info.tensor = Some(TensorType::read(value.bytes()?, budget)?);
                         }
                         1 => return error("duplicate tensor type"),
                         4 | 5 | 7 | 8 | 9 => return error("unsupported graph interface type"),
@@ -50,7 +50,7 @@ impl<'a> ValueInfo<'a> {
 }
 
 impl TensorType {
-    fn read(message: &[u8]) -> Result<Self> {
+    fn read(message: &[u8], budget: &mut Budget) -> Result<Self> {
         let mut tensor = Self::default();
         visit(message, |number, field| {
             match number {
@@ -60,7 +60,10 @@ impl TensorType {
                     let mut shape = Vec::new();
                     visit(field.bytes()?, |axis, dim| {
                         if axis == 1 {
-                            shape.push(dimension(dim.bytes()?)?);
+                            if shape.len() >= MAX_RANK {
+                                return error("too many ONNX dimensions");
+                            }
+                            budget.push(&mut shape, dimension(dim.bytes()?)?)?;
                         }
                         Ok(())
                     })?;

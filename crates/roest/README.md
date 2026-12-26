@@ -60,6 +60,11 @@ is refused when it is loaded. A word classifier must have two hidden layers with
 normalization, as Hey Jarvis and the
 [community collection](https://github.com/fwartner/home-assistant-wakewords-collection) do.
 
+Files are read up to a limit, and only regular files, so a pipe is refused: 16 MiB for an ONNX
+model, 1 MiB for the JSON file beside a classifier. `wav::read` and `wav::parse` give at most
+512 MiB of decoded samples, a little over two hours. `wav::read_with_limit` takes a limit of your
+own. `input::read` is the same reader for files of yours.
+
 The models have their own licenses. openWakeWord's pretrained words, Hey Jarvis among them, are
 under CC BY-NC-SA 4.0, which does not allow commercial use.
 
@@ -75,7 +80,8 @@ use roest::vad::{ClipOptions, Silero};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let audio = roest::wav::read("recording.wav".as_ref())?;
     let silero = Silero::load("models/silero_vad.onnx".as_ref())?;
-    // No range is longer than this. Longer speech is divided, at a pause if there is one.
+    // No range is longer than this. Longer speech is divided, at a pause of at least 96 ms if
+    // there is one in the allowed part of the range, and otherwise perhaps inside a word.
     let options = ClipOptions::new(Duration::from_secs(28));
     for range in silero.speech(&audio, &options)? {
         println!("speech in samples {range:?}");
@@ -92,7 +98,8 @@ speaker is done.
 Requires `live` and `wav`.
 
 `Source::Whole` makes everything you feed it one dictation, with no wake word. It can be longer than
-the 30 seconds Whisper hears at a time: it is cut into pieces, at pauses where there are any.
+the 30 seconds Whisper hears at a time: it is cut into pieces of 10 to 28 seconds. A cut goes in a
+pause of at least three quiet frames (96 ms) in that range. Without one it may go through a word.
 
 ```rust,no_run
 use std::sync::Arc;
@@ -143,19 +150,19 @@ use roest::live::{Decoders, Dictation, PreviewPolicy, PushError, Settings, Sourc
 use roest::roest_whisper::{Engine, EngineOptions, Language};
 use roest::transcribe::policy::Policy;
 use roest::vad::{EndpointOptions, Silero};
-use roest::wake::{FrontEnd, ThresholdSource};
+use roest::wake::{Classifier, FrontEnd, ThresholdSource};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn listener() -> Result<Listener> {
     // The directory with melspectrogram.onnx and embedding_model.onnx.
     let front_end = FrontEnd::load("models/wake_word")?;
-    let wake = Word::from_bytes(
+    let wake = Word::new(
         "hey_jarvis",
-        &std::fs::read("models/wake_word/hey_jarvis_v0.1.onnx")?,
+        Classifier::load("models/wake_word/hey_jarvis_v0.1.onnx")?,
         // 0.5. A lower threshold hears the word more readily.
         ThresholdSource::Default.value(),
-    )?;
+    );
     // Set the submit and cancel fields of Words to end a dictation by a word.
     let words = WakeWords::new(front_end, Words::wake_only(wake));
     let vad = Silero::load("models/silero_vad.onnx".as_ref())?.stream();
@@ -184,7 +191,10 @@ fn dictate(microphone: impl Iterator<Item = Vec<f32>>) -> Result<()> {
                 Update::Started { id } => println!("{id}: listening"),
                 // The committed text will not change any more. The tentative text may.
                 Update::Text { id, view } => {
-                    println!("{id}: {} | {}", view.committed, view.tentative);
+                    // The mark goes where words are missing because a piece or preview failed.
+                    let (committed, tentative) =
+                        (view.committed_with("[...]"), view.tentative_with("[...]"));
+                    println!("{id}: {committed} | {tentative}");
                 }
                 Update::Ended { id, reason } => println!("{id}: stopped listening: {reason}"),
                 Update::Done { id, text, .. } => {
@@ -230,7 +240,14 @@ What to know when you build on it:
   dropping the `Dictation` passes the panic on. `Settings::shutdown` is then set too: check it if
   your microphone can go quiet, since `push` cannot tell you while you are not calling it.
 - Nothing is logged. `Listener::with_observer` gives you every wake word score and speech
-  probability, for finding out why a word is not heard.
+  probability, for finding out why a word is not heard. Do not follow dictations by it. It is called
+  before the updates for the same audio are sent, and a dictation that ends by `Dictation::cancel` or
+  because its updates were not read has a `RecordingStarted` without a `RecordingEnded`.
+  `Update::Done` and `Update::Abandoned` are the endings to follow.
+- A submit word keeps the dictation however short the speech in it is. The word itself is left out
+  if it can be told apart: what follows the last pause of a third of a second counts as the word if
+  it is at most two seconds long, also when something was said right before the word. A dictation
+  that ends at its longest length or because audio was lost needs `EndpointOptions::min_speech`.
 
 `Cleaner`, and thus `live`, leaves out segments that are only a phrase Whisper is known to make up
 from silence, such as "Thank you." and "Takk for at du så på.", also when someone really said it.

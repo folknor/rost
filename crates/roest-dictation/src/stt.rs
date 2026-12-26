@@ -94,7 +94,7 @@ pub fn run_file(
         scope.spawn(|| {
             for chunk in samples.chunks(crate::CHUNK_SAMPLES) {
                 dictation.feed(chunk);
-                if dictation.stopped() {
+                if dictation.stopped() || crate::report::failed() {
                     break;
                 }
             }

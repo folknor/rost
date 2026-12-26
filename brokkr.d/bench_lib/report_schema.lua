@@ -38,6 +38,7 @@ return {
         passes = true,
         preview_margin = true,
         preview_wait = true,
+        previews = false,
         report_schema = true,
         samples = true,
         slowdown = true,

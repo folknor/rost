@@ -41,6 +41,8 @@ pub struct BeamCache {
     /// Number of panel indices at the start of each path.
     packed: usize,
     len: usize,
+    /// How much of the original prompt survives, even as the prefix grows.
+    retained: usize,
     stepping: bool,
 }
 
@@ -67,6 +69,7 @@ impl Compute {
             live: 0,
             packed: 0,
             len: 0,
+            retained: 0,
             stepping: false,
         }
     }
@@ -118,13 +121,18 @@ impl BeamCache {
         self.packed = 0;
         self.live = 1;
         self.len = 0;
+        self.retained = 0;
         self.stepping = true;
     }
 
     /// Drop all forks, keeping only the given part of the shared prefix.
     /// The whole prompt remains there even when the live paths have diverged.
     pub(crate) fn rewind(&mut self, len: usize) {
-        assert!(!self.stepping && (1..=self.layers[0].prefix.len()).contains(&len));
+        assert!(
+            !self.stepping && (1..=self.retained).contains(&len),
+            "outside retained prompt"
+        );
+        self.retained = len;
         for layer in &mut self.layers {
             layer.prefix.truncate(len);
         }
@@ -260,6 +268,9 @@ impl BeamCache {
                     self.live
                 );
             }
+        }
+        if self.len == 0 {
+            self.retained = added;
         }
         self.len += added;
         self.stepping = false;
@@ -402,6 +413,27 @@ mod tests {
     fn write(cache: &mut BeamCache, layer: usize, tokens: &[u8]) {
         let rows: Vec<f32> = tokens.iter().flat_map(|&token| row(layer, token)).collect();
         cache.layer(layer, Rows::dense(&rows, 4));
+    }
+
+    #[test]
+    #[should_panic(expected = "outside retained prompt")]
+    fn greedy_steps_cannot_restore_a_discarded_prompt() {
+        let mut t = Checked::new(1, &[1, 2, 3]);
+        t.cache.rewind(1);
+        t.texts[0].truncate(1);
+        t.step(&[0], &[4]);
+        t.step(&[0], &[5]);
+        t.cache.rewind(2);
+    }
+
+    #[test]
+    #[should_panic(expected = "outside retained prompt")]
+    fn collapsed_beams_do_not_extend_the_prompt() {
+        let mut t = Checked::new(2, &[1, 2]);
+        t.step(&[0, 0], &[3, 4]);
+        t.step(&[1], &[5]);
+        assert_eq!(t.cache.layers[0].prefix.len(), 4);
+        t.cache.rewind(3);
     }
 
     #[test]

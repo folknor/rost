@@ -62,7 +62,7 @@ impl<'a> Rows<'a> {
     /// `count` of the rows, from `first` on.
     #[inline(always)]
     pub(crate) fn slice(&self, first: usize, count: usize) -> Self {
-        assert!(first < self.layout.count);
+        assert!(first < self.layout.count && count <= self.layout.count - first);
         let data = &self.data[first * self.layout.stride..];
         Self::strided(
             data,
@@ -91,4 +91,10 @@ impl<'a> Rows<'a> {
         assert!(i < self.layout.count);
         &self.data[i * self.layout.stride..][..self.layout.width]
     }
+}
+
+#[test]
+#[should_panic(expected = "count <= self.layout.count - first")]
+fn a_slice_cannot_restore_discarded_rows() {
+    Rows::dense(&[0.0; 6], 2).slice(0, 1).slice(0, 2);
 }

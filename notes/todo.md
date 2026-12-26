@@ -16,6 +16,8 @@ in the code and remove it here.
   `roest`. Hey Jarvis is licensed for non-commercial use only.
 - **Nordlyd**, the National Library's newer Norwegian model. The user said no to trying it on the recordings on
   20 December. See `research/nordlyd.md`, on bygg only.
+- **A verified SHA-256 of `20170110-095504.wav`** from NPSC 1.1, to pin in `brokkr.d/speech/npsc.sh`. The script now
+  asks for one, since nothing else shows that the source is the right recording.
 - **Two compiler bugs on bygg**, rust-lang/rust 165204 and 164295, can hit any project. Drop this when the
   installed nightly has both fixes.
 

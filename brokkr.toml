@@ -18,6 +18,11 @@ debug = true
 name = "without-bench"
 packages = ["roest-whisper", "roest", "roest-dictation"]
 
+# And the benchmarks as they are built without whisper.cpp, which `score` and `live` need not have.
+[[lint_sweep]]
+name = "without-comparison"
+packages = ["rost-bench"]
+
 # Most modules are private, and a link to one from public documentation is found by nothing else.
 [rustdoc]
 
@@ -25,6 +30,12 @@ packages = ["roest-whisper", "roest", "roest-dictation"]
 [program.live]
 bin = "rost"
 args = ["live-test"]
+
+[[dependency_rule]]
+name = "native-comparison-is-optional"
+from = "rost-bench"
+forbid = ["whisper-rs", "whisper-rs-sys"]
+optional = false
 
 # The engine is pure Rust down to the last crate, so it has no dependencies at all.
 [[dependency_rule]]
@@ -44,7 +55,7 @@ allow = ["roest-whisper"]
 name = "program-dependencies"
 from = "roest-dictation"
 allow = [
-  "roest", "anyhow", "clap", "crossbeam-channel", "ctrlc", "libc", "serde", "serde_json",
+  "roest", "anyhow", "clap", "crossbeam-channel", "libc", "serde", "serde_json",
   "socket2", "symphonia", "tempfile", "toml", "tracing", "tracing-subscriber",
 ]
 
@@ -115,13 +126,24 @@ multiline = true
 pattern = '^\s*#\s*\[\s*path\s*=\s*(?:r#*)?"(?:\.\./)+(?:crates/|roest|rost-bench)'
 message = "Depend on the crate instead of compiling its source as an app module"
 
+# signals.rs is not among the paths: a signal handler is given only the number of the signal, so
+# what it reads has to be static. It holds nothing else.
 [[textlint]]
 name = "no-global-pipeline-atomics"
 paths = ["crates/roest-dictation/src/lib.rs", "crates/roest-dictation/src/output.rs"]
 region = "code"
 multiline = true
 pattern = '\bstatic\s+(?:mut\s+)?\w+\s*:[^;=]*\bAtomic\w+\b'
-message = "Pass cancellation state to the worker and signal handler explicitly"
+message = "Pass cancellation state to the worker explicitly"
+
+# The engine is left out: it has no dependencies, and its loader checks each length before it reads.
+[[textlint]]
+name = "files-are-read-up-to-a-limit"
+paths = ["crates/roest/src/**/*.rs", "crates/roest-dictation/src/**/*.rs", "crates/rost-bench/src/**/*.rs"]
+region = "code"
+test_code = "skip"
+pattern = '\bfs::read(?:_to_string)?\(|\bread_to_(?:end|string)\('
+message = "Use roest::input::read, which refuses what is no regular file or too long"
 
 [[textlint]]
 name = "one-fnv1a-offset-basis"

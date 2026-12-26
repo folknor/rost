@@ -128,7 +128,7 @@ pub(super) fn replay(
         };
         match update {
             Update::Text { view, .. } => {
-                observe(&mut replay.changes, &before, &view, clock.now(), show_text);
+                observe(&mut replay.changes, &before, &view, clock.now(), show_text)?;
                 before = view;
             }
             Update::Done { text, .. } => {

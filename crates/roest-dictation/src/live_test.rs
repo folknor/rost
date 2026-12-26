@@ -7,16 +7,15 @@
 //! shown is the text røst types.
 
 use std::collections::HashMap;
-use std::io::Write;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use roest::live::{Dictation, DictationId, Dropped, Kept, Snapshot, Source, Update};
 
 use crate::config::Config;
+use crate::report::line as say;
 use crate::stt::GAP_MARK;
 
 const GREEN: &str = "\x1b[1;32m";
@@ -30,12 +29,6 @@ const OFF: &str = "\u{25cb}";
 const STOP: &str = "\u{25a0}";
 const CROSS: &str = "\u{2715}";
 const ENTER: &str = "\u{23ce}";
-
-#[allow(clippy::print_stdout)]
-fn say(message: std::fmt::Arguments<'_>) {
-    // Stdout flushes at each newline.
-    println!("{message}");
-}
 
 /// What is on screen of the dictation going on.
 struct Display {
@@ -115,9 +108,13 @@ fn layout(
     tentative: &str,
     (width, height): (usize, usize),
 ) -> (String, usize) {
+    // Even a single wide character would occupy the last column.
+    if width < 3 {
+        return (String::new(), 0);
+    }
     let fixed = head.len() + committed.len();
     let line = format!("{head}{}", join(committed, tentative));
-    let rows = wrap(&line, width.saturating_sub(1).max(2));
+    let rows = wrap(&line, width - 1);
     let room = height.saturating_sub(1).max(1);
     let rows = &rows[rows.len().saturating_sub(room)..];
     let parts = [
@@ -156,7 +153,7 @@ impl Display {
     fn show(&mut self, now: &Snapshot) {
         let text = (
             printable(&now.committed_with(GAP_MARK)),
-            printable(&now.tentative),
+            printable(&now.tentative_with(GAP_MARK)),
         );
         if text != self.latest {
             self.latest = text;
@@ -164,26 +161,21 @@ impl Display {
         }
     }
 
-    /// Goes back over the rows of the last drawing and never further, so it
-    /// cannot erase what was printed before. A terminal that has been made
-    /// narrower since may have wrapped them again, and then the top of the old
-    /// drawing stays above the new one.
-    #[allow(clippy::print_stdout)]
+    /// Go back only the rows we drew. After a resize the old rows may
+    /// have reflowed, clipped or scrolled. The new dimensions cannot tell
+    /// which. Guessing extra rows can erase earlier results on terminals
+    /// that clipped. Accept a stale fragment on terminals that reflow.
     fn draw(&mut self) {
         let at = self.started.elapsed().as_secs_f32();
         let head = format!("{ON} {at:5.1}s  ");
         let (committed, tentative) = &self.latest;
         let (text, rows) = layout(&head, committed, tentative, terminal_size());
-        let mut out = std::io::stdout().lock();
-        // Ignore a closed terminal, like println! would not.
-        let moved = match self.rows {
-            0 | 1 => write!(out, "\r"),
-            rows => write!(out, "\r\x1b[{}A", rows - 1),
-        };
-        moved
-            .and_then(|()| write!(out, "\x1b[J{text}"))
-            .and_then(|()| out.flush())
-            .ok();
+        let up = self.rows.saturating_sub(1);
+        if up == 0 {
+            crate::report::write(format_args!("\r\x1b[J{text}"));
+        } else {
+            crate::report::write(format_args!("\r\x1b[{up}A\x1b[J{text}"));
+        }
         self.rows = rows;
     }
 
@@ -285,7 +277,10 @@ impl Screen {
                 ));
                 // The live text the final replaced, where they differ.
                 if let Some(shown) = shown {
-                    let live = printable(&join(&shown.committed_with(GAP_MARK), &shown.tentative));
+                    let live = printable(&join(
+                        &shown.committed_with(GAP_MARK),
+                        &shown.tentative_with(GAP_MARK),
+                    ));
                     if live != typed {
                         say(format_args!("{DIM}   live: {live}{RESET}"));
                     }
@@ -308,7 +303,7 @@ fn join(committed: &str, tentative: &str) -> String {
     }
 }
 
-pub fn run(config: &Config) -> Result<()> {
+pub fn run(config: &Config, stop: &crate::Stop) -> Result<()> {
     let listen = config.listen()?;
     let word = listen.words.wake.model.clone();
     let stt = config.stt()?;
@@ -321,19 +316,19 @@ pub fn run(config: &Config) -> Result<()> {
         ));
     })?;
     let decoders = crate::stt::decoders(stt, true)?;
-    let shutdown = Arc::new(AtomicBool::new(false));
+    crate::report::stop_on_failure(stop);
+    let shutdown = &stop.shutdown;
     let (dictation, updates) = Dictation::start(
         Source::Listener(listener),
         decoders,
-        crate::stt::settings(Arc::clone(&shutdown)),
+        crate::stt::settings(Arc::clone(shutdown)),
     );
-
-    let stop = crate::Stop::new(Arc::clone(&shutdown));
-    crate::set_ctrlc_handler(stop.clone())?;
 
     say(format_args!(
         "{DIM}{OFF} starting the microphone. Ctrl+C to quit.{RESET}"
     ));
+    crate::report::check()?;
+    let stop = stop.clone();
     let display = std::thread::Builder::new()
         .name("live-display".into())
         .spawn(move || {
@@ -347,7 +342,7 @@ pub fn run(config: &Config) -> Result<()> {
             }
         })
         .context("Failed to start the display thread")?;
-    let result = crate::capture(input, dictation, &shutdown, None);
+    let result = crate::capture(input, dictation, shutdown, None);
     display
         .join()
         .map_err(|_| anyhow::anyhow!("Display thread panicked"))?;
@@ -412,6 +407,9 @@ mod tests {
             layout("* ", "a", "b", (80, 24)),
             (format!("{RESET}{GREEN}* {RESET}a{RESET}{DIM} b{RESET}"), 1)
         );
+        for width in [1, 2] {
+            assert_eq!(layout("", "\u{754c}", "", (width, 4)), (String::new(), 0));
+        }
         let draw = |height| layout("", "old", "new words here", (10, height));
         let newest = format!("{RESET}{DIM}words\r\n{RESET}{DIM}here{RESET}");
         assert_eq!(

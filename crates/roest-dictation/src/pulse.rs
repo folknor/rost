@@ -17,6 +17,7 @@ use wire::Reader;
 mod connection;
 mod device;
 mod discover;
+mod dispatch;
 mod play;
 mod record;
 mod wire;
@@ -27,52 +28,57 @@ pub use record::Recording;
 
 pub const SERVER_LIMIT: Duration = Duration::from_secs(5);
 
-/// A refusal from the PulseAudio protocol. NOENTITY is also used for missing devices.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Refusal {
-    AccessDenied,
-    InvalidArgument,
-    NoSuchEntity,
-    ConnectionRefused,
-    Timeout,
-    BadState,
-    TooLarge,
-    NotSupported,
-    Busy,
-    Other(u32),
+// NOENTITY is also used for missing devices.
+macro_rules! refusals {
+    ($($name:ident = $code:literal => $meaning:literal),* $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum Refusal {
+            $($name,)*
+            Other(u32),
+        }
+
+        impl Refusal {
+            fn from_code(code: u32) -> Self {
+                match code {
+                    $($code => Self::$name,)*
+                    other => Self::Other(other),
+                }
+            }
+
+            fn details(self) -> (u32, &'static str) {
+                match self {
+                    $(Self::$name => ($code, $meaning),)*
+                    Self::Other(code) => (code, "see the error codes of PulseAudio"),
+                }
+            }
+        }
+
+        #[cfg(test)]
+        #[test]
+        fn refusal_codes_round_trip() {
+            for (code, refusal) in [$(($code, Refusal::$name),)* (999, Refusal::Other(999))] {
+                assert_eq!(Refusal::from_code(code), refusal);
+                assert_eq!(refusal.details().0, code);
+            }
+        }
+    };
 }
 
-impl Refusal {
-    fn from_code(code: u32) -> Self {
-        match code {
-            1 => Self::AccessDenied,
-            3 => Self::InvalidArgument,
-            5 => Self::NoSuchEntity,
-            6 => Self::ConnectionRefused,
-            8 => Self::Timeout,
-            15 => Self::BadState,
-            18 => Self::TooLarge,
-            19 => Self::NotSupported,
-            26 => Self::Busy,
-            code => Self::Other(code),
-        }
-    }
+refusals! {
+    AccessDenied = 1 => "access denied",
+    InvalidArgument = 3 => "invalid argument",
+    NoSuchEntity = 5 => "no such device",
+    ConnectionRefused = 6 => "connection refused",
+    Timeout = 8 => "timeout",
+    BadState = 15 => "bad state",
+    TooLarge = 18 => "too large",
+    NotSupported = 19 => "not supported",
+    Busy = 26 => "device busy",
 }
 
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (code, meaning) = match *self {
-            Self::AccessDenied => (1, "access denied"),
-            Self::InvalidArgument => (3, "invalid argument"),
-            Self::NoSuchEntity => (5, "no such device"),
-            Self::ConnectionRefused => (6, "connection refused"),
-            Self::Timeout => (8, "timeout"),
-            Self::BadState => (15, "bad state"),
-            Self::TooLarge => (18, "too large"),
-            Self::NotSupported => (19, "not supported"),
-            Self::Busy => (26, "device busy"),
-            Self::Other(code) => (code, "see the error codes of PulseAudio"),
-        };
+        let (code, meaning) = self.details();
         write!(f, "The sound server refused: {meaning} ({code})")
     }
 }
@@ -130,7 +136,7 @@ impl std::error::Error for SetupError {
 }
 
 fn refusal(body: &[u8]) -> SetupError {
-    match Reader(body).u32() {
+    match Reader(body).only_u32() {
         Ok(code) => {
             let refusal = Refusal::from_code(code);
             SetupError::new(SetupCause::Refused(refusal), refusal.into())

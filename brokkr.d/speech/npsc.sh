@@ -11,15 +11,24 @@
 # The WAV files in git are the input, not this script: another ffmpeg may give other bytes, and a
 # file whose bytes change is a new recording with a new name in bench.toml.
 #
-# Usage: npsc.sh PATH/TO/20170110-095504.wav
+# Usage: npsc.sh PATH/TO/20170110-095504.wav TRUSTED_SHA256
 set -eu
+if [ "$#" -ne 2 ]; then
+    echo "Usage: $0 PATH/TO/20170110-095504.wav TRUSTED_SHA256" >&2
+    exit 1
+fi
 sitting=$(realpath "$1")
 cd "$(dirname "$0")"
-. ./stage.sh
 
 test "${sitting##*/}" = 20170110-095504.wav
+actual=$(sha256sum < "$sitting")
+if [ "${actual%% *}" != "$2" ]; then
+    echo "NPSC sitting differs from the expected SHA-256" >&2
+    exit 1
+fi
 ffprobe -v error -show_entries stream=codec_name,sample_rate,channels -of csv=p=0 "$sitting" |
     grep -Fx "pcm_s16le,48000,2"
+. ./stage.sh
 
 cut() {
     render "$1" -ss "$2" -to "$3" -i "$sitting"

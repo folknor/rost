@@ -17,7 +17,9 @@ context, and removes consecutive word loops before returning the piece.
 That join is the one rule for turning segments into text. The engine's
 `Transcript::text`, the check of a recovered window and the whisper.cpp comparison in
 the benchmarks use it too. It keeps the spacing the model wrote and only trims the two
-ends of the whole, so that a word split over two segments stays one word. The filter
+ends of the whole, so that a word split over two segments stays one word. A character
+split by a timestamp belongs to the segment where it begins. Spaces alone between two
+timestamps go with the next words, or with the last ones at the end of a window. The filter
 never adds or removes a space between segments: where it leaves nothing out, a piece
 has the engine's own text until loops are removed.
 

@@ -1,11 +1,12 @@
 use std::collections::HashSet;
 
 use super::recognize::Fingerprint;
+#[cfg(test)]
 use crate::fnv1a;
 use crate::onnx::interface::ValueInfo;
 use crate::onnx::tensor::Tensor;
 use crate::onnx::wire::Fields;
-use crate::onnx::{Data, Result, error};
+use crate::onnx::{Budget, Data, Result, error};
 
 /// How deep graphs may be nested. Real files have a handful of levels.
 const MAX_DEPTH: usize = 32;
@@ -77,6 +78,13 @@ pub enum Value<'a> {
 impl<'a> Model<'a> {
     /// Reads the bytes of an ONNX file.
     pub fn read(file: &'a [u8]) -> Result<Self> {
+        Self::decode(file, &mut Budget::new(file))
+    }
+
+    fn decode(file: &'a [u8], budget: &mut Budget) -> Result<Self> {
+        if file.len() > super::MAX_BYTES {
+            return error("ONNX file exceeds 16 MiB");
+        }
         let mut opsets = Vec::new();
         let mut graph = None;
         let mut fields = Fields::of(file);
@@ -84,11 +92,14 @@ impl<'a> Model<'a> {
             fields.read(number, field, || {
                 match number {
                     7 => {
-                        if graph.replace(Graph::read(field.bytes()?, 0)?).is_some() {
+                        if graph
+                            .replace(Graph::read(field.bytes()?, 0, budget)?)
+                            .is_some()
+                        {
                             return error("the file has two main graphs");
                         }
                     }
-                    8 => opsets.push(Opset::read(field.bytes()?)?),
+                    8 => budget.push(&mut opsets, Opset::read(field.bytes()?)?)?,
                     _ => {}
                 }
                 Ok(())
@@ -106,7 +117,7 @@ impl<'a> Model<'a> {
 }
 
 impl Model<'_> {
-    /// Hashes the original file with the selected raw tensor payloads zeroed in place.
+    /// Hashes the original file with the selected raw tensor payloads replaced by zeros.
     /// Packed and unpacked float lists and all protobuf framing remain in the hash.
     pub fn fingerprint(
         &self,
@@ -118,7 +129,7 @@ impl Model<'_> {
         } else {
             vec![&self.graph]
         };
-        let mut bytes = self.file.to_vec();
+        let mut ranges = Vec::new();
         for (name, tensor) in graphs.into_iter().flat_map(Graph::tensors) {
             if let Data::Raw(raw) = tensor.data
                 && blank(name, tensor)
@@ -129,13 +140,30 @@ impl Model<'_> {
                     .addr()
                     .checked_sub(self.file.as_ptr().addr())
                     .and_then(|start| start.checked_add(raw.len()).map(|end| start..end));
-                let Some(payload) = range.and_then(|range| bytes.get_mut(range)) else {
+                let Some(range) = range.filter(|r| r.end <= self.file.len()) else {
+                    let name = crate::diagnostic::name(name);
                     return error(format!("tensor {name} is outside the model file"));
                 };
-                payload.fill(0);
+                if ranges.try_reserve(1).is_err() {
+                    return error("cannot allocate ONNX fingerprint ranges");
+                }
+                ranges.push(range);
             }
         }
-        Ok(Fingerprint(fnv1a(bytes)))
+        // Graph traversal need not follow file order. The payloads are
+        // disjoint protobuf fields, so feed each gap and zero run once.
+        ranges.sort_unstable_by_key(|r| r.start);
+        let mut start = 0;
+        let mut hash = crate::digest::FNV_OFFSET;
+        for range in ranges {
+            hash = crate::digest::extend(hash, self.file[start..range.start].iter().copied());
+            hash = crate::digest::extend(hash, std::iter::repeat_n(0, range.len()));
+            start = range.end;
+        }
+        Ok(Fingerprint(crate::digest::extend(
+            hash,
+            self.file[start..].iter().copied(),
+        )))
     }
 }
 
@@ -158,7 +186,7 @@ impl<'a> Opset<'a> {
 }
 
 impl<'a> Graph<'a> {
-    fn read(message: &'a [u8], depth: usize) -> Result<Self> {
+    fn read(message: &'a [u8], depth: usize, budget: &mut Budget) -> Result<Self> {
         if depth == MAX_DEPTH {
             return error("the graphs in the file are nested too deep");
         }
@@ -167,10 +195,23 @@ impl<'a> Graph<'a> {
         while let Some((number, field)) = fields.next()? {
             fields.read(number, field, || {
                 match number {
-                    1 => graph.nodes.push(Node::read(field.bytes()?, depth)?),
-                    5 => graph.initializers.push(Tensor::read(field.bytes()?)?),
-                    11 => graph.inputs.push(ValueInfo::read(field.bytes()?)?),
-                    12 => graph.outputs.push(ValueInfo::read(field.bytes()?)?),
+                    1 => {
+                        let node = Node::read(field.bytes()?, depth, budget)?;
+                        budget.push(&mut graph.nodes, node)?;
+                    }
+                    5 => {
+                        let tensor = Tensor::decode(field.bytes()?, budget)?;
+                        budget.push(&mut graph.initializers, tensor)?;
+                    }
+                    11 | 12 => {
+                        let info = ValueInfo::read(field.bytes()?, budget)?;
+                        let list = if number == 11 {
+                            &mut graph.inputs
+                        } else {
+                            &mut graph.outputs
+                        };
+                        budget.push(list, info)?;
+                    }
                     _ => {}
                 }
                 Ok(())
@@ -180,8 +221,12 @@ impl<'a> Graph<'a> {
         let computed = graph.nodes.iter().flat_map(|node| &node.outputs).copied();
         let constant = graph.initializers.iter().map(|tensor| tensor.name);
         for name in computed.chain(constant).filter(|name| !name.is_empty()) {
+            if seen.try_reserve(1).is_err() {
+                return error("cannot allocate ONNX name index");
+            }
             if !seen.insert(name) {
-                return error(format!("the value {name:?} is defined twice in one graph"));
+                let name = crate::diagnostic::name(name);
+                return error(format!("the value {name} is defined twice in one graph"));
             }
         }
         Ok(graph)
@@ -217,19 +262,20 @@ impl<'a> Graph<'a> {
 }
 
 impl<'a> Node<'a> {
-    fn read(message: &'a [u8], depth: usize) -> Result<Self> {
+    fn read(message: &'a [u8], depth: usize, budget: &mut Budget) -> Result<Self> {
         let mut node = Self::default();
         let mut fields = Fields::of(message);
         while let Some((number, field)) = fields.next()? {
             fields.read(number, field, || {
                 match number {
-                    1 => node.inputs.push(field.text()?),
-                    2 => node.outputs.push(field.text()?),
+                    1 => budget.push(&mut node.inputs, field.text()?)?,
+                    2 => budget.push(&mut node.outputs, field.text()?)?,
                     3 => node.name = field.text()?,
                     4 => node.op = field.text()?,
-                    5 => node
-                        .attributes
-                        .push(Attribute::read(field.bytes()?, depth)?),
+                    5 => {
+                        let attr = Attribute::read(field.bytes()?, depth, budget)?;
+                        budget.push(&mut node.attributes, attr)?;
+                    }
                     7 => node.domain = field.text()?,
                     _ => {}
                 }
@@ -255,7 +301,7 @@ impl<'a> Node<'a> {
 }
 
 impl<'a> Attribute<'a> {
-    fn read(message: &'a [u8], depth: usize) -> Result<Self> {
+    fn read(message: &'a [u8], depth: usize, budget: &mut Budget) -> Result<Self> {
         let (mut name, mut kind) = ("", 0);
         let (mut float, mut int, mut string) = (0.0, 0, &[][..]);
         let (mut tensor, mut graph) = (None, None);
@@ -268,11 +314,11 @@ impl<'a> Attribute<'a> {
                     2 => float = field.float()?,
                     3 => int = field.int()?,
                     4 => string = field.bytes()?,
-                    5 => tensor = Some(Tensor::read(field.bytes()?)?),
-                    6 => graph = Some(Graph::read(field.bytes()?, depth + 1)?),
-                    7 => field.floats(&mut floats)?,
-                    8 => field.ints(&mut ints)?,
-                    9 => strings.push(field.bytes()?),
+                    5 => tensor = Some(Tensor::decode(field.bytes()?, budget)?),
+                    6 => graph = Some(Graph::read(field.bytes()?, depth + 1, budget)?),
+                    7 => field.floats(&mut floats, budget)?,
+                    8 => field.ints(&mut ints, budget)?,
+                    9 => budget.push(&mut strings, field.bytes()?)?,
                     20 => kind = field.int()?,
                     _ => {}
                 }
@@ -285,7 +331,10 @@ impl<'a> Attribute<'a> {
             (3, _, _) => Value::String(string),
             (4, Some(tensor), _) => Value::Tensor(tensor),
             (5, _, Some(graph)) => Value::Graph(graph),
-            (4 | 5, _, _) => return error(format!("the attribute {name:?} has no value")),
+            (4 | 5, _, _) => {
+                let name = crate::diagnostic::name(name);
+                return error(format!("the attribute {name} has no value"));
+            }
             (6, _, _) => Value::Floats(floats),
             (7, _, _) => Value::Ints(ints),
             (8, _, _) => Value::Strings(strings),
@@ -390,7 +439,7 @@ mod tests {
         // Both graphs have a constant of this name, stored in different ways.
         for graph in graphs {
             let tensor = graph.tensor("weight").expect("a constant");
-            assert_eq!(tensor.ints(), Ok(vec![2]));
+            assert_eq!(tensor.ints("weight"), Ok(vec![2]));
         }
     }
 
@@ -417,6 +466,20 @@ mod tests {
     }
 
     #[test]
+    fn fingerprint_handles_constants_before_initializers() {
+        let raw = [0x10, 1, 0x4a, 1, 0xfe];
+        let attr = attribute("value", 4, &field(5, &raw));
+        let graph = [node("Constant", &[], &["x"], &[attr]), field(5, &raw)].concat();
+        let file = field(7, &graph);
+        let model = Model::read(&file).expect("two tensors");
+        let blank = file.iter().map(|&b| if b == 0xfe { 0 } else { b });
+        assert_eq!(
+            model.fingerprint(false, |_, _| true),
+            Ok(Fingerprint(fnv1a(blank)))
+        );
+    }
+
+    #[test]
     fn a_name_with_two_values_is_an_error() {
         let graph = [field(5, &two("w")), node("Relu", &["x"], &["w"], &[])].concat();
         let error = Model::read(&field(7, &graph)).expect_err("ambiguous");
@@ -431,6 +494,27 @@ mod tests {
         }
         let twice = [field(7, &[]), field(7, &[])].concat();
         assert!(Model::read(&twice).is_err());
+    }
+
+    #[test]
+    fn tensor_errors_keep_the_graph_name_and_file_offset() {
+        let file = field(7, &field(5, &[0x10, 1, 0x4a, 1, 0]));
+        let model = Model::read(&file).expect("graph");
+        let tensor = &model.graph.initializers[0];
+        let error = tensor.floats("bad\nname").expect_err("partial float");
+        assert_eq!(error.offset, Some(4));
+        assert!(error.message.contains("bad\\nname"));
+    }
+
+    #[test]
+    fn tiny_fields_share_one_graph_budget() {
+        let file = field(7, &[0x0a, 0, 0x0a, 0]);
+        let mut budget = Budget::new(&file);
+        budget.left = size_of::<Node<'_>>();
+        let error = Model::decode(&file, &mut budget).expect_err("second node");
+        assert_eq!(error.offset, Some(4));
+        assert_eq!(error.field_path, [7, 1]);
+        assert!(error.message.contains("budget"));
     }
 
     #[test]

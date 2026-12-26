@@ -35,7 +35,7 @@ pub(crate) fn decode_pair(
         Decoder::step_batch(models, &steps, &requests, cancel)?;
     }
     // A search that failed keeps its error until both are over.
-    Ok([left.finish(vocab)?, right.finish(vocab)?])
+    Ok([left.finish()?, right.finish()?])
 }
 
 pub(super) struct Session<'a> {
@@ -204,8 +204,9 @@ impl<'a> Session<'a> {
         Ok(step)
     }
 
-    pub fn finish(mut self, vocab: &Vocab) -> Result<DecodedWindow> {
+    pub fn finish(mut self) -> Result<DecodedWindow> {
         let text = self.winner.take().expect("a finished search")?;
+        let vocab = self.search.rules.vocab;
         let window = self.search.rules.window;
         let dropped_as_silence = self.silent() && self.unlikely(&text);
         let (segments, advance) = if dropped_as_silence {

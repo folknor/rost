@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use crate::diagnostic::name as label;
+
 #[cfg(feature = "vad")]
 use super::Graph;
 use super::{Model, Tensor};
@@ -33,8 +35,8 @@ impl KnownNetwork {
     }
 }
 
-/// A failure to load a native network from ONNX. The text has all that is
-/// known, also of what is damaged in a damaged file, so there is no source.
+/// A failure to load a native network from ONNX. A damaged model retains
+/// the parser error as its source. Alternate display includes that source.
 #[derive(Debug)]
 pub enum ModelError {
     Damaged(super::Error),
@@ -46,11 +48,13 @@ pub enum ModelError {
     MissingWeight(String),
     DuplicateWeight(String),
     Shape {
+        offset: usize,
         name: String,
         found: Vec<usize>,
         expected: Vec<usize>,
     },
     NonFiniteWeight {
+        offset: usize,
         name: String,
     },
     Missing16KhzGraph,
@@ -60,7 +64,13 @@ pub enum ModelError {
 impl fmt::Display for ModelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Damaged(why) => write!(f, "damaged ONNX model: {why}"),
+            Self::Damaged(_) => {
+                f.write_str("damaged ONNX model")?;
+                if f.alternate() {
+                    crate::diagnostic::sources(self, f)?;
+                }
+                Ok(())
+            }
             Self::UnknownNetwork {
                 network,
                 fingerprint,
@@ -78,14 +88,27 @@ impl fmt::Display for ModelError {
                 }
                 Ok(())
             }
-            Self::MissingWeight(name) => write!(f, "missing tensor {name}"),
-            Self::DuplicateWeight(name) => write!(f, "more than one tensor matches {name}"),
+            Self::MissingWeight(name) => write!(f, "missing tensor {}", label(name)),
+            Self::DuplicateWeight(name) => {
+                write!(f, "more than one tensor matches {}", label(name))
+            }
             Self::Shape {
+                offset,
                 name,
                 found,
                 expected,
-            } => write!(f, "{name} has shape {found:?}, expected {expected:?}"),
-            Self::NonFiniteWeight { name } => write!(f, "{name} has values that are not finite"),
+            } => write!(
+                f,
+                "{} at byte {offset} has shape {found:?}, expected {expected:?}",
+                label(name)
+            ),
+            Self::NonFiniteWeight { name, offset } => {
+                write!(
+                    f,
+                    "{} at byte {offset} has values that are not finite",
+                    label(name)
+                )
+            }
             Self::Missing16KhzGraph => {
                 f.write_str("the Silero model has no network for 16 kHz audio")
             }
@@ -94,7 +117,14 @@ impl fmt::Display for ModelError {
     }
 }
 
-impl std::error::Error for ModelError {}
+impl std::error::Error for ModelError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Damaged(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 pub(crate) struct Recognize<'a> {
     pub network: &'static str,
@@ -148,16 +178,18 @@ pub(crate) fn finite_weight(
 ) -> Result<Vec<f32>, ModelError> {
     if tensor.shape != shape {
         return Err(ModelError::Shape {
+            offset: tensor.offset,
             name: name.to_owned(),
             found: tensor.shape.clone(),
             expected: shape.to_vec(),
         });
     }
-    let values = tensor.floats().map_err(ModelError::Damaged)?;
+    let values = tensor.floats(name).map_err(ModelError::Damaged)?;
     if values.iter().all(|value| value.is_finite()) {
         Ok(values)
     } else {
         Err(ModelError::NonFiniteWeight {
+            offset: tensor.offset,
             name: name.to_owned(),
         })
     }

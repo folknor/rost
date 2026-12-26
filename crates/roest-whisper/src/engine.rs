@@ -201,7 +201,10 @@ impl Engine {
         let input = self.section(clip, range, cancel)?;
         let mut draft = clip.draft(&self.identity, start);
         let report = self.run(&input, plan, Some(&mut draft), cancel)?;
-        clip.remember(&self.identity, start, draft);
+        // Without a window the draft is only a snapshot, possibly already stale.
+        if !report.windows.is_empty() {
+            clip.remember(&self.identity, start, draft);
+        }
         Ok(report)
     }
 

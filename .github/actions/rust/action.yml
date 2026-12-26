@@ -1,18 +1,46 @@
 name: Rust
-description: Install the exact Rust version that the root Cargo.toml declares
+description: Set the flags for checks and install the exact Rust version that the root Cargo.toml declares
 
 # `rust-version` under [workspace.package] is the only place the version is written. Cargo itself
 # only refuses a toolchain older than that, and the runners come with a newer one.
 
+inputs:
+  target-cpu:
+    description: CPU for cross-compiled tests under QEMU
+    default: ''
+
 runs:
   using: composite
   steps:
+    - name: Set workspace check flags
+      shell: bash
+      env:
+        TARGET_CPU: ${{ inputs.target-cpu }}
+      run: |
+        flags=-Dwarnings
+        if [[ -n $TARGET_CPU ]]; then
+          flags+=" -Ctarget-cpu=$TARGET_CPU"
+        fi
+        {
+          echo "RUSTFLAGS=$flags"
+          echo "RUSTDOCFLAGS=-Dwarnings"
+          # As brokkr runs them. Some tests measure time.
+          echo "RUST_TEST_THREADS=1"
+        } >> "$GITHUB_ENV"
+
     - name: Install the declared Rust version
       shell: bash
       run: |
-        # A Windows checkout can end the line with a carriage return. None or several matches
-        # fail the test below.
-        version=$(sed -n '/^\[workspace\.package\]/ , /^\[/s/^rust-version = "\([0-9.]*\)"[[:space:]]*$/\1/p' Cargo.toml)
+        # Use the runner's Cargo before installing the minimum. Require all members to agree.
+        version=$(cargo metadata --locked --no-deps --format-version 1 | node -e '
+          const metadata = JSON.parse(require("fs").readFileSync(0, "utf8"));
+          const members = metadata.packages.filter(pkg => metadata.workspace_members.includes(pkg.id));
+          const versions = new Set(members.map(pkg => pkg.rust_version));
+          if (versions.size !== 1 || versions.has(null)) {
+            throw new Error("Expected one shared rust-version across workspace members");
+          }
+          console.log(members[0].rust_version);
+        ')
         if ! [[ $version =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
           echo "::error::Cannot read one rust-version from Cargo.toml, found '$version'"
           exit 1

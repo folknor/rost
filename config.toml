@@ -13,6 +13,8 @@ model = "hey_jarvis_v0.1"
 threshold = 0.5
 
 [vad]
+# Positive times up to 300000 ms, rounded down to 32 ms frames (at least one).
+# Effective silence, minimum speech and onset timeout: 1984, 224 and 4992 ms.
 model_path = "./models/vad/silero_vad.onnx"
 speech_threshold = 0.5
 silence_duration_ms = 2000

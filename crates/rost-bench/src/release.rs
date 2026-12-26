@@ -8,6 +8,31 @@ use toml::{Table, Value};
 
 const PUBLISHED: [&str; 3] = ["roest-whisper", "roest", "roest-dictation"];
 
+#[test]
+fn only_the_comparison_enables_whisper_cpp() {
+    let bench = manifest("crates/rost-bench/Cargo.toml");
+    let native = &bench["dependencies"]["whisper-rs"];
+    assert_eq!(native["optional"].as_bool(), Some(true));
+    let features = bench["features"].as_table().expect("bench features");
+    let comparison = features["comparison"]
+        .as_array()
+        .expect("comparison feature");
+    assert!(
+        comparison
+            .iter()
+            .any(|dep| dep.as_str() == Some("dep:whisper-rs"))
+    );
+    assert!(!features.contains_key("default"));
+    let config = manifest("brokkr.d/bench.toml");
+    for (name, recipe) in config["bench"].as_table().expect("bench recipes") {
+        let comparison = recipe
+            .get("features")
+            .and_then(Value::as_array)
+            .is_some_and(|list| list.iter().any(|item| item.as_str() == Some("comparison")));
+        assert_eq!(comparison, name == "transcribe", "{name}");
+    }
+}
+
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }

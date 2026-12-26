@@ -72,6 +72,7 @@ commands! {
     GetSourceInfoList = 24,
     CorkRecordStream = 58,
     Request = 61,
+    Overflow = 62,
     PlaybackStreamKilled = 64,
     RecordStreamKilled = 65,
     RecordStreamSuspended = 77,
@@ -132,6 +133,16 @@ pub fn take_frame(buffer: &mut Vec<u8>) -> Result<Option<Message>> {
     ensure!(
         length <= MAX_FRAME,
         "The sound server sent a frame of {length} bytes"
+    );
+    // We negotiate inline data only, with no seeks. A nonzero relative
+    // offset could otherwise join parts of two samples across a gap.
+    ensure!(
+        header[8..16] == [0; 8],
+        "The sound server sent a nonzero stream offset"
+    );
+    ensure!(
+        header[16..] == [0; 4],
+        "The sound server sent unsupported frame flags"
     );
     let Some(payload) = buffer.get(FRAME_HEADER..FRAME_HEADER + length) else {
         return Ok(None);
@@ -264,6 +275,17 @@ impl<'a> Reader<'a> {
         self.0.is_empty()
     }
 
+    pub fn finish(self) -> Result<()> {
+        ensure!(self.is_empty(), "Trailing data from the sound server");
+        Ok(())
+    }
+
+    pub fn only_u32(mut self) -> Result<u32> {
+        let value = self.u32()?;
+        self.finish()?;
+        Ok(value)
+    }
+
     fn take(&mut self, count: usize) -> Result<&'a [u8]> {
         let (taken, rest) = self
             .0
@@ -299,7 +321,7 @@ impl<'a> Reader<'a> {
     }
 
     pub fn channel(&mut self) -> Result<Channel> {
-        self.u32().map(Channel)
+        self.index()?.map(Channel).context("Invalid stream channel")
     }
 
     pub fn index(&mut self) -> Result<Option<u32>> {
@@ -317,7 +339,26 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Text that must come through exactly, such as the name of a device,
+    /// which is compared and sent back.
     pub fn string(&mut self) -> Result<Option<String>> {
+        self.text()?
+            .map(|text| Ok(std::str::from_utf8(text)?.to_owned()))
+            .transpose()
+    }
+
+    /// Text for people. One damaged description must not cost the whole list.
+    pub fn lossy_string(&mut self) -> Result<Option<String>> {
+        Ok(self
+            .text()?
+            .map(|text| String::from_utf8_lossy(text).into_owned()))
+    }
+
+    pub fn skip_string(&mut self) -> Result<()> {
+        self.text().map(drop)
+    }
+
+    fn text(&mut self) -> Result<Option<&'a [u8]>> {
         match self.byte()? {
             b'N' => Ok(None),
             b't' => {
@@ -326,7 +367,7 @@ impl<'a> Reader<'a> {
                     .iter()
                     .position(|&b| b == 0)
                     .context("The sound server sent text without an end")?;
-                let text = String::from_utf8_lossy(self.take(length)?).into_owned();
+                let text = self.take(length)?;
                 self.take(1)?;
                 Ok(Some(text))
             }
@@ -344,16 +385,19 @@ impl<'a> Reader<'a> {
 
     pub fn skip_properties(&mut self) -> Result<()> {
         self.tag(b'P')?;
-        while self.string()?.is_some() {
-            self.u32()?;
+        while self.text()?.is_some() {
+            let declared = self.u32()? as usize;
             self.tag(b'x')?;
             let length = self.raw_u32()? as usize;
+            ensure!(length == declared, "Inconsistent sound property length");
             self.take(length)?;
         }
         Ok(())
     }
 
     /// The sample format as number, channels and rate, and the channel map.
+    /// The map has its own length, and its positions decide nothing here: a
+    /// device can have any, and the one channel of a stream is what we get.
     pub fn skip_format(&mut self) -> Result<()> {
         self.format().map(drop)
     }
@@ -380,6 +424,18 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
+    /// The device a new stream is connected to. PipeWire can answer before
+    /// there is one, with no index and no name.
+    pub fn stream_device(mut self, spec: SampleSpec) -> Result<Option<String>> {
+        self.expect_format(spec)?;
+        self.index()?;
+        let name = self.string()?;
+        self.bool()?; // A corked or idle device may still be suspended.
+        self.skip_time()?; // configured latency
+        self.finish()?;
+        Ok(name)
+    }
+
     pub fn skip_volume(&mut self) -> Result<()> {
         self.tag(b'v')?;
         let channels = usize::from(self.byte()?);
@@ -390,6 +446,17 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn harmless_differences_between_servers_are_accepted() -> Result<()> {
+        assert_eq!(
+            Reader(b"tcut \xc3\0").lossy_string()?.as_deref(),
+            Some("cut \u{fffd}")
+        );
+        // Another position for the one channel, and a map shorter than the format.
+        Reader(b"a\x05\x01\0\0\x3e\x80m\x01\x01").expect_format(SampleSpec::mono_float(16_000))?;
+        Reader(b"a\x05\x02\0\0\x3e\x80m\x01\0").skip_format()
+    }
 
     #[test]
     fn values_have_the_bytes_of_the_protocol() -> Result<()> {
@@ -478,6 +545,17 @@ mod tests {
         assert!(take_frame(&mut vec![255; FRAME_HEADER]).is_err());
         assert!(Reader(b"L\0\0").u32().is_err());
         assert!(Reader(b"t no end").string().is_err());
+        assert!(Reader(b"t\xff\0").string().is_err());
+        assert!(
+            Reader(b"a\x05\x02\0\0\x3e\x80m\x02\x01\x02")
+                .expect_format(SampleSpec::mono_float(16_000))
+                .is_err()
+        );
+        assert!(
+            Reader(b"Ptk\0L\0\0\0\x02x\0\0\0\x01vN")
+                .skip_properties()
+                .is_err()
+        );
         assert!(Reader(b"B\x01").u32().is_err());
         assert!(
             Reader(b"Ptk\0L\0\0\0\x02x\xff\xff\xff\xff")

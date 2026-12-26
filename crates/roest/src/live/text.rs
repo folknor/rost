@@ -168,9 +168,10 @@ impl TextState {
                 Some(PieceText::Failed(_)) => next.gaps.push(next.committed.len()),
             }
         }
-        if let Some((range, text)) = self.preview.shown() {
+        if let Some((range, text, gaps)) = self.preview.shown() {
             next.tentative_range = Some(range);
             next.tentative = text;
+            next.tentative_gaps = gaps;
         }
         next
     }

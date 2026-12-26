@@ -3,6 +3,7 @@ use std::fs::File;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
+use roest::diagnostic;
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error;
 use symphonia::core::formats::probe::Hint;
@@ -38,10 +39,10 @@ pub struct SoundClip {
 impl SoundClip {
     /// Load a WAV, MP3, OGG, FLAC, MP4 or AAC file into memory.
     pub fn load(path: &Path) -> Result<Self> {
-        let (samples, sample_rate) =
-            decode(path).with_context(|| format!("Failed to decode sound: {}", path.display()))?;
+        let (samples, sample_rate) = decode(path)
+            .with_context(|| format!("Failed to decode sound: {}", diagnostic::path(path)))?;
         info!(
-            path = %path.display(),
+            path = %diagnostic::path(path),
             sample_rate,
             samples = samples.len(),
             "Loaded sound clip"

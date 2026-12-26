@@ -13,12 +13,6 @@ on:
 permissions:
   contents: read
 
-env:
-  RUSTFLAGS: -Dwarnings
-  RUSTDOCFLAGS: -Dwarnings
-  # As brokkr runs them. Some tests measure time.
-  RUST_TEST_THREADS: 1
-
 jobs:
   libraries:
     name: ${{ matrix.runner }}

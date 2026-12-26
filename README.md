@@ -32,8 +32,9 @@ the output is one driver, `roest::live::Dictation`, which any program can use.
 - **The main thread** passes audio from the microphone to the driver and never waits for it. If transcription falls
   so far behind that the audio no longer fits in the driver's queue, the dictation going on ends as interrupted.
 - **The driver** has one thread for wake words, speech detection and recording, and one that transcribes a piece at
-  a time. Whisper hears at most 30 seconds at once, so a longer dictation is cut, in a pause if there is one, and
-  transcribed while you speak. If either thread panics, `rost` stops with the panic.
+  a time. Whisper hears at most 30 seconds at once. The driver looks for at least three quiet frames (96 ms)
+  in the allowed cut range. If it finds none, it may cut through a word. It transcribes each piece while you
+  speak. If either thread panics, `rost` stops with the panic.
 - **The output** has one thread that logs and plays the wake sound, and one that types finished dictations in order.
 
 More is in [`reference/`](reference).
@@ -47,8 +48,9 @@ cargo build --release -p roest-dictation
 The program is then `target/release/rost`. The [`config.toml`](config.toml) here expects the models in `models/`,
 laid out as in the program's README. Its `input_device` is the author's microphone, so set your own, or `"default"`.
 
-Without `-p roest-dictation`, cargo also builds the benchmarks. They compare the engine with whisper.cpp, so they
-need a C++ compiler, cmake, libclang and `libopenblas-dev`.
+Without `-p roest-dictation`, cargo also builds the benchmarks, in plain Rust like the rest. With `--all-features`
+they include whisper.cpp to compare the engine with, which needs a C++ compiler, cmake, libclang and
+`libopenblas-dev`.
 
 ## Tests
 

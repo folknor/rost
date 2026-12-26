@@ -2,17 +2,20 @@ use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use roest::diagnostic;
 use tracing::info;
 
 use super::discover::Server;
+use super::dispatch::{Event, Phase};
 use super::wire::{self, Command, Message, Reader, Sequence, Writer};
-use super::{SERVER_LIMIT, SetupCause, SetupError, refusal};
+use super::{SERVER_LIMIT, SetupCause, SetupError};
 
 const MAX_PENDING_MESSAGES: usize = 256;
+// Total payload retained during setup, independent of the per-frame wire limit.
 const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
 
 /// A connection to the sound server, used for one stream at most.
@@ -47,17 +50,11 @@ impl Connection {
             match connect(path) {
                 Ok(socket) => {
                     on_connect(&socket)?;
-                    let connection = Self::handshake(socket, &server.cookie, deadline)
-                        .map_err(|e| {
-                            e.context(format!(
-                                "The sound server at {} did not let us in (cookie paths tried: {:?})",
-                                path.display(), server.cookie_paths
-                            ))
-                        })?;
-                    info!(socket = %path.display(), "Connected to the sound server");
+                    let connection = Self::login(socket, path, &server, deadline)?;
+                    info!(socket = %diagnostic::path(path), "Connected to the sound server");
                     return Ok(connection);
                 }
-                Err(e) => failures.push(format!("{}: {e}", path.display())),
+                Err(e) => failures.push(format!("{}: {e}", diagnostic::path(path))),
             }
         }
         Err(SetupError::new(
@@ -67,6 +64,32 @@ impl Connection {
                 failures.join("; ")
             ),
         ))
+    }
+
+    /// Say where it failed and with which cookies. Why is in the causes: no
+    /// answer in time, a protocol that is too old, or a refusal.
+    pub(super) fn login(
+        socket: UnixStream,
+        path: &Path,
+        server: &Server,
+        deadline: Instant,
+    ) -> Result<Self, SetupError> {
+        Self::handshake(socket, &server.cookie, deadline).map_err(|e| {
+            let cookies: Vec<_> = server
+                .cookie_paths
+                .iter()
+                .map(|cookie| diagnostic::path(cookie))
+                .collect();
+            let cookies = if cookies.is_empty() {
+                "none".to_owned()
+            } else {
+                cookies.join(", ")
+            };
+            e.context(format!(
+                "The handshake with the sound server at {} failed (cookie paths tried: {cookies})",
+                diagnostic::path(path)
+            ))
+        })
     }
 
     pub(super) fn handshake(
@@ -84,7 +107,7 @@ impl Connection {
         let reply = connection.request(deadline, Command::Auth, |w| {
             w.u32(wire::VERSION).blob(cookie)
         })?;
-        let version = Reader(&reply).u32()? & 0xffff;
+        let version = Reader(&reply).only_u32()? & 0xffff;
         if version < wire::VERSION {
             return Err(anyhow::anyhow!(
                 "The sound server is too old: its protocol version is {version}"
@@ -92,13 +115,16 @@ impl Connection {
             .into());
         }
         let pid = std::process::id().to_string();
-        connection.request(deadline, Command::SetClientName, |w| {
+        // Stable routing keys. Changing either can lose the server's saved
+        // volume and route, even if the executable itself is renamed.
+        let reply = connection.request(deadline, Command::SetClientName, |w| {
             w.properties(&[
                 ("application.name", "røst"),
                 ("application.process.id", &pid),
                 ("application.process.binary", "rost"),
             ])
         })?;
+        Reader(&reply).only_u32()?; // client index
         Ok(connection)
     }
 
@@ -109,11 +135,35 @@ impl Connection {
             .context("Failed to duplicate the socket to the sound server")
     }
 
-    /// The next message, or `None` if there is none before `deadline`.
-    pub(super) fn next(&mut self, deadline: Instant) -> Result<Option<Message>> {
-        match self.pending.pop_front() {
-            Some(message) => Ok(Some(message)),
-            None => self.receive(deadline),
+    pub(super) fn next(
+        &mut self,
+        deadline: Instant,
+        phase: Phase,
+    ) -> Result<Option<Event>, SetupError> {
+        loop {
+            let message = if !phase.setting_up() && !self.pending.is_empty() {
+                self.pending.pop_front()
+            } else {
+                self.receive(deadline)?
+            };
+            let Some(message) = message else {
+                return Ok(None);
+            };
+            if phase.defer(&message) {
+                if self.pending.len() >= MAX_PENDING_MESSAGES
+                    || message_bytes(&message)
+                        + self.pending.iter().map(message_bytes).sum::<usize>()
+                        > MAX_PENDING_BYTES
+                {
+                    return Err(anyhow::anyhow!(
+                        "Too many messages queued while waiting for the sound server"
+                    )
+                    .into());
+                }
+                self.pending.push_back(message);
+            } else if let Some(event) = phase.dispatch(message)? {
+                return Ok(Some(event));
+            }
         }
     }
 
@@ -164,8 +214,8 @@ impl Connection {
         Ok(sequence)
     }
 
-    /// Send a command and wait for its answer. Other messages are kept for
-    /// `next`, in order.
+    /// Send a command and wait for its answer. Early stream events
+    /// are kept for `next`, in order.
     pub(super) fn request(
         &mut self,
         deadline: Instant,
@@ -173,48 +223,17 @@ impl Connection {
         values: impl FnOnce(Writer) -> Result<Writer>,
     ) -> Result<Vec<u8>, SetupError> {
         let expected = self.send_command(deadline, command, values)?;
-        // During setup only control messages belong to the future stream.
-        self.wait_reply(deadline, expected, |message| {
-            matches!(message, Message::Command { .. })
-        })
+        self.wait_reply(deadline, Phase::Setup(command, expected))
     }
 
     pub(super) fn wait_reply(
         &mut self,
         deadline: Instant,
-        expected: Sequence,
-        keep: impl Fn(&Message) -> bool,
+        phase: Phase,
     ) -> Result<Vec<u8>, SetupError> {
-        loop {
-            let message = self
-                .receive(deadline)?
-                .context("The sound server does not answer")?;
-            match message {
-                Message::Command {
-                    command: Command::Reply,
-                    sequence,
-                    body,
-                } if sequence == expected => return Ok(body),
-                Message::Command {
-                    command: Command::Error,
-                    sequence,
-                    body,
-                } if sequence == expected => return Err(refusal(&body)),
-                other if !keep(&other) => {}
-                other => {
-                    if self.pending.len() >= MAX_PENDING_MESSAGES
-                        || message_bytes(&other)
-                            + self.pending.iter().map(message_bytes).sum::<usize>()
-                            > MAX_PENDING_BYTES
-                    {
-                        return Err(anyhow::anyhow!(
-                            "Too many messages queued while waiting for the sound server"
-                        )
-                        .into());
-                    }
-                    self.pending.push_back(other);
-                }
-            }
+        match self.next(deadline, phase)? {
+            Some(Event::Reply(body)) => Ok(body),
+            _ => Err(anyhow::anyhow!("The sound server does not answer").into()),
         }
     }
 }

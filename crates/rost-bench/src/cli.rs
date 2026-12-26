@@ -120,7 +120,7 @@ pub fn sample_count(seconds: f64) -> anyhow::Result<usize> {
 #[allow(clippy::needless_pass_by_value)] // The observer's signature takes the note by value.
 pub fn report_retry(note: roest::transcribe::Note<'_>) {
     if let roest::transcribe::Note::RetryFailed(error) = note {
-        eprintln!("Full-context retry failed: {error}");
+        crate::out::warn(format_args!("Full-context retry failed: {error}"));
     }
 }
 
@@ -185,6 +185,11 @@ mod tests {
                 continue;
             };
             values.sort_unstable();
+            // bench.toml builds this bench with the feature.
+            #[cfg(not(feature = "comparison"))]
+            if name == "engine" {
+                values.retain(|value| value != "whisper.cpp");
+            }
             offered.insert(name.clone(), values);
         }
         offered

@@ -35,6 +35,7 @@ local function time(value)
 end
 
 local checks = {
+    previews = function(value) return type(value) == "boolean" end,
     busy_us = time,
     first_update_us = time,
     gap_median_us = time,
@@ -62,6 +63,29 @@ local labels = { text = "digest of the text", output = "digest of the output" }
 function M.decode(stdout, family, older)
     local report = json.decode(stdout)
     if not object(report) then fail("the harness did not report a JSON object") end
+    -- Older harnesses lack both fields. Leave their provenance explicitly unknown.
+    record.mode = "unknown"
+    record.rustflags = "unknown"
+    if report.mode ~= nil then
+        local modes = { ["isolated-kernel"] = true, ["fixed-context-beam-rows"] = true,
+            ["fixed-context"] = true, ["fixed-context-fresh-state"] = true,
+            ["whole-previews"] = true, ["whole-finals"] = true }
+        if not modes[report.mode] then fail("invalid measurement mode") end
+        record.mode = report.mode
+        if type(report.rustflags) ~= "string" then fail("invalid compiler flags") end
+        -- Keep arbitrary paths and user-defined cfg values out of stored records.
+        local flags = {}
+        for token in report.rustflags:gmatch("%S+") do
+            if token == "-C" or token:match("^%-?C?target%-cpu=[%w_-]+$")
+                or token:match("^%-?C?target%-feature=[%w_+,.-]+$")
+                or token:match("^%-?C?opt%-level=[0-3sz]$") then
+                flags[#flags + 1] = token
+            else
+                flags[#flags + 1] = "[redacted]"
+            end
+        end
+        record.rustflags = table.concat(flags, " ")
+    end
     local expected, actual = schema.versions[family], report.report_schema
     if actual == expected then return report end
     if not uint(actual) then

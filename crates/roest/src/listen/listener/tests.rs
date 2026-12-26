@@ -257,3 +257,40 @@ fn a_wake_in_the_tail_does_not_start_an_empty_recording() {
     assert!(log.starts.is_empty());
     assert!(log.ends.is_empty());
 }
+
+#[test]
+fn commands_and_limit_use_the_last_whole_frame_before_loss() {
+    for qualified in [false, true] {
+        let score = if qualified { SPEECH } else { QUIET };
+        let submit = Heard {
+            submit: true,
+            ..Heard::default()
+        };
+        let cancel = Heard {
+            cancel: true,
+            ..submit
+        };
+        let limit = if qualified {
+            Ok(Kept::Limit)
+        } else {
+            Err(Dropped::NoSpeech)
+        };
+        // One frame of speech is less than the policy asks for, but submit asks for it.
+        for (heard, expected) in [
+            (Heard::default(), limit),
+            (submit, Ok(Kept::SubmitWord { removed: true })),
+            (cancel, Err(Dropped::CancelWord)),
+        ] {
+            let mut policy = endpoint();
+            policy.max = Frames::new(2).duration();
+            policy.min_speech = policy.max;
+            let mut input = [(WAKE, QUIET), (Heard::default(), SPEECH), (heard, score)].into_iter();
+            let listener = Listener::scripted(move || input.next().expect("frame"), policy);
+            let mut listening = Listening::new(listener);
+            let mut log = Log::default();
+            listening.process(&[0.0; 3 * FRAME_SAMPLES], &mut log);
+            listening.lost(Lost::Interrupted, &mut log);
+            assert_eq!(log.ends, [(1, expected)]);
+        }
+    }
+}

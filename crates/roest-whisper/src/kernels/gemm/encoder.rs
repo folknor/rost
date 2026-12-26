@@ -135,12 +135,13 @@ impl Gemm<'_> {
         }
     }
 
-    pub(crate) fn audio(&self, caches: &mut [AudioCache]) {
+    /// False if any key or value is nonfinite in its destination format.
+    pub(crate) fn audio(&self, caches: &mut [AudioCache]) -> bool {
         match self {
             Self::Scalar(product, rows) => {
                 audio_rows(product.layer, rows.count(), caches, |first, count, out| {
                     product.linear(rows.slice(first, count), out, Epilogue::Store);
-                });
+                })
             }
             Self::Vector(product) => product.audio(caches),
         }
@@ -154,20 +155,29 @@ fn audio_rows(
     positions: usize,
     caches: &mut [AudioCache],
     write: impl Fn(usize, usize, &mut [f32]),
-) {
+) -> bool {
     let width = layer.weight.rows();
     let kv = Kv(layer.weight.cols());
     assert_eq!(kv.layers(width), caches.len());
     for first in (0..positions).step_by(LINE) {
         let count = LINE.min(positions - first);
-        buffer::with_floats(count * width, |out| {
+        let finite = buffer::with_floats(count * width, |out| {
             write(first, count, out);
             let rows = Rows::dense(out, width);
             for (layer, cache) in caches.iter_mut().enumerate() {
-                cache.store(first, kv.layer(rows, layer));
+                let part = kv.layer(rows, layer);
+                if !(0..count).all(|i| cache.format().keeps_finite(part.row(i))) {
+                    return false;
+                }
+                cache.store(first, part);
             }
+            true
         });
+        if !finite {
+            return false;
+        }
     }
+    true
 }
 
 impl<'a> VectorGemm<'a> {
@@ -195,7 +205,7 @@ impl<'a> VectorGemm<'a> {
     /// One stacked product. Each task owns one head of one layer,
     /// both K and V, for the whole window. The only f32 intermediate
     /// is a strip of sums, even when the caches are bf16.
-    fn audio(&self, caches: &mut [AudioCache]) {
+    fn audio(&self, caches: &mut [AudioCache]) -> bool {
         let state = self.layer.weight.cols();
         let kv = Kv(state);
         assert_eq!(kv.layers(self.layer.weight.rows()), caches.len());
@@ -232,7 +242,7 @@ impl<'a> VectorGemm<'a> {
                     });
                 }
             }
-        });
+        })
     }
 
     pub(super) fn gelu_blocks(&self, out: &mut [InputBlock]) {

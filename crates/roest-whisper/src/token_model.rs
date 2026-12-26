@@ -62,7 +62,8 @@ pub trait TokenModel {
 
     /// Keep the first `len` tokens of the last prefill as one live text,
     /// discarding later positions, forks and logits. Requires a completed
-    /// prefill and no interruption since.
+    /// prefill and no interruption since. Each rewind permanently shortens
+    /// the retained prompt until the next prefill.
     fn rewind(&mut self, len: usize);
 
     /// Replaces the live texts: text `i` becomes what text `parents[i]` was before this call,

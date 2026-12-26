@@ -181,26 +181,35 @@ fn layer_norm_body<S: Simd>(s: S, norm: &LayerNorm, x: &[f32], out: &mut [f32]) 
     let count = len as f32;
     let (blocks, end) = x.as_chunks::<{ 4 * LANES }>();
 
+    // Keep the mean relative to the first value, as in the scalar kernel.
+    let anchor = s.splat(x[0]);
+    let shifted = |v: &[f32; LANES]| s.sub(s.load(v), anchor);
     let mut sums = [s.splat(0.0); 4];
-    for x in blocks.iter().chain([&padded(end, 0.0)]) {
+    for x in blocks.iter().chain([&padded(end, x[0])]) {
         for (sum, x) in sums.iter_mut().zip(x.as_chunks().0) {
-            *sum = s.add(*sum, s.load(x));
+            *sum = s.add(*sum, shifted(x));
         }
     }
     let mean = total_of_four(s, sums) / count;
-    let means = s.splat(mean);
+    let centered = |v: &[f32; LANES]| s.sub(shifted(v), s.splat(mean));
     let mut sums = [s.splat(0.0); 4];
-    for x in blocks.iter().chain([&padded(end, mean)]) {
+    for x in blocks {
         for (sum, x) in sums.iter_mut().zip(x.as_chunks().0) {
-            let x = s.sub(s.load(x), means);
+            let x = centered(x);
             *sum = s.mul_add(x, x, *sum);
         }
     }
-    let scale = s.splat(1.0 / (total_of_four(s, sums) / count + LayerNorm::EPSILON).sqrt());
+    // The exact mean need not be representable as a padding value.
+    let mut squares = total_of_four(s, sums);
+    for v in end {
+        let d = (v - x[0]) - mean;
+        squares += d * d;
+    }
+    let scale = s.splat(LayerNorm::scale(squares / count));
 
     let finish =
         |x: &[f32; LANES], gain: &[f32; LANES], bias: &[f32; LANES], out: &mut [f32; LANES]| {
-            let x = s.mul(s.sub(s.load(x), means), scale);
+            let x = s.mul(centered(x), scale);
             s.store(s.mul_add(x, s.load(gain), s.load(bias)), out);
         };
     let (gains, gain) = norm.gain.as_chunks();

@@ -22,12 +22,16 @@ function M.bench(params)
         recording = params.recording.file,
         threads = params.threads,
         slowdown = params.slowdown,
+        previews = params.previews == "off" and "off" or nil,
         ["preview-margin"] = params["preview-margin"],
         ["preview-wait"] = params["preview-wait"],
         passes = passes,
     }):ok()
     local report = fields.decode(r.stdout, "speech")
     fields.speech(report, params, "live")
+    -- Older harnesses always enabled previews.
+    if report.previews == nil then record.previews = true end
+    fields.expect(record, { previews = params.previews == "on" })
     fields.expect(record, { slowdown = tonumber(params.slowdown),
         preview_margin = tonumber(params["preview-margin"]), preview_wait = tonumber(params["preview-wait"]) })
     if #report.passes ~= passes then

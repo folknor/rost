@@ -1,4 +1,5 @@
 pub mod rost;
+#[cfg(feature = "comparison")]
 pub mod whisper_cpp;
 
 use std::num::{NonZeroU16, NonZeroU32};

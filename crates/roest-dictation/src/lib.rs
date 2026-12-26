@@ -1,7 +1,7 @@
 //! The `rost` program. It is a library target only so `src/main.rs` can stay a
 //! call to [`run`]; this is not an API, and nothing here is meant for other crates.
 
-#![cfg_attr(not(test), deny(clippy::print_stdout))]
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -21,16 +21,74 @@ mod microphone;
 mod output;
 mod playback;
 mod pulse;
+mod signals;
 mod stt;
 mod vad;
 mod wakeword;
 mod ydotool;
 
-// Keep command results on stdout and tracing diagnostics on stderr.
-#[allow(clippy::print_stdout)]
+// Observers cannot return errors. Keep the first failure for the command to
+// return after joining its workers. In live-test also wake the capture loop.
 mod report {
-    pub(crate) fn line(message: std::fmt::Arguments<'_>) {
-        println!("{message}");
+    use anyhow::Context;
+    use std::io::{self, Write};
+    use std::sync::{Arc, OnceLock};
+
+    static FAILURE: OnceLock<Arc<io::Error>> = OnceLock::new();
+    static DISPLAY_STOP: OnceLock<super::Stop> = OnceLock::new();
+
+    pub(super) fn stop_on_failure(stop: &super::Stop) {
+        DISPLAY_STOP.get_or_init(|| stop.clone());
+    }
+
+    pub(super) fn line(message: std::fmt::Arguments<'_>) {
+        write(format_args!("{message}\n"));
+    }
+
+    pub(super) fn write(message: std::fmt::Arguments<'_>) {
+        if !failed()
+            && let Err(error) = send(&mut io::stdout().lock(), message)
+        {
+            FAILURE.get_or_init(|| Arc::new(error));
+            if let Some(stop) = DISPLAY_STOP.get() {
+                stop.request();
+            }
+        }
+    }
+
+    fn send(out: &mut impl Write, message: std::fmt::Arguments<'_>) -> io::Result<()> {
+        out.write_fmt(message)?;
+        out.flush()
+    }
+
+    pub(super) fn failed() -> bool {
+        FAILURE.get().is_some()
+    }
+
+    pub(super) fn check() -> anyhow::Result<()> {
+        match FAILURE.get() {
+            Some(error) => Err(Arc::clone(error)).context("Failed to write stdout"),
+            None => Ok(()),
+        }
+    }
+
+    #[test]
+    fn a_buffered_write_can_fail_at_flush() {
+        let full = std::fs::File::options()
+            .write(true)
+            .open("/dev/full")
+            .expect("full");
+        let mut out = io::BufWriter::new(full);
+        let error = send(&mut out, format_args!("preview")).expect_err("flush");
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+    }
+
+    #[test]
+    fn a_closed_pipe_fails_the_write() {
+        let (mut writer, reader) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        drop(reader);
+        let error = send(&mut writer, format_args!("result\n")).expect_err("closed");
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
     }
 }
 
@@ -112,16 +170,17 @@ enum Command {
     },
 }
 
-fn init_tracing(default: &str) {
+fn init_tracing(default: &str) -> Result<()> {
+    use std::io::Write;
     use tracing_subscriber::EnvFilter;
     let filter = match env::var("RUST_LOG") {
         Some(value) => match value.to_str() {
-            Some(value) => EnvFilter::try_new(value).unwrap_or_else(|e| {
-                eprintln!("Invalid RUST_LOG: {e}");
-                EnvFilter::new(default)
-            }),
+            Some(value) => EnvFilter::try_new(value).or_else(|e| -> std::io::Result<_> {
+                writeln!(std::io::stderr(), "Invalid RUST_LOG: {e}")?;
+                Ok(EnvFilter::new(default))
+            })?,
             None => {
-                eprintln!("Invalid RUST_LOG: expected UTF-8");
+                writeln!(std::io::stderr(), "Invalid RUST_LOG: expected UTF-8")?;
                 EnvFilter::new(default)
             }
         },
@@ -130,22 +189,53 @@ fn init_tracing(default: &str) {
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
+        .log_internal_errors(false)
         .init();
+    Ok(())
 }
 
-/// Parses the command line and runs the program.
-///
-/// # Errors
-///
-/// Whatever stopped the chosen command.
-pub fn run() -> Result<()> {
-    let cli = Cli::parse();
+/// Exit status for the binary. Clap uses 0 for help and version, 2 for
+/// usage errors. A completed shutdown succeeds. A forced stop ends by the
+/// signal itself, as `signals.rs` says, even if stderr is blocked.
+pub fn run() -> std::process::ExitCode {
+    finish(Cli::try_parse())
+}
+
+fn finish(parsed: std::result::Result<Cli, clap::Error>) -> std::process::ExitCode {
+    use std::io::Write;
+    use std::process::ExitCode;
+
+    let cli = match parsed {
+        Ok(cli) => cli,
+        Err(error) => {
+            let status = if error.use_stderr() { 2 } else { 0 };
+            return match error.print() {
+                Ok(()) => ExitCode::from(status),
+                Err(_) => ExitCode::FAILURE,
+            };
+        }
+    };
+    let result = execute(cli);
+    match report::check().and(result) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            // Already failing. There is no further diagnostic sink.
+            drop(writeln!(std::io::stderr(), "Error: {error:#}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn execute(cli: Cli) -> Result<()> {
+    let stop = Stop::new(Arc::default());
+    signals::install(&stop)?;
     let quiet = matches!(cli.command, Some(Command::LiveTest { quiet: true }));
-    init_tracing(if quiet { "warn" } else { "info" });
+    init_tracing(if quiet { "warn" } else { "info" })?;
 
     if matches!(cli.command, Some(Command::Devices)) {
         for device in devices::list_devices()? {
             report::line(format_args!("{device}"));
+            report::check()?;
         }
         return Ok(());
     }
@@ -161,9 +251,9 @@ pub fn run() -> Result<()> {
         Some(Command::ProbeDictation { path, show_text }) => {
             commands::probe::run_probe_dictation(&path, show_text, &config)
         }
-        Some(Command::LiveTest { .. }) => live_test::run(&config),
+        Some(Command::LiveTest { .. }) => live_test::run(&config, &stop),
         Some(Command::Devices) => unreachable!("devices needs no config"),
-        None => commands::run(&config),
+        None => commands::run(&config, &stop),
     }
 }
 
@@ -180,6 +270,7 @@ fn capture(
         return Ok(());
     }
     let mut stream = audio::AudioStream::start(input).context("Failed to start audio capture")?;
+    signals::listening();
     if !shutdown.load(Ordering::SeqCst)
         && let Some(path) = dump
     {
@@ -222,35 +313,6 @@ impl Drop for Stop {
     }
 }
 
-/// The first Ctrl+C asks the main loop to stop. The second exits at once, for
-/// when the sound system hangs in a call.
-fn set_ctrlc_handler(stop: Stop) -> Result<()> {
-    let mut interrupt = interrupt_handler(stop);
-    ctrlc::set_handler(move || {
-        if interrupt().is_break() {
-            const EXIT_INTERRUPTED: i32 = 130;
-            #[allow(clippy::disallowed_methods)]
-            std::process::exit(EXIT_INTERRUPTED);
-        }
-    })
-    .context("Failed to set Ctrl+C handler")
-}
-
-fn interrupt_handler(stop: Stop) -> impl FnMut() -> std::ops::ControlFlow<()> {
-    use std::ops::ControlFlow;
-
-    // Internal failures also request shutdown. Only this closure counts signals.
-    let mut interrupted = false;
-    move || {
-        if interrupted {
-            return ControlFlow::Break(());
-        }
-        interrupted = true;
-        stop.request();
-        ControlFlow::Continue(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,26 +334,88 @@ mod tests {
              model_path = 'missing.bin'",
         )?;
         let config = Config::load(Some(&path))?;
-        for result in [commands::run(&config), live_test::run(&config)] {
+        let stop = Stop::new(Arc::default());
+        for result in [
+            commands::run(&config, &stop),
+            live_test::run(&config, &stop),
+        ] {
             let error = result.expect_err("no models");
             assert!(
-                error.to_string().contains("Failed to initialize wake"),
+                error
+                    .to_string()
+                    .contains("Failed to initialize word detection"),
                 "{error:#}"
             );
         }
         Ok(())
     }
 
-    #[test]
-    fn only_a_second_interrupt_forces_exit() {
-        for failed in [false, true] {
-            let shutdown = Arc::new(AtomicBool::new(false));
-            let mut interrupt = interrupt_handler(Stop::new(Arc::clone(&shutdown)));
-            shutdown.store(failed, Ordering::SeqCst);
-            assert!(interrupt().is_continue());
-            assert!(shutdown.load(Ordering::SeqCst));
-            assert!(interrupt().is_break());
+    fn send_interrupt(case: &str) -> Result<()> {
+        let stop = Stop::new(Arc::default());
+        signals::install(&stop)?;
+        if case != "startup" {
+            signals::listening();
+            stop.shutdown.store(case == "failed", Ordering::SeqCst);
+            // SAFETY: Send the installed signal to this test thread.
+            assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !stop.shutdown.load(Ordering::SeqCst) {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::park_timeout(std::time::Duration::from_millis(50));
+            }
         }
+        if case == "graceful" {
+            return Ok(());
+        }
+        let signal = if case == "failed" {
+            libc::SIGINT
+        } else {
+            libc::SIGTERM
+        };
+        // SAFETY: Only this subprocess is terminated.
+        unsafe { libc::raise(signal) };
+        panic!("forced exit returned");
+    }
+
+    // The binary has no test target. Re-enter this library test in a fresh
+    // process so handlers, tracing and forced exits cannot affect the harness.
+    #[test]
+    fn command_statuses() -> Result<()> {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{Command, ExitCode};
+
+        const CASE: &str = "ROST_TEST_EXIT_CASE";
+        if let Some(case) = env::var(CASE) {
+            let case = case.to_str().context("Expected ASCII test case")?;
+            let (args, expected) = match case {
+                "help" => (vec!["rost", "--help"], 0),
+                "usage" => (vec!["rost", "--bad-option"], 2),
+                "config" => (vec!["rost", "--config", "Cargo.toml/missing"], 1),
+                _ => return send_interrupt(case),
+            };
+            assert_eq!(finish(Cli::try_parse_from(args)), ExitCode::from(expected));
+            return Ok(());
+        }
+
+        // The exit code, or the signal that a forced stop ends by.
+        for (case, code, signal) in [
+            ("help", Some(0), None),
+            ("usage", Some(0), None),
+            ("config", Some(0), None),
+            ("startup", None, Some(libc::SIGTERM)),
+            ("graceful", Some(0), None),
+            ("failed", None, Some(libc::SIGINT)),
+            ("mixed", None, Some(libc::SIGTERM)),
+        ] {
+            let child = Command::new(std::env::current_exe()?)
+                .args(["--exact", "tests::command_statuses", "--nocapture"])
+                .env(CASE, case)
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .output()?;
+            let ended = (child.status.code(), child.status.signal());
+            assert_eq!(ended, (code, signal), "{case}: {child:?}");
+        }
+        Ok(())
     }
 
     #[test]

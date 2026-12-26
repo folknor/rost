@@ -2,10 +2,11 @@
 //!
 //! Vectors and activations are dense and row-major, one row per mel frame, audio position or token.
 
+use crate::WINDOW_POSITIONS;
 use crate::error::ModelError;
 use crate::kernels::{LayerNorm, Linear};
 use crate::mel::MelFilters;
-use crate::vocab::Vocab;
+use crate::vocab::{SpecialTokens, Vocab};
 
 /// Mel frames that each convolution sees at once.
 pub const CONV_KERNEL: usize = 3;
@@ -35,10 +36,27 @@ impl Dims {
     }
 
     /// Refuses sizes no Whisper model has, so that the rest of the engine can rely on them.
-    pub fn validate(&self) -> Result<(), ModelError> {
+    #[allow(clippy::unwrap_in_result)] // The timestamp suffix follows from the supported vocabularies.
+    pub fn validate(&self) -> Result<SpecialTokens, ModelError> {
+        let special = SpecialTokens::for_vocab_size(self.vocab)?;
+        // Live piece sizing assumes a full window with both endpoint timestamps.
+        let full = WINDOW_POSITIONS.get();
+        debug_assert_eq!(self.vocab - special.timestamp_begin as usize, full + 1);
+        if self.audio_context != full {
+            return Err(ModelError::AudioContext {
+                found: self.audio_context,
+                expected: full,
+            });
+        }
+        // The final prompt position can still score one token.
+        let prompt = special.prefix_len();
+        if self.text_context < prompt {
+            return Err(ModelError::TextContext {
+                available: self.text_context,
+                prompt,
+            });
+        }
         let limits = [
-            ("vocabulary size", self.vocab, 1 << 20),
-            ("audio context", self.audio_context, 1 << 16),
             ("audio layer count", self.audio_layers, 256),
             ("audio head count", self.audio_heads, 256),
             ("text context", self.text_context, 1 << 16),
@@ -64,7 +82,7 @@ impl Dims {
                 });
             }
         }
-        Ok(())
+        Ok(special)
     }
 }
 
@@ -191,7 +209,37 @@ mod tests {
             vocab: usize::MAX,
             ..SMALL
         };
-        for dims in [no_layers, odd_heads, huge] {
+        assert!(matches!(
+            huge.validate(),
+            Err(ModelError::VocabularySize { .. })
+        ));
+        for vocab in 51_864..=51_866 {
+            let prompt = SpecialTokens::for_vocab_size(vocab)
+                .expect("supported")
+                .prefix_len();
+            let mut dims = Dims {
+                vocab,
+                text_context: prompt,
+                ..SMALL
+            };
+            assert!(dims.validate().is_ok());
+            dims.text_context -= 1;
+            assert!(matches!(
+                dims.validate(),
+                Err(ModelError::TextContext { .. })
+            ));
+        }
+        for audio_context in [1499, 1501] {
+            let dims = Dims {
+                audio_context,
+                ..SMALL
+            };
+            assert!(matches!(
+                dims.validate(),
+                Err(ModelError::AudioContext { .. })
+            ));
+        }
+        for dims in [no_layers, odd_heads] {
             assert!(matches!(
                 dims.validate(),
                 Err(ModelError::Dimension { .. } | ModelError::HeadWidth { .. })

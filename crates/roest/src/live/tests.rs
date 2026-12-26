@@ -314,6 +314,36 @@ fn previews_cover_speech_in_order_with_bounded_work() {
 }
 
 #[test]
+fn a_roll_keeps_only_the_confirmed_display_even_if_the_next_window_is_blank() {
+    for pause in [true, false] {
+        for blank in [false, true] {
+            let mut live = live();
+            if pause {
+                live.push_frames(&[SPEECH; 187]);
+                live.push_frames(&[QUIET; 2]);
+            } else {
+                live.push_frames(&[SPEECH; 249]);
+            }
+            run_all(&mut live);
+            let before = live.snapshot();
+            live.push_frames(&[if pause { QUIET } else { SPEECH }]);
+            run_all(&mut live);
+            assert_eq!(live.snapshot(), before);
+            live.push_frames(&[SPEECH; 4]);
+            let next = live.job().expect("new window");
+            let mut result = said(&next.range());
+            if blank {
+                result.segments.clear();
+            }
+            let mut expected = before.tentative;
+            crate::transcribe::join(&mut expected, &result.text());
+            live.apply(&next, &result);
+            assert_eq!(live.snapshot().tentative, expected);
+        }
+    }
+}
+
+#[test]
 fn a_blank_roll_keeps_the_prefix_timestamp() {
     let mut live = live();
     live.push_frames(&[SPEECH; 260]);
@@ -799,6 +829,14 @@ fn a_failed_catch_up_window_is_passed_over_and_never_repeated() {
     live.push_frames(&[SPEECH; 10]);
     live.fail(&preview);
     let next = live.job().expect("the speech after it");
+    // No words of our own in the text, only where some are missing.
+    let gap = live.snapshot();
+    assert_eq!(
+        (gap.tentative.as_str(), &gap.tentative_gaps[..]),
+        ("", &[0][..])
+    );
+    assert_eq!(gap.tentative_with("[?]"), "[?]");
+    assert!(gap.changed_from(None));
     assert_eq!(next.range(), preview.range().end..510 * FRAME_SAMPLES);
     // This one ends with the audio, so it waits for more. Neither comes back.
     live.fail(&next);
@@ -808,13 +846,24 @@ fn a_failed_catch_up_window_is_passed_over_and_never_repeated() {
     assert_eq!(longer.range(), next.range().start..511 * FRAME_SAMPLES);
     live.apply(&longer, &said(&longer.range()));
     let shown = live.snapshot();
-    assert_eq!(shown.tentative, said(&longer.range()).text());
-    assert_eq!(shown.tentative_range, Some(longer.range()));
+    let words = said(&longer.range()).text();
+    assert_eq!(shown.tentative, words);
+    assert_eq!(shown.tentative_with("[?]"), format!("[?] {words}"));
+    assert_eq!(shown.tentative_range, Some(0..longer.range().end));
     live.push_frames(&[SPEECH; PIECE_FRAMES - 511]);
     let cut = live.job().expect("cut takes priority");
     assert!(!cut.is_preview());
     live.apply(&cut, &said(&cut.range()));
-    assert!(live.job().expect("new piece").is_preview());
+    // The cut falls inside the shown text, so the display holds it, gap and all,
+    // until the speech after the cut has text of its own.
+    assert!(cut.range().end < longer.range().end);
+    assert_eq!(live.snapshot(), shown);
+    let replacement = live.job().expect("new piece");
+    assert!(replacement.is_preview());
+    live.apply(&replacement, &said(&replacement.range()));
+    let replaced = live.snapshot();
+    assert_eq!(replaced.tentative, said(&replacement.range()).text());
+    assert!(replaced.tentative_gaps.is_empty());
 }
 
 #[test]

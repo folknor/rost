@@ -22,6 +22,10 @@ const LIMIT_PER_BYTE: Duration = Duration::from_millis(80);
 /// How often to check whether ydotool is done.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
+/// How long a text waits for the ydotool killed before it to go away. That
+/// normally takes milliseconds, and the text would otherwise be lost to them.
+const REAP_LIMIT: Duration = Duration::from_secs(1);
+
 #[derive(Debug)]
 pub enum TypeError {
     /// No child started for this text. Every other error may follow keystrokes.
@@ -116,11 +120,7 @@ impl Typist {
                 "Typing disabled until rost restarts because the wait thread failed to start"
             )));
         }
-        if self
-            .reaper
-            .as_ref()
-            .is_some_and(|thread| !thread.is_finished())
-        {
+        if !self.reaped_within(REAP_LIMIT) {
             return Err(TypeError::NotTyped(anyhow::anyhow!(
                 "Previous ydotool process could not be reaped yet"
             )));
@@ -165,7 +165,9 @@ impl Typist {
             }
             if !told && shutting_down() {
                 told = true;
-                info!("Finishing the text being typed. Ctrl+C again exits without waiting");
+                info!(
+                    "Finishing the text being typed. A second Ctrl+C or SIGTERM exits without waiting"
+                );
             }
             if now() >= deadline {
                 self.abandon(child);
@@ -186,6 +188,21 @@ impl Typist {
             });
         }
         Ok(())
+    }
+
+    /// Whether the last killed child is gone, waiting at most `limit` for it.
+    fn reaped_within(&self, limit: Duration) -> bool {
+        let Some(reaper) = &self.reaper else {
+            return true;
+        };
+        let deadline = Instant::now() + limit;
+        while !reaper.is_finished() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        true
     }
 
     /// Kill a child and leave the waiting for it to a thread, since even a killed
@@ -311,6 +328,19 @@ mod tests {
         typist
             .run(shell("cat >/dev/null"), "hei", LONG, || false, Instant::now)
             .expect("typing resumes");
+    }
+
+    #[test]
+    fn the_text_after_a_killed_child_is_typed() {
+        let mut typist = Typist::default();
+        let limit = Duration::from_millis(50);
+        let error = typist
+            .run(shell("exec sleep 10"), "hei", limit, || false, Instant::now)
+            .expect_err("should time out");
+        assert!(matches!(error, TypeError::TimedOut(_)));
+        typist
+            .run(shell("cat >/dev/null"), "hei", LONG, || false, Instant::now)
+            .expect("the next text waits for the kill to finish");
     }
 
     #[test]

@@ -167,11 +167,6 @@ switch but exactly `true` as false.
 Keep one manifest with role, revision, size and hashes, and generate or check the rest against it. Download to a staging folder and publish a complete
 set. *Hold it with* a consistency test. It cannot prove that the source stays available.
 
-## HYG-016 - Versions and toolchain pins
-
-Program, tooling, threads. `action.yml` still reads the Rust version from `Cargo.toml` by a line pattern. The Linux, ARM and Sandy Bridge workflows still copy flags
-and permissions from each other.
-
 ## HYG-017 - Home, config and cookie lookup
 
 Always-on, program, files, live, tooling. `A/config.rs` takes an absolute `XDG_CONFIG_HOME`, else `HOME/.config`, then the current folder only if nothing is there.
@@ -185,24 +180,10 @@ Relative or empty sockets are allowed, candidates repeat, and the system server 
 Resolve once at startup into typed, validated paths, say which source won, and reread only cookie contents. Keep the product's rule and Pulse's
 compatibility rule apart, by name. *Hold it with* a pure resolver and a table test, and a text rule on who may call `env::var`.
 
-## HYG-019 - Sound protocol numbers and limits
-
-Always-on, program, tooling. Refusal codes are mapped twice in `A/pulse.rs`, and tests spell 5. `MAX_FRAME` and `MAX_PENDING_BYTES` are both 16 MiB for different
-things. The fake server repeats rate and buffer sizes and answers any version with 35. Its limit equals the real one, five seconds, so they can race. Human and
-program names, `røst` and `rost`, are repeated in the wire properties, manifests and scripts, and the server remembers routing by them. Generate both refusal
-directions from one table, as commands are. Keep recorded replies independent. *Hold it with* round-trip tests for every code.
-
-## HYG-020 - Wake, submit and cancel are written out one by one
-
-Always-on. `R/listen/roles.rs` has six functions that each list the three roles. `A/config.rs`, `A/wakeword.rs` and `A/listener.rs` list them again. Startup calls every
-one a wake word. The same model may be given to two roles without a warning. Use one keyed iterator and name the role in logs and errors.
-*Hold it with* round-trip tests over all combinations, and a check for repeated models.
-
 ## HYG-022 - The gap mark, spaces and what counts as text
 
-Live, program, tooling. `[...]` is a constant in `A/stt.rs` and a literal in `B/score/run.rs`, tests and documents. The one-space rule is in `R/transcribe/text.rs` and again
-in `A/live_test.rs`. The main command and one probe type nothing when every piece failed, two others print marks. `B/live/screen.rs` ignores gaps. Three
-places decide differently what a failed piece means. Define one result with text, deliverability and failures. *Hold it with* one test of empty, mixed and
+Live, program, tooling. The library now says where gaps are, and each program chooses its mark. The one-space rule is in `R/transcribe/text.rs` and again
+in `A/live_test.rs`. The main command and one probe type nothing when every piece failed, two others print marks. Define one result with text, deliverability and failures. *Hold it with* one test of empty, mixed and
 all-failed through every command.
 
 ## HYG-023 - The same line is written in several places
@@ -212,13 +193,6 @@ Always-on, program, live. Phrases for forced cuts are in the probe and live-test
 knows the state. *Hold it with* event sequence tests with overlapping dictations.
 
 # Output, logging and errors
-
-## HYG-024 - Printing that can panic or fail silently
-
-Live, always-on, program, files, tooling, threads. `report::line` and `say` in live-test use `println!`, which panics on a closed pipe, while drawing discards write errors. Log setup and
-the emergency exit use `eprintln!`, which can block. The bench prints directly from six modules. The libraries print nothing in production, but nothing
-prevents it. Use writers that can fail, one per purpose. *Hold it with* `print_stdout` and `print_stderr` denied outside the adapters, and a failing writer in
-tests.
 
 ## HYG-025 - Log levels and missing context
 
@@ -247,12 +221,8 @@ Carry a small typed cause with stage, half and attempt, without text. *Hold it w
 
 ## HYG-029 - Errors print in different ways
 
-Files, always-on, program. Engine errors keep the cause in `source`, so printing only the error hides it, also for WAV and threads. `R/wake/error.rs` turns some causes into text, others
-print a whole chain. Sound errors skip a level to avoid repeats, losing the type. WAV and VAD repeat the same path wrapper. ONNX and GGML errors
-lose offsets, tensor names or which side. Names from files, devices and paths are printed raw, with newlines and any length.
-
-Use one chain renderer, one path wrapper in roest, and escape and cap foreign text. *Hold it with* the existing "said once" tests over every
-route, checking types too.
+Files, always-on, program. `roest::diagnostic` now owns chains, paths and foreign names. What remains: `SetupError::source` in the sound code skips the type of the first cause, and
+the engine's errors may still print names from a model file raw and without a length limit.
 
 ## HYG-030 - Panics on input a caller controls
 
@@ -260,29 +230,15 @@ Encoder, decoder step, threads, files. The public `bench` feature asserts on sha
 inside the task. Public time and unit arithmetic is filed as bugs. Internal assertions are fine as they are. Give public constructors checked errors or
 expose only prepared operations. *Hold it with* negative tests through the public feature.
 
-## HYG-031 - Exit status is nobody's decision
-
-Program. 0, 1 and 2 come from anyhow and the argument parser, 130 from the second Ctrl+C. Ctrl+C is handled
-only after loading, SIGTERM never, and file commands have no handler. Define the outcomes and map them in one place. *Hold it with* subprocess tests.
-
 # Policies made up at each site
 
 ## HYG-032 - How much of a file is read before it is refused
 
-Files, always-on, program, live, tooling, encoder. WAV, ONNX, config, sidecar, cookie, machine ID and bench corpus files are read whole before any check, even the 256-byte cookie. A pipe
-can block startup, outside every deadline. WAV then holds bytes and floats, about 12 GiB near its limit. The ONNX fingerprint copies the file, and small
-files can expand through many nodes or huge shapes. The model loader checks lengths first, but indexes any number of extra tensors, starts
-workers before finding a tensor missing, and caps each dimension alone, so valid sizes can still need many gigabytes.
+Files, always-on, program, live, tooling, encoder. `roest::input::read` now bounds every file but two kinds. The engine's model loader indexes any number of extra tensors, starts
+workers before finding a tensor missing, and caps each dimension alone, so valid sizes can still need many gigabytes. A wake sound that is a pipe can block.
 
-Use one bounded reader in roest, a table of required tensors from the header, and a byte plan with fallible reservation. *Hold it with* fake sources one byte
-over, a small injected budget, and a text rule against whole-file reads elsewhere. The engine must keep its own, having no dependencies.
-
-## HYG-033 - What the model file may contain is decided in several places
-
-Files, encoder. `Dims::validate` allows vocabularies and audio contexts that `vocab.rs` and `check_contexts` then refuse, with different ranges in the errors. The header's
-file type is ignored if unsupported, trailing ones in shapes are dropped, and roles are checked after payloads are read. Empty vocabulary pieces load
-and can be scored as words that write nothing. An all-zero filter bank loads and loses all sound. The text context needed at load differs by one from what
-the search accepts. Make one validated shape and slot table. *Hold it with* tests just outside each supported set.
+Give the loader a table of required tensors from the header, and a byte plan with fallible reservation. *Hold it with* fake sources and a small injected budget. The engine must keep
+its own reader, having no dependencies.
 
 ## HYG-034 - Time limits against the sound server
 
@@ -295,13 +251,6 @@ one place and not in another. Pass one deadline down with named parts. *Hold it 
 Always-on, program. Startup fails once, a loss reopens at once and then every two seconds forever, a sound waits for the next wake word, and a hardware test tries each 500 ms
 with no end. `same_cause` groups unlike failures and repeats unknown ones. A permanent setting error is treated as a passing one.
 Use one recovery state machine with backoff until sound has lasted. *Hold it with* flapping and permanent failure sequences.
-
-## HYG-036 - Every sound path sorts messages by itself
-
-Always-on, program. `record.rs`, `play.rs` and `wait_reply` each list what to ignore, refuse or keep. They check channels differently: any kill ends a playback, and moves
-and suspends ignore the channel. Replies are read as prefixes, channel maps and property lengths are not compared, and invalid text in a device name is
-replaced, which can make two names equal. A pinned speaker may be absent from the reply without an error, unlike a microphone. Use one dispatcher that knows
-the phase. *Hold it with* tests of foreign, late, repeated and malformed messages.
 
 ## HYG-037 - A bad sample means something different at each stage
 
@@ -317,12 +266,6 @@ Live, search, tooling, program, files. `A/stt.rs` and `B/score/run.rs` feed and 
 second or everything. Faults in speech detection are dropped without a word in whole-file mode, and a stream already used is not reset. `feed` polls
 each millisecond and does not say how much it took. Offer one runner in the library that feeds, reads, stops and joins. *Hold it with* tests of long,
 empty and failing input, and by removing the copies.
-
-## HYG-039 - Milliseconds become frames without saying so
-
-Live, always-on, program. 250, 2000 and 5000 ms are counted as 224, 1984 and 4992. The library makes zero one frame, the config refuses it. Settings longer than the recording
-limit are accepted. Show the effective values at startup and choose rounding per setting. *Hold it with* a test that parses `config.toml` and the readme
-example and checks the effective policy.
 
 # What the code should have been handed
 
@@ -391,9 +334,8 @@ in another. Require a fresh session or an explicit continuation, and scope the n
 
 ## HYG-050 - Queues without a limit
 
-Live, always-on, program, search, encoder, threads, files. The typing queue is unbounded: behind a slow ydotool, text waits and can be typed much later, into another window. Lost, cancel and
-end messages to the driver are not counted, nor are many one-sample pushes. (Kept audio and unread updates are in `notes/performance.md`.) Bound bytes,
-count and age, join repeated losses, and report what was not typed. *Hold it with* a stalled typist in tests and a text rule on unbounded channels.
+Live. What remains is the driver's mailbox: lost, cancel and end messages are not counted, nor are many one-sample pushes. (Kept audio and unread updates are in
+`notes/performance.md`.) Bound them, and join repeated losses. *Hold it with* a text rule on unbounded channels.
 
 # Personal data
 
@@ -405,13 +347,12 @@ Redact `Debug` and log allowed fields. *Hold it with* a marker text through succ
 
 ## HYG-054 - Bench and probes print what was said
 
-Tooling, search, live, program, threads, files. Printing text is now a choice. What remains: equal digests in stored records still link equal texts, and brokkr stores the
-arguments and the end of stderr of what it runs, where a prompt can stand.
+Tooling, search, live, program, threads, files. Printing text is now a choice, and the bench config warns that brokkr stores a prompt in the clear. What remains: equal digests in
+stored records still link equal texts, which nothing says.
 
 ## HYG-055 - Names, paths and devices in the log
 
-Always-on, program, files. Every device is listed when none matches, and model, config, cookie and socket paths are logged on success. They can show user names and hardware. Escape, shorten and
-keep full lists for the `devices` command. *Hold it with* snapshot tests of long and strange names.
+Always-on, program, files. Every device is listed when none matches, and model, config, cookie and socket paths are logged on success. They can show user names and hardware. Names are now escaped and shortened.
 
 # Code nobody needs
 
@@ -434,23 +375,9 @@ cookie path and older Silero networks. *Hold it with* dead-code checks across fe
 
 # What it assumes about the machine
 
-## HYG-058 - Cache, vector and floating-point assumptions
-
-Encoder, threads, decoder step. Block sizes assume a given first-level cache, four chunks at once assume eight ways, and 64 bytes is taken as a line. Elsewhere it is slower, not wrong. Quantizing uses the
-thread's rounding mode, and one path needs subnormals: a host that changes either changes results. All CPUs are assumed to have the same instructions, and a build
-for a newer CPU fails even with scalar chosen. State the environment and record compiler flags with measurements. *Hold it with* the Sandy Bridge check
-and a known subnormal in a test.
-
-## HYG-060 - Linux sound servers only, unspoken details
-
-Always-on, program, tooling. It needs Unix sockets, `SO_PASSCRED`, protocol 14 and one of two machine ID files, whose absence looks like no match. An old server, a timeout and a
-refused cookie all say "did not let us in". The first socket that connects wins even if login then fails. Playback needs a rate the server takes, and the speaker is
-first tried at a wake. Overlapping sounds are skipped. Clips are capped at ten seconds and 1.92 million samples, so a high rate fails earlier than the readme says, and
-broken packets are skipped quietly. Name the phase and document the needs. *Hold it with* fake servers of each kind.
-
 ## HYG-059 - Ctrl+C can wait for a hung ydotool
 
-Program. After Ctrl+C, a text that is being typed is finished, so that no half text is left. If `ydotool` hangs, that wait lasts up to the limit for the text, 410 s for
+Program. After Ctrl+C or SIGTERM, a text that is being typed is finished, so that no half text is left. If `ydotool` hangs, that wait lasts up to the limit for the text, 410 s for
 5000 bytes, unless Ctrl+C is pressed again. The log says so while it waits.
 
 # Tests, benchmark and shipping
@@ -458,7 +385,7 @@ Program. After Ctrl+C, a text that is being typed is finished, so that no half t
 ## HYG-061 - Tests write into the build folder and the sources
 
 All scopes. `W/engine/tests.rs::load` writes `../../target/whisper-PID-thread.bin` by a guessed layout, overwrites, and leaves it after a panic. In an unpacked crate that can be Cargo's own
-folder. WAV writer, config, dump and clip tests write in the crate folders and may ignore a failed cleanup.Cargo owns `target`. Use memory where possible, else a new folder per run under one ignored folder of ours, handed in by the runner. The hunters
+folder. WAV writer, config, dump and clip tests write in the crate folders and may ignore a failed cleanup. Cargo owns `target`. Use memory where possible, else a new folder per run under one ignored folder of ours, handed in by the runner. The hunters
 propose different names for it. CI can use its own temporary folder. *Hold it with* a text rule on `target` and manifest paths, and a run from read-only
 sources.
 
@@ -484,26 +411,11 @@ stream, keep oracles independent, and run each level. *Hold it with* golden bits
 
 ## HYG-065 - The benchmark measures other things than the program
 
-Tooling, threads, live, encoder, search. The live bench has previews and no wake word, røst the reverse. Fixed contexts skip the pause planning. Kernel cases run outside the decoder's region. `encode`
-prepares only the beam's rows. Timers include different setup and printing. whisper.cpp makes new state each pass. Comparisons across commits can carry the working tree's version over
-old work. Name the mode in the report, add a profile like røst, and keep old cases as they are. *Hold it with* call-trace tests. No test proves a comparison
-fair.
-
-## HYG-066 - Reports are checked for presence, not sense
-
-Tooling, threads, encoder. Reports are now compared with what was asked. What remains: they do not say which compiler flags were in effect.
-
-## HYG-067 - Building the bench needs a Debian machine
-
-Encoder, threads, program, tooling. `.cargo/config.toml` sets a Debian x86_64 BLAS path for the whole workspace, and a plain build brings in whisper.cpp even for `score`. Make the comparison an optional feature. *Hold it with* a
-dependency rule and a build without native tools.
+Tooling, threads, live, encoder, search. Reports now name the mode, and the live bench can run without previews, as røst does. What remains: fixed contexts skip the pause planning,
+`encode` prepares only the beam's rows, and comparisons across commits can carry the working tree's version over old work.
 
 ## HYG-068 - Rules that miss part of what they protect
 
 Tooling, files, live. Dependency rules see direct edges of three crates, not what those bring. A new crate can lack lints and rules. Feature names are repeated in the manifest, `lib.rs`, readme and
 Linux workflow, which compiles each alone and builds its docs, but runs no tests. Packages leave out test fixtures, so an unpacked test build fails, and only the program turns off automatic targets. Check the
 resolved tree, each feature's docs and tests, and archive contents. *Hold it with* exactly those checks.
-
-## HYG-070 - Speech files and what git accepts
-
-Tooling. What remains is the source: `npsc.sh` checks the name and format of the original sitting, but there is no trusted digest to check its contents against.

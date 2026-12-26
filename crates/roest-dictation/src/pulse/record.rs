@@ -1,10 +1,11 @@
 use std::os::unix::net::UnixStream;
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result};
 use tracing::debug;
 
-use super::wire::{Channel, Command, Message, Reader, SAMPLE_BYTES, SampleSpec};
+use super::dispatch::{Event, Phase};
+use super::wire::{Channel, Command, Reader, SAMPLE_BYTES, SampleSpec};
 use super::{Connection, Device, DeviceName, SERVER_LIMIT, SetupError, Target};
 
 /// Only a verified, uncorked recording can deliver samples.
@@ -15,14 +16,17 @@ pub struct Recording {
     partial: Vec<u8>,
 }
 
+pub(super) fn capture_format() -> Result<(SampleSpec, u32)> {
+    let spec =
+        SampleSpec::mono_float(u32::try_from(crate::SAMPLE_RATE).context("Invalid capture rate")?);
+    Ok((spec, spec.bytes_in(roest::vad::Frames::ONE.duration())?))
+}
+
 impl Connection {
     /// Start on the configured source, or let the server choose a microphone.
     pub fn record(mut self, source: &Target) -> Result<(Recording, Device), SetupError> {
         let deadline = Instant::now() + SERVER_LIMIT;
-        let spec = SampleSpec::mono_float(
-            u32::try_from(crate::SAMPLE_RATE).context("Invalid capture rate")?,
-        );
-        let fragment = spec.bytes_in(roest::vad::Frames::ONE.duration())?;
+        let (spec, fragment) = capture_format()?;
         // Corked at first, so that nothing is heard from the wrong device.
         let reply = self.request(deadline, Command::CreateRecordStream, |w| {
             w.format(spec)
@@ -47,14 +51,13 @@ impl Connection {
         if granted != fragment {
             debug!(fragment, granted, "The sound server chose a fragment size");
         }
-        values.expect_format(spec)?;
-        values.index()?; // Source index precedes the source name used for device lookup.
-        let device = self.microphone(deadline, source, values.string()?)?;
+        let actual = values.stream_device(spec)?;
+        let device = self.microphone(deadline, source, actual)?;
         let sequence = self.send_command(deadline, Command::CorkRecordStream, |w| {
             Ok(w.channel(channel).bool(false))
         })?;
         // The first audio can precede the acknowledgement.
-        self.wait_reply(deadline, sequence, |_| true)?;
+        Reader(&self.wait_reply(deadline, Phase::Uncork(channel, sequence))?).finish()?;
         Ok((
             Recording {
                 connection: self,
@@ -79,52 +82,13 @@ impl Recording {
     /// another device. PulseAudio moves streams to a monitor when the last
     /// microphone is unplugged, and that one would be heard as if it spoke.
     pub fn next(&mut self, deadline: Instant) -> Result<Option<Vec<f32>>> {
-        while let Some(message) = self.connection.next(deadline)? {
-            match message {
-                Message::Audio { channel, bytes } => {
-                    ensure!(
-                        self.channel == channel,
-                        "The sound server sent audio for the wrong recording channel"
-                    );
-                    let samples = self.decode(bytes);
-                    if !samples.is_empty() {
-                        return Ok(Some(samples));
-                    }
-                }
-                Message::Command { command, body, .. } => match command {
-                    Command::RecordStreamKilled => {
-                        bail!("The sound server ended the recording")
-                    }
-                    Command::RecordStreamMoved => {
-                        let mut values = Reader(&body);
-                        values.channel()?;
-                        values.u32()?;
-                        let name = values.string()?.unwrap_or_default();
-                        bail!("The sound server moved the recording to {name}")
-                    }
-                    Command::RecordStreamSuspended => {
-                        let mut values = Reader(&body);
-                        values.channel()?;
-                        if values.bool()? {
-                            bail!("The sound server suspended the microphone");
-                        }
-                    }
-                    Command::Error
-                    | Command::Reply
-                    | Command::CreatePlaybackStream
-                    | Command::CreateRecordStream
-                    | Command::Auth
-                    | Command::SetClientName
-                    | Command::DrainPlaybackStream
-                    | Command::GetSinkInfoList
-                    | Command::GetSourceInfoList
-                    | Command::CorkRecordStream
-                    | Command::Request
-                    | Command::PlaybackStreamKilled
-                    | Command::Unknown(_) => {
-                        debug!(?command, "Ignored a message from the sound server");
-                    }
-                },
+        while let Some(Event::Audio(bytes)) = self
+            .connection
+            .next(deadline, Phase::Record(self.channel))?
+        {
+            let samples = self.decode(bytes);
+            if !samples.is_empty() {
+                return Ok(Some(samples));
             }
         }
         Ok(None)

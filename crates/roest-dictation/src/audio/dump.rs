@@ -1,4 +1,5 @@
 use anyhow::Context;
+use roest::diagnostic;
 use roest::wav::{MAX_MONO_SAMPLES, Writer};
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
@@ -9,10 +10,13 @@ use tracing::{info, warn};
 pub(crate) fn check_dump_name(path: &Path) -> anyhow::Result<()> {
     match path.symlink_metadata() {
         Ok(_) => anyhow::bail!(
-            "ROST_DUMP_WAV names {path:?}, which exists. Remove it first or choose another name"
+            "ROST_DUMP_WAV names {}, which exists. Remove it first or choose another name",
+            diagnostic::path(path)
         ),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e).with_context(|| format!("Cannot use ROST_DUMP_WAV {path:?}")),
+        Err(e) => {
+            Err(e).with_context(|| format!("Cannot use ROST_DUMP_WAV {}", diagnostic::path(path)))
+        }
     }
 }
 
@@ -28,7 +32,11 @@ impl WavDump {
         match Self::create(path) {
             Ok(dump) => Some(dump),
             Err(e) => {
-                warn!("ROST_DUMP_WAV set but could not open {path:?}: {e}");
+                warn!(
+                    "ROST_DUMP_WAV set but could not open {}: {}",
+                    diagnostic::path(path),
+                    diagnostic::chain(&e)
+                );
                 None
             }
         }
@@ -58,21 +66,28 @@ impl WavDump {
         // Only publish once the microphone delivers audio. Claim the name
         // without replacing anything, including links to inputs.
         if let Some(temporary) = self.pending.take() {
-            let path = &self.path;
-            if let Err(e) = temporary.persist_noclobber(path) {
-                warn!("Cannot create new WAV dump {path:?}: {e}");
+            let path = diagnostic::path(&self.path);
+            if let Err(e) = temporary.persist_noclobber(&self.path) {
+                warn!(
+                    "Cannot create new WAV dump {path}: {}",
+                    diagnostic::chain(&e.error)
+                );
                 self.writer = None;
                 return;
             }
-            info!("Dumping all microphone audio, including cancelled speech, to {path:?}");
+            info!("Dumping all microphone audio, including cancelled speech, to {path}");
         }
         match writer.write_samples(samples) {
             Ok(MAX_MONO_SAMPLES) => {
-                warn!("Reached the RIFF size limit for WAV dump {:?}", self.path);
+                warn!(
+                    "Reached the RIFF size limit for WAV dump {}",
+                    diagnostic::path(&self.path)
+                );
             }
             Err(e) => warn!(
-                "Disabled WAV dump {:?} after a write failure: {e}",
-                self.path
+                "Disabled WAV dump {} after a write failure: {}",
+                diagnostic::path(&self.path),
+                diagnostic::chain(&e)
             ),
             Ok(_) => return,
         }
@@ -85,9 +100,13 @@ impl Drop for WavDump {
         if self.pending.is_none()
             && let Some(writer) = self.writer.take()
         {
+            let path = diagnostic::path(&self.path);
             match writer.finish() {
-                Ok(count) => info!("Closed WAV dump {:?} ({count} samples)", self.path),
-                Err(e) => warn!("Failed to finish WAV dump {:?}: {e}", self.path),
+                Ok(count) => info!("Closed WAV dump {path} ({count} samples)"),
+                Err(e) => warn!(
+                    "Failed to finish WAV dump {path}: {}",
+                    diagnostic::chain(&e)
+                ),
             }
         }
     }

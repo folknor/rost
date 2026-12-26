@@ -7,6 +7,8 @@
 //! The benches choose inputs, clocks and outputs. How audio becomes text is never written again here:
 //! it goes through what røst itself uses, down to how the segments of whisper.cpp are joined.
 
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
+
 mod cli;
 mod corpus;
 mod digest;
@@ -14,6 +16,7 @@ mod encode;
 mod engine;
 mod kernel;
 mod live;
+mod out;
 #[cfg(test)]
 mod release;
 mod report;
@@ -59,8 +62,8 @@ fn main() -> Result<()> {
         Command::Live(args) => live::run(&args),
         Command::Windows(args) => windows::run(&args),
         Command::Schema => {
-            print!("{}", report::schema()?);
-            Ok(())
+            // The manifest ends with a line break of its own.
+            out::line(format_args!("{}", report::schema()?.trim_end()))
         }
     }
 }
@@ -112,6 +115,10 @@ mod tests {
                 .get_arguments()
                 .filter(|arg| arg.get_action().takes_values())
             {
+                // Harnesses from before the flag are not given it, and always had previews.
+                if (bench.get_name(), arg.get_id().as_str()) == ("live", "previews") {
+                    continue;
+                }
                 assert!(
                     arg.is_required_set()
                         || (bench.get_name() == "transcribe"

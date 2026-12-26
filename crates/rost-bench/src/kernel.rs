@@ -164,7 +164,7 @@ pub fn run(args: &Args) -> Result<()> {
         .and_then(|team| args.count.get().checked_mul(team))
         .context("too many repeats for this many threads")?;
     let timed = measure(args.kernel, count, &compute)?;
-    report::print(&report::Kernel {
+    let report = report::Kernel {
         report_schema: report::KERNEL_SCHEMA,
         isa: compute.level().name(),
         threads_requested: usize::from(args.threads.get()),
@@ -173,7 +173,8 @@ pub fn run(args: &Args) -> Result<()> {
         setup_us: micros(start.elapsed().saturating_sub(timed.time)),
         kernel_us: micros(timed.time),
         output: Digest::of(timed.out.iter().flat_map(|x| x.to_bits().to_le_bytes())),
-    })
+    };
+    report::print("isolated-kernel", &report)
 }
 
 fn measure(kernel: Kernel, count: u32, compute: &Compute) -> Result<Timed> {

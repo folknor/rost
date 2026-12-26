@@ -45,6 +45,21 @@ test("the replays reach the harness with the detector, and the verdict is the di
     assert(r.record.passes[2].final_after_end_us == 1338000, "wrong record")
 end)
 
+test("finals only requires a harness that disabled previews", function()
+    local result = report(2)
+    local params = { "--previews", "off" }
+    assert(live({ stdout = json.encode(result) }, params).outcome == "failed")
+    result.previews = false
+    result.mode = "whole-finals"
+    result.rustflags = "-Ctarget-cpu=native -Ctarget-feature=+sse4.2,-avx2 --cfg private"
+    local r = live({ stdout = json.encode(result) }, params)
+    assert(r.outcome == "completed", r.reason)
+    local argv = " " .. table.concat(r.calls[1].argv, " ") .. " "
+    assert(string.find(argv, " --previews off ", 1, true), argv)
+    assert(r.record.mode == "whole-finals")
+    assert(r.record.rustflags == "-Ctarget-cpu=native -Ctarget-feature=+sse4.2,-avx2 [redacted] [redacted]")
+end)
+
 test("preview overrides reach the harness including a zero wait", function()
     local result = report(2)
     result.preview_margin = 50

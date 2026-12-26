@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use super::{DIM, Graph, Model, Node, Reader, Result, Value, bail, ensure};
+use crate::diagnostic::name as label;
 use crate::onnx::{Tensor, ValueInfo, data_type};
 use crate::wake::error::Context;
 
@@ -14,7 +15,11 @@ pub(super) fn interface<'a>(model: &'a Model<'a>) -> Result<(&'a str, usize)> {
         match (import.domain, import.version) {
             ("", 13 | 15) if !standard => standard = true,
             ("ai.onnx.ml", 2) if !ml => ml = true,
-            _ => bail!("unsupported or repeated classifier opset {import:?}"),
+            _ => bail!(
+                "unsupported or repeated classifier opset {} version {}",
+                label(import.domain),
+                import.version
+            ),
         }
     }
     ensure!(standard, "missing classifier opset");
@@ -61,6 +66,9 @@ impl<'a> Reader<'a> {
             define(&mut scope, tensor.name, Some(tensor))?;
         }
         let mut nodes = Vec::new();
+        nodes
+            .try_reserve_exact(graph.nodes.len())
+            .context("cannot index classifier nodes")?;
         for (index, node) in graph.nodes.iter().enumerate() {
             validate(node)?;
             // The verifier ends the graph. Its branches must never capture
@@ -71,11 +79,11 @@ impl<'a> Reader<'a> {
             );
             ensure!(
                 node.inputs.iter().all(|name| scope.contains_key(name)),
-                "undefined classifier input at {:?}",
-                node.name
+                "undefined classifier input at {}",
+                label(node.name)
             );
             let [name] = node.outputs.as_slice() else {
-                bail!("expected one output at {:?}", node.name)
+                bail!("expected one output at {}", label(node.name))
             };
             let value = if node.op == "Constant" {
                 let Some(Value::Tensor(tensor)) = node.attribute("value") else {
@@ -99,20 +107,33 @@ impl<'a> Reader<'a> {
 
     pub(super) fn branch(&self, graph: &'a Graph<'a>) -> Result<Self> {
         ensure!(graph.inputs.is_empty(), "unexpected verifier inputs");
-        Self::new(graph, self.scope.clone())
+        let mut scope = Scope::new();
+        scope
+            .try_reserve(self.scope.len())
+            .context("cannot copy classifier scope")?;
+        scope.extend(self.scope.iter().map(|(&name, &value)| (name, value)));
+        Self::new(graph, scope)
     }
 }
 
 fn define<'a>(scope: &mut Scope<'a>, name: &'a str, value: Option<&'a Tensor<'a>>) -> Result<()> {
+    scope
+        .try_reserve(1)
+        .context("cannot index classifier values")?;
     ensure!(
         !name.is_empty() && scope.insert(name, value).is_none(),
-        "empty or repeated classifier value {name:?}"
+        "empty or repeated classifier value {}",
+        label(name)
     );
     Ok(())
 }
 
 fn validate(node: &Node<'_>) -> Result<()> {
-    ensure!(node.domain.is_empty(), "foreign operator {}", node.op);
+    ensure!(
+        node.domain.is_empty(),
+        "foreign operator {}",
+        label(node.op)
+    );
     let allowed: &[&str] = match node.op {
         "Constant" => &["value"],
         "Flatten" => &["axis"],
@@ -126,9 +147,9 @@ fn validate(node: &Node<'_>) -> Result<()> {
         ensure!(
             allowed.contains(&attr.name)
                 && !node.attributes[..index].iter().any(|a| a.name == attr.name),
-            "unsupported or repeated {} attribute {:?}",
-            node.op,
-            attr.name
+            "unsupported or repeated {} attribute {}",
+            label(node.op),
+            label(attr.name)
         );
     }
     Ok(())

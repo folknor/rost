@@ -110,7 +110,7 @@ pub(crate) fn decode_one(
         )?;
         step = session.next(model, cancel)?;
     }
-    session.finish(vocab)
+    session.finish()
 }
 
 /// The probability of `token`, out of all tokens.

@@ -1,13 +1,14 @@
 use std::num::{NonZeroU16, NonZeroU32};
 use std::path::PathBuf;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use clap::ValueEnum;
 use roest::transcribe::policy;
 use roest_whisper::{AudioContext, BeamWidth, ContextLength, Positions, Prompt, TranscribeOptions};
 
 use crate::cli::{Cache, Switch, Weights, Window};
 use crate::engine::{self, Run};
+use crate::out::say;
 use crate::report::{self, micros};
 use crate::wav;
 
@@ -101,6 +102,7 @@ impl Args {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Engine {
+    #[cfg(feature = "comparison")]
     #[value(name = "whisper.cpp")]
     WhisperCpp,
     Rost,
@@ -119,7 +121,10 @@ pub fn run(args: &Args) -> Result<()> {
     };
     let samples = wav::read(&args.recording)?;
     let (length, outcome) = match args.engine {
+        #[cfg(feature = "comparison")]
         Engine::WhisperCpp => {
+            use anyhow::ensure;
+
             // An empty prompt is refused too, as a flag that means nothing here.
             ensure!(
                 args.prompt.is_none()
@@ -151,7 +156,7 @@ pub fn run(args: &Args) -> Result<()> {
     };
     let text = outcome.text.as_ref().context("no passes")?;
     if args.show_text {
-        println!("{text}");
+        say!("{text}")?;
         return Ok(());
     }
     let passes: Vec<u64> = outcome.passes.iter().copied().map(micros).collect();
@@ -188,7 +193,12 @@ pub fn run(args: &Args) -> Result<()> {
         work: outcome.work.map(Into::into),
         text: report::Verdict::of(text),
     };
-    report::print(&report)
+    let mode = match args.engine {
+        Engine::Rost => "fixed-context",
+        #[cfg(feature = "comparison")]
+        Engine::WhisperCpp => "fixed-context-fresh-state",
+    };
+    report::print(mode, &report)
 }
 
 #[cfg(test)]

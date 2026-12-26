@@ -54,33 +54,6 @@ The program's typist checks shutdown separately, but library clients have no suc
 Let shutdown take part in the same ending decision as cancellation, check it between frames and before publishing, and
 stop scheduling. Test drop and worker panic while the owner is in a callback. The same race for cancel is in `notes/bugs.md`.
 
-## DICT-004 - A failed piece can be invisible, and live-test misreports what was shown
-
-Reported by live and always-on. Both: medium. Failures in the final itself are reported correctly.
-
-- *Driver.* If the first sealed final fails, the snapshot has a gap and no text. `Owner::publish` suppresses the first
-  view when both strings are empty, so the gap stays invisible until a word succeeds or `Done`. `Done.shown` can be `None`.
-- *Readme.* The microphone example in the library readme prints raw committed text, without a mark for a gap. live-test
-  now draws gaps whenever it gets an update.
-
-Use one visible representation to decide on publishing, drawing and comparing. Test failures first, between, consecutive,
-last and alone.
-
-## DICT-016 - Words from a preview that was passed over are missing without a mark
-
-When a preview that is catching up fails, its stretch of audio is passed over so that later speech still shows. The live text
-then lacks those words until the final, and nothing shows that something is missing. The final text is not affected.
-
-## DICT-009 - A rolling preview fixes a correction nobody confirmed
-
-Reported by live. Medium. No effect on the final text.
-
-`PreviewPolicy::agreement` waits for agreement, except for a window's first guess. With text A at 249 frames, a differing B
-at 250 and a new window over 250 to 254 giving C, the screen becomes B C: B was seen once, C heard none of B's audio, and
-only five frames have passed since A. Even an empty C does it. B is then frozen until the piece is replaced. Freeze the
-visible guess, or settle the correction before rolling. If intended, document it as a second exception. Test just before
-both kinds of rollover.
-
 ## DICT-010 - Dropping the driver from its own callback hangs
 
 Reported by live. Medium.
@@ -89,20 +62,3 @@ Reported by live. Medium.
 example to stop after a retry failure, `Dictation::drop` joins the owner, which joins the worker, which is still in the
 callback. An observer that drops it on the owner thread tries to join itself. Separate asking to stop from joining, or
 document the limits.
-
-## DICT-013 - The live line can leave or erase text when redrawn
-
-Reported by live. What remains concerns resizing: a terminal that reflows the live line when it is made narrower can leave a
-fragment above the cursor.
-
-## DICT-015 - Guides that promise more than the program does
-
-Reported by live and always-on.
-
-- The program readme promises a mark for a failed part. When every piece failed or was empty, nothing is typed.
-- It promises to type what was heard when the microphone disappears. A recording without enough speech is abandoned, even
-  with six clear frames of the seven it needs.
-- The readmes say that long speech is cut wherever there is a pause. The pause must be three frames and in the allowed
-  range, so a single early pause can still lead to a forced cut.
-- A listener observer sees `RecordingStarted` without a `RecordingEnded` on explicit cancel or consumer lag, and sees events
-  before the driver publishes them. Consumers should follow the updates for lifecycle.

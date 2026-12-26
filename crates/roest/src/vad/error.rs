@@ -60,9 +60,15 @@ impl From<OptionError> for Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io { path, .. } => write!(f, "cannot read {}", path.display()),
-            Self::Model { path, .. } => write!(f, "cannot use {}", path.display()),
-            Self::Options(what) => write!(f, "invalid option: {what}"),
+            Self::Io { path, source } => crate::diagnostic::file(f, path, source),
+            Self::Model { path, source } => crate::diagnostic::file(f, path, source),
+            Self::Options(_) => {
+                f.write_str("invalid option")?;
+                if f.alternate() {
+                    crate::diagnostic::sources(self, f)?;
+                }
+                Ok(())
+            }
             Self::Diverged => {
                 f.write_str("the speech detector produced a non-finite result or state")
             }
@@ -78,8 +84,8 @@ impl std::error::Error for Error {
         match self {
             Self::Io { source, .. } => Some(source),
             Self::Model { source, .. } => Some(source),
-            // The text already has all of it.
-            Self::Options(_) | Self::Audio | Self::Diverged => None,
+            Self::Options(source) => Some(source),
+            Self::Audio | Self::Diverged => None,
         }
     }
 }
@@ -127,5 +133,19 @@ impl fmt::Display for OptionError {
                 "ranges of at most {max:?} are too short to divide speech into"
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error as _;
+
+    #[test]
+    fn options_retain_their_type_and_are_shown_once() {
+        let error = Error::from(OptionError::Threshold(0.0));
+        let cause = error.source().expect("invalid threshold");
+        assert!(cause.is::<OptionError>());
+        assert_eq!(format!("{error:#}"), format!("invalid option: {cause}"));
     }
 }

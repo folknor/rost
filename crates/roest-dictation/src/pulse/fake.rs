@@ -3,30 +3,43 @@ use std::thread::JoinHandle;
 use super::discover::COOKIE_LENGTH;
 use super::wire::{Channel, Command, Message, SampleSpec, Sequence, UNSET, Writer};
 use super::*;
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Instant;
 
-pub(super) const LIMIT: Duration = Duration::from_secs(5);
+const QUEUE_BYTES: u32 = 4 * 1024 * 1024;
 pub(super) const CHANNEL: Channel = Channel(0);
+
+/// The client's end of a socket, and a server on the other that has said nothing yet.
+pub(super) fn unauthenticated() -> Result<(UnixStream, FakeServer)> {
+    let (ours, theirs) = UnixStream::pair()?;
+    // The server must still be there when the client's deadline expires.
+    theirs.set_read_timeout(Some(SERVER_LIMIT * 2))?;
+    let fake = FakeServer {
+        socket: theirs,
+        buffer: Vec::new(),
+    };
+    Ok((ours, fake))
+}
 
 /// A connection to a server that the test plays, already let in.
 pub(super) fn connected<T: Send + 'static>(
     server: impl FnOnce(FakeServer) -> Result<T> + Send + 'static,
 ) -> Result<(Connection, JoinHandle<Result<T>>)> {
-    let (ours, theirs) = UnixStream::pair()?;
-    theirs.set_read_timeout(Some(LIMIT))?;
+    let (ours, mut fake) = unauthenticated()?;
     let thread = std::thread::spawn(move || {
-        let mut fake = FakeServer {
-            socket: theirs,
-            buffer: Vec::new(),
-        };
-        fake.expect(Command::Auth, |w| w.u32(35))?;
+        let (sequence, body) = fake.read_command(Command::Auth)?;
+        ensure!(
+            Reader(&body).u32()? == wire::VERSION,
+            "Unexpected protocol version"
+        );
+        fake.send(Writer::new(Command::Reply, sequence).u32(wire::VERSION))?;
         fake.expect(Command::SetClientName, |w| w.u32(1))?;
         server(fake)
     });
-    let connection = Connection::handshake(ours, &[0; COOKIE_LENGTH], Instant::now() + LIMIT)?;
+    let connection =
+        Connection::handshake(ours, &[0; COOKIE_LENGTH], Instant::now() + SERVER_LIMIT)?;
     Ok((connection, thread))
 }
 
@@ -88,7 +101,13 @@ impl FakeServer {
         self.send(match event {
             Event::Killed => writer(Command::RecordStreamKilled),
             Event::Suspended(yes) => writer(Command::RecordStreamSuspended).bool(yes),
-            Event::Moved(to) => writer(Command::RecordStreamMoved).u32(7).string(Some(to)),
+            Event::Moved(to) => writer(Command::RecordStreamMoved)
+                .u32(7)
+                .string(Some(to))
+                .bool(false)
+                .u32(QUEUE_BYTES)
+                .u32(record::capture_format()?.1)
+                .no_time(),
         })
     }
 
@@ -98,7 +117,11 @@ impl FakeServer {
     }
 
     pub fn send_bytes(&mut self, bytes: &[u8]) -> Result<()> {
-        self.socket.write_all(&wire::audio_frame(CHANNEL, bytes)?)?;
+        self.send_frame(&wire::audio_frame(CHANNEL, bytes)?)
+    }
+
+    pub(super) fn send_frame(&mut self, frame: &[u8]) -> Result<()> {
+        self.socket.write_all(frame)?;
         Ok(())
     }
 
@@ -123,16 +146,18 @@ impl FakeServer {
         meanwhile: Option<Event>,
     ) -> Result<Vec<u8>> {
         let (sequence, body) = self.read_command(Command::CreateRecordStream)?;
+        let (spec, fragment) = record::capture_format()?;
         self.send(
             Writer::new(Command::Reply, sequence)
                 .channel(CHANNEL)
                 .u32(0)
-                .u32(4 * 1024 * 1024)
-                .u32(2048)
-                .format(SampleSpec::mono_float(16_000))
+                .u32(QUEUE_BYTES)
+                .u32(fragment)
+                .format(spec)
                 .u32(3)
                 .string(actual)
-                .bool(true),
+                .bool(true)
+                .no_time(),
         )?;
         if let Some(event) = meanwhile {
             self.tell(event)?;

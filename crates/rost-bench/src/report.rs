@@ -6,6 +6,7 @@ use std::time::Duration;
 use roest_whisper::{Engine, KernelLevel};
 
 use crate::digest::Digest;
+use crate::out::say;
 
 /// The version of [`Encode`], [`Transcribe`] and [`Live`].
 pub const SPEECH_SCHEMA: u32 = 3;
@@ -108,6 +109,7 @@ pub struct Live {
     pub threads_requested: usize,
     pub threads_used: usize,
     pub slowdown: f64,
+    pub previews: Option<bool>,
     pub preview_margin: u16,
     pub preview_wait: u16,
     pub samples: usize,
@@ -185,9 +187,12 @@ impl serde::Serialize for Verdict {
     }
 }
 
-pub fn print(report: &impl serde::Serialize) -> anyhow::Result<()> {
-    println!("{}", serde_json::to_string(report)?);
-    Ok(())
+pub fn print(mode: &str, report: &impl serde::Serialize) -> anyhow::Result<()> {
+    let mut value = serde_json::to_value(report)?;
+    value["mode"] = mode.into();
+    let flags = include_str!(concat!(env!("OUT_DIR"), "/rustflags"));
+    value["rustflags"] = flags.replace('\x1f', " ").into();
+    say!("{}", serde_json::to_string(&value)?)
 }
 
 pub fn schema() -> anyhow::Result<String> {

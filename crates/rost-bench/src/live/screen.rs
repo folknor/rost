@@ -1,6 +1,10 @@
 use roest::live::Snapshot;
 
 use super::clock::ClockTime;
+use crate::out::say;
+
+/// Shown where words are missing, and never counted as one.
+const GAP_MARK: &str = "[...]";
 
 /// What one change left on screen, at a time on the clock.
 pub(super) struct Change {
@@ -19,9 +23,9 @@ pub(super) fn observe(
     after: &Snapshot,
     at: ClockTime,
     show: bool,
-) {
+) -> anyhow::Result<()> {
     if after.committed == before.committed && after.tentative == before.tentative {
-        return;
+        return Ok(());
     }
     // A withdrawal to a blank screen still counts as a change, but
     // no audio is visible then. A cut alone has published no words.
@@ -40,14 +44,15 @@ pub(super) fn observe(
             < before.committed.len() + before.tentative.len(),
     });
     if show {
-        println!(
+        say!(
             "  {:6.2} s, audio to {:6.2} s: [{}] {}",
             at.seconds(),
             shown_to.map_or(f64::NAN, ClockTime::seconds),
-            after.committed,
-            after.tentative
-        );
+            after.committed_with(GAP_MARK),
+            after.tentative_with(GAP_MARK)
+        )?;
     }
+    Ok(())
 }
 
 // Count deletions and substitutions even when the text grew. Match the
@@ -109,9 +114,9 @@ mod tests {
         };
         let mut changes = Vec::new();
         let at = |second| ClockTime::of_audio(second * roest::audio::SAMPLE_RATE);
-        observe(&mut changes, &blank, &preview, at(2), false);
-        observe(&mut changes, &preview, &preview, at(3), false);
-        observe(&mut changes, &preview, &blank, at(4), false);
+        observe(&mut changes, &blank, &preview, at(2), false).expect("nothing printed");
+        observe(&mut changes, &preview, &preview, at(3), false).expect("nothing printed");
+        observe(&mut changes, &preview, &blank, at(4), false).expect("nothing printed");
         assert_eq!(changes.len(), 2);
         assert_eq!(changes[0].shown_to, Some(at(1)));
         assert_eq!(changes[1].shown_to, None);
@@ -133,7 +138,8 @@ mod tests {
             &screen,
             ClockTime::of_audio(piece.end),
             false,
-        );
+        )
+        .expect("nothing printed");
         assert_eq!(changes[0].shown_to, Some(ClockTime::of_audio(piece.end)));
     }
 }

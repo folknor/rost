@@ -31,6 +31,8 @@ pub enum Error {
         worker: usize,
         source: std::io::Error,
     },
+    /// An encoder output or a projected audio key or value was not finite.
+    NonFiniteAudio,
     /// A score row could not yield a token or probability.
     Scores {
         window_start: Frames,
@@ -61,6 +63,7 @@ impl fmt::Display for Error {
                 f,
                 "cannot start worker {worker} for a pool of {requested} threads"
             ),
+            Self::NonFiniteAudio => f.write_str("nonfinite encoded audio"),
             Self::Scores {
                 window_start,
                 step,
@@ -80,9 +83,11 @@ impl std::error::Error for Error {
             Self::Io { source, .. } | Self::Threads { source, .. } => Some(source),
             Self::ModelFile { source, .. } => Some(source),
             // The text of an option error is part of this one's.
-            Self::Options(_) | Self::UnknownLanguage(_) | Self::Scores { .. } | Self::Cancelled => {
-                None
-            }
+            Self::Options(_)
+            | Self::UnknownLanguage(_)
+            | Self::NonFiniteAudio
+            | Self::Scores { .. }
+            | Self::Cancelled => None,
         }
     }
 }
@@ -305,7 +310,7 @@ impl fmt::Display for ModelError {
             ),
             Self::TextContext { available, prompt } => write!(
                 f,
-                "a text context of {available} tokens, with no room for text after the {prompt}-token prompt"
+                "a text context of {available} tokens, which cannot fit the {prompt}-token prompt"
             ),
             Self::VocabularySize { size } => write!(
                 f,

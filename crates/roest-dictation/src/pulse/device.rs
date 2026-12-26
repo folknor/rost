@@ -2,7 +2,10 @@ use std::fmt;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
+use roest::diagnostic;
+use tracing::debug;
 
+use super::dispatch::Phase;
 use super::wire::{Command, Reader};
 use super::{Connection, SERVER_LIMIT, SetupCause, SetupError};
 
@@ -18,7 +21,7 @@ impl DeviceName {
 
 impl fmt::Display for DeviceName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&diagnostic::name(&self.0))
     }
 }
 
@@ -61,7 +64,8 @@ pub struct Device {
 
 impl fmt::Display for Device {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?} ({})", self.description, self.name)
+        let description = diagnostic::name(&self.description);
+        write!(f, "\"{description}\" ({})", self.name)
     }
 }
 
@@ -81,23 +85,18 @@ pub(super) enum Listed {
 
 impl Connection {
     pub fn devices(&mut self, direction: Direction) -> Result<Vec<Device>, SetupError> {
-        Ok(self
-            .list(direction, Instant::now() + SERVER_LIMIT)?
+        let command = match direction {
+            Direction::Capture => Command::GetSourceInfoList,
+            Direction::Playback => Command::GetSinkInfoList,
+        };
+        let reply = self.request(Instant::now() + SERVER_LIMIT, command, Ok)?;
+        Ok(parse_devices(&reply, direction)?
             .into_iter()
             .filter_map(|entry| match entry {
                 Listed::Usable(device) => Some(device),
                 Listed::Monitor(_) => None,
             })
             .collect())
-    }
-
-    fn list(&mut self, direction: Direction, deadline: Instant) -> Result<Vec<Listed>, SetupError> {
-        let command = match direction {
-            Direction::Capture => Command::GetSourceInfoList,
-            Direction::Playback => Command::GetSinkInfoList,
-        };
-        let reply = self.request(deadline, command, Ok)?;
-        Ok(parse_devices(&reply, direction)?)
     }
 
     /// Check the route even for a default chosen by the server. A monitor
@@ -109,7 +108,9 @@ impl Connection {
         actual: Option<String>,
     ) -> Result<Device, SetupError> {
         let name = DeviceName(actual.context("The sound server has no device to use")?);
-        let devices = self.list(Direction::Capture, deadline)?;
+        let seq = self.send_command(deadline, Command::GetSourceInfoList, Ok)?;
+        let reply = self.wait_reply(deadline, Phase::Verify(seq))?;
+        let devices = parse_devices(&reply, Direction::Capture)?;
         if let Target::Named(requested) = source
             && requested != &name
         {
@@ -125,9 +126,9 @@ impl Connection {
                     return Err(SetupError::new(
                         SetupCause::NotAMicrophone,
                         anyhow::anyhow!(
-                            "The sound server's default is not a microphone but {:?}, which records what the \
+                            "The sound server's default is not a microphone but \"{}\", which records what the \
                              computer plays. Connect a microphone, or name one as input_device",
-                            device.description
+                            diagnostic::name(&device.description)
                         ),
                     ));
                 }
@@ -143,8 +144,9 @@ pub(super) fn parse_devices(reply: &[u8], direction: Direction) -> Result<Vec<Li
     let mut devices = Vec::new();
     while !values.is_empty() {
         values.u32()?; // index
-        let name = values.string()?.context("A device without a name")?;
-        let description = values.string()?.unwrap_or_else(|| name.clone());
+        let name = values.lossy_string()?;
+        // Only shown and searched in. Drivers cut long ones off, even inside a character.
+        let description = values.lossy_string()?;
         values.skip_format()?;
         values.u32()?; // module
         values.skip_volume()?;
@@ -152,15 +154,21 @@ pub(super) fn parse_devices(reply: &[u8], direction: Direction) -> Result<Vec<Li
         // A microphone names the speaker it monitors, if any. A speaker names
         // its own monitor here.
         let related = values.index()?;
-        values.string()?;
+        values.skip_string()?;
         values.skip_time()?;
-        values.string()?; // driver
+        values.skip_string()?; // driver
         values.u32()?; // flags
         values.skip_properties()?;
         values.skip_time()?;
+        // Names are compared and sent back, so a damaged one could stand for
+        // two devices. One odd device must not hide the others.
+        let Some(name) = name.filter(|name| !name.contains(char::REPLACEMENT_CHARACTER)) else {
+            debug!("Skipped a device without a usable name");
+            continue;
+        };
         let device = Device {
+            description: description.unwrap_or_else(|| name.clone()),
             name: DeviceName(name),
-            description,
         };
         devices.push(
             if matches!(direction, Direction::Capture) && related.is_some() {

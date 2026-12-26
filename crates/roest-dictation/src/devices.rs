@@ -69,7 +69,8 @@ pub fn list_devices() -> Result<Vec<String>> {
     Ok(listing)
 }
 
-/// Prefer the last matching device, unless an exact internal name wins.
+/// An exact internal name wins. Otherwise reuse the previous match if possible,
+/// then take the first match in server order.
 /// Defaults are always left to the server, even after a successful open.
 pub fn choose(
     connection: &mut Connection,

@@ -6,14 +6,27 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result};
-use crossbeam_channel::Receiver;
-use roest::live::{DictationId, Update, Updates};
+use crossbeam_channel::{Receiver, TrySendError};
+use roest::live::{Update, Updates};
 use tracing::{debug, error, info};
 
 use crate::Stop;
 use crate::playback::AudioPlayer;
 use crate::stt::GAP_MARK;
 use crate::ydotool::{TypeError, Typist};
+
+// ydotool needs some 40 ms per character, so several short dictations can end
+// while one long one is typed, for minutes. No text is thrown away for having
+// waited: whoever spoke it is waiting for it, and gets the texts in order. The
+// limits are only there for a ydotool that hangs, and far above any speech.
+// Together they keep the waiting text below 4 MiB.
+const WAITING: usize = 64;
+const MAX_BYTES: usize = 64 * 1024;
+
+struct Pending {
+    id: u64,
+    text: Box<str>,
+}
 
 /// Read `updates` until the driver stops. Typing runs on a thread of its own,
 /// so that a wake sound never waits for the text of an earlier dictation.
@@ -25,7 +38,7 @@ pub fn spawn(
     stop: Stop,
 ) -> Result<JoinHandle<Result<()>>> {
     let typing_stop = stop.clone();
-    let (typing, texts) = crossbeam_channel::unbounded::<(DictationId, String)>();
+    let (typing, texts) = typing_queue();
     let typist = std::thread::Builder::new()
         .name("typist".into())
         .spawn(move || {
@@ -64,13 +77,35 @@ pub fn spawn(
                     Update::Done { id, text, .. } => {
                         let failed = crate::stt::log_failures(id.get(), &text);
                         if text.has_text() {
-                            // The typist reads until this sender goes, unless it panics.
-                            if typing.send((id, text.render(GAP_MARK))).is_err() {
-                                stop.request();
-                                error!(dictation_id = id.get(), "Typing thread disconnected");
-                                break;
+                            let text = text.render(GAP_MARK).into_boxed_str();
+                            let pending = Pending { id: id.get(), text };
+                            if pending.text.len() > MAX_BYTES {
+                                error!(
+                                    dictation_id = id.get(),
+                                    bytes = pending.text.len(),
+                                    "Dictation too large, not typed"
+                                );
+                                continue;
                             }
-                            info!(dictation_id = id.get(), "Dictation queued for typing");
+                            match typing.try_send(pending) {
+                                Ok(()) => {
+                                    info!(dictation_id = id.get(), "Dictation queued for typing");
+                                }
+                                Err(TrySendError::Full(_)) => {
+                                    error!(
+                                        dictation_id = id.get(),
+                                        "Typing queue full, dictation not typed"
+                                    );
+                                }
+                                Err(TrySendError::Disconnected(_)) => {
+                                    stop.request();
+                                    error!(
+                                        dictation_id = id.get(),
+                                        "Typist disconnected, dictation not typed"
+                                    );
+                                    break;
+                                }
+                            }
                         } else if !failed {
                             info!(dictation_id = id.get(), "Transcription was empty, ignoring");
                         }
@@ -87,22 +122,63 @@ pub fn spawn(
         .context("Failed to spawn the output thread")
 }
 
-fn typist(texts: &Receiver<(DictationId, String)>, shutdown: &AtomicBool) {
+fn typing_queue() -> (crossbeam_channel::Sender<Pending>, Receiver<Pending>) {
+    crossbeam_channel::bounded(WAITING)
+}
+
+fn typist(texts: &Receiver<Pending>, shutdown: &AtomicBool) {
     let mut typist = Typist::default();
-    for (id, text) in texts {
-        let span = tracing::info_span!("dictation", dictation_id = id.get());
+    for Pending { id, text } in texts {
+        let span = tracing::info_span!("dictation", dictation_id = id);
         let _entered = span.enter();
         // Keep reading after shutdown. A closed channel means that this thread died.
         if shutdown.load(Ordering::SeqCst) {
-            debug!("Interrupted before typing");
+            info!("Interrupted before typing");
             continue;
         }
         if let Err(e) = typist.type_text(&text, shutdown) {
             if shutdown.load(Ordering::SeqCst) && matches!(e, TypeError::NotTyped(_)) {
-                debug!("Interrupted before typing");
+                info!("Interrupted before typing");
                 continue;
             }
             error!(error = %e, may_have_typed = !matches!(e, TypeError::NotTyped(_)), "Failed to type the dictation");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_queue_keeps_the_texts_that_wait() {
+        let (sender, receiver) = typing_queue();
+        let pending = |id| Pending {
+            id,
+            text: "a".into(),
+        };
+        for id in 1..=WAITING as u64 {
+            assert!(sender.try_send(pending(id)).is_ok());
+        }
+        assert!(matches!(
+            sender.try_send(pending(99)),
+            Err(TrySendError::Full(_))
+        ));
+        for id in 1..=WAITING as u64 {
+            assert_eq!(receiver.recv().expect("in order").id, id);
+        }
+    }
+
+    #[test]
+    fn production_channels_have_limits() {
+        for source in [
+            include_str!("output.rs"),
+            include_str!("ydotool.rs"),
+            include_str!("playback/player.rs"),
+        ] {
+            let production = source.split("#[cfg(test)]").next().expect("source");
+            assert!(!production.contains("unbounded"));
+            assert!(!production.contains("mpsc::channel"));
         }
     }
 }

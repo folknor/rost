@@ -8,6 +8,11 @@ use serde::{Deserialize, Deserializer, de::Error as _};
 use crate::digest::Digest;
 use crate::wav;
 
+/// Two bytes a sample, for as many as the WAV reader takes, and room for the chunks around them.
+const MAX_CLIP_BYTES: usize = (256 << 20) + (1 << 20);
+/// Far above any key: a text and a few forms for each clip.
+const MAX_KEY_BYTES: usize = 16 << 20;
+
 /// What a folder's fasit.json says was spoken.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,7 +75,8 @@ fn language<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Language, D::E
 
 pub fn load_clip(folder: &Path, clip: &Clip) -> Result<Vec<f32>> {
     let path = folder.join(&clip.file.0);
-    let bytes = std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
+    let bytes = roest::input::read(&path, MAX_CLIP_BYTES)
+        .with_context(|| format!("cannot read {}", path.display()))?;
     let actual = Digest::of(bytes.iter().copied());
     ensure!(
         actual == clip.digest,
@@ -83,7 +89,8 @@ pub fn load_clip(folder: &Path, clip: &Clip) -> Result<Vec<f32>> {
 
 pub fn load(folder: &Path) -> Result<Key> {
     let path = folder.join("fasit.json");
-    let bytes = std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
+    let bytes = roest::input::read(&path, MAX_KEY_BYTES)
+        .with_context(|| format!("cannot read {}", path.display()))?;
     serde_json::from_slice(&bytes).with_context(|| format!("cannot parse {}", path.display()))
 }
 

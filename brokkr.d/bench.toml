@@ -17,6 +17,13 @@
 # rost-bench schema, which regenerates bench_lib/report_schema.lua. Report schemas are
 # independent of timing versions.
 #
+# mode names the timed path. rustflags records Cargo's extra target CPU, target features
+# and optimization level at build time. Empty means no extra flags, unknown an older
+# harness. Profile defaults and native CMake options are outside CARGO_ENCODED_RUSTFLAGS.
+# The transcribe recipe builds rost-bench with its feature `comparison`, for whisper.cpp, also when
+# only rost runs. Commits from before the feature always had whisper.cpp and are built without it,
+# see [[bench.transcribe.before]]. Plain builds and score need only Rust.
+#
 # Every bench does enough work that what it measures takes a minute or so on bygg at its defaults,
 # and several times that on kdbrain: a change of a few percent must stand clear of the noise between
 # rounds, which can be some hundred milliseconds. A faster engine still leaves more than 30 seconds.
@@ -103,7 +110,11 @@ vad = { from = "data.vad", default_only = true, help = "the speech detector" }
 #   brokkr test -p rost-bench counting_is_decoded
 #
 # `--prompt words` gives the model a long list of words to read first, shared across retries in a
-# window.
+# window. Brokkr stores the arguments and the last of stderr of every process it runs, and the whole
+# config with each run, in the clear and on the results server if one is set. So [data.prompts] is
+# only for made-up lists. Try a real one, with the names of people you know, outside brokkr's bench:
+# `brokkr run rost-bench -- score --prompt`, on a folder of recordings. That stores no run, but
+# brokkr's command history may still have the command line.
 # `--context full` encodes the whole model window. Fit uses the recording length plus
 # `--margin` positions of silence, capped at the window size. Both engines keep that
 # size for every window. The app fits each remaining window separately. Compare
@@ -140,6 +151,7 @@ vad = { from = "data.vad", default_only = true, help = "the speech detector" }
 # takes each of them a single window: whisper.cpp gives a later window the text of the one before, even
 # with `no_context`, and can place it elsewhere. How many tokens each decodes can still differ.
 [bench.transcribe]
+features = ["comparison"]
 uses = ["speech", "window"]
 script_file = "transcribe.lua"
 description = "Load a speech-to-text model and transcribe a recording many times"
@@ -157,7 +169,14 @@ profile = "release"
 params.engine = { choices = ["whisper.cpp", "rost"], required = true, help = "the engine to run" }
 params.fallback = { choices = ["on", "off"], default = "on", help = "on: decode a bad window again at higher temperatures, as røst does" }
 params.context = { choices = ["fit", "full", "fit-then-full"], default = "fit", help = "the audio context of a window" }
-params.prompt = { from = "data.prompts", default = "none", help = "text the model reads first; only rost" }
+params.prompt = { from = "data.prompts", default = "none", help = "text the model reads first; only rost. Stored in the clear with the run" }
+
+# Commits from before the boundary are built without the feature, which they do not have. The
+# boundary belongs at the commit that added it. fac13a9 is the one just before, which itself cannot
+# be built as long as it stands here.
+[[bench.transcribe.before]]
+commit = "fac13a9"
+features = []
 
 # The engine from a recording to the moment it could decode the first token of the first window: the
 # spectrogram, the encoder, and the audio's keys and values for every decoder layer. Nothing is
@@ -216,7 +235,9 @@ params.context = { choices = ["fit", "full"], default = "fit", help = "fit: what
 # old words lost or replaced in each change (whitespace-delimited, exact, preserving order),
 # `max_erased` is the worst single change and `revisions` counts changes that erased at least one
 # word. Read them alongside ages and gaps. The displayed text and the counts never guide decoding.
+# Finals only starts after wake detection and ends at EOF. No wake classifiers or typing.
 [bench.live]
+params.previews = { choices = ["on", "off"], default = "on", help = "off: finals only after wake, as in rost" }
 uses = ["speech", "replay"]
 script_file = "live.lua"
 description = "Replay a recording through the dictation driver many times"
@@ -308,7 +329,8 @@ file = "brokkr.d/speech/npsc-long.wav"
 xxhash = "711b3ea0aa78fde27f783a50a0f73bc9"
 passes = { transcribe = 36, encode = 155, live = 1 }
 
-# Text the model reads before the speech. `words` is a made-up list of names and words to listen for,
+# Text the model reads before the speech. All of it is stored in the clear with every run, so no
+# real word list belongs here. `words` is a made-up list of names and words to listen for,
 # close to the longest prompt the model takes.
 [data.prompts]
 none = { text = "" }

@@ -1,4 +1,4 @@
 [env]
-# Debian and Ubuntu x86_64, for whisper.cpp in rost-bench. Elsewhere set BLAS_INCLUDE_DIRS in
-# the environment, which wins over this.
+# Only the optional comparison consumes this. whisper-rs-sys requires it before
+# CMake runs. Override it in the environment on other installations.
 BLAS_INCLUDE_DIRS = "/usr/include/x86_64-linux-gnu/openblas-pthread"

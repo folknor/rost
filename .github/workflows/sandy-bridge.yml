@@ -29,17 +29,17 @@ jobs:
         # itself, close to what target-cpu=native gives there.
         target-cpu: [x86-64, sandybridge]
     env:
-      RUSTFLAGS: -Dwarnings -Ctarget-cpu=${{ matrix.target-cpu }}
       # Named, so that RUSTFLAGS leaves build scripts and proc macros alone.
       CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: qemu-x86_64 -cpu SandyBridge
-      RUST_TEST_THREADS: 1
       ROST_TEST_KERNEL_LEVEL: avx
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/rust
+        with:
+          target-cpu: ${{ matrix.target-cpu }}
       - uses: ./.github/actions/download
         with:
           whisper: "true"

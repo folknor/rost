@@ -8,7 +8,7 @@ use roest::audio::duration;
 /// The whole file as one dictation, cut into pieces and cleaned as røst
 /// types a dictation.
 pub(crate) fn run_transcribe(path: &std::path::Path, config: &config::Config) -> Result<()> {
-    let samples = roest::wav::read(path)?;
+    let samples = super::read_wav(path)?;
     info!(
         path = ?path,
         samples = samples.len(),

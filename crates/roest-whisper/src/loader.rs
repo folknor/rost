@@ -266,23 +266,24 @@ impl<R: Read + Seek> Weights<'_, '_, R> {
     /// The tensors `names`, each `[rows][cols]`, stacked in that order.
     #[allow(clippy::unwrap_in_result)] // A bad file is an error, a broken contract panics.
     fn matrix(&mut self, names: &[&str], rows: usize, cols: usize) -> Result<Matrix> {
-        let mut parts = Vec::with_capacity(names.len());
+        // Validate the whole stack before fetching its first payload.
+        let quantized = self.file.quantized(names[0]);
         for name in names {
-            parts.push(self.file.take(name, &[cols, rows])?);
+            let kind = self.file.check(name, &[cols, rows])?;
+            if (kind == TensorType::Q5_0) != quantized {
+                return Err(self.file.invalid(ModelError::MixedMatrixFormats {
+                    tensors: names.iter().map(|name| (*name).to_owned()).collect(),
+                }));
+            }
         }
-        let quantized = |kind: TensorType| kind == TensorType::Q5_0;
-        if parts
+        let parts = names
             .iter()
-            .any(|(kind, _)| quantized(*kind) != quantized(parts[0].0))
-        {
-            return Err(self.file.invalid(ModelError::MixedMatrixFormats {
-                tensors: names.iter().map(|name| (*name).to_owned()).collect(),
-            }));
-        }
+            .map(|name| self.file.take(name))
+            .collect::<Result<Vec<_>>>()?;
         let rows = rows * names.len();
         // Each record has the requested shape and byte count, and take checks q5_0 scales.
         // Stacking records with equal column counts preserves the matrix constructor contracts.
-        if quantized(parts[0].0) {
+        if quantized {
             let blocks = parts
                 .into_iter()
                 .map(|(_, bytes)| bytes)
@@ -323,7 +324,12 @@ impl<R: Read + Seek> Weights<'_, '_, R> {
     }
 
     fn floats(&mut self, name: &str, extents: &[usize]) -> Result<Vec<f32>> {
-        let (kind, bytes) = self.file.take(name, extents)?;
+        if self.file.check(name, extents)? == TensorType::Q5_0 {
+            return Err(self.file.invalid(ModelError::QuantizedNonMatrix {
+                tensor: name.to_owned(),
+            }));
+        }
+        let (kind, bytes) = self.file.take(name)?;
         floats(name, kind, &bytes).map_err(|kind| self.file.invalid(kind))
     }
 }

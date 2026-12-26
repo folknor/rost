@@ -9,8 +9,8 @@ const LINEAR_BLOCK: usize = 48;
 impl Compute {
     /// The product of every row of `input` with every row of the weights, plus bias.
     ///
-    /// `out` is `[input rows][weight rows]`. With quantized weights the input is quantized too, and
-    /// has to be in the range given at [`crate::kernels::Matrix`].
+    /// `out` is `[input rows][weight rows]`. With quantized weights the input is quantized too,
+    /// as described at [`crate::kernels::Matrix`].
     pub fn linear(&self, layer: &Linear, input: Rows<'_>, out: &mut [f32], epilogue: Epilogue) {
         let rows = layer.weight.rows();
         assert_eq!(Some(out.len()), input.count().checked_mul(rows));

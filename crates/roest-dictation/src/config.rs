@@ -3,11 +3,15 @@ use std::path::{Path, PathBuf};
 
 use std::time::Duration;
 
+use roest::diagnostic;
 use roest::roest_whisper::{BeamWidth, Language};
 use roest::transcribe::policy;
 use roest::vad::{EndpointOptions, Threshold};
 use serde::de::Error;
 use serde::{Deserialize, Deserializer};
+
+/// Far above any config file, long word lists included.
+const MAX_BYTES: usize = 1 << 20;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,7 +69,7 @@ impl Config {
         let (file, contents) = Self::read(explicit, installed.as_deref())?;
         let mut config: Self = toml::from_str(&contents)
             .map_err(|error| config_error(&contents, error))
-            .with_context(|| format!("Failed to parse {}", file.display()))?;
+            .with_context(|| format!("Failed to parse {}", diagnostic::path(&file)))?;
         let base = file.parent().expect("absolute config file has a parent");
         if let Some(words) = &mut config.words {
             words.models_dir = base.join(&words.models_dir);
@@ -85,15 +89,19 @@ impl Config {
         }
         // Keep an optional VAD section for commands that require the user to supply it.
         config.default_vad.resolve(base);
-        tracing::debug!(path = %file.display(), "Loaded configuration");
+        tracing::debug!(path = %diagnostic::path(&file), "Loaded configuration");
         Ok(config)
     }
 
     fn read(explicit: Option<&Path>, installed: Option<&Path>) -> Result<(PathBuf, String)> {
         fn read_file(path: &Path) -> Result<(PathBuf, String)> {
             let path = std::path::absolute(path)?;
-            let contents = std::fs::read_to_string(&path)
-                .with_context(|| format!("Failed to read {}", path.display()))?;
+            let failed = || format!("Failed to read {}", diagnostic::path(&path));
+            let bytes = roest::input::read(&path, MAX_BYTES).with_context(failed)?;
+            // Only where it goes wrong, since the whole error holds the contents.
+            let contents = String::from_utf8(bytes)
+                .map_err(|error| error.utf8_error())
+                .with_context(failed)?;
             Ok((path, contents))
         }
 
@@ -114,7 +122,7 @@ impl Config {
             Some(path) => local.with_context(|| {
                 format!(
                     "There is no {}, and config.toml in the current directory cannot be used either",
-                    path.display()
+                    diagnostic::path(path)
                 )
             }),
             None => local,
@@ -200,6 +208,16 @@ pub struct WordConfig {
     /// Confidence cutoff used when the classifier has no manifest cutoff.
     #[serde(default, deserialize_with = "crate::wakeword::probability")]
     pub threshold: Option<roest::Probability>,
+}
+
+impl WordsConfig {
+    pub fn classifiers(&self) -> roest::listen::Words<&WordConfig> {
+        roest::listen::Words {
+            wake: &self.wake,
+            submit: self.submit.as_ref(),
+            cancel: self.cancel.as_ref(),
+        }
+    }
 }
 
 impl WordConfig {
@@ -345,7 +363,14 @@ fn beam_size<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BeamWidth, D:
 }
 
 fn positive_ms<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
-    std::num::NonZeroU32::deserialize(deserializer).map(|ms| Duration::from_millis(ms.get().into()))
+    let ms = std::num::NonZeroU32::deserialize(deserializer)?;
+    let duration = Duration::from_millis(ms.get().into());
+    if duration > EndpointOptions::default().max {
+        return Err(D::Error::custom(
+            "duration exceeds the recording limit of 300000 ms",
+        ));
+    }
+    Ok(duration)
 }
 
 fn vocabulary<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
@@ -389,8 +414,23 @@ mod tests {
     }
 
     #[test]
-    fn shipped_config_parses() {
-        toml::from_str::<Config>(include_str!("../../../config.toml")).expect("shipped config");
+    fn shipped_and_documented_endpoints_agree() -> Result<()> {
+        let readme = include_str!("../README.md");
+        let example = readme
+            .split_once("```toml\n[vad]\n")
+            .context("VAD example")?
+            .1;
+        let example = example.split_once("```").context("end of example")?.0;
+        let shipped: Config = toml::from_str(include_str!("../../../config.toml"))?;
+        let documented: VadConfig = toml::from_str(example)?;
+        for vad in [shipped.vad()?, &documented] {
+            let policy = vad.endpoint().effective();
+            assert_eq!(policy.min_speech.as_millis(), 224);
+            assert_eq!(policy.silence.as_millis(), 1984);
+            assert_eq!(policy.no_speech_timeout.as_millis(), 4992);
+            assert_eq!(policy.max.as_millis(), 300000);
+        }
+        Ok(())
     }
 
     #[test]
@@ -520,6 +560,9 @@ mod tests {
         for input in [
             "silence_ms = 1500",
             "silence_duration_ms = 0",
+            "silence_duration_ms = 300001",
+            "min_speech_duration_ms = 300001",
+            "no_speech_timeout_ms = 300001",
             "min_speech_duration_ms = 0",
             "no_speech_timeout_ms = 0",
             "speech_threshold = 0",

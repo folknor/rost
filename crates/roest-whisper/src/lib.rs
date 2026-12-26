@@ -52,6 +52,8 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 // A type that callers meet is exported.
 #![deny(unnameable_types)]
+// What a program prints is its own business. Errors and reports carry what there is to say.
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
 /// The examples in the crate's readme, compiled as doctests.
 #[cfg(doctest)]

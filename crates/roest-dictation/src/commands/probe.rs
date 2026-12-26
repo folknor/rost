@@ -22,7 +22,7 @@ fn mean(values: &[f32]) -> f64 {
 pub(crate) fn run_probe_vad(path: &std::path::Path, config: &config::VadConfig) -> Result<()> {
     let silero = vad::load(config)?;
     vad::synthetic_probe(&silero)?;
-    let samples = roest::wav::read(path)?;
+    let samples = super::read_wav(path)?;
     let global_peak = samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
     let global_rms = rms(&samples);
     info!(
@@ -46,11 +46,13 @@ pub(crate) fn run_probe_vad(path: &std::path::Path, config: &config::VadConfig) 
     report::line(format_args!(
         "VAD frames={n} max={max:.4}@t={max_t:.2}s min={min:.4} avg={avg:.4}"
     ));
+    report::check()?;
     // Show ALL high-ish frames
     for (i, &p) in probs.iter().enumerate() {
         if p > 0.05 {
             let t = Frames::new(i).duration().as_secs_f32();
             report::line(format_args!("  [{i:4}] t={t:.2}s prob={p:.4}"));
+            report::check()?;
         }
     }
     Ok(())
@@ -60,7 +62,7 @@ pub(crate) fn run_probe_wakeword(
     path: &std::path::Path,
     config: &config::WordsConfig,
 ) -> Result<()> {
-    let samples = roest::wav::read(path)?;
+    let samples = super::read_wav(path)?;
     info!(
         path = ?path,
         samples = samples.len(),
@@ -108,6 +110,7 @@ pub(crate) fn run_probe_wakeword(
                 faults.log();
             }
         });
+        report::check()?;
     }
     wake_summary(front_end_failures, stats)
 }
@@ -164,7 +167,7 @@ pub(crate) fn run_probe_dictation(
     show_text: bool,
     config: &config::Config,
 ) -> Result<()> {
-    let samples = roest::wav::read(path)?;
+    let samples = super::read_wav(path)?;
     // Nobody waits here to be told that the wake word can be heard.
     let listener = listener::new(&config.listen()?, || {})?;
     let decoders = stt::decoders(config.stt()?, false)?;

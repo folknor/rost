@@ -18,7 +18,7 @@ https://github.com/KarpelesLab/oxinfer
     Copyright (c) 2026 Karpelès Lab Inc.
 
 - Going through the fields of a protobuf message, with lists that come packed or one by one, and
-  collecting the parts of a tensor: `src/onnx/wire.rs` and `Tensor::read` in `src/onnx/tensor.rs`,
+  collecting the parts of a tensor: `src/onnx/wire.rs` and `Tensor::decode` in `src/onnx/tensor.rs`,
   adapted from `src/onnx.rs`.
 
 ### kjarni

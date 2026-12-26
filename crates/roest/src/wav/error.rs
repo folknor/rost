@@ -22,6 +22,8 @@ pub enum WavError {
     PartialSample,
     /// The data chunk is empty.
     Empty,
+    /// Decoding would exceed the sample budget or available memory.
+    TooLarge,
 }
 
 impl fmt::Display for WavError {
@@ -37,6 +39,7 @@ impl fmt::Display for WavError {
             Self::NoData => "missing data chunk",
             Self::PartialSample => "incomplete PCM-16 sample",
             Self::Empty => "no audio",
+            Self::TooLarge => "decoded WAV exceeds the sample budget or available memory",
         })
     }
 }
@@ -60,8 +63,8 @@ pub enum ReadError {
 impl fmt::Display for ReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io { path, .. } => write!(f, "cannot read {}", path.display()),
-            Self::Wav { path, .. } => write!(f, "cannot use {}", path.display()),
+            Self::Io { path, source } => crate::diagnostic::file(f, path, source),
+            Self::Wav { path, source } => crate::diagnostic::file(f, path, source),
         }
     }
 }

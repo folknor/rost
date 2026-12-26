@@ -16,6 +16,40 @@ fn layer_norm_centres_and_scales() {
 }
 
 #[test]
+fn layer_norm_retains_one_ulp_around_a_large_offset() {
+    for isa in Isa::all() {
+        let compute = compute(isa, 1);
+        for width in [384, 512, 768, 1024, 1280, 769] {
+            let norm = LayerNorm {
+                gain: vec![1.0; width],
+                bias: vec![0.0; width],
+            };
+            let mut out = vec![0.0; width];
+            for base in [100.1_f32, 1000.1] {
+                let mut input = vec![base; width];
+                compute.layer_norm(&norm, &input, &mut out);
+                assert_close(&out, &norm.bias, 0.0);
+
+                // Change the anchor too. The true mean lies between adjacent floats.
+                let n = f32::from(u16::try_from(width).expect("small"));
+                let delta = base.next_up() - base;
+                let mean = delta / n;
+                let variance = mean * (delta - mean);
+                let divisor = (variance + LayerNorm::EPSILON).sqrt();
+                for i in [0, width - 1] {
+                    input[i] = base.next_up();
+                    compute.layer_norm(&norm, &input, &mut out);
+                    let mut expected = vec![-mean / divisor; width];
+                    expected[i] = (delta - mean) / divisor;
+                    assert_close(&out, &expected, 1e-7);
+                    input[i] = base;
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn gelu_matches_known_values() {
     for isa in Isa::all() {
         // x * normal_cdf(x), from a table of the normal distribution.

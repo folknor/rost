@@ -44,7 +44,6 @@ pub(super) struct Text {
     pub tokens: Vec<u32>,
     /// The log-probabilities of the tokens, added up.
     sum: f64,
-    progress: Progress,
 }
 
 impl Text {
@@ -58,9 +57,8 @@ impl Text {
 
     /// What texts of one search are compared by. A text without words is so short that its average
     /// would win from real speech, so it has to do with the sum.
-    fn rank(&self) -> f64 {
-        let has_words = self.progress.finished.is_some() || self.progress.last == Last::Words;
-        if has_words {
+    fn rank(&self, rules: &Rules<'_>) -> f64 {
+        if super::segments::has_words(self.counted(), rules.vocab, rules.window) {
             self.avg_logprob()
         } else {
             self.sum
@@ -160,7 +158,6 @@ impl Path {
             stop,
             temperature: 0.0,
             sum: self.sum,
-            progress: self.progress,
         }
     }
 }
@@ -265,7 +262,7 @@ impl Attempt {
                 parent: parent.last,
                 token: candidate.token,
             });
-            let token = search.rules.special.classify(candidate.token);
+            let token = search.rules.vocab.special().classify(candidate.token);
             let stop = if token == Token::EndOfText {
                 Some(StopReason::EndToken)
             } else {
@@ -329,10 +326,14 @@ impl Search<'_> {
 
     /// The highest ranked text, or among equals the first. A repetition loop has confident tokens,
     /// so it only wins from other loops.
-    fn best(&self, ended: Vec<Text>) -> Text {
+    fn best(&self, mut ended: Vec<Text>) -> Text {
+        // Greedy decoding and sampling usually have no rival to render for ranking.
+        if ended.len() == 1 {
+            return ended.pop().expect("one ending");
+        }
         ended
             .into_iter()
-            .map(|text| ((!self.is_loop(&text), text.rank()), text))
+            .map(|text| ((!self.is_loop(&text), text.rank(&self.rules)), text))
             .reduce(|best, other| {
                 let order = other.0.0.cmp(&best.0.0);
                 if order.then(other.0.1.total_cmp(&best.0.1)).is_gt() {

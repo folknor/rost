@@ -19,38 +19,95 @@ pub(crate) fn cut(
     window: Window,
     describe: impl Fn(Frames, Frames, String) -> WindowSegment,
 ) -> (Vec<WindowSegment>, Frames) {
-    let whole = window.longest_advance();
-    let mut segments = Vec::new();
-    let mut add = |start: Frames, end: Frames, text: String| {
-        if !text.trim().is_empty() {
-            segments.push(describe(start.min(whole), end.min(whole), text));
-        }
-    };
+    let mut spans = Vec::new();
+    let (bytes, advance) = collect(tokens, vocab, window, |start, end, until| {
+        spans.push((start, end, until));
+    });
 
+    // A character belongs to the segment with its first byte. Carry whitespace-only
+    // spans forward to the next word, or back to the last one at the end of a window.
+    let mut chars = characters(&bytes).peekable();
+    let mut segments = Vec::new();
+    let mut text = String::new();
+    for (start, end, until) in spans {
+        let mut has_words = false;
+        while let Some((_, ch)) = chars.next_if(|&(at, _)| at < until) {
+            has_words |= !ch.is_whitespace();
+            text.push(ch);
+        }
+        if has_words {
+            segments.push(describe(start, end, std::mem::take(&mut text)));
+        }
+    }
+    if let Some(last) = segments.last_mut() {
+        last.text.push_str(&text);
+    }
+    (segments, advance)
+}
+
+/// Rank only the text that would survive the cut, even when the last words are
+/// left for the next window.
+pub(super) fn has_words(tokens: &[u32], vocab: &Vocab, window: Window) -> bool {
+    let (bytes, _) = collect(tokens, vocab, window, |_, _, _| {});
+    characters(&bytes).any(|(_, ch)| !ch.is_whitespace())
+}
+
+/// Collect the bytes kept in this window. Each span ends at an exclusive byte offset.
+fn collect(
+    tokens: &[u32],
+    vocab: &Vocab,
+    window: Window,
+    mut span: impl FnMut(Frames, Frames, usize),
+) -> (Vec<u8>, Frames) {
+    let whole = window.longest_advance();
     let mut progress = Progress::default();
-    let mut words = Vec::new();
+    let mut bytes = Vec::new();
+    let mut finished = 0;
     for &token in tokens {
         let start = progress.time.frames();
         progress.push(vocab.special().classify(token));
-        if progress.last == Last::Words {
-            words.push(token);
-        }
-        if progress.last == Last::Closing {
-            add(start, progress.time.frames(), vocab.text(&words));
-            words.clear();
+        match progress.last {
+            Last::Words => bytes.extend_from_slice(vocab.piece(token)),
+            Last::Closing => {
+                finished = bytes.len();
+                span(
+                    start.min(whole),
+                    progress.time.frames().min(whole),
+                    finished,
+                );
+            }
+            Last::Opening | Last::Nothing => {}
         }
     }
-    let advance = match progress.finished {
-        Some(end) if progress.last != Last::Closing && !window.is_clip_end(progress.time) => {
-            end.frames()
-        }
-        _ => {
-            // A limit can stop the text in the middle of a character.
-            let text = vocab.text(&words);
-            let text = text.trim_end_matches(char::REPLACEMENT_CHARACTER);
-            add(progress.time.frames(), whole, text.to_owned());
-            whole
-        }
-    };
-    (segments, advance)
+    if let Some(end) = progress.finished
+        && progress.last != Last::Closing
+        && !window.is_clip_end(progress.time)
+    {
+        bytes.truncate(finished);
+        return (bytes, end.frames());
+    }
+    if progress.last == Last::Words {
+        span(progress.time.frames().min(whole), whole, bytes.len());
+    }
+    (bytes, whole)
+}
+
+/// Lossy UTF-8 with original byte offsets. Drop only an incomplete final character.
+/// A malformed sequence and a literal replacement character both remain visible.
+fn characters(bytes: &[u8]) -> impl Iterator<Item = (usize, char)> {
+    let mut offset = 0;
+    bytes.utf8_chunks().flat_map(move |chunk| {
+        let start = offset;
+        let invalid = chunk.invalid();
+        let at = start + chunk.valid().len();
+        offset = at + invalid.len();
+        let replace = !invalid.is_empty()
+            && (offset < bytes.len()
+                || str::from_utf8(invalid).is_err_and(|error| error.error_len().is_some()));
+        chunk
+            .valid()
+            .char_indices()
+            .map(move |(i, ch)| (start + i, ch))
+            .chain(replace.then_some((at, char::REPLACEMENT_CHARACTER)))
+    })
 }

@@ -1,14 +1,13 @@
 //! 16 kHz mono PCM-16 WAV files, read whole and written as the audio comes.
 
 mod error;
+mod reader;
 mod writer;
 pub use error::{ReadError, WavError};
-pub use writer::Writer;
+pub use reader::{parse, read, read_with_limit};
+pub use writer::{WriteFailure, Writer};
 
 use std::fmt;
-use std::path::Path;
-
-use crate::audio::from_pcm16;
 
 /// The rate as a header has it.
 #[allow(clippy::cast_possible_truncation)]
@@ -85,73 +84,6 @@ impl fmt::Display for Format {
     }
 }
 
-/// Reads a WAV file in the [supported format](Format::SUPPORTED).
-pub fn read(path: &Path) -> Result<Vec<f32>, ReadError> {
-    let bytes = std::fs::read(path).map_err(|source| ReadError::Io {
-        path: path.to_owned(),
-        source,
-    })?;
-    parse(&bytes).map_err(|source| ReadError::Wav {
-        path: path.to_owned(),
-        source,
-    })
-}
-
-/// Reads the contents of a WAV file in the [supported format](Format::SUPPORTED).
-pub fn parse(bytes: &[u8]) -> Result<Vec<f32>, WavError> {
-    let Some((&[b'R', b'I', b'F', b'F', size @ .., b'W', b'A', b'V', b'E'], payload)) =
-        bytes.split_first_chunk::<12>()
-    else {
-        return Err(WavError::NotWav);
-    };
-    // The size counts the four bytes before the chunks too.
-    let mut rest = u32::from_le_bytes(size)
-        .checked_sub(4)
-        .and_then(|size| payload.get(..size as usize))
-        .ok_or(WavError::Truncated)?;
-    let mut format = None;
-    let mut data = None;
-    while let Some((&[a, b, c, d, size @ ..], body)) = rest.split_first_chunk::<8>() {
-        let size = u32::from_le_bytes(size) as usize;
-        let chunk = body.get(..size).ok_or(WavError::Truncated)?;
-        match &[a, b, c, d] {
-            b"fmt " => format = Format::from_chunk(chunk),
-            b"data" if data.is_none() => {
-                let (format, rate, align) = format.ok_or(WavError::NoFormat)?;
-                if format != Format::SUPPORTED {
-                    return Err(WavError::UnsupportedFormat(format));
-                }
-                if rate != HEADER_RATE * 2 || align != 2 {
-                    return Err(WavError::InvalidHeader);
-                }
-                data = Some(chunk);
-            }
-            _ => {}
-        }
-        // Chunks start at even offsets.
-        rest = body.get(size + size % 2..).unwrap_or_default();
-    }
-    // Part of a chunk header can be left over.
-    if !rest.is_empty() {
-        return Err(WavError::Truncated);
-    }
-    samples(data.ok_or(WavError::NoData)?)
-}
-
-fn samples(data: &[u8]) -> Result<Vec<f32>, WavError> {
-    let (samples, remainder) = data.as_chunks::<2>();
-    if !remainder.is_empty() {
-        return Err(WavError::PartialSample);
-    }
-    if samples.is_empty() {
-        return Err(WavError::Empty);
-    }
-    Ok(samples
-        .iter()
-        .map(|&s| from_pcm16(i16::from_le_bytes(s)))
-        .collect())
-}
-
 /// Builds the header for a recording in the format accepted by the reader.
 /// A count above [`MAX_MONO_SAMPLES`] gives the header of a full file, which is
 /// where [`Writer`] stops. [`pcm16_header`] refuses such a count instead.
@@ -223,6 +155,8 @@ fn header(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::from_pcm16;
+    use std::path::Path;
 
     const MONO: &[u8] = &[1, 0, 1, 0, 0x80, 0x3e, 0, 0, 0, 0x7d, 0, 0, 2, 0, 16, 0];
     const STEREO: &[u8] = &[1, 0, 2, 0, 0x44, 0xac, 0, 0, 0x10, 0xb1, 2, 0, 4, 0, 16, 0];
@@ -344,12 +278,21 @@ mod tests {
         assert_eq!(missing.to_string(), "cannot read no such file.wav");
         let cause = missing.source().expect("why");
         assert!(cause.is::<std::io::Error>());
+        assert_eq!(format!("{missing:#}"), format!("{missing}: {cause}"));
 
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         let other = read(&path).expect_err("not audio");
-        assert_eq!(other.to_string(), format!("cannot use {}", path.display()));
+        assert_eq!(
+            other.to_string(),
+            format!("cannot use {}", crate::diagnostic::path(&path))
+        );
         let cause = other.source().expect("why");
         assert_eq!(cause.downcast_ref(), Some(&WavError::NotWav));
+        assert_eq!(format!("{other:#}"), format!("{other}: {cause}"));
+        assert_eq!(
+            crate::diagnostic::chain(&other).to_string(),
+            format!("{other:#}")
+        );
     }
 }
 

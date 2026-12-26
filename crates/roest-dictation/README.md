@@ -141,15 +141,27 @@ rost
 
 Nothing is typed before the dictation is over. Keep the window you want focused until the typing is done,
 since the text goes to whatever window has focus at that moment. You can start the next dictation before the
-last one is typed. They are typed in order.
+last one is typed. They are typed in order, and none is dropped for having waited. `ydotool` needs about 40 ms
+for each character, so a dictation of five minutes can take a few minutes to type, and what you say next comes
+after that. Up to 64 texts of at most 64 KiB can wait, far more than anyone says meanwhile. If a text does not
+fit, røst logs an error and does not type it.
 
-If part of a dictation could not be transcribed, røst types `[...]` in its place and logs why. If the
-microphone disappears, røst types what it heard until then and keeps trying to open it again. It cannot hear
-the wake word until the log says "Waiting for the wake word" once more.
+If a piece fails, røst logs why and types `[...]` in its place if another piece yielded text. If every piece failed or
+was empty, røst types nothing.
+
+If the microphone disappears, røst keeps the interrupted dictation only if the speech detector has
+already counted enough speech in one attempt (by default seven 32 ms frames). It keeps trying to reopen
+the microphone. It cannot hear the wake word until the log says "Waiting for the wake word" once more.
 
 Ctrl+C stops røst and drops the texts it has not started to type. A text that `ydotool` is already typing is
 finished first, so that you are not left with half of it. A second Ctrl+C exits at once, and `ydotool` can then
-go on typing on its own. If the part of røst that types or shows the text fails, røst stops listening too.
+go on typing on its own. Then a `ROST_DUMP_WAV` recording may also be left incomplete. SIGTERM works like
+Ctrl+C. While røst is starting, and in the commands that read a file, the first one exits at once.
+
+If you run røst as a systemd service, set `KillMode=mixed`, or systemd stops `ydotool` in the middle of a text
+too, and a `TimeoutStopSec` long enough for the texts you dictate.
+
+If the part of røst that types or shows the text fails, røst stops listening too.
 
 røst discards what `ydotool` prints, to keep dictated text out of the log. If the log says that `ydotool`
 failed, the check above can show its diagnostics.
@@ -158,8 +170,8 @@ Each dictation starts `ydotool type --file -` using PATH, the working directory 
 inherited by røst. Typing needs Linux `memfd_create` for stdin. Success means a clean exit and the
 shared file position reaching the end. Check the receiving window to see which letters arrived.
 If `ydotool` is not done after 10 seconds plus 80 ms per input byte, twice what it normally needs, røst takes
-it to be hanging and kills its process group. The same limit holds after Ctrl+C. Already queued keystrokes
-can still arrive. If the wait thread cannot start, restart røst to resume typing.
+it to be hanging and kills its process group, then goes on with the next text. The same limit holds after
+Ctrl+C. Already queued keystrokes can still arrive. If the wait thread cannot start, restart røst to resume typing.
 
 ## Configuration
 
@@ -194,6 +206,16 @@ Otherwise røst tries `$PULSE_RUNTIME_PATH/native`, `$XDG_RUNTIME_DIR/pulse/nati
 256-byte cookie file. Otherwise røst tries `$XDG_CONFIG_HOME/pulse/cookie`, `~/.config/pulse/cookie`
 and `~/.pulse-cookie`, then sends a zero cookie.
 
+røst reads only regular files, up to a limit: 1 MiB for the config file and for the JSON file beside a word model,
+and 16 MiB for each ONNX model. So the config cannot come from a pipe.
+
+The client uses Unix domain sockets on Linux with `SO_PASSCRED` and requires PulseAudio protocol 14 or newer.
+For addresses tagged with a machine ID, røst reads the first nonempty ID from `/etc/machine-id` or
+`/var/lib/dbus/machine-id`. If neither is readable and nonempty, it skips all tagged addresses.
+Once a socket connects, the search stops. If the handshake then fails, the error says with which socket and
+cookies, and whether the server did not answer, is too old or refused. Later sockets are tried only if the
+connection itself fails.
+
 ### Microphone and speaker
 
 ```toml
@@ -216,7 +238,12 @@ wake_sound = "wake.wav"   # played when røst hears the wake word
 sound_volume = 1.0        # 0 to 1
 ```
 
-The sound can be WAV, MP3, Ogg Vorbis, FLAC, MP4 or AAC, and up to 10 seconds long. røst listens while it plays.
+The sound can be WAV, MP3, Ogg Vorbis, FLAC, MP4 or AAC. It must fit both limits after mixing to mono,
+10 seconds and 1,920,000 samples. At 384 kHz that allows 5 seconds. The decoder skips damaged packets
+and logs them at debug level.
+
+røst tries the speaker for the first time when it hears the wake word. The server must accept the file's sample rate.
+røst listens while the sound plays and skips a new sound if the previous one is still playing.
 
 ### Wake, submit and cancel words
 
@@ -236,7 +263,8 @@ model = "my_submit_word"
 model = "my_cancel_word"
 ```
 
-The submit word ends a dictation at once, without waiting for silence. The cancel word throws away the
+The submit word ends a dictation at once, without waiting for silence, and keeps it however little you said. The
+shortest speech under [End of speech](#end-of-speech) does not apply to it. The cancel word throws away the
 dictation you are in the middle of. Neither is set up unless you configure it.
 
 `model` is the name of an openWakeWord classifier in `models_dir`, without `.onnx`. Relative paths start
@@ -254,8 +282,13 @@ field looks like a misspelled cutoff.
 Lower values trigger more easily. Zero fires on the first score after warm-up, even in silence, and cannot rise
 again until reset. This can leave submit or cancel unavailable.
 
+If two of the words use the same model, røst logs a warning. It does not start if submit and cancel do, since
+cancel wins and every dictation would be thrown away.
+
 Pause briefly, about a third of a second, before the submit word. røst then leaves it out of the text. Without
-a pause it cannot tell where the word begins, and types it too.
+a pause it cannot tell where the word begins. If everything since the last pause is longer than two seconds it
+types the word too. If it is shorter, røst takes all of it for the submit word and leaves it out, so always
+pause after something short.
 
 ### End of speech
 
@@ -268,8 +301,11 @@ min_speech_duration_ms = 250   # 7 frames of 32 ms (224 ms) after rounding down
 no_speech_timeout_ms = 5000    # go back to waiting if nobody has spoken by then
 ```
 
-These are the defaults. Silero VAD 5.0 to 6.3 work. The `silero_vad.onnx` that comes with openWakeWord is
-older and does not.
+These are the defaults. Each time is a whole number from 1 to 300000 ms, the longest dictation, and is rounded down
+to frames of 32 ms, but at least one. The log shows the times that are used. A dictation needs the shortest speech in
+one go to be kept, unless the submit word ends it.
+
+Silero VAD 5.0 to 6.3 work. The `silero_vad.onnx` that comes with openWakeWord is older and does not.
 
 ### Speech to text
 
@@ -325,7 +361,8 @@ rost probe-dictation dump.wav   # everything but the microphone and the typing
 `probe-dictation` prints when each dictation starts, is cut and ends, but not what was said. Add `--show-text`
 for the text of each piece and what would be typed.
 
-These also take recordings of your own, as 16 kHz mono WAV files with 16 bits per sample.
+These also take recordings of your own, as 16 kHz mono WAV files with 16 bits per sample. The whole recording is
+held in memory, about 230 MB for each hour.
 `RUST_LOG=debug rost` logs more.
 
 ## Thanks to

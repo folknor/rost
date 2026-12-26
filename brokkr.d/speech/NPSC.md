@@ -12,6 +12,11 @@ Ortiz, "The Norwegian Parliamentary Speech Corpus", LREC 2022 (arXiv 2201.10881)
 to 16 kHz mono and otherwise unchanged. The texts are the transcribers' verbatim `sentence_text`,
 joined with spaces.
 
+Run `npsc.sh PATH/TO/20170110-095504.wav TRUSTED_SHA256` with the lowercase SHA-256
+of the complete WAV from an independently verified copy of NPSC 1.1. We have
+no pinned digest for the sitting yet. Hashing the candidate itself would accept
+any recording with the expected name and format.
+
 The other clips here (`short`, `window`, `long`, `counting`) are synthetic English from flite; see
 `make.sh`.
 

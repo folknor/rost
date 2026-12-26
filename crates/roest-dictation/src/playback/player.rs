@@ -112,23 +112,16 @@ impl AudioPlayer {
 
 impl Drop for AudioPlayer {
     fn drop(&mut self) {
-        {
-            let mut stop = self
-                .stop
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            stop.stopping = true;
-            if let Some(socket) = stop.socket.take() {
-                socket.shutdown(Shutdown::Both).ok();
-            }
+        let mut stop = self
+            .stop
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        stop.stopping = true;
+        if let Some(socket) = stop.socket.take() {
+            socket.shutdown(Shutdown::Both).ok();
         }
-        if self
-            .thread
-            .take()
-            .is_some_and(|thread| thread.join().is_err())
-        {
-            warn!("Wake sound thread panicked");
-        }
+        // Detach on drop. Even connection setup can block in a log writer.
+        // The worker owns its data and stopping prevents socket registration.
     }
 }
 
@@ -138,31 +131,34 @@ mod tests {
     use anyhow::Result;
 
     #[test]
-    fn blocked_log_writer_leaves_stop_available() {
-        let stop = Mutex::new(PlaybackStop::default());
-        let (entered, writing) = std::sync::mpsc::channel();
-        let (release, blocked) = std::sync::mpsc::channel();
-        let blocked = Mutex::new(blocked);
-        std::thread::scope(|scope| {
-            let state = &stop;
-            scope.spawn(move || {
-                let subscriber = tracing_subscriber::fmt()
-                    .with_writer(move || {
-                        entered.send(()).expect("test is waiting");
-                        let blocked = blocked.lock().expect("one writer");
-                        blocked.recv().expect("release");
-                        std::io::sink()
-                    })
-                    .finish();
-                tracing::subscriber::with_default(subscriber, || {
-                    PlaybackStop::finish(state, || warn!("Playback failed"));
-                });
+    fn drop_does_not_wait_for_a_blocked_report() {
+        let mut player = AudioPlayer {
+            audio: Arc::from([]),
+            rate: 16000,
+            output: DeviceChoice::default(),
+            thread: None,
+            stop: Arc::default(),
+        };
+        let stop = Arc::clone(&player.stop);
+        let (entered, writing) = std::sync::mpsc::sync_channel(1);
+        let (release, blocked) = std::sync::mpsc::sync_channel(1);
+        player.thread = Some(std::thread::spawn(move || {
+            PlaybackStop::finish(&stop, || {
+                entered.send(()).expect("test waiting");
+                blocked.recv().expect("release writer");
             });
-            writing.recv().expect("log writer");
-            let available = stop.try_lock().is_ok();
-            release.send(()).expect("writer is waiting");
-            assert!(available);
+            Target::Default
+        }));
+        writing.recv().expect("report started");
+        let (done, dropped) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            drop(player);
+            done.send(()).expect("test waiting");
         });
+        let result = dropped.recv_timeout(std::time::Duration::from_secs(2));
+        release.send(()).expect("writer waiting");
+        worker.join().expect("drop thread");
+        result.expect("drop waited for reporting");
     }
 
     /// Against a real sound server, like the one in `audio::tests`.

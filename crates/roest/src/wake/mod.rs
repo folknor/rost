@@ -15,6 +15,7 @@ mod front_end;
 mod mel;
 mod threshold;
 
+pub use crate::onnx::Error as OnnxError;
 pub use crate::onnx::recognize::ModelError;
 pub use classifier::Classifier;
 pub use detector::{Detector, Score, Word};

@@ -102,5 +102,5 @@ pub fn run(args: &Args) -> Result<()> {
         pass_us,
         mel_us,
     };
-    crate::report::print(&report)
+    crate::report::print("fixed-context-beam-rows", &report)
 }

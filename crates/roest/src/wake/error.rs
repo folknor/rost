@@ -29,11 +29,7 @@ impl fmt::Display for Error {
         f.write_str(&self.message)?;
         // Like anyhow's alternate form, so `{e:#}` shows the whole chain.
         if f.alternate() {
-            let mut source = self.source.as_deref().map(|s| s as &dyn std::error::Error);
-            while let Some(cause) = source {
-                write!(f, ": {cause}")?;
-                source = cause.source();
-            }
+            crate::diagnostic::sources(self, f)?;
         }
         Ok(())
     }
@@ -64,13 +60,19 @@ impl From<crate::onnx::recognize::ModelError> for Error {
 
 impl From<std::io::Error> for Error {
     fn from(error: std::io::Error) -> Self {
-        Self::msg(error.to_string())
+        Self {
+            message: Cow::Borrowed("wake word I/O failed"),
+            source: Some(Box::new(error)),
+        }
     }
 }
 
 impl From<std::num::TryFromIntError> for Error {
     fn from(error: std::num::TryFromIntError) -> Self {
-        Self::msg(error.to_string())
+        Self {
+            message: Cow::Borrowed("invalid classifier dimension"),
+            source: Some(Box::new(error)),
+        }
     }
 }
 
@@ -120,3 +122,20 @@ macro_rules! ensure {
 }
 
 pub(crate) use {bail, ensure};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error as _;
+
+    #[test]
+    fn conversions_keep_the_original_cause_once() {
+        let io = Error::from(std::io::Error::other("read failed"));
+        assert!(io.source().expect("I/O cause").is::<std::io::Error>());
+        assert_eq!(format!("{io:#}"), "wake word I/O failed: read failed");
+        let int = Error::from(usize::try_from(-1).expect_err("negative dimension"));
+        let cause = int.source().expect("integer cause");
+        assert!(cause.is::<std::num::TryFromIntError>());
+        assert_eq!(format!("{int:#}"), format!("{int}: {cause}"));
+    }
+}

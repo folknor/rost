@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use crate::WINDOW_POSITIONS;
 use crate::error::{Error, ModelError, Result};
 use crate::kernels::{Q5_0_BLOCK, Q5_0_BLOCK_BYTES, f16_to_f32};
 use crate::mel::{FFT_SIZE, MelFilters};
@@ -16,7 +15,8 @@ use crate::vocab::{SpecialTokens, Vocab};
 const MAGIC: [u8; 4] = *b"lmgg";
 
 /// The header's type number is this times the version of the quantized formats, plus a number for
-/// the type of most matrices. The latter is not used, since every tensor states its own type.
+/// the default matrix type. The latter is not checked: every tensor states its own type, and those
+/// are. A file whose tensors all load is usable whatever its header calls them.
 const VERSION_FACTOR: u32 = 1000;
 
 /// ggml raises its version whenever the layout of a quantized format changes. q5_0 blocks of any
@@ -74,7 +74,8 @@ impl TensorType {
 /// Where a tensor is.
 struct Record {
     kind: TensorType,
-    /// As ggml orders them, the length of a row first. Ones at the end are left out.
+    /// As ggml orders them, the length of a row first. Ones at the end are left out, since ggml
+    /// pads every shape with them and whisper.cpp loads files that spell some out.
     extents: Vec<usize>,
     offset: u64,
     bytes: usize,
@@ -92,10 +93,7 @@ pub(crate) struct ModelFile<'p, R> {
 impl<'p, R: Read + Seek> ModelFile<'p, R> {
     pub fn open(input: R, path: &'p Path) -> Result<Self> {
         let mut input = Input::new(input, path)?;
-        let (dims, quantization_version) = read_header(&mut input)?;
-        let special =
-            SpecialTokens::for_vocab_size(dims.vocab).map_err(|source| input.invalid(source))?;
-        check_contexts(&dims, &special).map_err(|source| input.invalid(source))?;
+        let (dims, special, quantization_version) = read_header(&mut input)?;
         let mel_filters = read_mel_filters(&mut input, dims.mel_bins)?;
         let vocab = read_vocab(&mut input, dims.vocab, special)?;
         let mut records = HashMap::new();
@@ -131,20 +129,28 @@ impl<'p, R: Read + Seek> ModelFile<'p, R> {
             .is_some_and(|r| r.kind == TensorType::Q5_0)
     }
 
-    /// Reads the tensor `name`, which must have these extents, the length of a row first. Each can
-    /// be taken once.
-    pub(super) fn take(&mut self, name: &str, extents: &[usize]) -> Result<(TensorType, Vec<u8>)> {
-        let record = self.records.remove(name).ok_or_else(|| {
-            self.input
-                .invalid(ModelError::MissingTensor(name.to_owned()))
-        })?;
+    /// Checks the slot before reading any of its weights.
+    pub(super) fn check(&self, name: &str, extents: &[usize]) -> Result<TensorType> {
+        let record = self
+            .records
+            .get(name)
+            .ok_or_else(|| self.invalid(ModelError::MissingTensor(name.to_owned())))?;
         if record.extents != without_final_ones(extents) {
-            return Err(self.input.invalid(ModelError::TensorShape {
+            return Err(self.invalid(ModelError::TensorShape {
                 tensor: name.to_owned(),
-                found: record.extents,
+                found: record.extents.clone(),
                 expected: extents.to_vec(),
             }));
         }
+        Ok(record.kind)
+    }
+
+    /// Each checked slot can be taken once.
+    pub(super) fn take(&mut self, name: &str) -> Result<(TensorType, Vec<u8>)> {
+        let record = self
+            .records
+            .remove(name)
+            .ok_or_else(|| self.invalid(ModelError::MissingTensor(name.to_owned())))?;
         self.input.seek(record.offset)?;
         let bytes = self.input.bytes(record.bytes, name)?;
         if record.kind == TensorType::Q5_0 {
@@ -216,7 +222,7 @@ fn without_final_ones(extents: &[usize]) -> &[usize] {
 }
 
 /// The sizes, and the version of the quantized formats.
-fn read_header(input: &mut Input<'_, impl Read + Seek>) -> Result<(Dims, u32)> {
+fn read_header(input: &mut Input<'_, impl Read + Seek>) -> Result<(Dims, SpecialTokens, u32)> {
     match input.array("the header")? {
         MAGIC => {}
         [b'G', b'G', b'U', b'F'] => {
@@ -253,35 +259,8 @@ fn read_header(input: &mut Input<'_, impl Read + Seek>) -> Result<(Dims, u32)> {
         state: audio_state,
         mel_bins,
     };
-    dims.validate().map_err(|source| input.invalid(source))?;
-    Ok((dims, file_type / VERSION_FACTOR))
-}
-
-#[allow(clippy::unwrap_in_result)] // A bad file is an error, a broken contract panics.
-fn check_contexts(dims: &Dims, special: &SpecialTokens) -> std::result::Result<(), ModelError> {
-    // Live piece sizing relies on this guarantee. Supporting other contexts
-    // would require sizing pieces from the loaded model at run time.
-    // The supported vocabulary sizes determine this suffix, including
-    // both zero and the timestamp at the end of a full window.
-    assert_eq!(
-        dims.vocab - special.timestamp_begin as usize,
-        WINDOW_POSITIONS.get() + 1
-    );
-    let full = WINDOW_POSITIONS.get();
-    if dims.audio_context != full {
-        return Err(ModelError::AudioContext {
-            found: dims.audio_context,
-            expected: full,
-        });
-    }
-    let prompt = special.prefix_len();
-    if dims.text_context <= prompt {
-        return Err(ModelError::TextContext {
-            available: dims.text_context,
-            prompt,
-        });
-    }
-    Ok(())
+    let special = dims.validate().map_err(|source| input.invalid(source))?;
+    Ok((dims, special, file_type / VERSION_FACTOR))
 }
 
 fn read_mel_filters(input: &mut Input<'_, impl Read + Seek>, bins: usize) -> Result<MelFilters> {
@@ -299,8 +278,17 @@ fn read_mel_filters(input: &mut Input<'_, impl Read + Seek>, bins: usize) -> Res
         .iter()
         .map(|&bytes| f32::from_le_bytes(bytes))
         .collect();
-    MelFilters::new(bins, frequencies, weights)
-        .map_err(|error| input.invalid(ModelError::MelFilters(error)))
+    let filters = MelFilters::new(bins, frequencies, weights)
+        .map_err(|error| input.invalid(ModelError::MelFilters(error)))?;
+    // Individual silent bins are legal, but a silent bank erases every input.
+    if filters.weights().iter().all(|&weight| weight == 0.0) {
+        return Err(input.invalid(ModelError::Dimension {
+            field: "active mel bin count",
+            value: 0,
+            maximum: bins,
+        }));
+    }
+    Ok(filters)
 }
 
 /// `size` counts every token of the model. A file need not name the special ones, and most leave

@@ -29,8 +29,3 @@ report its losses.
 
 Ctrl+C now interrupts the wait for sound, but opening a microphone is synchronous. During a reopen, shutdown can wait until the
 sound server's own time limits run out.
-
-## LIS-014 - A stuck log can delay shutdown through the player
-
-`AudioPlayer::drop` in `playback/player.rs` joins its worker. The worker no longer logs while it holds the stop lock, so the
-sound stops, but a log writer that blocks still holds up the join.

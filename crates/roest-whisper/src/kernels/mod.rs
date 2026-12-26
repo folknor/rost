@@ -90,6 +90,15 @@ pub struct LayerNorm {
 impl LayerNorm {
     /// What is added to the variance. Whisper was trained with it.
     const EPSILON: f32 = 1e-5;
+
+    fn scale(variance: f32) -> f32 {
+        // An overflowing sum of squares must not turn the entire row into the bias.
+        if variance.is_finite() {
+            1.0 / (variance + Self::EPSILON).sqrt()
+        } else {
+            f32::NAN
+        }
+    }
 }
 
 /// What happens to each product once its bias is added. Doing it in the same loop spares another

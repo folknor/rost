@@ -4,12 +4,12 @@
 //! check that a file holds the network they know. `Constant` nodes stay nodes, and [`Graph::tensor`]
 //! finds a value whichever way the file stores it.
 //!
-//! Everything borrows from the bytes of the file. What the reader does not know is skipped, as
+//! Names and raw tensors borrow the file bytes. What the reader does not know is skipped, as
 //! protobuf prescribes. So a file can hold more than what is shown here, such as functions of its
 //! own that change what a node means. Who depends on that must look at the bytes.
 //!
-//! The file is trusted to be the user's own choice. Damage gives an error, and memory use follows
-//! from the bytes that are there rather than from sizes they claim.
+//! The file is trusted to be the user's own choice. Files are limited to 16 MiB.
+//! Graph vectors share a 32 MiB budget. Name indexes and decoded weights are separate.
 //!
 //! Some parts are adapted from another project. `THIRD-PARTY-NOTICES.md` in this crate has its
 //! copyright notice, and has to go along with every copy.
@@ -59,4 +59,40 @@ fn error<T>(what: impl Into<String>) -> Result<T> {
         offset: None,
         field_path: Vec::new(),
     })
+}
+
+// Installed Silero and wake networks are under 3 MiB. Bound the file and
+// the decoded graph separately: a two-byte field can create a whole node.
+pub(crate) const MAX_BYTES: usize = 16 << 20;
+const MAX_RANK: usize = 32;
+
+struct Budget {
+    base: usize,
+    left: usize,
+}
+
+impl Budget {
+    fn new(file: &[u8]) -> Self {
+        Self {
+            base: file.as_ptr().addr(),
+            left: 32 << 20,
+        }
+    }
+
+    // Charge vector capacity, including slack. Don't refund discarded
+    // fields: replacing the same message repeatedly still costs work.
+    fn push<T>(&mut self, to: &mut Vec<T>, value: T) -> Result<()> {
+        if to.len() == to.capacity() {
+            let extra = to.capacity().max(1);
+            if extra > self.left / size_of::<T>() {
+                return error("ONNX graph exceeds the allocation budget");
+            }
+            self.left -= extra * size_of::<T>();
+            if to.try_reserve_exact(extra).is_err() {
+                return error("cannot allocate ONNX graph");
+            }
+        }
+        to.push(value);
+        Ok(())
+    }
 }

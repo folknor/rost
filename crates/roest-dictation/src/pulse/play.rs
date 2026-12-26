@@ -1,11 +1,12 @@
 use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail, ensure};
-use tracing::debug;
+use anyhow::{Context, Result, ensure};
+use tracing::warn;
 
-use super::wire::{self, Channel, Command, Message, Reader, SampleSpec};
-use super::{Connection, DeviceName, SERVER_LIMIT, Target, refusal};
+use super::dispatch::{Event, Phase};
+use super::wire::{self, Channel, Command, Reader, SampleSpec};
+use super::{Connection, DeviceName, SERVER_LIMIT, Target};
 
 const PREBUFFER: Duration = Duration::from_millis(50);
 
@@ -51,9 +52,14 @@ impl Connection {
         values.u32()?; // target buffer length
         values.u32()?; // prebuffer length
         values.u32()?; // minimum request length
-        values.expect_format(spec)?;
-        values.index()?; // sink index
-        *routed_sink = values.string()?.map(DeviceName);
+        *routed_sink = values.stream_device(spec)?.map(DeviceName);
+        // A filter in front of the speaker has a name of its own, and there may
+        // be no name yet. A chime in another place is better than none.
+        if let (Target::Named(requested), Some(actual)) = (sink, &*routed_sink)
+            && requested != actual
+        {
+            warn!("The sound server plays the wake sound on {actual} instead of {requested}");
+        }
         let deadline = Instant::now()
             + SERVER_LIMIT
             + Duration::from_secs_f64(samples.len() as f64 / f64::from(rate.get()));
@@ -78,7 +84,6 @@ impl Connection {
             let (now, later) = rest.split_at(count * size_of::<f32>());
             if !now.is_empty() {
                 self.send(deadline, &wire::audio_frame(channel, now)?)?;
-                allowed = 0;
                 rest = later;
             }
             if rest.is_empty() && drain.is_none() {
@@ -88,46 +93,13 @@ impl Connection {
                     })?,
                 );
             }
-            let message = self
-                .next(deadline)?
-                .context("The sound server did not play the sound in time")?;
-            let Message::Command {
-                command,
-                sequence,
-                body,
-            } = message
-            else {
-                continue;
-            };
-            match command {
-                Command::Reply if Some(sequence) == drain => return Ok(()),
-                Command::Error if Some(sequence) == drain => return Err(refusal(&body).into()),
-                Command::PlaybackStreamKilled => bail!("The sound server ended the sound"),
-                Command::Request if drain.is_none() => {
-                    let mut values = Reader(&body);
-                    ensure!(
-                        values.channel()? == channel,
-                        "The sound server requested another playback channel"
-                    );
-                    allowed = values.u32()?;
-                }
-                Command::Request
-                | Command::Error
-                | Command::Reply
-                | Command::CreatePlaybackStream
-                | Command::CreateRecordStream
-                | Command::Auth
-                | Command::SetClientName
-                | Command::DrainPlaybackStream
-                | Command::GetSinkInfoList
-                | Command::GetSourceInfoList
-                | Command::CorkRecordStream
-                | Command::RecordStreamKilled
-                | Command::RecordStreamMoved
-                | Command::RecordStreamSuspended
-                | Command::Unknown(_) => {
-                    debug!(?command, "Ignored a message from the sound server");
-                }
+            match self
+                .next(deadline, Phase::Play(channel, drain))?
+                .context("The sound server did not play the sound in time")?
+            {
+                Event::Reply(body) => return Reader(&body).finish(),
+                Event::Credit(bytes) => allowed = bytes,
+                Event::Audio(_) => unreachable!("playback never delivers audio"),
             }
         }
     }

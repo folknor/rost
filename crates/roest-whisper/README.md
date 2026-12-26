@@ -25,6 +25,12 @@ The same holds for each decoder cross-attention key and value pair, even with `W
 Groups may differ across layers, and f16 and f32 can mix within a group.
 **Other quantizations, such as q5_1 and q8_0, do not load.**
 
+Loading checks the whole file and refuses what the engine cannot use: a vocabulary size that no
+Whisper model has, an audio context other than 30 seconds, a text context too short for the prompt,
+tensors that are missing, extra, of another shape or with values that are not finite, text tokens
+without text, and a filter bank that is zero everywhere. What each tensor says about its type
+decides. The default type in the file's header is not used.
+
 - For Norwegian, [nb-whisper](https://huggingface.co/NbAiLab/nb-whisper-small) from the National Library of
   Norway: `ggml-model-q5_0.bin`. The engine is developed and tested with these models, mostly
   small and medium.
@@ -88,6 +94,9 @@ them against the model once. Keep the result and use it for every clip, on the e
 
 An `Engine` can be shared between threads. `Cancel::when` stops a transcription early.
 
+If a computation overflows, a transcription fails with `Error::NonFiniteAudio` or `Error::Scores`
+rather than give made-up text. The engine can be used again after that.
+
 An error does not repeat its cause in its own text. Print the whole chain of `source()`, or you will not see
 why a model file was refused.
 
@@ -132,6 +141,10 @@ tell. Linux uses the loading thread's affinity mask and caps the count at the pa
 reported by Rust's `available_parallelism`, which can reflect a CPU quota.
 `EngineOptions` sets the threads and the kernels. Choosing lower kernels does not make a build with
 `target-cpu=native` safe on an older CPU: build for the oldest CPU you intend to run on.
+Every CPU that can run an engine thread must support the build baseline and the selected kernels.
+Hosts embedding the engine must keep the default floating-point environment on those threads,
+including round to nearest with ties to even and gradual underflow. On x86 leave both flush-to-zero
+and denormals-are-zero disabled.
 
 ## License
 

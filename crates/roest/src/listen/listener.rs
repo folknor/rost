@@ -105,8 +105,9 @@ enum Mode {
 /// - The words hear the unfinished frame before [`WordObservation::Reset`].
 ///   A final wake is reported but starts nothing since no audio follows it
 ///   before the gap. Cancel and submit still end an active recording, in
-///   that order of priority. After reset each word needs fresh audio to
-///   fill its window, which typically takes about two seconds.
+///   that order of priority. Submit keeps the recording however short the
+///   speech in it is. After reset each word needs fresh audio to fill its
+///   window, which typically takes about two seconds.
 /// - Otherwise a recording is kept if it had enough speech in its
 ///   whole frames, and then ends with the samples of the unfinished frame,
 ///   which the VAD never judges. An unfinished frame never continues after the gap.

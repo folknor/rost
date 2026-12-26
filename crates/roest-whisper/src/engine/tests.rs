@@ -558,10 +558,14 @@ fn a_clip_remembers_the_last_completed_preview_of_one_start_and_engine() {
 
     // Neither a clip without a window nor a preview that is stopped takes them away, also not one
     // stopped after its first window.
-    first
-        .preview(&clip, 0..Frames::new(10).samples(), &previews, cancel)
-        .expect("too short");
-    assert_eq!(words(&first, 0), kept);
+    let ten = Frames::new(10).samples();
+    for range in [0..ten, 512..512, 512..512 + ten] {
+        let report = first
+            .preview(&clip, range, &previews, cancel)
+            .expect("too short");
+        assert!(report.windows.is_empty());
+        assert_eq!(words(&first, 0), kept);
+    }
     let short = prepare(&first, AudioContext::Fixed(20.try_into().expect("length")));
     let mut stops = 0;
     loop {

@@ -23,6 +23,16 @@ The three crates share one version. Before 1.0 the API can change in any release
   it used to wrap.
 - A very long prompt is refused much faster.
 - The engine no longer requires 64-bit atomics. No such target has been tested.
+- A character or a space at a timestamp is no longer lost or damaged when a text is cut into segments. A split
+  character belongs to the segment where it begins. Spaces go with the next words, or with the last ones. This
+  can change the text and which candidate wins.
+- A replacement character that the model wrote itself is kept. Only a character cut off at the end is left out.
+- `Error::NonFiniteAudio` is new: an overflow in the encoder is an error, no longer ordinary audio or silence.
+- Layer normalization keeps small differences in rows with a large common offset. This can change words in rare close cases.
+- The loader refuses a file with empty text tokens, other than the one old slot that multilingual models have, and
+  a filter bank that is zero everywhere. That one old slot is never written. A text context as long as the prompt,
+  which leaves room for one token, is accepted.
+- A preview without audio for a window no longer makes the next one forget its words.
 
 ### roest
 
@@ -46,6 +56,20 @@ The three crates share one version. Before 1.0 the API can change in any release
 - `Silero::file_fingerprint` returns a `vad::FileFingerprint`, no longer a `u64`. It and `Fingerprint` print as 16
   hexadecimal digits.
 - `wake::ThresholdSource::load` also returns the path of the JSON file it looked for.
+- `live::Snapshot` has `tentative_gaps`, where words are missing because a preview was passed over, and
+  `tentative_with` to mark them. Live text is also given when all there is to show is a gap.
+- When live text goes on to a new window, it keeps what was shown rather than a correction nobody confirmed.
+- A recording that reaches its longest length without enough speech is dropped as `Dropped::NoSpeech`. A submit
+  word still keeps speech of any length.
+- `vad::EndpointOptions::effective` gives the times as they are used, in whole detector frames.
+- `listen::Words` takes any type, and `Words::try_map` loads each word with its role.
+- Files are read up to a limit, and only regular ones: 16 MiB for ONNX models, also from memory, and 1 MiB for the
+  JSON file. `wav::read` and `wav::parse` give at most 512 MiB of samples, a little over two hours, with the new
+  `WavError::TooLarge` beyond that. `wav::read_with_limit` takes another limit. `input::read` is the same reader.
+- Model errors no longer have their cause in their own text, but as `source`. `{:#}` prints both, and so does the
+  new `diagnostic::chain`. `diagnostic::name` and `diagnostic::path` fit foreign names on one line. ONNX errors
+  say which tensor and where in the file.
+- `wav::WriteFailure` has both errors when a failed recording could not be repaired either.
 
 ### roest-dictation
 
@@ -67,6 +91,19 @@ The three crates share one version. Before 1.0 the API can change in any release
 - A microphone that opens but gives no whole frame of sound counts as lost, and is not reopened without a pause.
   Ctrl+C no longer waits for it.
 - Up to 32 ms of sound right before an interruption is no longer lost when røst is behind.
+- SIGTERM stops røst in an orderly way, like Ctrl+C. While røst starts, and in the commands that read a file,
+  either exits at once. A forced exit is by the signal itself, which a service manager takes for a clean stop.
+- The next text is typed after an `ydotool` that hung, no longer lost to the wait for it to go away. At most 64
+  finished texts wait to be typed.
+- A command whose output cannot be written, such as into a closed pipe, says so and fails. It used to panic.
+- Times in `[vad]` can be at most 300000 ms. The log shows the times that are used, in whole frames.
+- røst warns if two words use the same model, and does not start if submit and cancel do.
+- The config file must be a regular file of at most 1 MiB, no longer a pipe.
+- `transcribe` and the `probe-` commands take recordings of any length that fits in a WAV file.
+- A gap or an unknown flag in the sound server's stream ends the recording. One device with an odd name or
+  description no longer hides the others. The log says why a login to the sound server failed.
+- A wake sound that the server plays on another speaker than the chosen one is logged.
+- `live-test` marks words that are missing from the live text, and draws nothing in a terminal of one or two columns.
 
 ## 0.1.0 - 2026-12-22
 

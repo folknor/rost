@@ -15,6 +15,18 @@ pub enum CacheFormat {
     Bf16,
 }
 
+impl CacheFormat {
+    /// Check the actual projection, excluding padding and old positions.
+    /// At the midpoint between the last finite bf16 and infinity, ties round up.
+    pub(in crate::kernels) fn keeps_finite(self, row: &[f32]) -> bool {
+        let limit = match self {
+            Self::F32 => f32::INFINITY,
+            Self::Bf16 => f32::from_bits(0x7f7f_8000),
+        };
+        row.iter().fold(true, |ok, x| ok & (x.abs() < limit))
+    }
+}
+
 /// One layer of decoder cross-attention, replaced for each encoded window.
 #[derive(Debug)]
 pub struct AudioCache(Cache<AudioData>);
@@ -24,6 +36,15 @@ enum AudioData {
     Floats(Buffer),
     Rounded(Buffer),
     Bf16(Vec<Bf16Line>),
+}
+
+impl AudioData {
+    fn format(&self) -> CacheFormat {
+        match self {
+            Self::Floats(_) => CacheFormat::F32,
+            Self::Rounded(_) | Self::Bf16(_) => CacheFormat::Bf16,
+        }
+    }
 }
 
 impl Storage for AudioData {
@@ -82,13 +103,13 @@ impl AudioCache {
     }
 
     pub(crate) fn fits(&self, compute: &Compute, request: CacheShape, format: CacheFormat) -> bool {
-        let stored = match self.0.data {
-            AudioData::Floats(_) => CacheFormat::F32,
-            AudioData::Rounded(_) | AudioData::Bf16(_) => CacheFormat::Bf16,
-        };
         self.0.shape.fits(compute, request)
             && self.0.capacity >= request.capacity
-            && stored == format
+            && self.format() == format
+    }
+
+    pub(in crate::kernels) fn format(&self) -> CacheFormat {
+        self.0.data.format()
     }
 
     pub(in crate::kernels) fn shape(&self) -> Shape {
@@ -130,13 +151,14 @@ impl AudioCache {
     }
 
     /// Give each worker one head across every chunk. No layer is visible
-    /// until all the workers have returned.
+    /// until all the workers have returned with finite projections.
+    #[must_use]
     pub(in crate::kernels) fn write_heads(
         caches: &mut [Self],
         count: usize,
         pool: &Pool,
         project: impl Fn(usize, &mut AudioHead<'_>) + Sync,
-    ) {
+    ) -> bool {
         let mut writes: Vec<_> = caches
             .iter_mut()
             .map(|cache| cache.0.begin(0, count))
@@ -146,9 +168,13 @@ impl AudioCache {
             write.split_heads(&mut heads);
         }
         pool.for_each_chunk(&mut heads, 1, &|i, dst| project(i, &mut dst[0]));
+        if !heads.iter().all(|head| head.finite) {
+            return false;
+        }
         for write in writes {
             write.commit();
         }
+        true
     }
 }
 
@@ -156,10 +182,13 @@ impl Write<'_, AudioData> {
     fn split_heads<'a>(&'a mut self, out: &mut Vec<AudioHead<'a>>) {
         let shape = self.cache.shape;
         assert_eq!(shape.layout, Layout::Panels);
+        let format = self.cache.data.format();
         let chunks = shape.chunks(self.end);
         let first = out.len();
         out.extend((0..shape.heads).map(|_| AudioHead {
             shape,
+            format,
+            finite: true,
             chunks: Vec::with_capacity(chunks),
         }));
         let heads = &mut out[first..];
@@ -188,6 +217,8 @@ impl Write<'_, AudioData> {
 
 pub(in crate::kernels) struct AudioHead<'a> {
     shape: Shape,
+    format: CacheFormat,
+    finite: bool,
     chunks: Vec<Head<'a>>,
 }
 
@@ -201,6 +232,7 @@ impl AudioHead<'_> {
         row: &[f32],
     ) {
         let slot = self.shape.slot(position);
+        self.finite &= self.format.keeps_finite(row);
         self.chunks[slot.chunk].write(self.shape, slot.lane, col, key, row);
     }
 }

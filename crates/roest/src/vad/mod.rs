@@ -25,6 +25,7 @@ mod network;
 pub mod policy;
 mod silero;
 
+pub use crate::onnx::Error as OnnxError;
 pub use crate::onnx::recognize::{Fingerprint, KnownNetwork, ModelError};
 pub use error::{Error, FrameError, OptionError, Result};
 pub use frame::{FrameBuffer, Frames};

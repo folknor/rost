@@ -10,6 +10,7 @@ mod tests;
 use std::path::Path;
 
 use super::{Classifier, Dense, Hidden, Network};
+use crate::diagnostic::name as label;
 use crate::onnx::recognize::finite_weight;
 use crate::onnx::{Graph, Model, Node, Tensor, Value};
 use crate::wake::error::{Context, Result, bail, ensure};
@@ -18,10 +19,10 @@ use crate::wake::{DIM, file};
 impl Classifier {
     /// Load a word classifier from its ONNX file.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        Self::read(&file::read(path)?).with_context(|| format!("Cannot parse {}", path.display()))
+        file::load(path.as_ref(), Self::read)
     }
 
+    /// Read up to 16 MiB of ONNX data from memory.
     pub fn read(file: &[u8]) -> Result<Self> {
         Self::from_model(&Model::read(file)?)
     }
@@ -88,9 +89,10 @@ impl<'a> Reader<'a> {
             .with_context(|| format!("missing {op} in classifier"))?;
         ensure!(
             n.op == op && n.inputs.len() == inputs.len() + extra && n.inputs.starts_with(inputs),
-            "unsupported classifier at {:?} ({}), expected {op} following {inputs:?}",
-            n.name,
-            n.op
+            "unsupported classifier at {} ({}), expected {op} following {:?}",
+            label(n.name),
+            label(n.op),
+            inputs.iter().map(|input| label(input)).collect::<Vec<_>>()
         );
         Ok(n)
     }
@@ -104,7 +106,7 @@ impl<'a> Reader<'a> {
             .get(name)
             .copied()
             .flatten()
-            .with_context(|| format!("missing classifier tensor {name:?}"))
+            .with_context(|| format!("missing classifier tensor {}", label(name)))
     }
 
     fn weights(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
@@ -127,7 +129,7 @@ impl<'a> Reader<'a> {
             let n = self.take("Reshape", &[input], 1)?;
             let tensor = self.tensor(n.inputs[1])?;
             ensure!(tensor.shape == [2], "expected a two-element shape vector");
-            let shape = tensor.ints()?;
+            let shape = tensor.ints(n.inputs[1])?;
             let &[1 | -1, columns] = shape.as_slice() else {
                 bail!("unsupported classifier input shape")
             };
@@ -158,24 +160,26 @@ impl<'a> Reader<'a> {
                         | ("transA", Value::Int(0))
                         | ("transB", Value::Int(0 | 1))
                 ),
-                "unsupported Gemm attribute {a:?}"
+                "unsupported Gemm attribute {}",
+                label(a.name)
             );
         }
         let transpose = n.attribute("transB") == Some(&Value::Int(1));
         let name = n.inputs[1];
         let shape = &self.tensor(name)?.shape;
         let &[a, b] = shape.as_slice() else {
-            bail!("expected a matrix for {name}")
+            bail!("expected a matrix for {}", label(name))
         };
         let (inputs, outputs) = if transpose { (b, a) } else { (a, b) };
         ensure!(
             inputs == expected && outputs > 0,
-            "wrong matrix dimensions for {name}"
+            "wrong matrix dimensions for {}: got {shape:?}, expected {expected} inputs",
+            label(name)
         );
         let mut weights = self.weights(name, shape)?;
         if transpose {
             let raw = weights;
-            weights = vec![0.; raw.len()];
+            weights = zeros(raw.len())?;
             for (i, row) in weights.chunks_exact_mut(outputs).enumerate() {
                 for (j, w) in row.iter_mut().enumerate() {
                     *w = raw[j * inputs + i];
@@ -245,7 +249,7 @@ impl<'a> Reader<'a> {
         let layer = Hidden {
             dense,
             epsilon,
-            values: vec![0.; size],
+            values: zeros(size)?,
             gain: self.weights(gain, &[size])?,
             offset: self.weights(offset, &[size])?,
         };
@@ -257,4 +261,13 @@ impl<'a> Reader<'a> {
         let add = self.take("Add", &[mul.outputs[0]], 1)?;
         Ok((mul.inputs[1], add.inputs[1], add.outputs[0]))
     }
+}
+
+fn zeros(len: usize) -> Result<Vec<f32>> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(len)
+        .context("cannot allocate classifier layer")?;
+    values.resize(len, 0.0);
+    Ok(values)
 }

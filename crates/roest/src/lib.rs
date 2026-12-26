@@ -52,7 +52,8 @@
     doc = "- `wav`: reads and writes 16 kHz mono PCM-16 WAV files."
 )]
 //!
-//! [`audio`] says what audio they all take, 16 kHz mono, and is there with any of them. The crate
+//! [`audio`] says what audio they all take, 16 kHz mono, and is there with any of them. So are
+//! [`input`], for files read up to a limit, and [`diagnostic`], for errors and names in one line. The crate
 //! opens no microphone and has no models in it. The [readme](https://crates.io/crates/roest) says
 //! which model files to download, and has an example of a clip, a file and a microphone.
 //!
@@ -61,6 +62,9 @@
 //!
 //! Some parts are adapted from other projects. `THIRD-PARTY-NOTICES.md` in this crate lists them with
 //! their copyright notices, and has to go along with every copy.
+
+// What a program prints is its own business. Observers and errors carry what there is to say.
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
 /// The examples in the crate's readme, compiled as doctests where every feature they use is on.
 /// Gating each example instead would show, since crates.io does not hide a doctest's hidden lines.
@@ -83,7 +87,9 @@ mod probability;
 pub use probability::Probability;
 
 pub mod audio;
+pub mod diagnostic;
 mod digest;
+pub mod input;
 pub use digest::fnv1a;
 
 /// The speech-to-text engine. Its types are part of this crate's API, so use them from here to

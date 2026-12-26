@@ -34,12 +34,14 @@ impl Recording {
         &self.boundary
     }
 
-    /// Enough speech to keep an interrupted dictation after a wake word.
+    /// Enough speech to keep a dictation after a wake word when nobody asked for it to be kept.
     pub(crate) fn qualified(&self) -> bool {
         self.endpointer.as_ref().is_some_and(Endpointer::qualified)
     }
 
-    /// Cancel wins even when both words rise on the same embedding.
+    /// Cancel wins even when both words rise on the same embedding. Submit
+    /// asks for whatever was said, so it keeps speech of any length. If there
+    /// was none, the piece is quiet and has no text.
     pub(super) fn command(&mut self, heard: Heard) -> Option<Result<Kept, Dropped>> {
         if heard.cancel {
             Some(Err(Dropped::CancelWord))
@@ -68,6 +70,7 @@ impl Recording {
         let outcome = match end {
             None => return Progress::Continued(self.boundary.cut()),
             Some(End::Silence) => Ok(Kept::Silence),
+            Some(End::Limit) if !self.qualified() => Err(Dropped::NoSpeech),
             Some(End::Limit) => Ok(Kept::Limit),
             Some(End::Fault) if self.qualified() => Ok(Kept::VadFault),
             Some(End::Fault) => Err(Dropped::VadFault),

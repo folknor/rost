@@ -4,9 +4,10 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use roest::Probability;
-use roest::listen::{Classification, Roles, WakeWords, Word, WordObservation, Words};
+use roest::diagnostic;
+use roest::listen::{Classification, Role, Roles, WakeWords, Word, WordObservation};
 use roest::wake::{Classifier, FrontEnd, ThresholdSource};
 use serde::{Deserialize, Deserializer};
 use tracing::{debug, info, warn};
@@ -14,27 +15,57 @@ use tracing::{debug, info, warn};
 use crate::config::{WordConfig, WordsConfig};
 
 pub fn load(config: &WordsConfig) -> Result<WakeWords> {
-    info!(path = %config.models_dir.display(), "Loading embedding models");
+    info!(path = %diagnostic::path(&config.models_dir), "Loading embedding models");
     let front_end = FrontEnd::load(&config.models_dir)?;
-    let load_word = |word| load_classifier(word, &config.models_dir);
-    let words = Words {
-        wake: load_word(&config.wake)?,
-        submit: config.submit.as_ref().map(load_word).transpose()?,
-        cancel: config.cancel.as_ref().map(load_word).transpose()?,
-    };
+    let mut seen = BTreeMap::new();
+    let words = config.classifiers().try_map(|role, word| {
+        let path = word.path_in(&config.models_dir);
+        if let Some(previous) = repeated_model(&mut seen, role, &path) {
+            // Cancel wins over submit, so this pair would throw away every
+            // dictation that the user asks to keep. Other pairs can make sense,
+            // such as one word that both starts and ends a dictation.
+            ensure!(
+                (previous, role) != (Role::Submit, Role::Cancel),
+                "[words.submit] and [words.cancel] use the same classifier, so submitting would \
+                 always throw the dictation away"
+            );
+            warn!(
+                role = role.as_str(),
+                previous_role = previous.as_str(),
+                path = %diagnostic::path(&path),
+                "Two roles use the same classifier"
+            );
+        }
+        load_classifier(role.as_str(), word, &path).with_context(|| {
+            format!(
+                "Failed to load [words.{}] from {}",
+                role.as_str(),
+                diagnostic::path(&path)
+            )
+        })
+    })?;
     Ok(WakeWords::new(front_end, words))
 }
 
-fn load_classifier(config: &WordConfig, models_dir: &std::path::Path) -> Result<Word> {
-    let path = config.path_in(models_dir);
-    let classifier = Classifier::load(&path)?;
-    let (source, manifest) = ThresholdSource::load(&path, config.threshold, manifest_cutoff)?;
+fn repeated_model(
+    seen: &mut BTreeMap<std::path::PathBuf, Role>,
+    role: Role,
+    path: &std::path::Path,
+) -> Option<Role> {
+    let identity = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    seen.insert(identity, role)
+}
+
+fn load_classifier(role: &str, config: &WordConfig, path: &std::path::Path) -> Result<Word> {
+    let classifier = Classifier::load(path)?;
+    let (source, manifest) = ThresholdSource::load(path, config.threshold, manifest_cutoff)?;
     if let ThresholdSource::Manifest(cutoff) = source
         && let Some(configured) = config.threshold
         && configured != cutoff
     {
         warn!(
-            manifest = %manifest.display(),
+            role,
+            manifest = %diagnostic::path(&manifest),
             configured_threshold = configured.get(),
             probability_cutoff = cutoff.get(),
             "Manifest cutoff overrides configured word threshold"
@@ -42,6 +73,7 @@ fn load_classifier(config: &WordConfig, models_dir: &std::path::Path) -> Result<
     }
     let word = Word::new(config.model.clone(), classifier, source.value());
     info!(
+        role,
         classifier_window = word.window(),
         threshold = word.threshold().get(),
         threshold_source = match source {
@@ -49,10 +81,10 @@ fn load_classifier(config: &WordConfig, models_dir: &std::path::Path) -> Result<
             ThresholdSource::Configured(_) => "config",
             ThresholdSource::Default => "default",
         },
-        manifest = %manifest.display(),
+        manifest = %diagnostic::path(&manifest),
         model = &*config.model,
-        path = %path.display(),
-        "Wake word detector loaded"
+        path = %diagnostic::path(path),
+        "Word detector loaded"
     );
     Ok(word)
 }
@@ -172,7 +204,7 @@ impl WordDiag {
             classifications = self.stats.classifications,
             threshold = self.threshold.get(),
             window_samples,
-            "Wake word diag"
+            "Word detector diag"
         );
         std::mem::take(&mut self.stats).failures
     }
@@ -315,9 +347,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn each_chunk_accounts_for_its_own_failures() {
-        use roest::listen::Role;
+    fn repeated_models_include_relative_aliases() -> Result<()> {
+        let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let path = folder.path().join("word.onnx");
+        std::fs::write(&path, [])?;
+        let mut seen = BTreeMap::new();
+        assert_eq!(repeated_model(&mut seen, Role::Wake, &path), None);
+        let alias = folder.path().join("./word.onnx");
+        assert_eq!(
+            repeated_model(&mut seen, Role::Submit, &alias),
+            Some(Role::Wake)
+        );
+        assert_eq!(
+            repeated_model(&mut seen, Role::Cancel, &path),
+            Some(Role::Submit)
+        );
+        Ok(())
+    }
 
+    #[test]
+    fn each_chunk_accounts_for_its_own_failures() {
         let mut diag = WakeDiag::default();
         diag.words.cancel = Some(WordDiag {
             model: "cancel".into(),

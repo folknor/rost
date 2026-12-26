@@ -54,8 +54,8 @@ impl std::error::Error for MatrixError {}
 /// exact. Only the rounding of the scales and of the sum over the blocks may differ between kernels.
 ///
 /// A block whose largest value is below [`Self::SMALLEST_ACTIVATION`] counts as zero, so that no
-/// scale underflows. Activations above [`Self::LARGEST_ACTIVATION`], which no working model
-/// produces, and those that are not numbers give an unspecified result.
+/// scale underflows. A nonfinite activation makes the block scale NaN. For finite activations
+/// above [`Self::LARGEST_ACTIVATION`] the result is unspecified.
 #[derive(Debug)]
 pub struct Matrix {
     rows: usize,
@@ -118,6 +118,13 @@ pub(super) struct Packed {
 const _: () = assert!(size_of::<Packed>() == GROUP * BLOCK_BYTES);
 
 impl Matrix {
+    // Maxima can skip NaNs and integer conversion loses them. Carry the failure
+    // in the scale instead, even for a dot product with all zero weights.
+    #[inline(always)]
+    pub(super) fn finite_block(block: &[f32; BLOCK]) -> bool {
+        block.iter().fold(true, |ok, x| ok & x.is_finite())
+    }
+
     /// See the note on q5_0 above.
     pub const SMALLEST_ACTIVATION: f32 = 1e-30;
 

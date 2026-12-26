@@ -15,6 +15,7 @@ use super::align::{Counts, Reference};
 use crate::cli::{self, Cache, Switch, Tail};
 use crate::corpus::{self, Clip};
 use crate::live::complete_text;
+use crate::out::say;
 use crate::report;
 
 #[derive(clap::Args)]
@@ -148,11 +149,11 @@ fn items(args: &Args, clips: &[Clip]) -> Result<Vec<Item>> {
     for &seconds in &args.join {
         let length = cli::sample_count(seconds)?;
         let matching = joined(&spoken, length)?;
-        println!(
+        say!(
             "Join {seconds} s ({length} samples): {} of {} starts fit",
             matching.len(),
             spoken.len()
-        );
+        )?;
         ensure!(!matching.is_empty(), "no joins fit {seconds} s");
         items.extend(matching);
     }
@@ -178,30 +179,33 @@ fn run_options(args: &Args, prompt: Option<Prompt>, language: Language) -> Trans
 }
 
 impl Counts {
-    fn print(self, label: &str) {
-        println!(
+    fn print(self, label: &str) -> Result<()> {
+        say!(
             "{label}: {} wrong, {} missing, {} invented",
-            self.wrong, self.missing, self.invented
-        );
+            self.wrong,
+            self.missing,
+            self.invented
+        )
     }
 }
 
-fn print_comparison(show: bool, prompt: &str, answer: &str, transcript: &str) {
+fn print_comparison(show: bool, prompt: &str, answer: &str, transcript: &str) -> Result<()> {
     if show {
-        println!("  Prompt: {prompt:?}\n  Answer: {answer:?}\n  Transcript: {transcript:?}");
+        say!("  Prompt: {prompt:?}\n  Answer: {answer:?}\n  Transcript: {transcript:?}")?;
     }
+    Ok(())
 }
 
 pub fn run(args: &Args) -> Result<()> {
     let key = corpus::load(&args.folder)?;
-    println!("Language: {}", key.language);
-    println!(
+    say!("Language: {}", key.language)?;
+    say!(
         "Beam {}, fallback {}, audio cache {}, margin {}",
         args.beam,
         name(&args.fallback),
         name(&args.audio_cache),
         args.margin
-    );
+    )?;
     // Verify once and reuse the decoded corpus across every model and prompt.
     let clips = items(args, &key.clips)?;
     let tails: Vec<_> = if args.tail.is_empty() {
@@ -218,23 +222,23 @@ pub fn run(args: &Args) -> Result<()> {
         args.prompt.iter().map(|text| Prompt::new(text)).collect()
     };
     for model in &args.model {
-        println!("\nModel: {}", model.display());
+        say!("\nModel: {}", model.display())?;
         let options = EngineOptions {
             audio_cache: args.audio_cache.into(),
             ..EngineOptions::default()
         };
         let mut engine = Arc::new(Engine::load(model, &options)?);
-        println!("Whisper compute {}", report::compute(&engine));
+        say!("Whisper compute {}", report::compute(&engine))?;
         for ((index, prompt), tail) in prompts
             .iter()
             .enumerate()
             .flat_map(|entry| tails.iter().map(move |tail| (entry, tail)))
         {
-            println!("\nPrompt {}", index + 1);
+            say!("\nPrompt {}", index + 1)?;
             if let Some(tail) = tail {
                 // The decoders of the run before are gone, and with them the other owners.
                 tail.set(Arc::get_mut(&mut engine).context("the engine is still in use")?);
-                println!("Tail: {}", name(tail));
+                say!("Tail: {}", name(tail))?;
             }
             let mut total = Counts::default();
             let engine = &engine;
@@ -251,16 +255,16 @@ pub fn run(args: &Args) -> Result<()> {
                 let transcript = transcribe(engine, &how, &item.samples)
                     .with_context(|| format!("cannot transcribe {}", item.name))?;
                 let counts = item.reference.score(&transcript);
-                counts.print(&item.name);
+                counts.print(&item.name)?;
                 print_comparison(
                     args.show_text,
                     prompt.as_ref().map_or("", Prompt::as_str),
                     &item.answer,
                     &transcript,
-                );
+                )?;
                 total += counts;
             }
-            total.print(&format!("Total ({} clips)", clips.len()));
+            total.print(&format!("Total ({} clips)", clips.len()))?;
         }
     }
     Ok(())
@@ -350,7 +354,7 @@ mod tests {
             return;
         }
         let marker = "SPEECH_MARKER";
-        print_comparison(false, marker, marker, marker);
+        print_comparison(false, marker, marker, marker).expect("nothing printed");
     }
 
     #[test]

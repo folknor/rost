@@ -71,6 +71,7 @@ impl fmt::Display for Kept {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dropped {
     CancelWord,
+    /// Too little speech in one go, at the timeout or at the maximum length.
     NoSpeech,
     VadFault,
     AudioLost(Lost),

@@ -35,12 +35,27 @@ pub struct EndpointOptions {
     /// there is no attempt, or as soon as it lapses without qualifying.
     /// A simultaneous fault wins over this timeout, which wins over the cap.
     pub no_speech_timeout: Duration,
-    /// The recording ends here whatever is in it.
-    /// This cap can end a recording before the no-speech timeout.
+    /// The recording ends here whatever is in it. A listener then keeps it
+    /// only if some attempt had `min_speech`. This cap can end a recording before the no-speech timeout.
     ///
     /// Without it, a noise that the detector takes for speech would keep a
     /// recording open for good. A listener starts no dictation meanwhile.
     pub max: Duration,
+}
+
+impl EndpointOptions {
+    /// Effective times on the detector clock. Keep the established whole-frame
+    /// counts for speech, silence and onset. The cap must never round up
+    /// beyond the requested length except for the one-frame minimum.
+    pub fn effective(self) -> Self {
+        Self {
+            threshold: self.threshold,
+            silence: at_least_one(self.silence).duration(),
+            min_speech: at_least_one(self.min_speech).duration(),
+            no_speech_timeout: at_least_one(self.no_speech_timeout).duration(),
+            max: at_least_one(self.max).duration(),
+        }
+    }
 }
 
 /// A dictation after a wake word, as `rost` records it.

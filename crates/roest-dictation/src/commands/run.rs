@@ -1,13 +1,13 @@
 use std::path::PathBuf;
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use roest::live::{Dictation, Source};
 use tracing::info;
 
-use crate::{Stop, audio, config, env, listener, output, playback, set_ctrlc_handler, stt};
+use crate::{Stop, audio, config, env, listener, output, playback, stt};
 
-pub(crate) fn run(config: &config::Config) -> Result<()> {
+pub(crate) fn run(config: &config::Config, stop: &Stop) -> Result<()> {
     let sound = config.audio()?;
     let listen = config.listen()?;
     let stt = config.stt()?;
@@ -21,20 +21,18 @@ pub(crate) fn run(config: &config::Config) -> Result<()> {
 
     let wake_sound = wake_sound(sound)?;
 
-    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown = &stop.shutdown;
     // Nothing shows the text before it is typed, so no previews.
     let decoders = stt::decoders(stt, false).context("Failed to initialize STT")?;
     let (dictation, updates) = Dictation::start(
         Source::Listener(listener),
         decoders,
-        stt::settings(Arc::clone(&shutdown)),
+        stt::settings(Arc::clone(shutdown)),
     );
-    let stop = Stop::new(Arc::clone(&shutdown));
-    set_ctrlc_handler(stop.clone())?;
-    let output = output::spawn(updates, wake_sound, stop)?;
+    let output = output::spawn(updates, wake_sound, stop.clone())?;
 
     info!("Press Ctrl+C to exit");
-    let result = crate::capture(sound.input_device.clone(), dictation, &shutdown, dump);
+    let result = crate::capture(sound.input_device.clone(), dictation, shutdown, dump);
     output
         .join()
         .map_err(|_| anyhow::anyhow!("The output thread panicked"))??;

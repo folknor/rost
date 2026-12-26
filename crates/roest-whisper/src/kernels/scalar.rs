@@ -62,6 +62,12 @@ impl ScalarProduct<'_> {
 pub(super) fn quantize(row: &[f32]) -> impl Iterator<Item = Block> + '_ {
     let (blocks, _) = row.as_chunks::<BLOCK>();
     blocks.iter().map(|block| {
+        if !Matrix::finite_block(block) {
+            return Block {
+                scale: f32::NAN,
+                weights: [0; BLOCK],
+            };
+        }
         let largest = block.iter().fold(0.0f32, |max, x| max.max(x.abs()));
         if largest < Matrix::SMALLEST_ACTIVATION {
             return Block {
@@ -110,12 +116,16 @@ pub(super) fn layer_norm(norm: &LayerNorm, x: &[f32], out: &mut [f32]) {
     // At most a few thousand, so the conversion is exact.
     #[allow(clippy::cast_precision_loss)]
     let count = x.len() as f32;
-    let mean = x.iter().sum::<f32>() / count;
-    let variance = x.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / count;
-    let scale = 1.0 / (variance + LayerNorm::EPSILON).sqrt();
+    // Keep the mean relative to the first value even during subtraction.
+    // Adding the offset back would lose differences smaller than one ULP of it.
+    let shifted = |v: &f32| v - x[0];
+    let mean = x.iter().map(shifted).sum::<f32>() / count;
+    let centered = |v: &f32| shifted(v) - mean;
+    let variance = x.iter().map(centered).map(|v| v * v).sum::<f32>() / count;
+    let scale = LayerNorm::scale(variance);
     let weights = norm.gain.iter().zip(&norm.bias);
     for ((out, x), (gain, bias)) in out.iter_mut().zip(x).zip(weights) {
-        *out = (x - mean) * scale * gain + bias;
+        *out = centered(x) * scale * gain + bias;
     }
 }
 

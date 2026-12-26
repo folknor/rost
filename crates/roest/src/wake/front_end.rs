@@ -30,24 +30,26 @@ impl FrontEnd {
     /// Load [`MEL_FILE`] and [`ENCODER_FILE`] from a model directory.
     pub fn load(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref();
-        let mel = file::read(&dir.join(MEL_FILE))?;
-        let encoder = file::read(&dir.join(ENCODER_FILE))?;
-        Self::parse(dir, &mel, &encoder)
+        Ok(Self::new(
+            file::load(&dir.join(MEL_FILE), Mel::read)?,
+            file::load(&dir.join(ENCODER_FILE), Encoder::read)?,
+        ))
     }
 
-    /// Load the two models from the contents of their ONNX files.
+    /// Load the two models from ONNX files of up to 16 MiB each.
     pub fn from_bytes(mel: &[u8], encoder: &[u8]) -> Result<Self> {
-        Self::parse(Path::new(""), mel, encoder)
+        Ok(Self::new(
+            Mel::read(mel).with_context(|| format!("Cannot parse {MEL_FILE}"))?,
+            Encoder::read(encoder).with_context(|| format!("Cannot parse {ENCODER_FILE}"))?,
+        ))
     }
 
-    fn parse(dir: &Path, mel: &[u8], encoder: &[u8]) -> Result<Self> {
-        Ok(Self {
-            mel: Mel::read(mel)
-                .with_context(|| format!("Cannot parse {}", dir.join(MEL_FILE).display()))?,
-            encoder: Encoder::read(encoder)
-                .with_context(|| format!("Cannot parse {}", dir.join(ENCODER_FILE).display()))?,
+    fn new(mel: Mel, encoder: Encoder) -> Self {
+        Self {
+            mel,
+            encoder,
             audio: Vec::with_capacity(SAMPLES),
-        })
+        }
     }
 
     /// Return each embedding with its exclusive end offset in this chunk.

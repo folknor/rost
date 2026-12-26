@@ -1,6 +1,6 @@
 //! Protocol buffers as they are stored: a message is a row of numbered fields.
 
-use crate::onnx::{Result, error};
+use crate::onnx::{Budget, Result, error};
 
 /// One field's value. What it means depends on the message it is in.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -147,26 +147,32 @@ impl<'a> Field<'a> {
     }
 
     /// Adds the integers of a repeated field, which come one by one or packed together.
-    pub fn ints(self, to: &mut Vec<i64>) -> Result<()> {
+    pub(super) fn ints(self, to: &mut Vec<i64>, budget: &mut Budget) -> Result<()> {
+        self.each_int(|value| budget.push(to, value))
+    }
+
+    pub(super) fn each_int(self, mut add: impl FnMut(i64) -> Result<()>) -> Result<()> {
         if let Self::Bytes(mut packed) = self {
             while !packed.is_empty() {
-                to.push(varint(&mut packed)?.cast_signed());
+                add(varint(&mut packed)?.cast_signed())?;
             }
         } else {
-            to.push(self.int()?);
+            add(self.int()?)?;
         }
         Ok(())
     }
 
     /// Adds the floats of a repeated field, which come one by one or packed together.
-    pub fn floats(self, to: &mut Vec<f32>) -> Result<()> {
+    pub(super) fn floats(self, to: &mut Vec<f32>, budget: &mut Budget) -> Result<()> {
         if let Self::Bytes(packed) = self {
             let (values, []) = packed.as_chunks() else {
                 return error("a list of floats ends in the middle of one");
             };
-            to.extend(values.iter().map(|&value| f32::from_le_bytes(value)));
+            for &value in values {
+                budget.push(to, f32::from_le_bytes(value))?;
+            }
         } else {
-            to.push(self.float()?);
+            budget.push(to, self.float()?)?;
         }
         Ok(())
     }
@@ -230,22 +236,44 @@ mod tests {
     fn numbers_have_at_most_64_bits() {
         let minus_one = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
         let mut ints = Vec::new();
-        Field::Bytes(&minus_one).ints(&mut ints).expect("a number");
+        Field::Bytes(&minus_one)
+            .ints(&mut ints, &mut Budget::new(&[]))
+            .expect("a number");
         assert_eq!(ints, [-1]);
         let mut too_many = minus_one;
         too_many[9] = 0x02;
-        assert!(Field::Bytes(&too_many).ints(&mut ints).is_err());
+        assert!(
+            Field::Bytes(&too_many)
+                .ints(&mut ints, &mut Budget::new(&[]))
+                .is_err()
+        );
         too_many[9] = 0x80;
-        assert!(Field::Bytes(&too_many).ints(&mut ints).is_err());
-        assert!(Field::Bytes(&[0x80; 11]).ints(&mut ints).is_err());
+        assert!(
+            Field::Bytes(&too_many)
+                .ints(&mut ints, &mut Budget::new(&[]))
+                .is_err()
+        );
+        assert!(
+            Field::Bytes(&[0x80; 11])
+                .ints(&mut ints, &mut Budget::new(&[]))
+                .is_err()
+        );
     }
 
     #[test]
     fn a_packed_list_must_come_out_even() {
         let mut floats = Vec::new();
-        assert!(Field::Bytes(&[0; 8]).floats(&mut floats).is_ok());
+        assert!(
+            Field::Bytes(&[0; 8])
+                .floats(&mut floats, &mut Budget::new(&[]))
+                .is_ok()
+        );
         assert_eq!(floats, [0.0, 0.0]);
-        assert!(Field::Bytes(&[0; 7]).floats(&mut floats).is_err());
+        assert!(
+            Field::Bytes(&[0; 7])
+                .floats(&mut floats, &mut Budget::new(&[]))
+                .is_err()
+        );
     }
 
     #[test]

@@ -494,6 +494,15 @@ fn stacks_stop_at_changes_of_cross_attention_format() {
     );
 }
 
+/// Neither says anything about the weights that the tensors do not say themselves.
+#[test]
+fn the_default_type_and_ones_after_a_shape_refuse_nothing() {
+    let mut sample = Sample::new(TYPE_Q5_0);
+    sample.header[10] = 2007;
+    sample.tensor("decoder.ln.bias").extents.push(1);
+    check(&sample, &sample.load(AsStored).expect("a usable file"));
+}
+
 #[test]
 fn each_side_has_its_own_weight_format() {
     let bytes = Sample::new(TYPE_Q5_0).bytes();
@@ -541,7 +550,11 @@ fn unusable_files_say_what_is_wrong() {
             s.header[4] = 0xffff_ffff;
         }),
         ("audio layer count 999", |s| s.header[4] = 999),
-        ("text context of 4", |s| s.header[5] = 4),
+        ("text context of 3", |s| s.header[5] = 3),
+        ("vocabulary of 51863", |s| s.header[0] = 51_863),
+        ("shape [1, 32] instead of [32]", |s| {
+            s.tensor(NORM).extents.insert(0, 1);
+        }),
         ("version 1", |s| s.header[10] = 1008),
         ("2 by 200 instead of 2 by 201", |s| s.filter_size[1] = 200),
         ("not finite", |s| s.filter_value = f32::NAN),
@@ -564,6 +577,8 @@ fn unusable_files_say_what_is_wrong() {
         ("type 8 (q8_0)", |s| s.tensor(NORM).kind = 8),
         ("only supported for matrices", |s| {
             *s.tensor(NORM) = Tensor::new(NORM, TYPE_Q5_0, &[STATE]);
+            // A bad scale would win if the loader read the payload first.
+            s.tensor(NORM).data[..2].copy_from_slice(&0x7c00u16.to_le_bytes());
         }),
         ("cannot have shape [3, 2, 32] as Q5_0", |s| {
             s.tensor("encoder.conv1.weight").kind = TYPE_Q5_0;
@@ -579,6 +594,7 @@ fn unusable_files_say_what_is_wrong() {
         }),
         ("only some of the tensors", |s| {
             *s.tensor(QUERY) = Tensor::new(QUERY, TYPE_F32, &[STATE, STATE]);
+            s.tensor(QUERY).data[..4].copy_from_slice(&f32::NAN.to_le_bytes());
         }),
         ("decoder.ln.bias contains values that are not finite", |s| {
             s.tensor(NORM).data[..4].copy_from_slice(&f32::INFINITY.to_le_bytes());
@@ -619,6 +635,16 @@ fn each_level_of_a_refusal_says_something_new() {
         "mel filter weight 401 is -0.5, which is negative or not finite",
     ];
     assert_eq!(chain(&error), expected);
+}
+
+#[test]
+fn a_silent_bank_cannot_represent_audio() {
+    let sample = Sample::new(TYPE_F32);
+    let mut bytes = sample.bytes();
+    let start = 14 * size_of::<u32>();
+    let end = start + sample.filters().len() * size_of::<f32>();
+    bytes[start..end].fill(0);
+    assert!(refusal(&bytes).contains("active mel bin count 0"));
 }
 
 #[test]

@@ -37,6 +37,11 @@ pub(crate) enum Token {
 }
 
 impl SpecialTokens {
+    /// Some GGML conversions leave the old English end token empty.
+    fn placeholder(&self, id: u32, piece: &[u8]) -> bool {
+        self.is_multilingual() && id == 50_256 && piece.is_empty()
+    }
+
     fn text_ids(&self) -> std::ops::Range<u32> {
         0..self.end_of_text
     }
@@ -200,6 +205,9 @@ pub struct Vocab {
     blank: Option<u32>,
     suppressed: Vec<u32>,
     special: SpecialTokens,
+    /// Multilingual GGML files may leave GPT-2's old end slot empty.
+    /// Never score that placeholder, even with non-speech suppression off.
+    placeholder: Option<u32>,
     /// The id of each text piece that is not empty, with one for every single byte.
     ids: HashMap<Vec<u8>, u32>,
 }
@@ -211,7 +219,7 @@ impl Vocab {
     /// Refused if the pieces cannot be used to encode text: one is there twice, or a single byte
     /// has no piece of its own.
     pub fn new(pieces: Vec<Vec<u8>>, special: SpecialTokens) -> Result<Self, ModelError> {
-        let ids = encoder(&pieces, special.text_ids()).ok_or(ModelError::Vocabulary)?;
+        let ids = encoder(&pieces, special).ok_or(ModelError::Vocabulary)?;
         Ok(Self::with_ids(pieces, special, ids))
     }
 
@@ -225,14 +233,19 @@ impl Vocab {
     fn with_ids(pieces: Vec<Vec<u8>>, special: SpecialTokens, ids: HashMap<Vec<u8>, u32>) -> Self {
         let mut blank = None;
         let mut suppressed = Vec::new();
+        let mut placeholder = None;
         for (id, piece) in special.text_ids().zip(&pieces) {
             if piece == b" " {
                 blank = Some(id);
+            } else if special.placeholder(id, piece) {
+                placeholder = Some(id);
+                suppressed.push(id);
             } else if is_non_speech(piece) {
                 suppressed.push(id);
             }
         }
         Self {
+            placeholder,
             pieces,
             blank,
             suppressed,
@@ -259,7 +272,11 @@ impl Vocab {
     }
 
     pub(crate) fn suppressed(&self, enabled: bool) -> &[u32] {
-        if enabled { &self.suppressed } else { &[] }
+        if enabled {
+            &self.suppressed
+        } else {
+            self.placeholder.as_slice()
+        }
     }
 
     pub fn special(&self) -> &SpecialTokens {
@@ -289,7 +306,9 @@ impl Vocab {
     }
 
     /// The text of `ids`, skipping special tokens. The bytes are joined first, so that characters
-    /// split over tokens come out whole.
+    /// split over tokens come out whole. The search has a stricter reading of its own, in
+    /// `decoding::segments`, that knows where each segment ends.
+    #[cfg(test)]
     pub fn text(&self, ids: &[u32]) -> String {
         let bytes: Vec<u8> = ids.iter().flat_map(|&id| self.piece(id)).copied().collect();
         String::from_utf8_lossy(&bytes).into_owned()
@@ -298,10 +317,16 @@ impl Vocab {
 
 /// The id of every text piece, if they are all different and every byte is one. Empty pieces are
 /// left out: multilingual models have one, where GPT-2's end token was.
-fn encoder(pieces: &[Vec<u8>], text_ids: std::ops::Range<u32>) -> Option<HashMap<Vec<u8>, u32>> {
+fn encoder(pieces: &[Vec<u8>], special: SpecialTokens) -> Option<HashMap<Vec<u8>, u32>> {
     let mut ids = HashMap::with_capacity(pieces.len());
-    for (id, piece) in text_ids.zip(pieces) {
-        if !piece.is_empty() && ids.insert(piece.clone(), id).is_some() {
+    for (id, piece) in special.text_ids().zip(pieces) {
+        if piece.is_empty() {
+            if special.placeholder(id, piece) {
+                continue;
+            }
+            return None;
+        }
+        if ids.insert(piece.clone(), id).is_some() {
             return None;
         }
     }
@@ -483,6 +508,22 @@ mod tests {
     }
 
     #[test]
+    fn the_multilingual_placeholder_is_never_a_word() {
+        let special = SpecialTokens::for_vocab_size(51_865).expect("multilingual");
+        let mut pieces: Vec<_> = (0..special.end_of_text)
+            .map(|id| id.to_le_bytes().to_vec())
+            .collect();
+        for byte in 0..=u8::MAX {
+            pieces[usize::from(byte)] = vec![byte];
+        }
+        pieces[50_256].clear();
+        let vocab = Vocab::new(pieces, special).expect("legacy placeholder");
+        for enabled in [false, true] {
+            assert!(vocab.suppressed(enabled).binary_search(&50_256).is_ok());
+        }
+    }
+
+    #[test]
     fn only_pieces_that_can_encode_any_text_are_a_vocabulary() {
         let bytes: Vec<Vec<u8>> = (0..=u8::MAX).map(|b| vec![b]).collect();
         let accepts = |pieces: &[Vec<u8>]| {
@@ -497,10 +538,11 @@ mod tests {
             }
         };
         assert!(accepts(&bytes));
-        // Multilingual models have an empty piece, and what special tokens are called is no text.
+        // Only special tokens here can have empty names.
         let more =
             |a: &[u8], b: &[u8], c: &[u8]| [&bytes[..], &[a.into(), b.into(), c.into()]].concat();
-        assert!(accepts(&more(b"", b"", b"a")));
+        assert!(!accepts(&more(b"ab", b"", b"a")));
+        assert!(accepts(&more(b"ab", b"cd", b"")));
         assert!(!accepts(&more(b"ab", b"ab", b"")));
         // A missing byte leaves nothing to fall back on.
         let mut missing = bytes.clone();

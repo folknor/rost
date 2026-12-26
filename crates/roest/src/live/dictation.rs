@@ -318,7 +318,7 @@ impl Iterator for &Updates {
 fn cost(view: &Snapshot) -> usize {
     view.committed.len()
         + view.tentative.len()
-        + view.gaps.len() * size_of::<usize>()
+        + (view.gaps.len() + view.tentative_gaps.len()) * size_of::<usize>()
         + size_of::<Update>()
 }
 
@@ -644,14 +644,7 @@ impl Owner {
         let Some(view) = self.live.snapshot(previous) else {
             return;
         };
-        let changed = previous.is_none_or(|shown| {
-            shown.committed != view.committed
-                || shown.tentative != view.tentative
-                || shown.gaps != view.gaps
-        });
-        if !changed
-            || (previous.is_none() && view.committed.is_empty() && view.tentative.is_empty())
-        {
+        if !view.changed_from(previous) {
             return;
         }
         let cost = cost(&view);

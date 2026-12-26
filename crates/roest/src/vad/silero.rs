@@ -45,19 +45,20 @@ pub struct Silero {
 impl Silero {
     /// Loads a supported Silero VAD ONNX file and tries it on silence.
     ///
-    /// Only files with a network that is known to be the one implemented here are accepted.
+    /// Only regular files up to 16 MiB with a known network are accepted.
     pub fn load(path: &Path) -> crate::vad::Result<Self> {
-        let bytes = std::fs::read(path).map_err(|source| Error::Io {
-            path: path.to_owned(),
-            source,
-        })?;
+        let bytes =
+            crate::input::read(path, crate::onnx::MAX_BYTES).map_err(|source| Error::Io {
+                path: path.to_owned(),
+                source,
+            })?;
         Self::from_bytes(&bytes).map_err(|source| Error::Model {
             path: path.to_owned(),
             source,
         })
     }
 
-    /// Loads a supported Silero VAD ONNX model from memory and tries it on silence.
+    /// Loads a supported Silero VAD ONNX model (up to 16 MiB) from memory and tries it on silence.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ModelError> {
         let (network, network_fingerprint) = file::read(bytes, &file::KNOWN)?;
         let silero = Self {
@@ -190,7 +191,7 @@ mod tests {
                 std::path::PathBuf::from,
             );
         let path = dir.join("silero_vad.onnx");
-        match std::fs::read(&path) {
+        match crate::input::read(&path, crate::onnx::MAX_BYTES) {
             Ok(bytes) => Some(bytes),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 eprintln!("skipping: {path:?} is missing (set ROST_TEST_VAD_MODEL_DIR)");
@@ -213,8 +214,19 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/vad/silero.rs");
         let other = Silero::load(&path).expect_err("no model");
         assert!(matches!(other, Error::Model { .. }));
-        assert_eq!(other.to_string(), format!("cannot use {}", path.display()));
-        assert!(other.source().expect("a cause").is::<ModelError>());
+        assert_eq!(
+            other.to_string(),
+            format!("cannot use {}", crate::diagnostic::path(&path))
+        );
+        let model = other.source().expect("a cause");
+        assert!(model.is::<ModelError>());
+        let parser = model.source().expect("parser");
+        assert!(parser.is::<crate::onnx::Error>());
+        assert_eq!(format!("{other:#}"), format!("{other}: {model}: {parser}"));
+        assert_eq!(
+            crate::diagnostic::chain(&other).to_string(),
+            format!("{other:#}")
+        );
     }
 
     /// How far a probability may be from ONNX Runtime's. See `silero_gives_what_onnx_runtime_gave`.

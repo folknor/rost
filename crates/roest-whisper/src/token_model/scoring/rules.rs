@@ -1,7 +1,7 @@
 //! Which tokens may follow a text.
 
 use crate::token_model::Window;
-use crate::vocab::{SpecialTokens, Token, Vocab};
+use crate::vocab::{Token, Vocab};
 use crate::{Error, Frames, Positions};
 
 /// The latest timestamp a text can begin with: one second.
@@ -55,7 +55,7 @@ impl Progress {
 
 /// The rules for one window.
 pub(crate) struct Rules<'a> {
-    pub(crate) special: SpecialTokens,
+    pub(crate) vocab: &'a Vocab,
     /// Text tokens that are never chosen.
     suppressed: &'a [u32],
     /// The token that is a lone space.
@@ -73,7 +73,7 @@ impl<'a> Rules<'a> {
         suppress_non_speech: bool,
     ) -> Self {
         Self {
-            special: *vocab.special(),
+            vocab,
             suppressed: vocab.suppressed(suppress_non_speech),
             blank: vocab.blank(),
             latest: timestamps.then_some(window.length.positions()),
@@ -104,11 +104,11 @@ impl<'a> Rules<'a> {
     /// A suffix starts at or before the end token. All indexing into
     /// that tile is relative to its first vocabulary id.
     pub(super) fn end_token(&self, first: usize) -> usize {
-        index(self.special.end_of_text) - first
+        index(self.vocab.special().end_of_text) - first
     }
 
     pub(super) fn timestamps(&self, first: usize) -> usize {
-        index(self.special.timestamp_begin) - first
+        index(self.vocab.special().timestamp_begin) - first
     }
 
     pub(super) fn limit(&self, progress: &Progress) -> usize {

@@ -175,11 +175,12 @@ mod tests {
             .err()
             .expect("damaged file");
         assert!(matches!(error, ModelError::Damaged(_)), "{error}");
-        // The text has where it is damaged, and no source repeats it.
-        let text = error.to_string();
+        let text = format!("{error:#}");
         assert!(text.starts_with("damaged ONNX model: "), "{text}");
         assert!(text.contains(" at byte 0 (protobuf fields [7])"), "{text}");
-        assert!(std::error::Error::source(&error).is_none());
+        let cause = std::error::Error::source(&error).expect("parser error");
+        assert!(cause.is::<crate::onnx::Error>());
+        assert_eq!(text, format!("{error}: {cause}"));
         assert!(read(&[], &known).is_err());
         assert!(
             read(

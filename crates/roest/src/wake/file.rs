@@ -4,8 +4,10 @@ use super::error::{Context, Result};
 use crate::onnx::recognize::{KnownNetwork, ModelError, Recognize, finite_weight};
 use crate::onnx::{Graph, data_type};
 
-pub(super) fn read(path: &Path) -> Result<Vec<u8>> {
-    std::fs::read(path).with_context(|| format!("Cannot read {}", path.display()))
+pub(super) fn load<T>(path: &Path, parse: fn(&[u8]) -> Result<T>) -> Result<T> {
+    let bytes = crate::input::read(path, crate::onnx::MAX_BYTES)
+        .with_context(|| format!("Cannot read {}", crate::diagnostic::path(path)))?;
+    parse(&bytes).with_context(|| format!("Cannot parse {}", crate::diagnostic::path(path)))
 }
 
 /// Check the whole shared-network export. Only top-level raw FLOAT tensors
@@ -52,10 +54,22 @@ mod tests {
     }
 
     #[test]
+    fn missing_file_keeps_its_io_error_and_escapes_the_path() {
+        let error = load(Path::new("missing\nmodel"), |_| Ok(())).expect_err("missing");
+        assert_eq!(error.to_string(), "Cannot read missing\\nmodel");
+        let cause = error.source().expect("I/O");
+        assert!(cause.is::<std::io::Error>());
+        assert_eq!(format!("{error:#}"), format!("{error}: {cause}"));
+    }
+
+    #[test]
     fn the_whole_chain_tells_each_cause_once() {
         let damaged = || fixed(&[0x3a, 1], 0, "test").map(|_| ());
         let error = damaged().expect_err("truncated file");
-        let cause = error.source().expect("the model error").to_string();
+        let model = error.source().expect("the model error");
+        let parser = model.source().expect("the parser error");
+        assert!(parser.is::<crate::onnx::Error>());
+        let cause = format!("{model}: {parser}");
         assert!(cause.contains("at byte"), "{cause}");
         let bare = format!("invalid wake word model: {cause}");
         assert_eq!(format!("{error:#}"), bare);
