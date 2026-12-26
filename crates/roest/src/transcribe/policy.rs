@@ -88,21 +88,11 @@ impl Policy {
 }
 
 /// Keep the final's prompt but fit the audio with an independent preview margin.
-/// Verifying a draft requires greedy decoding without timestamps or retries,
-/// as enforced by the engine's [`PreviewOptions`].
+/// A preview is greedy, without timestamps or retries: [`PreviewOptions`] has no others.
 pub fn preview_options(options: &TranscribeOptions, margin: Positions) -> PreviewOptions {
     PreviewOptions {
         audio_context: fit(margin),
         ..PreviewOptions::from(options)
-    }
-}
-
-/// Repeat the same search with all available audio positions.
-/// [`Cleaner`](super::Cleaner) decides from its filtered text whether to retry.
-pub fn full_context_retry(first: &TranscribeOptions) -> TranscribeOptions {
-    TranscribeOptions {
-        audio_context: AudioContext::Full,
-        ..first.clone()
     }
 }
 
@@ -197,21 +187,5 @@ mod tests {
         assert_eq!(options.audio_context, AudioContext::Full);
         assert_eq!(preview.prompt, options.prompt);
         assert!(options.timing.timestamps() && !options.fallback.as_slice().is_empty());
-    }
-
-    #[test]
-    fn retry_preserves_the_requested_search_and_prompt() {
-        let mut first = Policy {
-            language: Language::ENGLISH,
-            beam: BeamWidth::GREEDY,
-            prompt: Prompt::new("Oslo"),
-            ..Policy::default()
-        }
-        .options();
-        assert_eq!(first.beam, BeamWidth::GREEDY);
-        assert!(first.timing.timestamps() && first.suppress_non_speech);
-        let retry = full_context_retry(&first);
-        first.audio_context = AudioContext::Full;
-        assert_eq!(retry, first);
     }
 }

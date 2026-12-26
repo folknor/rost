@@ -8,7 +8,7 @@ use crate::language::Language;
 use crate::loader::tests::sample_model;
 use crate::mel::log_mel;
 use crate::options::{AverageLogProb, BeamWidth, NoSpeechProb, TemperatureLadder, Timing};
-use crate::{AudioContext, Frames, Positions, Transcript};
+use crate::{ContextLength, Frames, Positions, Transcript};
 
 fn fixed() -> AudioContext {
     AudioContext::Fixed(50.try_into().expect("positions"))
@@ -111,30 +111,32 @@ fn with_fresh_state(engine: &Engine, samples: &[f32], options: &TranscribeOption
     } else {
         TailPolicy::OFF
     };
-    transcribe_windows(samples, options.audio_context, policy, |window| {
-        let mut audio = EncoderState::default();
-        encode(
-            &model.encoder,
-            compute,
-            mel.section(window.start..window.start + window.longest_advance()),
-            window.length,
-            &mut audio,
-            cancel,
-        )?;
-        let mut storage = decoder::Storage::default();
-        let mut decoder = Decoder::new(
-            &model.decoder,
-            compute,
-            &mut storage,
-            &audio,
-            2,
-            *audio_cache,
-            cancel,
-        )?;
-        decoding::decode_window(&mut decoder, &model.vocab, options, window, cancel)
-    })
-    .expect("it decodes")
-    .transcript
+    Walk::new(samples, options.audio_context, policy)
+        .finish(None, cancel, |window| {
+            let mut audio = EncoderState::default();
+            encode(
+                &model.encoder,
+                compute,
+                mel.section(window.start..window.start + window.longest_advance()),
+                window.length,
+                &mut audio,
+                cancel,
+            )?;
+            let mut storage = decoder::Storage::default();
+            let mut decoder = Decoder::new(
+                &model.decoder,
+                compute,
+                &mut storage,
+                &audio,
+                2,
+                *audio_cache,
+                cancel,
+            )?;
+            decoding::decode_window(&mut decoder, &model.vocab, options, window, cancel)
+        })
+        .expect("it decodes")
+        .report
+        .transcript
 }
 
 #[test]
@@ -542,7 +544,7 @@ fn previews_recheck_every_word_on_the_new_audio() {
             assert_eq!(verified.windows, plain.windows);
             let draft = clip.draft(&engine.identity, 0);
             assert_eq!(draft, cold.draft(&engine.identity, 0));
-            assert!(!draft.tokens().is_empty());
+            assert_ne!(draft, Draft::default());
             let ordinary = engine
                 .transcribe_range(&clip, range, &options.0, cancel)
                 .expect("ordinary");
@@ -656,6 +658,106 @@ fn the_caller_can_stop_it_at_any_point() {
     });
     // Three windows with at least two layers each.
     assert!(stops > 6, "{stops}");
+}
+
+#[test]
+fn a_second_attempt_is_a_transcription_from_nothing_but_for_the_work() {
+    let engine = engine(2);
+    let cancel = Cancel::never();
+    let wide = AudioContext::Fit {
+        margin: crate::WINDOW_POSITIONS,
+        minimum: None,
+    };
+    let full = AudioContext::Full;
+    let fixed_full = AudioContext::Fixed(ContextLength::FULL);
+    let ends_in_a_scrap = sound_with_pause();
+    for (samples, before, after, reused) in [
+        // The same lengths, however they are written.
+        (&sound(60), full, full, None),
+        (&sound(60), wide, full, None),
+        (&sound(350), fixed(), fixed(), None),
+        (&Vec::new(), FIT, full, None),
+        (&sound(60), FIT, full, Some(vec![false])),
+        (&sound(3200), FIT, full, Some(vec![true, false])),
+        // The first window ends at the pause and is shorter than the full context.
+        (&ends_in_a_scrap, FIT, full, Some(vec![false, false])),
+        // Here the text of either first window ends at the same time, so the next is the same.
+        (&ends_in_a_scrap, fixed_full, full, Some(vec![false, true])),
+    ] {
+        let prepare = |context| {
+            let options = TranscribeOptions {
+                fallback: TemperatureLadder::OFF,
+                ..options(context)
+            };
+            engine.prepare_options(options).expect("options")
+        };
+        let (first, second) = (prepare(before), prepare(after));
+        let attempt = engine.attempt(samples, &first, cancel).expect("clip");
+        let fresh = engine
+            .transcribe(samples, &second, cancel)
+            .expect("from nothing");
+        let Some(retry) = attempt.again_in(after, cancel).expect("not cancelled") else {
+            assert_eq!(reused, None);
+            assert_eq!(attempt.into_report(), fresh);
+            continue;
+        };
+        let report = retry.run(cancel).expect("again");
+        assert_eq!(report.transcript, fresh.transcript);
+        let found: Vec<_> = report.windows.iter().map(|w| w.reused).collect();
+        assert_eq!(Some(&found), reused.as_ref());
+        for (again, fresh) in report.windows.iter().zip(&fresh.windows) {
+            let again = crate::WindowReport {
+                reused: false,
+                ..*again
+            };
+            assert_eq!(again, *fresh);
+        }
+        let work = report.work();
+        assert_eq!(
+            work.windows,
+            found.iter().filter(|reused| !**reused).count()
+        );
+        assert_eq!((work.computed_frames, work.reused_frames), (0, 0));
+    }
+}
+
+#[test]
+fn a_second_attempt_can_be_stopped_and_tried_once_more() {
+    let engine = engine(2);
+    let mut clip = GrowingClip::default();
+    clip.append(&sound(80));
+    let options = engine
+        .prepare_options(TranscribeOptions {
+            fallback: TemperatureLadder::OFF,
+            ..options(fixed())
+        })
+        .expect("options");
+    let len = clip.samples().len();
+    let attempt = engine
+        .attempt_range(&clip, 0..len, &options, Cancel::never())
+        .expect("clip");
+    let stop = || true;
+    // Also if there would be nothing to do.
+    for context in [fixed(), FIT] {
+        let result = attempt.again_in(context, Cancel::when(&stop));
+        assert!(matches!(result, Err(Error::Cancelled)));
+    }
+    let retry = |cancel: Cancel<'_>| {
+        let retry = attempt.again_in(FIT, Cancel::never()).expect("not stopped");
+        retry.expect("another length").run(cancel)
+    };
+    let expected = retry(Cancel::never()).expect("not stopped");
+    let stops = crate::reference::stop_everywhere(|cancel| {
+        let result = retry(cancel);
+        if let Ok(report) = &result {
+            assert_eq!(report, &expected);
+            return Ok(());
+        }
+        // Another caller can have the buffers in the meantime.
+        assert!(engine.spare.try_lock().expect("unlocked").is_some());
+        result.map(drop)
+    });
+    assert!(stops > 3, "{stops}");
 }
 
 /// Nothing comes out of it but the time it takes, so this only shows that it does the whole way for

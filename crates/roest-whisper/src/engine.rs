@@ -12,9 +12,10 @@ use crate::kernels::{CacheFormat, Compute};
 use crate::loader::{self, WeightFormat};
 use crate::mel::Input;
 use crate::model::Model;
-use crate::options::{PreviewOptions, TranscribeOptions};
+use crate::options::{AudioContext, PreviewOptions, TranscribeOptions};
 use crate::report::TranscriptionReport;
 
+mod attempt;
 mod clip;
 #[cfg(feature = "bench")]
 mod first_window;
@@ -25,11 +26,12 @@ mod recovery;
 mod tests;
 mod windows;
 
+pub use attempt::{Attempt, Retry};
 pub use clip::GrowingClip;
 #[cfg(feature = "bench")]
 pub use first_window::FirstWindow;
 use pass::{Pass, Workspace};
-use windows::{TailPolicy, transcribe_windows};
+use windows::{Earlier, TailPolicy, Walk, Windows};
 
 /// How to load and run a model. The defaults suit most programs. The weight and cache formats are
 /// there to compare speed and text.
@@ -77,6 +79,8 @@ pub struct Engine {
 /// kept beside an `Arc<Engine>`.
 pub struct PreparedOptions {
     identity: Arc<()>,
+    /// What the plan was made of, to make one for another audio context.
+    options: TranscribeOptions,
     plan: Plan,
 }
 
@@ -139,12 +143,14 @@ impl Engine {
     pub fn prepare_options(&self, options: TranscribeOptions) -> Result<PreparedOptions> {
         Ok(PreparedOptions {
             identity: Arc::clone(&self.identity),
-            plan: Plan::new(
-                &self.model.vocab,
-                options,
-                self.model.decoder.layout.dims().text_context,
-            )?,
+            plan: self.plan(options.clone())?,
+            options,
         })
+    }
+
+    fn plan(&self, options: TranscribeOptions) -> Result<Plan> {
+        let text_context = self.model.decoder.layout.dims().text_context;
+        Plan::new(&self.model.vocab, options, text_context)
     }
 
     /// Validate options for repeated speculative previews.
@@ -179,9 +185,21 @@ impl Engine {
         options: &PreparedOptions,
         cancel: Cancel<'_>,
     ) -> Result<TranscriptionReport> {
-        let plan = self.checked_options(options)?;
+        self.attempt(samples, options, cancel)
+            .map(Attempt::into_report)
+    }
+
+    /// Like [`Self::transcribe`], for a caller that may want to
+    /// [try once more](Attempt::again_in) with more or less of the audio context.
+    pub fn attempt<'a>(
+        &'a self,
+        samples: &'a [f32],
+        options: &'a PreparedOptions,
+        cancel: Cancel<'_>,
+    ) -> Result<Attempt<'a>> {
+        self.checked_options(options)?;
         let input = Input::new(&self.model.mel_filters, &self.compute, samples, cancel)?;
-        self.run(&input, plan, None, cancel)
+        Attempt::new(self, options, input, cancel)
     }
 
     /// Transcribe a sample range of a growing clip as an independent clip.
@@ -194,9 +212,21 @@ impl Engine {
         options: &PreparedOptions,
         cancel: Cancel<'_>,
     ) -> Result<TranscriptionReport> {
-        let plan = self.checked_options(options)?;
+        self.attempt_range(clip, range, options, cancel)
+            .map(Attempt::into_report)
+    }
+
+    /// [`Self::attempt`] for a sample range of a growing clip.
+    pub fn attempt_range<'a>(
+        &'a self,
+        clip: &'a GrowingClip,
+        range: Range<usize>,
+        options: &'a PreparedOptions,
+        cancel: Cancel<'_>,
+    ) -> Result<Attempt<'a>> {
+        self.checked_options(options)?;
         let input = self.section(clip, range, cancel)?;
-        self.run(&input, plan, None, cancel)
+        Attempt::new(self, options, input, cancel)
     }
 
     /// Tentative text from a sample range of a growing clip. The words that the last preview from
@@ -213,7 +243,11 @@ impl Engine {
         let start = range.start;
         let input = self.section(clip, range, cancel)?;
         let mut draft = clip.draft(&self.identity, start);
-        let report = self.run(&input, plan, Some(&mut draft), cancel)?;
+        let walk = self.walk(&input, plan, plan.audio_context);
+        let mut report = self
+            .run(&input, plan, walk, None, Some(&mut draft), cancel)?
+            .report;
+        report.mel = input.work;
         // Without a window the draft is only a snapshot, possibly already stale.
         if !report.windows.is_empty() {
             clip.remember(&self.identity, start, draft);
@@ -231,14 +265,26 @@ impl Engine {
             .section(range, &self.model.mel_filters, &self.compute, cancel)
     }
 
+    /// `context` can be another one than that of `plan`, which then only says whether to recover.
+    fn walk<'a>(&self, input: &Input<'a>, plan: &Plan, context: AudioContext) -> Walk<'a> {
+        let policy = if plan.recover {
+            self.tail
+        } else {
+            TailPolicy::OFF
+        };
+        Walk::new(input.samples, context, policy)
+    }
+
     /// Only a preview has a draft, and only its first window uses and replaces it.
     fn run(
         &self,
         input: &Input<'_>,
         plan: &Plan,
+        walk: Walk<'_>,
+        earlier: Option<Earlier<'_>>,
         mut draft: Option<&mut Draft>,
         cancel: Cancel<'_>,
-    ) -> Result<TranscriptionReport> {
+    ) -> Result<Windows> {
         let pass = Pass {
             engine: self,
             plan,
@@ -249,12 +295,7 @@ impl Engine {
         let spare = || self.spare.lock().unwrap_or_else(PoisonError::into_inner);
         let available = spare().take();
         let mut workspace = available.unwrap_or_default();
-        let policy = if plan.recover {
-            self.tail
-        } else {
-            TailPolicy::OFF
-        };
-        let windows = transcribe_windows(input.samples, plan.audio_context, policy, |window| {
+        let windows = walk.finish(earlier, cancel, |window| {
             let decoded = pass.window(&mut workspace, window, draft.take())?;
             #[cfg(any(test, feature = "bench"))]
             if let Some(observe) = self.observe_window {
@@ -265,11 +306,6 @@ impl Engine {
         // Return it even on error. Free any other caller's buffers outside the lock.
         let previous = spare().replace(workspace);
         drop(previous);
-        let windows = windows?;
-        Ok(TranscriptionReport {
-            transcript: windows.transcript,
-            windows: windows.reports,
-            mel: input.work,
-        })
+        windows
     }
 }

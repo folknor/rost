@@ -180,7 +180,7 @@ fn cleaned(engine: &Engine, cleaner: &Cleaner, samples: &[f32]) -> Result<()> {
     let started = Instant::now();
     let mut retried = false;
     let cleaned = cleaner.transcribe(engine, samples, Cancel::never(), &mut |note| {
-        retried |= matches!(note, Note::TooLong);
+        retried |= matches!(note, Note::TooLong { again: true });
         cli::report_retry(note);
     })?;
     say!(

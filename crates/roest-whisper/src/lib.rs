@@ -90,7 +90,9 @@ mod vocab;
 
 pub use cancel::Cancel;
 pub use cpu::KernelLevel;
-pub use engine::{Engine, EngineOptions, GrowingClip, PreparedOptions, PreparedPreview};
+pub use engine::{
+    Attempt, Engine, EngineOptions, GrowingClip, PreparedOptions, PreparedPreview, Retry,
+};
 pub use error::{Error, MelFilterError, ModelError, OptionError, Result};
 pub use kernels::CacheFormat;
 pub use language::Language;

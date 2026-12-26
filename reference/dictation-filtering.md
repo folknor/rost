@@ -14,6 +14,14 @@ kind. Thus `[a [b]]` drops out and `[a] keep me [b]` survives. It joins the surv
 `roest_whisper::transcript::join`, may retry implausibly fast text with full audio
 context, and removes consecutive word loops before returning the piece.
 
+The retry is the same search on the same spectrogram, with only the audio context replaced
+(`roest_whisper::Attempt::again_in`). A window that comes out with the same start, length and
+remaining audio is taken from the first attempt. One that recovery tried in two parts is taken
+only if both contexts give the same length for any audio, and is otherwise decoded again whole. If
+every window can be taken, as with options that already ask for the full context, nothing is decoded
+and the first text stays. The second text is used only if it has fewer letters and is not empty. A
+retry that fails keeps the first text.
+
 That join is the one rule for turning segments into text. The engine's
 `Transcript::text`, the check of a recovered window and the whisper.cpp comparison in
 the benchmarks use it too. It keeps the spacing the model wrote and only trims the two

@@ -125,6 +125,12 @@ should not happen there, `Recovery::Unexpected`, it gives only the kind. Only `C
 An error does not repeat its cause in its own text. Print the whole chain of `source()`, or you will not see
 why a model file was refused.
 
+To try the same clip once more with another `audio_context`, use `Engine::attempt` instead of
+`transcribe`. It gives an `Attempt` with the report, and `Attempt::again_in` prepares the second one.
+That one computes no spectrogram and takes over windows that are known to come out as before. It is
+`None` if that is all of them. Its text is the same as from nothing. This is for a short clip whose
+text looks wrong with a fitted context, for example.
+
 ## Audio that is still arriving
 
 Append it to a `GrowingClip` and ask for previews as it grows:

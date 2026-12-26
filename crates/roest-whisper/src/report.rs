@@ -9,9 +9,10 @@ use crate::transcript::join;
 /// plain counts here: totals over windows and jobs, which stand for no place or length in a clip.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Work {
-    /// Ordinary windows, excluding recovery.
+    /// Ordinary windows decoded, excluding recovery and those taken from an earlier attempt.
     pub windows: usize,
-    /// Real 10 ms frames encoded again by a later ordinary window.
+    /// Real 10 ms frames encoded by one of these windows although an earlier window of the same
+    /// transcription covered them, also one taken from an earlier attempt.
     pub overlap_frames: usize,
     /// Fallback searches started, including speculative draws and recovery. Those of a recovery
     /// pair that failed are not known.
@@ -40,7 +41,7 @@ impl std::ops::AddAssign for Work {
 }
 
 /// A transcription and the decisions made while producing it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TranscriptionReport {
     pub transcript: Transcript,
     /// One entry per ordinary window, in decode order.
@@ -51,13 +52,14 @@ pub struct TranscriptionReport {
 impl TranscriptionReport {
     /// What the whole transcription took, added up from its stages.
     pub fn work(&self) -> Work {
+        let decoded = || self.windows.iter().filter(|window| !window.reused);
         let mut work = Work {
-            windows: self.windows.len(),
+            windows: decoded().count(),
             reused_frames: self.mel.reused_frames,
             computed_frames: self.mel.computed_frames,
             ..Work::default()
         };
-        for window in &self.windows {
+        for window in decoded() {
             work.overlap_frames += window.overlap_frames;
             work.fallbacks += window.fallbacks;
             match window.recovery {
@@ -154,6 +156,9 @@ pub struct WindowReport {
     pub start: Duration,
     /// Real 10 ms frames in this window that an earlier one had encoded already.
     pub overlap_frames: usize,
+    /// Not decoded, but taken from the [`Attempt`](crate::Attempt) before this one, where it was the
+    /// same window. The rest of this report is from there, except for the overlap.
+    pub reused: bool,
     pub dropped_as_silence: bool,
     pub stop: StopReason,
     /// Zero for the initial greedy or beam search.

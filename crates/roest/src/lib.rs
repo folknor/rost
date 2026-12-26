@@ -112,5 +112,13 @@ pub mod wake;
 #[cfg(feature = "wav")]
 pub mod wav;
 
-#[cfg(all(test, any(feature = "wake", feature = "vad", feature = "wav")))]
+#[cfg(all(
+    test,
+    any(
+        feature = "wake",
+        feature = "vad",
+        feature = "transcribe",
+        feature = "wav"
+    )
+))]
 mod fixtures;

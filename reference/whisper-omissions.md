@@ -185,8 +185,8 @@ The bench pass counts changed during the comparison. Small at 100 had
 550 encode passes, other encode runs 1200 and all transcribe runs 700.
 Restricting each run to passes 2 through 550 changes every median by
 less than 0.2 ms. These runs measure neither variation between processes
-nor the cost of a full-context retry. The latter still encodes 1500
-positions regardless of the fitted margin. Sharing encoder products
+nor the cost of a full-context retry. The latter encodes 1500 positions
+for every window it decodes. Sharing encoder products
 across recovery halves would only help when a split actually runs and
 would still require separate attention for each half.
 

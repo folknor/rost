@@ -7,10 +7,11 @@ use std::sync::Arc;
 
 use roest_whisper::transcript::{fits_speech_rate, join, letters};
 use roest_whisper::{
-    Cancel, Engine, Error, PreparedOptions, Result, Segment, TranscribeOptions, Transcript,
-    TranscriptionReport, WindowReport, Work,
+    Attempt, AudioContext, Cancel, Engine, Error, PreparedOptions, Result, Segment,
+    TranscribeOptions, Transcript, TranscriptionReport, WindowReport, Work,
 };
 
+#[cfg(any(test, feature = "live"))]
 use super::policy;
 
 const BRACKETED_SEGMENT_LIMIT_BYTES: usize = 30;
@@ -47,12 +48,14 @@ const MAX_REPETITIONS: usize = 2;
 /// What the cleaner did, in the order it did it.
 #[derive(Debug)]
 pub enum Note<'a> {
-    /// A window of one decode.
+    /// A window that was decoded. The second decode can take over windows of the first, which
+    /// are not given again.
     Window(&'a WindowReport),
     /// A segment of this many bytes was a known hallucination and left out.
     Hallucination { bytes: usize },
-    /// More text than fits in the audio. It is transcribed again with the full context.
-    TooLong,
+    /// More text than fits in the audio. It is transcribed `again` with the full context, unless
+    /// every window of that is known to come out the same.
+    TooLong { again: bool },
     /// The second transcription failed. The first text is kept.
     RetryFailed(&'a Error),
     /// A group of `words` words said `repetitions` times in a row was kept once.
@@ -74,27 +77,22 @@ pub struct Cleaned {
 /// Segments that are only a phrase Whisper is known to make up from silence,
 /// such as "Thank you.", or a short label in brackets are left out, also when
 /// someone really said them. A group of words repeated over and over is kept
-/// once. More text than fits in the audio is decoded again with the full context.
+/// once. More text than fits in the audio is decoded again with the full context,
+/// but not if the engine can tell that every window would come out the same.
 pub struct Cleaner {
-    // Prepared together, so that both use the same search and prompt.
-    first: PreparedOptions,
-    full_context: PreparedOptions,
+    options: PreparedOptions,
 }
 
 impl Cleaner {
     /// Use the same engine here and when transcribing.
     pub fn new(engine: &Engine, options: TranscribeOptions) -> Result<Self> {
-        let full_context = engine.prepare_options(policy::full_context_retry(&options))?;
-        let first = engine.prepare_options(options)?;
-        Ok(Self {
-            first,
-            full_context,
-        })
+        let options = engine.prepare_options(options)?;
+        Ok(Self { options })
     }
 
     /// Options for the first decode, for example to warm up the engine.
     pub fn options(&self) -> &PreparedOptions {
-        &self.first
+        &self.options
     }
 
     /// Decode a piece from the start of a growing clip. A cut can
@@ -114,17 +112,11 @@ impl Cleaner {
         if len < policy::SHORTEST_CLIP {
             let mut padded = [0.0; policy::SHORTEST_CLIP];
             padded[..len].copy_from_slice(&clip.samples()[..len]);
-            return self.clean(
-                |options| engine.transcribe(&padded, options, cancel),
-                len,
-                observe,
-            );
+            let first = engine.attempt(&padded, &self.options, cancel)?;
+            return clean(&first, len, cancel, observe);
         }
-        self.clean(
-            |options| engine.transcribe_range(clip, 0..len, options, cancel),
-            len,
-            observe,
-        )
+        let first = engine.attempt_range(clip, 0..len, &self.options, cancel)?;
+        clean(&first, len, cancel, observe)
     }
 
     /// The clean text of 16 kHz mono audio.
@@ -135,50 +127,56 @@ impl Cleaner {
         cancel: Cancel<'_>,
         observe: &mut dyn FnMut(Note<'_>),
     ) -> Result<Cleaned> {
-        self.clean(
-            |options| engine.transcribe(audio, options, cancel),
-            audio.len(),
-            observe,
-        )
+        let first = engine.attempt(audio, &self.options, cancel)?;
+        clean(&first, audio.len(), cancel, observe)
     }
+}
 
-    /// In a short clip whisper can repeat what was said until there is more
-    /// text than fits in the time. Such a clip is decoded once more with the
-    /// full context. Fewer repeats are left alone: they cannot be told from
-    /// something said several times, as "Hei, Jarvis. Hei, Jarvis." often is.
-    fn clean(
-        &self,
-        decode: impl Fn(&PreparedOptions) -> Result<TranscriptionReport>,
-        n_samples: usize,
-        observe: &mut dyn FnMut(Note<'_>),
-    ) -> Result<Cleaned> {
-        let first = decode(&self.first)?;
-        let mut work = first.work();
-        let mut retry_failure = None;
-        let mut text = filtered(&first, observe);
-        // Judged without the hallucinations, but before any loop is removed.
-        if !fits_speech_rate(&text, n_samples) {
-            // Reserve the extra full decode for this symptom. Changing
-            // context can break a loop, but can also lose real speech.
-            observe(Note::TooLong);
-            match decode(&self.full_context) {
-                Ok(report) => {
-                    work += report.work();
-                    text = better_of(text, filtered(&report, observe));
-                }
-                Err(Error::Cancelled) => return Err(Error::Cancelled),
-                Err(e) => {
-                    observe(Note::RetryFailed(&e));
-                    retry_failure = Some(Arc::new(e));
-                }
+/// In a short clip whisper can repeat what was said until there is more
+/// text than fits in the time. Such a clip is decoded once more with the
+/// full context. Fewer repeats are left alone: they cannot be told from
+/// something said several times, as "Hei, Jarvis. Hei, Jarvis." often is.
+fn clean(
+    first: &Attempt<'_>,
+    n_samples: usize,
+    cancel: Cancel<'_>,
+    observe: &mut dyn FnMut(Note<'_>),
+) -> Result<Cleaned> {
+    let mut work = first.report().work();
+    let mut retry_failure = None;
+    let mut text = filtered(first.report(), observe);
+    // Judged without the hallucinations, but before any loop is removed.
+    if !fits_speech_rate(&text, n_samples) {
+        // Reserve the extra full decode for this symptom. Changing
+        // context can break a loop, but can also lose real speech.
+        let retry = first.again_in(AudioContext::Full, cancel)?;
+        observe(Note::TooLong {
+            again: retry.is_some(),
+        });
+        // The observer may have asked to stop, also when nothing is left to decode.
+        cancel.check()?;
+        // The words of the first text are not proposed to the second search. A proposal saves a
+        // pass only while the search follows a single text, and a beam usually holds several
+        // from its first token on.
+        match retry.map(|retry| retry.run(cancel)) {
+            // It would give the same text.
+            None => {}
+            Some(Ok(report)) => {
+                work += report.work();
+                text = better_of(text, filtered(&report, observe));
+            }
+            Some(Err(Error::Cancelled)) => return Err(Error::Cancelled),
+            Some(Err(e)) => {
+                observe(Note::RetryFailed(&e));
+                retry_failure = Some(Arc::new(e));
             }
         }
-        Ok(Cleaned {
-            text: remove_repetition_loops(&text, observe),
-            work,
-            retry_failure,
-        })
     }
+    Ok(Cleaned {
+        text: remove_repetition_loops(&text, observe),
+        work,
+        retry_failure,
+    })
 }
 
 /// Apply the same filters to a preview, skipping the full-context retry.
@@ -187,7 +185,7 @@ pub fn preview_text(transcript: &Transcript, observe: &mut dyn FnMut(Note<'_>)) 
 }
 
 fn filtered(report: &TranscriptionReport, observe: &mut dyn FnMut(Note<'_>)) -> String {
-    for window in &report.windows {
+    for window in report.windows.iter().filter(|window| !window.reused) {
         observe(Note::Window(window));
     }
     join_and_filter(&report.transcript.segments, observe)
@@ -370,6 +368,77 @@ mod tests {
             ],
         };
         assert_eq!(preview_text(&transcript, &mut |_| {}), "en to tre");
+    }
+
+    /// With an allowance of one sample any text is too long for the audio.
+    #[test]
+    #[ignore = "needs models/stt/nb-whisper-small-q5_0.bin"]
+    fn too_much_text_is_decoded_again_only_if_the_search_would_differ() {
+        use std::cell::Cell;
+        use std::path::Path;
+
+        let model = crate::fixtures::model_dir("ROST_TEST_STT_MODEL_DIR", "stt")
+            .join("nb-whisper-small-q5_0.bin");
+        let engine = Engine::load(&model, &Default::default()).expect("model");
+        let recording =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../brokkr.d/speech/npsc-short.wav");
+        let wav = crate::input::read(&recording, 1 << 20).expect("recording");
+        let samples: Vec<f32> = wav[44..]
+            .as_chunks()
+            .0
+            .iter()
+            .map(|&bytes| crate::audio::from_pcm16(i16::from_le_bytes(bytes)))
+            .collect();
+        let prepare = |context| {
+            let policy = policy::Policy {
+                audio_context: context,
+                ..policy::Policy::default()
+            };
+            engine.prepare_options(policy.options()).expect("options")
+        };
+        let never = Cancel::never();
+        let full = prepare(AudioContext::Full);
+        let plain = |options: &PreparedOptions| {
+            let report = engine.transcribe(&samples, options, never).expect("text");
+            (filtered(&report, &mut |_| {}), report.work())
+        };
+        let (full_text, full_work) = plain(&full);
+        assert!(!full_text.is_empty());
+
+        for context in [AudioContext::Full, policy::fit(policy::CONTEXT_MARGIN)] {
+            let options = prepare(context);
+            let first = engine.attempt(&samples, &options, never).expect("text");
+            let mut retries = Vec::new();
+            let mut windows = 0;
+            let cleaned = clean(&first, 1, never, &mut |note| match note {
+                Note::TooLong { again } => retries.push(again),
+                Note::Window(_) => windows += 1,
+                _ => {}
+            })
+            .expect("text");
+            let again = context != AudioContext::Full;
+            assert_eq!(retries, [again]);
+            assert!(cleaned.retry_failure.is_none());
+            assert_eq!(cleaned.work.windows, windows);
+            let (text, work) = plain(&options);
+            if again {
+                assert_eq!(windows, work.windows + full_work.windows);
+                // Both read the same spectrogram.
+                assert_eq!(cleaned.work.computed_frames, work.computed_frames);
+                assert_eq!(cleaned.text, loops(&better_of(text, full_text.clone())));
+            } else {
+                assert_eq!(cleaned.work, work);
+                assert_eq!(cleaned.text, loops(&text));
+            }
+
+            // Whoever is told can stop it, also when there is no second decode.
+            let stopped = Cell::new(false);
+            let asked = || stopped.get();
+            let result = clean(&first, 1, Cancel::when(&asked), &mut |note| {
+                stopped.set(stopped.get() || matches!(note, Note::TooLong { .. }));
+            });
+            assert!(matches!(result, Err(Error::Cancelled)));
+        }
     }
 
     #[test]

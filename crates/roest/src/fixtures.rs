@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 /// The folder that `variable` names, or `folder` among the models of a checkout.
-#[cfg(any(feature = "wake", feature = "vad"))]
+#[cfg(any(feature = "wake", feature = "vad", feature = "transcribe"))]
 #[allow(clippy::disallowed_methods)] // This crate has no settings, so only tests read any.
 pub(crate) fn model_dir(variable: &str, folder: &str) -> PathBuf {
     let dir = std::env::var_os(variable)

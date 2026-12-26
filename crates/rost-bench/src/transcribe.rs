@@ -32,8 +32,9 @@ pub struct Args {
     /// How many times to transcribe the recording
     #[arg(long)]
     passes: NonZeroU32,
-    /// Every mode fixes the context across windows. This skips the rost engine pause search
-    /// before a short tail. Use live for the program window policy.
+    /// Fit and full fix the context across windows. This skips the rost engine pause search
+    /// before a short tail, which the second call of fit-then-full has. Use live for the program
+    /// window policy.
     #[arg(long)]
     context: ContextMode,
     /// Positions of silence after the audio with `--context fit`
@@ -91,9 +92,13 @@ impl Args {
             audio_context: AudioContext::Fixed(length),
         }
         .options();
-        // Also when the fitted context is already the full one, so that the mode always
-        // means two calls.
-        let second = then_full.then(|| policy::full_context_retry(&first));
+        // Two transcriptions from nothing, also when the fitted context is already the full one,
+        // so that the mode always means the same work. `Cleaner` shares the spectrogram between
+        // its two, and takes over windows that are the same.
+        let second = then_full.then(|| TranscribeOptions {
+            audio_context: AudioContext::Full,
+            ..first.clone()
+        });
         Calls {
             length,
             first,

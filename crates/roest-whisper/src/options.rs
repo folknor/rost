@@ -54,7 +54,7 @@ impl TranscribeOptions {
     }
 }
 
-/// Only greedy, untimed decoding without temperature retries can verify a draft.
+/// The options that a preview has. It is always greedy, without timestamps or temperature retries.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PreviewOptions {
     pub language: Language,
@@ -268,6 +268,13 @@ impl AudioContext {
             ),
             Self::Fixed(length) => length,
         }
+    }
+
+    /// Whether both give the same length for any audio. It can say no when they do.
+    pub(crate) fn always_as(self, other: Self) -> bool {
+        // No length is longer than the full one, and more audio never gives a shorter one.
+        let always_full = |context: Self| context.length(Frames::ZERO) == ContextLength::FULL;
+        self == other || (always_full(self) && always_full(other))
     }
 }
 

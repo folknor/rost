@@ -285,9 +285,13 @@ fn log(about: About, note: Note<'_>) {
         Note::Hallucination { bytes } => {
             debug!(dictation_id, piece, phase, bytes, "Filtered hallucination");
         }
-        Note::TooLong => warn!(
+        Note::TooLong { again: true } => warn!(
             dictation_id,
             piece, phase, "More text than fits in the audio, transcribing it again"
+        ),
+        Note::TooLong { again: false } => warn!(
+            dictation_id,
+            piece, phase, "More text than fits in the audio, already with the full context"
         ),
         Note::RetryFailed(error) => {
             warn!(dictation_id, piece, phase, %error, "The second transcription failed");

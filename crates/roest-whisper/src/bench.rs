@@ -41,7 +41,8 @@ pub fn set_tail_policy(engine: &mut Engine, below: Frames, force: bool) -> bool 
 
 /// For every completed ordinary window, report its start within the input, its real span
 /// before padding, and how far it advanced. Runs on the transcribing thread, including for
-/// previews and retries by the caller. Recovery halves are internal to their parent.
+/// previews and retries by the caller. Recovery halves are internal to their parent. A window
+/// that a retry takes from the attempt before it is not decoded and not reported.
 pub fn observe_windows(engine: &mut Engine, observe: Option<fn(Frames, Frames, Frames)>) {
     engine.observe_window = observe;
 }
