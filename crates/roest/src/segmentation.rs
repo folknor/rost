@@ -50,8 +50,8 @@ const _: () = {
 // The measurements are in reference/whisper-omissions.md.
 pub(crate) const KEPT_SILENCE: Frames = Frames::floor(Duration::from_millis(1200));
 
-/// From this score on a frame has a trace of speech, though it can be clearly quiet. Audio is left out
-/// only without one, since Whisper can hear words that are too soft for the detector.
+/// From this score on a frame has a trace of speech, though it can be clearly quiet.
+/// Keep it when trimming an audible piece. Whisper can hear soft words in context.
 // In the room sound later than that after the last word of 32 recordings, 2 of 351 frames got this
 // score. It is a property of the network and does not follow the speech threshold.
 const TRACE: f32 = 0.1;
@@ -194,8 +194,9 @@ impl Boundary {
         self.open + frame.samples()
     }
 
-    /// A final keeps even uncertain speech and detector failures. Only
-    /// known quiet frames can be skipped or counted toward a pause.
+    /// A final keeps even uncertain speech and detector failures. At a cut and at
+    /// the end, traces in quiet frames alone cannot qualify a piece. Both models wrote words
+    /// on room sound alone when tried that way (reference/whisper-omissions.md).
     fn audible(&self, frames: Range<Frames>) -> bool {
         self.scores(frames)
             .iter()
@@ -357,7 +358,8 @@ impl Boundary {
         })
     }
 
-    /// Seal the rest. It is quiet if every whole frame is. Otherwise it ends
+    /// Seal the rest. As at a cut, it takes an audible piece to get text.
+    /// Only then do traces count toward how much to keep. The piece ends
     /// `KEPT_SILENCE` after the last sound, or with a final incomplete frame if there
     /// is less silence than that. An incomplete frame after so much silence is too
     /// short for a word. Panics for a tail of a frame or more, or any tail after

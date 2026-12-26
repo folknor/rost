@@ -925,13 +925,16 @@ fn speech_with_many_gaps_cannot_keep_previews_from_starting() {
 }
 
 #[test]
-fn quiet_pieces_are_left_out() {
-    let mut live = live();
-    live.push_frames(&vec![QUIET; PIECE_FRAMES + 1]);
-    live.push_frames(&[QUIET; 10]);
-    live.end();
-    assert!(run_all(&mut live).is_empty());
-    assert_eq!(live.text().as_deref(), Some(""));
+fn quiet_pieces_are_left_out_even_with_traces_on_both_sides_of_a_cut() {
+    for score in [QUIET, TRACE, Score::heard(0.349)] {
+        let mut live = live();
+        live.push_frames(&[score; PIECE_FRAMES]);
+        assert!(live.recording.boundary().open() > 0);
+        assert!(live.job().is_none());
+        live.end();
+        assert!(run_all(&mut live).is_empty());
+        assert_eq!(live.text().as_deref(), Some(""));
+    }
 }
 
 #[test]
@@ -948,7 +951,7 @@ fn uncertain_or_failed_frames_warrant_a_final_but_no_preview() {
 
 #[test]
 fn a_cut_before_speech_is_kept_for_the_final_and_shown_only_after_speech() {
-    for score in [Score::heard(0.4), Score::Failed] {
+    for score in [Score::heard(0.35), Score::Failed] {
         for previews in [None, Some(PreviewPolicy::default().agreement)] {
             for speech in [false, true] {
                 let mut live = live();

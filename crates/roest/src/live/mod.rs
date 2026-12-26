@@ -38,9 +38,10 @@
 //!   that it is, and is ready sooner. If someone speaks on it is stopped, though with a submit word
 //!   only once what is said is too long for the word, unless its range is where a cut may fall. One
 //!   that is done by then is kept for that. Whether it began early never changes the text.
-//! - A piece is left out if every whole frame of it is clearly quiet. A frame the detector failed on
-//!   is not quiet. Less than a frame at the very end goes with the last piece, unless that ends
-//!   in 1.2 s of silence.
+//! - A piece is left out if every whole frame of it is clearly quiet, even if some have traces
+//!   of speech. Traces affect where to trim a piece that qualifies for transcription.
+//!   A detector failure counts as sound. Less than a frame at the very end goes with the last piece,
+//!   unless that ends in 1.2 s of silence.
 //!   An audible final shorter than 110 ms is padded with silence to 110 ms for decoding.
 //! - Each piece is cleaned by [`Cleaner`](crate::transcribe::Cleaner). A piece whose final failed is
 //!   [`PieceText::Failed`](crate::transcribe::PieceText::Failed), which
