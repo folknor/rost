@@ -319,7 +319,7 @@ Reported by decoder step (high conviction on removing serialized preparation) an
 
 **Bottleneck.** `Decoder::advance` opens two pool regions per step, one for the layers and one for the scores, so
 there is no thread wakeup per product. But
-`Region::phase` publishes a borrowed job, the caller runs the last range, and every worker must respond, even with
+each phase of a region publishes a borrowed job, the caller runs the last range, and every worker must respond, even with
 an empty range. Each layer has six dense product phases and two attentions, plus a merge when heads divide
 unevenly. For small on 16 threads at 1500 positions that is 108 phases per token and 1620 acknowledgments before
 scoring, and 96 phases on 12 or six threads. A preempted worker with no work holds up everyone.
@@ -405,8 +405,7 @@ four-token prompt with a 32-token draft is 36 rows: feed-forward takes three pas
 At 37 rows there are ten tasks, each doing its own. On 16 threads, 96 rows give eight feed-forward blocks and 97
 give 25 small tasks, where nine participants get two and seven one. `normalize_rows` has a cliff at 13 rows. The
 range split ignores the causal triangle: with 192 rows on 16 threads the first participant sees 78 visible positions
-and the caller 2238. The head-divisibility test uses the whole pool even inside inline tasks, building partials and
-a merge for one executor.
+and the caller 2238.
 
 **Redesign.** A separate prefill plan. Own 32 output channels through all positions, loop over K slices, unpack once
 and reuse across input tiles, as `VectorGemm::strip` does. Reuse `Inputs::normalize` and `gelu`, write causal K/V
@@ -463,7 +462,7 @@ workers four tiles and fourteen three. When every beam has just closed a segment
 alone. (Decoder step puts that suffix at 49152, up to 2713 entries. Threads puts it at 50176, up to 1689.) One raw
 row, or one that may take words, forces the word product for all rows, closing ones too.
 
-Prefill passes empty selections and skips `Tiles` altogether. A full draft writes 34 by 51,865 floats, 6.73 MiB,
+A prompt asks only for raw rows and skips `Tiles` altogether. A full draft writes 34 by 51,865 floats, 6.73 MiB,
 which are copied into `Attempt::pick` and ranked serially, and other streams' rows are copied out of the first
 buffer.
 
@@ -471,9 +470,9 @@ buffer.
 exponential mass relative to it, validity and best candidates, reusing `micro::add_powers`. Merge summaries in fixed
 token order, rescaling to the larger maximum. Never build a global logit row for this. Balance panel ranges by
 projected width, independent of the reduction tiles. Compact the rows that may take words before projecting, split
-the suffix, and compute end-of-text and legal timestamps directly. Pass per-position requests to prefill:
-`Session::new` needs only the no-speech logit, the full log sum and a reusable first row for retries, and
-`Session::verify` needs greedy results under known progress. Delay errors from rejected speculative rows until
+the suffix, and compute end-of-text and legal timestamps directly. Give each wanted position of a `Feed::Prompt` its
+own `Selection`: `Session::new` needs only the no-speech logit, the full log sum and a reusable first row for
+retries, and the rows of a draft need greedy results under known progress. Delay errors from rejected speculative rows until
 consumed.
 
 Preserve the decision order in `scoring.rs` and `rules.rs`: suppression, blank and end rules and time interval
@@ -508,7 +507,8 @@ streams the model, so accepted positions per traversal matter as much as rows.
 2. Spend spare rows on descendants, such as two competing inputs, two followers of the leader and one of the
    runner-up in five rows. At the start, score a proposed opening timestamp and its successor together.
 3. Get proposals on a cold final too: a small CPU multi-token predictor on the last decoder state, plus matching
-   suffixes from other paths, an earlier attempt or a preview. Proposals affect only which rows are computed early.
+   suffixes from other paths, a preview or an earlier attempt, such as the one before `Attempt::again_in`. Proposals
+   affect only which rows are computed early.
 4. Replay in token order. Accept a cached child only under its exact parent, token, audio and position, stop at the
    first missing row, and apply every stop, check and tie break at its logical depth.
 5. Separate the number of live paths from the patience for endings. Reopen forks from a checkpoint on collapsed
@@ -522,8 +522,8 @@ loose.
 
 **Decoder work.** Replace the destructive step with an operation on a small forest: each row names a window, a prefix
 or earlier row in the block, a token and an output request, with K/V stored once per node. `BeamCache` has one
-length and commits one position for branches, and `Activations::forward` assumes equal tokens per text and
-positions by modulo: both must change. Descendants attend to ancestors and themselves only.
+length and commits one position for branches, and `Feed` is either one prompt or one token per text: both must
+change. Descendants attend to ancestors and themselves only.
 Decoder step asks that search supply the continuations and replay normal parent competition at each depth. Different
 parents with the same token generally cannot share.
 
@@ -542,7 +542,7 @@ pressure. Reject it if it loses speech. The fallback plan keeps the block execut
 Reported by search. High conviction, exact greedy decisions, independent payoff. Helps live text only.
 
 **Bottleneck.** `Draft::new` keeps at most 32 leading text tokens of the first window. `decode_one` scores them all
-and `Session::verify` drops the rest at the first mismatch, so an early punctuation edit serializes a suffix the
+and `Speculation` drops the rest at the first mismatch, so an early punctuation edit serializes a suffix the
 last preview had right. Full agreement on 32 tokens still leaves the rest to single steps.
 
 **Redesign.** Keep the complete bounded token sequence and an index of matching suffixes. Verify a likely stable
@@ -562,8 +562,8 @@ before blaming the 32-token cap. A missing or late preview must give the same fi
 Reported by search (full rewrite for expensive failures, exact in principle). Decoder step adds the sampling path.
 
 **Bottleneck.** When the winning beam loops or is unlikely, `Session::next` discards everything after the prompt.
-Each temperature then owns a row, even when draws chose the same tokens. Mixed raw rows also go through
-`Tiles::raw`, a copy in `pick` and a fresh weights vector in `draw`.
+Each temperature then owns a row, even when draws chose the same tokens. Raw rows next to ranked ones
+are also copied out of the tiles, copied again in `pick`, and get a fresh weights vector in `draw`.
 
 **Redesign.** One prefix tree per window. Separate a draw's temperature, random cursor, score and stopping state from
 the physical row, submit one row per distinct prefix, and split only on different choices. Keep the stride of
@@ -589,7 +589,7 @@ Encoder reported batching the pair, medium value.
 **Windows.** The next start comes from `segments::cut`, so windows run one after another. An unfinished segment after
 a finished one can discard its text, advance only to the earlier close and cause another nearly complete encode and
 decode. Plan the next start at the longest advance, encode ahead when little overlap is expected, feed independent
-streams to `prefill_batch` and `step_batch`, and commit in order once the start is confirmed. The safest case is
+streams to `Decoder::run_batch`, and commit in order once the start is confirmed. The safest case is
 while recovery is outstanding, since recovery cannot change the next start. To cut real overlap, extend pause
 planning to choose confident ends before problem cuts over the whole clip. Today only a tail of 11 to 99 frames
 looks for a quiet 200 ms centered at 20 to 26 s. This adds memory and can add encodes. Never jump unconditionally
@@ -611,7 +611,7 @@ Reported by live. High confidence, and the final can stay identical. Helps the p
 8 s, and limits catch-up to 9.984 s. The start is fixed in between, so every refresh repeats the prefix plus the 2 s
 margin. The agreement wait is a display rule and saves no computation. At 28 s a legal cut can leave 18.016 s
 already captured. `TextState::cut` drops the preview and keeps at most one held view, the full cut final has
-priority, and `Preview::missing` and `TextState::snapshot` can hold back both the commit and the fresh tail until
+priority, and `Preview::missing` and `TextState::view` can hold back both the commit and the fresh tail until
 several decodes catch up. Another cut can overwrite the held view.
 
 **Redesign.** A tentative transcript indexed by sample: an immutable committed prefix, tentative spans with origin and
@@ -730,11 +730,11 @@ inference backlog is unbounded.
 **Already on our list.** From `notes/todo.md`: an open-ended dictation keeps all its audio, about 230 MB an hour, a
 WAV file is loaded whole, and finished dictations can pile up if the engine falls behind.
 
-**From the defect hunt (live, a resource risk).** The documented 30 s bounds only the mailbox, and the 8 MiB only
-`Update::Text`. Each `Finished` keeps its whole `Boundary` in an unbounded queue, however promptly updates are read. `Done`
-events, with their texts, can queue without limit at no charge. Dropping the receiver after a charge leaves the charge, and
-failed sends still add to it. Count audio until its last needed decode, release settled audio, reserve room for endings,
-and report overload or a lost consumer.
+**From the defect hunt (live, a resource risk).** The documented 30 s bounds only the mailbox. Each `Finished` keeps its
+whole `Boundary` in an unbounded queue, however promptly updates are read. Once `Updates` has been dropped the driver
+still transcribes everything, though nobody can get the text. Count audio until its last needed decode, release settled
+audio, and report overload or a lost consumer. Unread updates have no limit on purpose: only the newest text of a
+dictation waits, and the rest grows with the number of pieces and dictations.
 
 **Redesign.** Immutable sample blocks with absolute offsets and cheap frozen views, and a producer that publishes
 complete raw spectrogram tiles with peaks. Release blocks when lookback, seams, jobs and repairs no longer need them.
@@ -752,28 +752,20 @@ between polls. Keep the present transform.
 **Risks.** Do not cache many wide intermediates on the Xeon without checking memory traffic. Always-on sees it mainly
 as protection against long stalls.
 
-## PERF-022 - The full-context retry can repeat an identical search
+## PERF-022 - A second attempt decodes a recovered window again whole
 
-Reported by search and live. Medium-value local change.
+Reported by search and live. Small and rare. The rest of the finding has landed.
 
-`Cleaner::clean` can run the whole transcription again with full context after the speech-rate test, even if the
-first options already used full. Skip that duplicate. When a fitted context saturates at full, reuse identical
-ordinary windows one by one: later advances and recovery halves can differ, so the first window alone is not proof.
-Let both passes share one prepared input: `transcribe_growing` rebuilds the scaled section and edge, and plain
-`transcribe` repeats the FFT. When only padding changes, carry the failed text as proposals. A 3 s piece goes from
-250 to 1500 positions, so an avoided pass is valuable. The shorter nonempty alternative from `better_of`, fallback
-on retry failure and cancellation must stay.
+`Attempt::again_in` takes over a window of the first attempt if its start, length and remaining audio are the same.
+A window that recovery tried in two parts is taken over only if both contexts give the same length for any audio
+(`AudioContext::always_as`). Otherwise `Pass::window` encodes and decodes the window itself again, though only the two
+parts can come out differently, and sometimes not even those. It takes a window of at least 28 s with the default
+margin, sound left after its last segment, and a clip with more text than fits in the audio.
 
-## PERF-023 - The driver rebuilds the snapshot after every message
-
-Reported by live and always-on. Local change, mostly for long dictations.
-
-`Owner::drive` calls publish, finish and schedule after every message. Publishing reconstructs a snapshot: it walks
-the pieces and clones tentative text, then compares and clones again, even when no text changed. røst's own output
-thread ignores `Update::Text`. Keep a dirty flag, append committed text and gap offsets incrementally, let a
-subscriber that only wants finals skip it, and keep an index of the first unfinished piece. Keep completion
-processing independent of audio. The defect hunt adds that the program sends whole files one 32 ms frame at a time, so
-the copying grows with the square of the length.
+Keep what the window gave before `Split::settle` replaces it, with its own number of fallbacks, so that those of the
+first pair are not counted twice. Compare the two windows that `Split::parts` gives in each context rather than the
+contexts, and decode only the pair. `WindowReport::reused` then has to say which of the two was reused. A prepared
+search that takes its audio context apart from `Plan` would also spare making the plan again from the options.
 
 # Threads
 

@@ -52,6 +52,24 @@ name = "engine-has-no-dependencies"
 from = "roest-whisper"
 allow = []
 
+# Each of these files argues for itself why it is sound, and the pool's two for all of the pool. rustc's
+# own unsafe_code lint does not fit, as the entry! macro puts its block in every kernel.
+[[textlint]]
+name = "unsafe-code-in-few-files"
+paths = ["crates/roest-whisper/src/**/*.rs", "crates/roest/src/**/*.rs"]
+exclude = [
+  "crates/roest-whisper/src/pool/loan.rs",
+  "crates/roest-whisper/src/pool/split.rs",
+  "crates/roest-whisper/src/kernels/buffer.rs",
+  "crates/roest-whisper/src/kernels/micro/floats.rs",
+  "crates/roest-whisper/src/kernels/simd/mod.rs",
+  "crates/roest-whisper/src/kernels/simd/x86.rs",
+]
+region = "code"
+pattern = '\bunsafe\b'
+must_scan = ["crates/roest-whisper/src/pool.rs", "crates/roest-whisper/src/pool/parking.rs"]
+message = "Use what the files this rule excludes offer, or extend them there"
+
 # The library goes into other programs too, and needs nothing but the engine.
 [[dependency_rule]]
 name = "library-needs-only-the-engine"
@@ -164,7 +182,7 @@ test_code = "skip"
 pattern = '\benv::var\b|\bcrate::(?:\{[^}]*?)?\benv\b'
 message = "Read the variable in one of the files this rule excludes, and pass the value on"
 
-# The driver counts the bytes of unread text itself, so its updates need no other limit.
+# The updates of the driver have a queue of their own, `live/dictation/outbox.rs`, which says why it needs no limit.
 [[textlint]]
 name = "live-channels-have-limits"
 paths = [
@@ -174,7 +192,6 @@ paths = [
 region = "code"
 test_code = "skip"
 pattern = '\bunbounded\b|\bmpsc::(?:\{[^}]*?)?\bchannel\b'
-except = ['let \(send_updates, updates\) = mpsc::channel\(\);']
 message = "Use a channel with a limit, and decide what happens when it is full"
 
 # The engine is left out: it has no dependencies, and its loader checks each length before it reads.

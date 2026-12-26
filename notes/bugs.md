@@ -14,27 +14,27 @@
    inline instead.
 
 Found while reading the code for performance, and extended by the defect hunt where it found the same problem. None was
-reproduced. The later entries come from the hygiene hunt. Each entry names the scopes that reported it.
+reproduced. The later entries come from the hygiene hunt and from later work. Each entry names who reported it.
 
-## BUG-002 - Finished text can wait behind queued audio
+## BUG-032 - A crash of the driver throws away finished texts that wait to be typed
 
-Reported by live.
+Reported by the work on stopping the driver.
 
-A cancel now works until `Done` is sent, however much is queued. What remains is finished work: `Owner::drive` processes one
-whole audio vector and buffers its events before it publishes or dispatches. `Completed` can sit behind up to 30 s of
-queued audio plus the chunk already taken, even with an idle worker. That is audio duration, not wall time. A large push can
-pass several events without starting a final that is ready. Proposed: split owner work at groups of frames and dispatch
-ready work at events. Keep the order of accepted audio, loss and end, and a wakeup for completions when no more input comes.
+`typist` in `crates/roest-dictation/src/output.rs` skips every text once a stop is requested, and a panic of either driver
+thread counts as one. The texts in its queue are complete and were spoken before the crash. `rost` then ends with the
+panic, and they are gone with only "Interrupted before typing" in the log. It takes a panic in the listener or the decoder
+while an earlier text is still being typed, which can take minutes for a long one. For Ctrl+C the program's readme promises
+this. For a crash the root readme says only that `rost` stops with the panic. The behavior was kept on purpose when the
+shared stop flag was replaced, and `nothing_that_waits_is_typed_after_the_driver_stopped_by_itself` holds it. Proposed:
+type what waits before ending, since losing what the user said is ruled the worst this program can do.
 
-## BUG-003 - A slow display can cost the dictation
+## BUG-033 - After a crash of the driver the main loop can stay parked for up to 16 seconds
 
-Reported by live.
+Reported by the work on stopping the driver.
 
-When the 8 MiB text budget is full, the driver calls `live.cancel` and ends the dictation as
-`Abandoned(ConsumerLag)`. A slow consumer with previews can lose a dictation that would have finished without them.
-Proposed: separate reliable lifecycle events and finals from tentative views that can be merged. Preserve committed
-text, gap markers and the last snapshot delivered before the end, so that `Done.shown` never names a dropped view.
-
-Turning previews off does not help, since each snapshot carries all committed text: 300 updates that each add 200 bytes cost
-at least 9,030,000 bytes. `Dictation::run` reads while it feeds, so files no longer hit this. A view larger than the budget
-fails even with an empty queue, so the description "the updates were not read" is not accurate.
+The driver's stop is seen at once by whoever looks, but only `Stop::request` in `crates/roest-dictation/src/lib.rs` wakes
+the main thread. After a crash that call comes from the output or display thread, when it has read the last update. If
+the display of `live-test` is stuck writing to a blocked terminal it never comes, and the main loop finds out when its own
+wait ends: 2 seconds while receiving or opening the microphone, up to 16 seconds in the pause of `Recovery::reopen` for a
+flapping microphone. It takes a crash, a blocked terminal and a missing microphone at once. Found by reasoning in review,
+not seen. Proposed: register the thread to unpark with the driver's stop state.

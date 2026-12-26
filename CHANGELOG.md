@@ -51,11 +51,15 @@ The three crates share one version. Before 1.0 the API can change in any release
   32-bit systems, counted as if all were `f32`. `ModelError::WeightBudget` and `ModelError::Allocation` are new.
 - Paths and foreign tensor names in errors fit on one line.
 - `Error::NonFiniteProjection`, `Error::NoSpeechScores` and `Error::SamplingScores` are new. `Error::Scores` is now
-  only for greedy and beam search, and `SamplingScores` says at which retry and temperature it went wrong.
+  only for greedy and beam search, and `SamplingScores` says at which retry and temperature it went wrong. The row
+  in `Scores` no longer depends on whether a preview had words of the last one to go by.
 - `Recovery::DecodeFailed` is replaced by variants that say which half of a window failed, and how. `Recovery` is no
   longer `Eq`. The text from before the attempt is kept whatever goes wrong with it, unless the caller cancels.
 - Memory that runs out while the weights are packed is `ModelError::Allocation`, and no longer ends the program.
 - `OptionError::PromptLength` gives the fewest tokens the text can have if it is too long however it is split.
+- `Engine::attempt` and `attempt_range` are new. They give an `Attempt`, which `Attempt::again_in` can try once more
+  with another audio context. The `Retry` it gives computes no spectrogram, and takes over windows that are known to
+  come out as before. `WindowReport::reused` marks those, and `Work` leaves them out.
 - The feature `bench`, which is not for programs, no longer gives out matrices, caches and single operations.
   `bench::Compute::measure` runs one of a fixed set of cases instead. `bench::load` and `bench::Model` are gone.
   `bench::set_tail_policy` returns false for a threshold it does not take, and no longer panics.
@@ -64,6 +68,14 @@ The three crates share one version. Before 1.0 the API can change in any release
 
 - `live::Dictation::start` returns a `Result`. It waits until both threads run, and says which one could not start.
 - `live::Dictation::run` is new. It runs audio that is all there, such as a file, and feeds and reads at the same time.
+- `live::Updates` can be read at any pace. A dictation is no longer abandoned because its updates were not read,
+  and `Dropped::ConsumerLag` is gone. An unread `Update::Text` is replaced by the next one of the same dictation, so
+  a slow reader sees fewer steps. All other updates wait for it.
+- A text that is ready no longer waits behind queued audio, up to 30 s of it, or for the end of a long chunk.
+  Neither does the next transcription. A cancel also takes effect inside a chunk, so a wake word later in the same
+  chunk starts a new dictation.
+- `live::Snapshot::committed` is an `Arc<str>` and `gaps` an `Arc<[usize]>`, which all views share until the text
+  grows. Live text is put together only when something in it may have changed, no longer after every chunk of audio.
 - `live::Dictation::cancel` always works until `Done` is sent, also when the text is ready or audio is waiting.
   The dictation then always ends as `Dropped::Cancelled`.
 - `live::StopHandle` replaces the flag `live::Settings::shutdown`. `Settings::stop_handle` gives it. It stops one
@@ -127,6 +139,9 @@ The three crates share one version. Before 1.0 the API can change in any release
   has the cause of a failure and of a failed second decode, and is no longer `Copy`. `Settings::notes` gets the
   `JobInfo` too.
 - `live::Diagnostic::VadFailed` is new, for frames of a `Source::Whole` that speech detection failed on.
+- When there is more text than fits in the audio, `transcribe::Cleaner` no longer decodes again what is known to come
+  out the same, and computes the spectrogram once. `transcribe::Note::TooLong` says with `again` whether there is a
+  second decode. `transcribe::policy::full_context_retry` is gone.
 - `transcribe::Cleaner::transcribe` returns a `Cleaned`: the text, the work and why a second decode failed, if it did.
 - `live::Dictation::feed` returns how many samples it took, and sleeps until there is room.
 - `transcribe::policy::PREVIEW_MARGIN` is the margin of previews, apart from that of finals. The value is as before.
@@ -187,7 +202,7 @@ The three crates share one version. Before 1.0 the API can change in any release
 - Failures of speech detection are logged also by `transcribe`, with their time and number.
 - Log lines about a transcription have the dictation, the piece and whether it was a preview, a final or the warm-up.
   A preview that fails is logged with its cause, and those that follow are counted. The log says how the engine computes.
-- A dictation lost to a crashed thread or to unread updates is logged as an error. Statistics of speech detection and
+- A dictation lost to a crashed thread is logged as an error. Statistics of speech detection and
   each connection to the sound server are at debug level.
 - After Ctrl+C the log says how long the text being typed can take at most, counted from when its typing began.
 - The README downloads fixed versions of the models, checks them, and never overwrites a `models` folder.

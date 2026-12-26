@@ -19,9 +19,15 @@ in the code and remove it here.
 - **bygg: accuracy and speed after the nine waves of fixes.** Score small and medium with `rost-bench score`, and run the
   `kernel`, `encode`, `transcribe` and `live` benchmarks, against `975440f`, the commit before them. Beam endings, pauses,
   recovery, sums of probabilities and layer normalization can all change words. New checks of broken arithmetic and rewritten
-  kernel entries can change speed. The digests of the kernel cases should be the same but for `log-sum-exp`.
+  kernel entries can change speed. The digests of the kernel cases should be the same but for `log-sum-exp`. After those waves
+  came `c53e1c4` on cancelling, `e5f5223` on the thread pool, `980adbf` on the decoder's rows and `004fdfd` on the full-context
+  retry. They were meant to keep every word, so compare the digests of `transcribe` across them, and the speed, which nobody
+  has measured.
 - **A real sound server, PulseAudio and PipeWire.** The code that reads its messages was rewritten and has only met the fake
   server. Try `rost devices`, a dictation, the wake sound, a chosen speaker, unplugging the microphone, and restarting the server.
+- **The submit word with a live microphone.** Say it after a pause, straight after speech, and alone right after the wake
+  word, and see in the log what was removed and why. The check that listens again was tried on seven recordings of one
+  person only, the same ones its values were chosen on.
 - **A real terminal.** `brokkr run live` with a long dictation, a narrow window and a resize. Ctrl+C once and twice while typing.
 - **The next release must be 0.2.0.** The API of the libraries changed, and natle takes any 0.1. Run the workflows, which have
   new steps that have never run on GitHub.

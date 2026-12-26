@@ -21,7 +21,7 @@ Paths: W is `crates/roest-whisper/src`, K is `W/kernels`, R is `crates/roest/src
 `crates/rost-bench/src`. *Hold it with* says what could enforce the fix.
 
 What the build can enforce today: `brokkr.toml` limits direct dependencies of three crates and has text rules for module
-edges and a few constants. `clippy.toml` bans `exit`, `var` and `var_os`. The workspace lints deny unwraps, some casts and
+edges, a few constants, and where the libraries have unsafe code. `clippy.toml` bans `exit`, `var` and `var_os`. The workspace lints deny unwraps, some casts and
 holding a lock across an await. Nothing there catches `expect`, `.ok()` on a send, blocking while a lock is held, unchecked
 arithmetic, printing in the libraries, or text in a `Debug`. The text rules match selected spellings, so aliases, `super` paths
 and new files can pass.
@@ -47,24 +47,15 @@ wait policy. *Hold it with* a text rule on `Instant::now` and `sleep` outside na
 
 # Shared state and order of calls
 
-## HYG-043 - The pool's safety argument spans three files
+## HYG-043 - No tool checks the pool's safety argument
 
-Threads. A borrowed job is safe only because `pool.rs`, `region.rs` and `task.rs` agree on opening, claiming, closing and acknowledging. Two wake protocols use
-different locks. A worker lost outside its catch would hang the next region, and `threads()` counts finished ones. `Base` is safe only if each index
-is claimed once. Nesting is tracked in thread-local flags shared by all pools, so owner and helper can choose different plans for the same work. After
-stop, a helper can join the same region again. No failure was found on the normal path.
+Threads. The argument for lending a loop to other threads is in `W/pool/loan.rs`, the one for cutting data between them in `W/pool/split.rs`, and a text
+rule keeps unsafe code out of the other files of the pool. Both were argued from the source and stress tested on x86, which orders memory more strictly than the argument
+assumes. Nothing explores the interleavings and the weaker orders that it allows, or checks aliasing and lifetimes while the tests run.
 
-Put publication in one owner with guards, pass nesting as a value, and split slices beforehand where possible. *Hold it with* a model checker outside
-the build, a text rule on unsafe code, and an aliasing check on small cases. Stress tests alone prove nothing.
-
-## HYG-044 - A decoder batch is kept in step by position
-
-Decoder step, search. Parents, tokens and requests are separate lists built in different functions, joined in stream order and split again by count. Equal lengths hide a swap,
-also between windows. Prefill returns rows whose meaning, 0 first choice and 1 silence, is spelled in three functions. Step and prefill are
-told apart by division. Whether a row is ranked or raw is decided twice. Idle streams lose their scores differently on each path. The raw
-and ranked reductions implement one rule twice.
-
-Submit one record per row, with named score positions and one entry point. *Hold it with* types, and a test that mixes streams, raw and ranked rows.
+*Hold it with* Miri over the tests in `W/pool`, with several seeds, for aliasing, lifetimes and some weak orders, and loom, which explores
+interleavings and orders on small cases within its own model, over `loan.rs` and `parking.rs` themselves rather than a copy. loom is a dependency, which the engine may not have, so it needs a harness outside the workspace.
+brokkr can run neither yet, which is filed there.
 
 ## HYG-045 - Caches rely on being reset
 
