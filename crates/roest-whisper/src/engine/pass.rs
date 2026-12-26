@@ -128,18 +128,14 @@ impl Pass<'_> {
             .map(|p| Window::new(p.start, self.plan.audio_context, p.end - p.start));
         let [first, second] = parts.map(|part| self.input.mel.section(part));
         let [left, right] = storage;
-        let mut streams = [
-            self.stream(left, audio, first, windows[0].length)
-                .map_err(PairError::Left)?,
-            self.stream(right, audio, second, windows[1].length)
-                .map_err(PairError::Right)?,
-        ];
-        decode_pair(
-            &mut streams,
-            &self.engine.model.vocab,
-            self.plan,
-            windows,
-            self.cancel,
-        )
+        let left = self
+            .stream(left, audio, first, windows[0].length)
+            .map_err(PairError::Left)?;
+        let right = self
+            .stream(right, audio, second, windows[1].length)
+            .map_err(PairError::Right)?;
+        let mut halves = [(left, windows[0]), (right, windows[1])];
+        let vocab = &self.engine.model.vocab;
+        decode_pair(&mut halves, vocab, self.plan, self.cancel)
     }
 }

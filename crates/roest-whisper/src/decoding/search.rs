@@ -8,11 +8,13 @@
 //! The loop is adapted from svod. The repetition check on the last 32 tokens follows
 //! whisper.cpp. See `THIRD-PARTY-NOTICES.md`.
 
+use std::borrow::Cow;
+
 use super::Plan;
 use crate::error::Result;
 use crate::kernels::Isa;
 use crate::token_model::scoring::{Last, Progress, RankRequest, Rules, index};
-use crate::token_model::{InvalidScores, Ranked, Scored, Selection, Step};
+use crate::token_model::{InvalidScores, Ranked, Row, Scored, Selection};
 use crate::vocab::Token;
 use crate::{BeamWidth, StopReason};
 
@@ -108,33 +110,58 @@ impl Choice {
         }
     }
 
-    fn pick_raw(
+    /// What to ask of the scores after a text that has come this far. [`Self::pick`] takes the answer.
+    fn selection<'r>(&self, rules: &'r Rules<'_>, progress: Progress) -> Selection<'r> {
+        match *self {
+            Self::Likeliest(beam) => Selection::Rank(RankRequest {
+                rules,
+                progress,
+                beam,
+            }),
+            Self::Draw { .. } => Selection::Raw,
+        }
+    }
+
+    /// The tokens to go on with, from the answer to [`Self::selection`]. The likeliest are also found
+    /// in raw scores: a prompt gives nothing else, and neither does the scalar decoder.
+    fn pick<'s>(
         &mut self,
         search: &Search<'_>,
         progress: Progress,
-        scores: &mut [f32],
-    ) -> std::result::Result<Ranked, InvalidScores> {
-        let rules = &search.rules;
+        scored: Scored<'s>,
+        buffer: &mut Vec<f32>,
+    ) -> std::result::Result<Cow<'s, Ranked>, InvalidScores> {
         let isa = search.reductions;
-        match self {
-            Self::Likeliest(beam) => RankRequest {
-                rules,
-                progress,
-                beam: *beam,
+        buffer.clear();
+        match self.selection(&search.rules, progress) {
+            Selection::Rank(request) => match scored {
+                Scored::Ranked(Ok(ranked)) => Ok(Cow::Borrowed(ranked)),
+                Scored::Ranked(Err(error)) => Err(*error),
+                Scored::Raw(scores) => {
+                    buffer.extend_from_slice(scores);
+                    request.raw(isa, buffer).map(Cow::Owned)
+                }
+            },
+            Selection::Raw => {
+                buffer.extend_from_slice(scored.raw());
+                let distribution = search.rules.restrict(isa, buffer, &progress)?;
+                let token = self.draw(isa, buffer)?;
+                Ok(Cow::Owned(Ranked {
+                    total: distribution.total,
+                    best: vec![(buffer[index(token)], token)],
+                }))
             }
-            .raw(isa, scores),
+        }
+    }
+
+    fn draw(&mut self, isa: Isa, scores: &[f32]) -> std::result::Result<u32, InvalidScores> {
+        match self {
             Self::Draw {
                 temperature,
                 random,
                 ..
-            } => {
-                let distribution = rules.restrict(isa, scores, &progress)?;
-                let token = draw(isa, scores, *temperature, random)?;
-                Ok(Ranked {
-                    total: distribution.total,
-                    best: vec![(scores[index(token)], token)],
-                })
-            }
+            } => draw(isa, scores, *temperature, random),
+            Self::Likeliest(_) => unreachable!("the likeliest are ranked"),
         }
     }
 }
@@ -197,8 +224,10 @@ pub(super) struct Attempt {
     // beam width have ended before the last step, which can end every candidate
     // (including EOT, a clip ending and a repetition). The text context bounds the depth.
     arena: Vec<Node>,
-    depth: usize,
+    /// How many tokens every live text has.
+    pub depth: usize,
     ended: Vec<Text>,
+    /// The first of its rows in the last pass, one per live text.
     pub row: usize,
 }
 
@@ -214,26 +243,15 @@ impl Attempt {
         }
     }
 
-    pub fn selections<'a>(&'a self, rules: &'a Rules<'_>) -> impl Iterator<Item = Selection<'a>> {
-        self.live.iter().map(move |path| match self.choice {
-            Choice::Likeliest(beam) => Selection::Rank(RankRequest {
-                rules,
-                progress: path.progress,
-                beam,
-            }),
-            Choice::Draw { .. } => Selection::Raw,
-        })
-    }
-
-    /// Consume one row of scores per live text. Append only the rows that
-    /// need another pass. A sampling attempt never competes with its neighbours.
-    pub fn pick<'a>(
+    /// Takes the scores of each live text, in their order. Appends to `rows` only the texts that need
+    /// another pass, each with what this attempt will ask of its scores. A sampling attempt never
+    /// competes with its neighbours.
+    pub fn pick<'s, 'r>(
         &mut self,
-        search: &Search<'_>,
-        first_row: usize,
-        row: impl Fn(usize) -> Scored<'a>,
-        scores: &mut Vec<f32>,
-        step: &mut Step,
+        search: &'r Search<'_>,
+        scored: impl Fn(usize) -> Scored<'s>,
+        buffer: &mut Vec<f32>,
+        rows: &mut Vec<Row<'r>>,
     ) -> Result<Option<Text>> {
         let width = match self.choice {
             Choice::Likeliest(beam) => usize::from(beam.get()),
@@ -241,21 +259,14 @@ impl Attempt {
         };
         let mut candidates = Vec::new();
         for (parent, text) in self.live.iter().enumerate() {
-            let raw;
-            let ranked = match row(parent) {
-                Scored::Ranked(answer) => answer.as_ref(),
-                Scored::Raw(logits) => {
-                    scores.clear();
-                    scores.extend_from_slice(logits);
-                    raw = self.choice.pick_raw(search, text.progress, scores);
-                    raw.as_ref()
-                }
-            }
-            .map_err(|_| {
+            let picked = self
+                .choice
+                .pick(search, text.progress, scored(parent), buffer);
+            let ranked = picked.map_err(|_| {
                 self.choice
-                    .failure(search.rules.window.start, self.depth, first_row + parent)
+                    .failure(search.rules.window.start, self.depth, self.row + parent)
             })?;
-            let skip = search.duplicate(text, self.depth, &self.arena, ranked);
+            let skip = search.duplicate(text, self.depth, &self.arena, &ranked);
             for &(score, token) in &ranked.best {
                 if Some(token) != skip {
                     candidates.push(Candidate {
@@ -275,7 +286,7 @@ impl Attempt {
         // Every ending on the way counts, also more than needed. When a limit ends all of them,
         // the best by rank need not be among the first by sum.
         let mut next = Vec::new();
-        let first = step.tokens.len();
+        let first = rows.len();
         self.depth += 1;
         for candidate in candidates {
             if next.len() == width {
@@ -301,14 +312,16 @@ impl Attempt {
             if let Some(stop) = stop {
                 self.ended.push(text.finish(&self.arena, self.depth, stop));
             } else {
-                step.parents.push(self.row + candidate.parent);
-                step.tokens.push(candidate.token);
+                rows.push(Row {
+                    parent: self.row + candidate.parent,
+                    token: candidate.token,
+                    selection: self.choice.selection(&search.rules, text.progress),
+                });
                 next.push(text);
             }
         }
         if next.is_empty() || self.ended.len() >= width {
-            step.parents.truncate(first);
-            step.tokens.truncate(first);
+            rows.truncate(first);
             let mut text = search.best(std::mem::take(&mut self.ended));
             if let Choice::Draw { temperature, .. } = self.choice {
                 text.temperature = temperature;
@@ -378,6 +391,11 @@ impl Search<'_> {
             }
         }
         None
+    }
+
+    /// Whether `text` fails the threshold for its average log-probability.
+    pub fn is_unlikely(&self, text: &Text) -> bool {
+        text.avg_logprob() < f64::from(self.plan.thresholds.avg_logprob.get())
     }
 
     /// Whether `text` fails the entropy threshold.
@@ -528,9 +546,8 @@ mod tests {
                 scores[1..=4].fill(offset);
                 let mut attempt = Attempt::new(Choice::Likeliest(BeamWidth::GREEDY));
                 attempt.live[0].sum = -10.0;
-                let row = |_| Scored::Raw(&scores);
-                let mut step = Step::default();
-                let result = attempt.pick(&search, 0, row, &mut Vec::new(), &mut step);
+                let scored = |_| Scored::Raw(&scores);
+                let result = attempt.pick(&search, scored, &mut Vec::new(), &mut Vec::new());
                 assert!(result.expect("valid").is_none());
                 assert!((attempt.live[0].sum + 10.0 + 4.0_f64.ln()).abs() < 1e-12);
             }
@@ -593,12 +610,14 @@ mod tests {
                     attempt.live.push(path);
                 }
                 attempt.depth = TAIL + 2;
-                let row = |_| ranked.map_or(Scored::Raw(&scores), Scored::Ranked);
-                let mut step = Step::default();
-                let result = attempt.pick(&search, 0, row, &mut Vec::new(), &mut step);
+                let scored = |_| ranked.map_or(Scored::Raw(&scores), Scored::Ranked);
+                let mut rows = Vec::new();
+                let result = attempt.pick(&search, scored, &mut Vec::new(), &mut rows);
                 assert!(result.expect("scores").is_none());
                 assert_eq!(attempt.ended.len(), 3);
-                (step.parents, step.tokens)
+                rows.iter()
+                    .map(|row| (row.parent, row.token))
+                    .unzip::<_, _, Vec<_>, Vec<_>>()
             };
             let exhaustive = Ok(Ranked {
                 total: reductions.log_mass(&scores),
@@ -624,7 +643,7 @@ mod tests {
                 });
                 let product = c.vector_product(&layer).expect("vector kernel");
                 let answers = Tiles::default()
-                    .score(product, Rows::dense(&[1.], 1), &[request])
+                    .score(product, Rows::dense(&[1.], 1), &[request], &mut [])
                     .expect("rank");
                 let Output::Ranked(answer) = &answers[0] else {
                     panic!("expected ranked scores");

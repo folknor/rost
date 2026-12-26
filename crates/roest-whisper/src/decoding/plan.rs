@@ -106,6 +106,33 @@ pub(super) struct PromptTokens {
     pub start: usize,
 }
 
+/// The scores wanted from the pass that reads the prompt, by their row.
+#[derive(Clone, Copy)]
+pub(super) enum PromptRow {
+    /// What follows the whole prompt: the first token of the text.
+    Next,
+    /// What follows the start-of-transcript token, where the model says whether anyone speaks.
+    NoSpeech,
+}
+
+impl PromptRow {
+    pub const COUNT: usize = 2;
+
+    pub fn index(self) -> usize {
+        self as usize
+    }
+}
+
+impl PromptTokens {
+    /// The position in the prompt that each [`PromptRow`] is about.
+    pub fn wanted(&self) -> [usize; PromptRow::COUNT] {
+        let mut want = [0; PromptRow::COUNT];
+        want[PromptRow::Next.index()] = self.tokens.len() - 1;
+        want[PromptRow::NoSpeech.index()] = self.start;
+        want
+    }
+}
+
 /// Prefix the transcript with the caller's text as OpenAI does (see
 /// `THIRD-PARTY-NOTICES.md`). Check the language and both prompt limits here.
 pub(super) fn prompt(

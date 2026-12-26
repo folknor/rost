@@ -1,9 +1,14 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use super::*;
+use crate::kernels::Isa;
 use crate::reference::{
     self, AUDIO_CONTEXT, STATE, TEXT_CONTEXT, TestWeights, Tiny, VOCAB, bits, compute,
 };
+use crate::token_model::scoring::{Last, Progress, RankRequest, Rules};
+use crate::token_model::{Row, Window};
+use crate::vocab::{SpecialTokens, Vocab};
+use crate::{BeamWidth, Frames, Positions};
 
 const F32: crate::kernels::CacheFormat = crate::kernels::CacheFormat::F32;
 
@@ -54,21 +59,37 @@ fn in_format<'a>(
         .expect("not cancelled")
 }
 
-fn prefill(decoder: &mut Decoder<'_>, prompt: &[u32], want: &[usize]) {
+/// Rows that ask for raw scores.
+fn raw_rows(parents: &[usize], tokens: &[u32]) -> Feed<'static> {
+    assert_eq!(parents.len(), tokens.len());
+    let rows = parents.iter().zip(tokens).map(|(&parent, &token)| Row {
+        parent,
+        token,
+        selection: Selection::Raw,
+    });
+    Feed::Rows(rows.collect())
+}
+
+fn prefill(decoder: &mut Decoder<'_>, tokens: &[u32], want: &[usize]) {
     decoder
-        .prefill(prompt, want, Cancel::never())
+        .run(Feed::Prompt { tokens, want }, Cancel::never())
         .expect("not cancelled");
 }
 
 fn step(decoder: &mut Decoder<'_>, parents: &[usize], tokens: &[u32]) {
     decoder
-        .step(
-            parents,
-            tokens,
-            &vec![Selection::Raw; tokens.len()],
-            Cancel::never(),
-        )
+        .run(raw_rows(parents, tokens), Cancel::never())
         .expect("not cancelled");
+}
+
+/// One pass for all of `models`, each with the feed in its place.
+fn together<'s, 'd: 's>(
+    models: impl IntoIterator<Item = &'s mut Decoder<'d>>,
+    feeds: impl IntoIterator<Item = Feed<'s>>,
+    cancel: Cancel<'_>,
+) -> Result<()> {
+    let submissions = models.into_iter().zip(feeds);
+    Decoder::run_batch(submissions.map(|(m, f)| Submission::new(m, f)), cancel)
 }
 
 /// The decoder next to the texts it should hold, and the reference.
@@ -149,19 +170,10 @@ fn prompts_and_branching_beams_match_the_reference() {
     }
 }
 
-#[test]
-fn a_single_stream_can_request_both_ranked_and_raw_rows() {
-    use crate::Frames;
-    use crate::token_model::Window;
-    use crate::token_model::scoring::{Progress, RankRequest, Rules};
-    use crate::vocab::{SpecialTokens, Vocab};
-
-    let compute = compute(2);
-    let tiny = Tiny::new(&compute, TestWeights::F32);
-    let mut slot = Storage::default();
-    let mut model = with_storage(&tiny, &compute, &mut slot, &audio(4, 22), 3);
+/// Words up to 20 and timestamps from 28, in the vocabulary of the tiny model.
+fn small_vocab(end_of_text: u32) -> Vocab {
     let special = SpecialTokens {
-        end_of_text: 20,
+        end_of_text,
         start_of_transcript: 21,
         languages: 0,
         transcribe: 23,
@@ -170,46 +182,440 @@ fn a_single_stream_can_request_both_ranked_and_raw_rows() {
         no_timestamps: 27,
         timestamp_begin: 28,
     };
-    let vocab = Vocab::scripted(Vec::new(), special);
-    let rules = Rules::new(
-        &vocab,
-        Window {
-            start: Frames::ZERO,
-            length: 4.try_into().expect("length"),
-            remaining: Frames::new(8),
-        },
-        true,
-        false,
-    );
-    let rank = RankRequest {
-        rules: &rules,
-        progress: Progress::default(),
-        beam: crate::BeamWidth::GREEDY,
-    };
-    let (parents, tokens) = ([0, 0, 0], [4, 5, 6]);
-    prefill(&mut model, &[1, 2], &[]);
-    step(&mut model, &parents, &tokens);
-    let mut raw: Vec<_> = (0..3).map(|i| model.logits(i).to_vec()).collect();
+    Vocab::scripted(Vec::new(), special)
+}
 
-    prefill(&mut model, &[1, 2], &[]);
-    let requests = [Selection::Rank(rank), Selection::Raw, Selection::Rank(rank)];
-    model
-        .step(&parents, &tokens, &requests, Cancel::never())
-        .expect("step");
-    assert_eq!(bits(model.logits(1)), bits(&raw[1]));
-    for i in [0, 2] {
-        match model.scores(i) {
-            Scored::Ranked(answer) => {
-                let expected = rank.raw(compute.isa(), &mut raw[i]).expect("raw");
+/// The rules for a window that is `positions` long.
+fn rules(vocab: &Vocab, positions: usize) -> Rules<'_> {
+    let window = Window {
+        start: Frames::ZERO,
+        length: positions.try_into().expect("length"),
+        remaining: Frames::new(2 * positions),
+    };
+    Rules::new(vocab, window, true, false)
+}
+
+/// Holds the answers of `model` to `rows` against the raw scores that a decoder of its own gives for
+/// the same texts.
+fn check_answers(model: &Decoder<'_>, rows: &[Row<'_>], alone: &mut Decoder<'_>) {
+    let isa = model.reductions();
+    let (parents, tokens): (Vec<_>, Vec<_>) = rows.iter().map(|r| (r.parent, r.token)).unzip();
+    step(alone, &parents, &tokens);
+    for (i, row) in rows.iter().enumerate() {
+        let mut raw = alone.logits(i).to_vec();
+        match (row.selection, model.scores(i)) {
+            (Selection::Rank(rank), Scored::Ranked(answer)) => {
+                let expected = rank.raw(isa, &mut raw).expect("raw");
                 let got = answer.as_ref().expect("ranked");
-                assert_eq!(expected.total.to_bits(), got.total.to_bits());
-                assert_eq!(expected.best, got.best);
+                assert_eq!(expected.total.to_bits(), got.total.to_bits(), "row {i}");
+                let bits = |ranked: &crate::token_model::Ranked| -> Vec<_> {
+                    ranked.best.iter().map(|b| (b.0.to_bits(), b.1)).collect()
+                };
+                assert_eq!(bits(&expected), bits(got), "row {i}");
             }
-            Scored::Raw(scores) => {
-                assert_eq!(compute.isa(), crate::kernels::Isa::Scalar);
-                assert_eq!(bits(scores), bits(&raw[i]));
+            (selection, Scored::Raw(scores)) => {
+                assert!(matches!(selection, Selection::Raw) || isa == Isa::Scalar);
+                assert_eq!(bits(scores), bits(&raw), "row {i}");
+            }
+            (Selection::Raw, Scored::Ranked(_)) => panic!("row {i} was asked for raw"),
+        }
+    }
+}
+
+/// The three windows differ in audio, in how long they are and in how far their texts have come, so
+/// that rows which change places give other answers. Each window comes first once.
+#[test]
+fn windows_in_one_pass_get_the_answers_they_would_get_alone() {
+    let vocab = small_vocab(20);
+    let limits = [rules(&vocab, 4), rules(&vocab, 9), rules(&vocab, 6)];
+    let rank = |window: usize, last, time, width| {
+        Selection::Rank(RankRequest {
+            rules: &limits[window],
+            progress: Progress {
+                last,
+                time: Positions::new(time),
+                finished: None,
+            },
+            beam: BeamWidth::new(width).expect("width"),
+        })
+    };
+    let row = |parent, token, selection| Row {
+        parent,
+        token,
+        selection,
+    };
+    // Unequal numbers of rows, both kinds in one window, and one window that only draws.
+    let first = [
+        vec![
+            row(0, 4, rank(0, Last::Words, 1, 1)),
+            row(0, 5, Selection::Raw),
+            row(0, 6, rank(0, Last::Closing, 2, 3)),
+        ],
+        vec![row(0, 7, rank(1, Last::Opening, 3, 2))],
+        vec![row(0, 4, Selection::Raw), row(0, 9, Selection::Raw)],
+    ];
+    let second = [
+        vec![
+            row(2, 8, rank(0, Last::Words, 2, 3)),
+            row(0, 9, rank(0, Last::Nothing, 0, 3)),
+        ],
+        vec![
+            row(0, 8, rank(1, Last::Words, 2, 3)),
+            row(0, 9, rank(1, Last::Closing, 5, 1)),
+        ],
+        vec![row(1, 8, Selection::Raw)],
+    ];
+    // The last window is finished.
+    let third = [
+        vec![row(1, 3, rank(0, Last::Closing, 2, 3))],
+        vec![row(1, 3, rank(1, Last::Closing, 5, 3))],
+        vec![],
+    ];
+    let (prompt, want) = ([2, 4, 1], [2, 0, 2]);
+    let audios = [audio(4, 60), audio(9, 61), audio(6, 62)];
+    for isa in Isa::all() {
+        let compute = crate::kernels::tests::compute(isa, 3);
+        let tiny = Tiny::new(&compute, TestWeights::F32);
+        for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
+            // The batch in its order, then a decoder of its own for each window.
+            let windows = order.into_iter().chain(0..3);
+            let mut storage = [(); 6].map(|()| Storage::default());
+            let mut models: Vec<_> = storage
+                .iter_mut()
+                .zip(windows)
+                .map(|(slot, window)| with_storage(&tiny, &compute, slot, &audios[window], 3))
+                .collect();
+            let (batch, alone) = models.split_at_mut(3);
+            let prompts = order.map(|_| Feed::Prompt {
+                tokens: &prompt,
+                want: &want,
+            });
+            together(&mut *batch, prompts, Cancel::never()).expect("prompt");
+            for (model, window) in batch.iter().zip(order) {
+                prefill(&mut alone[window], &prompt, &want);
+                for i in 0..want.len() {
+                    assert_eq!(bits(model.logits(i)), bits(alone[window].logits(i)));
+                }
+            }
+            for rows in [&first, &second, &third] {
+                let feeds = order.map(|window| Feed::Rows(rows[window].clone()));
+                together(&mut *batch, feeds, Cancel::never()).expect("step");
+                for (model, window) in batch.iter().zip(order) {
+                    if !rows[window].is_empty() {
+                        check_answers(model, &rows[window], &mut alone[window]);
+                    }
+                }
             }
         }
+    }
+}
+
+/// A prompt has other numbers of rows, of scores and of new positions, and can come in the same pass
+/// as a step. The first one asks for no scores and still lends its buffers.
+#[test]
+fn prompts_and_steps_share_a_pass() {
+    let vocab = small_vocab(20);
+    let rules = rules(&vocab, 9);
+    let rank = Selection::Rank(RankRequest {
+        rules: &rules,
+        progress: Progress {
+            last: Last::Words,
+            ..Progress::default()
+        },
+        beam: BeamWidth::new(3).expect("width"),
+    });
+    let row = |token, selection| Row {
+        parent: 0,
+        token,
+        selection,
+    };
+    let steps = [
+        vec![row(5, rank), row(6, Selection::Raw)],
+        vec![row(7, Selection::Raw)],
+    ];
+    let (unscored, scored, start) = ([5, 6], [4, 7, 9], [2, 4, 1]);
+    let feed = |window: usize| match window {
+        0 => Feed::Prompt {
+            tokens: &unscored,
+            want: &[],
+        },
+        1 => Feed::Prompt {
+            tokens: &scored,
+            want: &[2, 0, 2],
+        },
+        _ => Feed::Rows(steps[window - 2].clone()),
+    };
+    let audios = [audio(4, 63), audio(9, 64), audio(6, 65), audio(5, 66)];
+    for isa in Isa::all() {
+        let compute = crate::kernels::tests::compute(isa, 3);
+        let tiny = Tiny::new(&compute, TestWeights::F32);
+        for order in [[0, 1, 2, 3], [3, 2, 1, 0], [2, 0, 3, 1]] {
+            let windows = order.into_iter().chain(0..4);
+            let mut storage = [(); 8].map(|()| Storage::default());
+            let mut models: Vec<_> = storage
+                .iter_mut()
+                .zip(windows)
+                .map(|(slot, window)| with_storage(&tiny, &compute, slot, &audios[window], 3))
+                .collect();
+            for model in &mut models {
+                prefill(model, &start, &[2]);
+            }
+            let (batch, alone) = models.split_at_mut(4);
+            together(&mut *batch, order.map(feed), Cancel::never()).expect("a pass");
+            for (model, window) in batch.iter().zip(order) {
+                let alone = &mut alone[window];
+                match window {
+                    0 => {
+                        prefill(alone, &unscored, &[]);
+                        let none = catch_unwind(AssertUnwindSafe(|| model.logits(0).len()));
+                        assert!(none.is_err());
+                    }
+                    1 => {
+                        prefill(alone, &scored, &[2, 0, 2]);
+                        for i in 0..3 {
+                            assert_eq!(bits(model.logits(i)), bits(alone.logits(i)));
+                        }
+                    }
+                    _ => check_answers(model, &steps[window - 2], alone),
+                }
+            }
+            let next = order.map(|_| raw_rows(&[0], &[9]));
+            together(&mut *batch, next, Cancel::never()).expect("a step");
+            for (model, window) in batch.iter().zip(order) {
+                step(&mut alone[window], &[0], &[9]);
+                assert_eq!(bits(model.logits(0)), bits(alone[window].logits(0)));
+            }
+        }
+    }
+}
+
+/// Whether it goes well or is cancelled, a pass does not touch a window that has no part in it. Not
+/// even the first one, whose buffers would be the ones to borrow.
+#[test]
+fn a_pass_leaves_an_idle_window_as_it_was() {
+    let vocab = small_vocab(20);
+    let rules = rules(&vocab, 4);
+    let rank = Selection::Rank(RankRequest {
+        rules: &rules,
+        progress: Progress::default(),
+        beam: BeamWidth::GREEDY,
+    });
+    let compute = crate::kernels::tests::finely_cut(Isa::detect(), 2);
+    let tiny = Tiny::new(&compute, TestWeights::F32);
+    let (prompt, want) = ([2, 4, 1], [2]);
+    for idle_first in [true, false] {
+        for selection in [Selection::Raw, rank] {
+            let mut storage = [(); 3].map(|()| Storage::default());
+            let [left, right, alone] = &mut storage;
+            let mut busy = with_storage(&tiny, &compute, left, &audio(6, 34), 2);
+            let mut idle = with_storage(&tiny, &compute, right, &audio(4, 35), 2);
+            let mut alone = with_storage(&tiny, &compute, alone, &audio(4, 35), 2);
+            // Its texts have branched, and it has scores of both kinds.
+            let branch = |model: &mut Decoder<'_>| {
+                prefill(model, &prompt, &want);
+                let rows = [(3, rank), (4, Selection::Raw)].map(|(token, selection)| Row {
+                    parent: 0,
+                    token,
+                    selection,
+                });
+                let feed = Feed::Rows(rows.to_vec());
+                model.run(feed, Cancel::never()).expect("not cancelled");
+            };
+            branch(&mut alone);
+            let before = [0, 1].map(|row| answer(&alone, row));
+            step(&mut alone, &[1], &[7]);
+            let after = answer(&alone, 0);
+            let stops = reference::stop_everywhere(|cancel| {
+                prefill(&mut busy, &prompt, &want);
+                branch(&mut idle);
+                let rows = [5, 6].map(|token| Row {
+                    parent: 0,
+                    token,
+                    selection,
+                });
+                let mut batch = [
+                    Submission::new(&mut busy, Feed::Rows(rows.to_vec())),
+                    Submission::new(&mut idle, Feed::Rows(Vec::new())),
+                ];
+                if idle_first {
+                    batch.reverse();
+                }
+                let result = Decoder::run_batch(batch, cancel);
+                if result.is_err() {
+                    assert!(only_a_prompt_works(&mut busy));
+                }
+                assert_eq!([0, 1].map(|row| answer(&idle, row)), before);
+                step(&mut idle, &[1], &[7]);
+                assert_eq!(answer(&idle, 0), after);
+                result
+            });
+            assert_eq!(stops, reference::LAYERS + 1);
+        }
+    }
+}
+
+/// A row of scores to the bit, of either kind.
+fn answer(model: &Decoder<'_>, row: usize) -> Vec<u64> {
+    match model.scores(row) {
+        Scored::Raw(scores) => bits(scores).into_iter().map(u64::from).collect(),
+        Scored::Ranked(ranked) => {
+            let ranked = ranked.as_ref().expect("ranked");
+            let (unit, relative) = ranked.total.to_bits();
+            let best = ranked.best.iter().flat_map(|b| [b.0.to_bits(), b.1]);
+            let best = best.map(u64::from);
+            [u64::from(unit), relative]
+                .into_iter()
+                .chain(best)
+                .collect()
+        }
+    }
+}
+
+/// The same pass alone takes both kinds of rows too.
+#[test]
+fn one_window_can_mix_ranked_and_raw_rows() {
+    let vocab = small_vocab(20);
+    let rules = rules(&vocab, 4);
+    let rank = Selection::Rank(RankRequest {
+        rules: &rules,
+        progress: Progress::default(),
+        beam: BeamWidth::new(2).expect("width"),
+    });
+    for isa in Isa::all() {
+        let compute = crate::kernels::tests::compute(isa, 2);
+        let tiny = Tiny::new(&compute, TestWeights::F32);
+        let mut storage = [Storage::default(), Storage::default()];
+        let [mut model, mut alone] = storage
+            .each_mut()
+            .map(|slot| with_storage(&tiny, &compute, slot, &audio(4, 22), 3));
+        prefill(&mut model, &[1, 2], &[]);
+        prefill(&mut alone, &[1, 2], &[]);
+        let rows = [(4, rank), (5, Selection::Raw), (6, rank)].map(|(token, selection)| Row {
+            parent: 0,
+            token,
+            selection,
+        });
+        let feed = Feed::Rows(rows.to_vec());
+        model.run(feed, Cancel::never()).expect("not cancelled");
+        check_answers(&model, &rows, &mut alone);
+    }
+}
+
+/// One window starts over while the texts of the other branch.
+#[test]
+fn a_cancelled_batch_leaves_no_window_with_a_text() {
+    let compute = crate::kernels::tests::finely_cut(Isa::detect(), 2);
+    let tiny = Tiny::new(&compute, TestWeights::F32);
+    let mut storage = [Storage::default(), Storage::default()];
+    let [left, right] = &mut storage;
+    let mut models = [
+        with_storage(&tiny, &compute, left, &audio(6, 38), 2),
+        with_storage(&tiny, &compute, right, &audio(4, 39), 2),
+    ];
+    let mut expected = None;
+    let stops = reference::stop_everywhere(|cancel| {
+        for model in &mut models {
+            prefill(model, &[2, 4, 1], &[2]);
+        }
+        let prompt = Feed::Prompt {
+            tokens: &[5, 6],
+            want: &[1],
+        };
+        let result = together(&mut models, [prompt, raw_rows(&[0, 0], &[7, 8])], cancel);
+        if result.is_err() {
+            for model in &mut models {
+                assert!(only_a_prompt_works(model));
+            }
+        }
+        // A new prompt works, whatever happened before it.
+        let scores = models.each_mut().map(scores);
+        assert_eq!(expected.get_or_insert_with(|| scores.clone()), &scores);
+        result
+    });
+    assert_eq!(stops, reference::LAYERS + 1);
+}
+
+/// One window that cannot take its rows must not cost the other its text.
+#[test]
+fn a_bad_window_in_a_batch_changes_none() {
+    let compute = compute(2);
+    let tiny = Tiny::new(&compute, TestWeights::F32);
+    let other_weights = Tiny::new(&compute, TestWeights::F32);
+    let other_pool = crate::reference::compute(1);
+    // The end token of the last one is also its first timestamp.
+    let vocabs = [20, 19, 28].map(small_vocab);
+    let [rules, other_rules, no_rules] = vocabs.each_ref().map(|vocab| rules(vocab, 4));
+    let rank = |rules| {
+        Selection::Rank(RankRequest {
+            rules,
+            progress: Progress::default(),
+            beam: BeamWidth::GREEDY,
+        })
+    };
+    let (prompt, want) = ([2, 4, 1], [2]);
+    let mut storage = [(); 5].map(|()| Storage::default());
+    let [good, bad, fresh, weights, pool] = &mut storage;
+    let mut good = with_storage(&tiny, &compute, good, &audio(6, 36), 2);
+    let mut others = [
+        with_storage(&tiny, &compute, bad, &audio(4, 37), 2),
+        with_storage(&tiny, &compute, fresh, &audio(4, 37), 2),
+        with_storage(&other_weights, &compute, weights, &audio(4, 37), 2),
+        with_storage(&tiny, &other_pool, pool, &audio(4, 37), 2),
+    ];
+    let [bad, fresh, weights, pool] = [0, 1, 2, 3];
+    prefill(&mut good, &prompt, &want);
+    let before = bits(good.logits(0));
+    step(&mut good, &[0], &[7]);
+    let after = bits(good.logits(0));
+
+    let row = |parent, token, selection| {
+        Feed::Rows(vec![Row {
+            parent,
+            token,
+            selection,
+        }])
+    };
+    let raw = Selection::Raw;
+    let outside = Feed::Prompt {
+        tokens: &prompt,
+        want: &[3],
+    };
+    // The first has cancelled its last pass and the second never had a prompt. Both look as if they
+    // had a text.
+    let cases = [
+        (bad, row(0, 1, raw)),
+        (fresh, row(0, 1, raw)),
+        (bad, row(1, 1, raw)),
+        (bad, row(0, 40, raw)),
+        (bad, outside),
+        (bad, row(0, 1, rank(&other_rules))),
+        (weights, row(0, 1, raw)),
+        (pool, row(0, 1, raw)),
+        // Wrong in itself, and not only next to another.
+        (bad, row(0, 1, rank(&no_rules))),
+    ];
+    let last = cases.len() - 1;
+    for (i, (other, feed)) in cases.into_iter().enumerate() {
+        let own = if i == last { raw } else { rank(&rules) };
+        let other_model = &mut others[other];
+        if other != fresh {
+            prefill(other_model, &prompt, &want);
+        }
+        if i == 0 {
+            let stop = || true;
+            let step = other_model.run(raw_rows(&[0], &[1]), Cancel::when(&stop));
+            assert!(step.is_err());
+        }
+        prefill(&mut good, &prompt, &want);
+        let batch = [
+            Submission::new(&mut good, row(0, 7, own)),
+            Submission::new(other_model, feed),
+        ];
+        let run = || Decoder::run_batch(batch, Cancel::never());
+        assert!(catch_unwind(AssertUnwindSafe(run)).is_err(), "case {i}");
+        assert_eq!(bits(good.logits(0)), before, "case {i}");
+        step(&mut good, &[0], &[7]);
+        assert_eq!(bits(good.logits(0)), after, "case {i}");
     }
 }
 
@@ -256,7 +662,11 @@ fn independent_streams_match_alone_even_when_one_restarts_or_stops() {
                 ]
             });
             let prompt = [2, 4, 1];
-            Decoder::prefill_batch(&mut models, &prompt, &[2, 0], cancel).expect("prompt");
+            let prompts = [(); 2].map(|()| Feed::Prompt {
+                tokens: &prompt,
+                want: &[2, 0],
+            });
+            together(&mut models, prompts, cancel).expect("prompt");
             for (batch, single) in models.iter().zip(&mut alone) {
                 prefill(single, &prompt, &[2, 0]);
                 for i in 0..2 {
@@ -269,30 +679,23 @@ fn independent_streams_match_alone_even_when_one_restarts_or_stops() {
                     models[0].rewind(prompt.len());
                     prefill(&mut alone[0], &prompt, &[2]);
                 }
-                let steps = [
+                let steps: [(&[usize], &[u32]); 2] = [
                     if i >= 32 {
-                        Step::default()
+                        (&[], &[])
+                    } else if i == 0 || i == 23 {
+                        (&[0, 0], &[i, 39 - i])
                     } else {
-                        Step {
-                            parents: if i == 0 || i == 23 {
-                                vec![0, 0]
-                            } else {
-                                vec![1, 0]
-                            },
-                            tokens: vec![i, 39 - i],
-                        }
+                        (&[1, 0], &[i, 39 - i])
                     },
-                    Step {
-                        parents: vec![0],
-                        tokens: vec![i],
-                    },
+                    (&[0], &[i]),
                 ];
-                let requests = vec![Selection::Raw; steps.iter().map(|s| s.tokens.len()).sum()];
-                Decoder::step_batch(&mut models, &steps, &requests, cancel).expect("step");
-                for ((batch, single), input) in models.iter().zip(&mut alone).zip(&steps) {
-                    if !input.tokens.is_empty() {
-                        step(single, &input.parents, &input.tokens);
-                        for row in 0..input.tokens.len() {
+                let feeds = steps.map(|(parents, tokens)| raw_rows(parents, tokens));
+                together(&mut models, feeds, cancel).expect("step");
+                for ((batch, single), (parents, tokens)) in models.iter().zip(&mut alone).zip(steps)
+                {
+                    if !tokens.is_empty() {
+                        step(single, parents, tokens);
+                        for row in 0..tokens.len() {
                             assert_eq!(bits(batch.logits(row)), bits(single.logits(row)));
                         }
                     }
@@ -457,7 +860,7 @@ fn storage_that_was_used_changes_nothing() {
             // Left half way through a step, as a cancelled transcription leaves it.
             let stop = || true;
             assert!(
-                used.step(&[0, 0], &[6, 7], &[Selection::Raw; 2], Cancel::when(&stop))
+                used.run(raw_rows(&[0, 0], &[6, 7]), Cancel::when(&stop))
                     .is_err()
             );
         }
@@ -503,6 +906,16 @@ fn after_a_cancel_only_a_new_prompt_works() {
     });
     assert!(made > 0);
 
+    let feed = |prompt: bool| {
+        if prompt {
+            Feed::Prompt {
+                tokens: &[9, 9],
+                want: &[1],
+            }
+        } else {
+            raw_rows(&[1, 1, 0], &[9, 8, 7])
+        }
+    };
     // All layers in one region, or each in its own.
     let finely = crate::kernels::tests::finely_cut(compute.isa(), 2);
     for (compute, regions) in [(&compute, 1), (&finely, reference::LAYERS)] {
@@ -512,61 +925,37 @@ fn after_a_cancel_only_a_new_prompt_works() {
         for prompt in [true, false] {
             let stops = reference::stop_everywhere(|cancel| {
                 assert_eq!(scores(&mut decoder), expected);
-                let result = if prompt {
-                    decoder.prefill(&[9, 9], &[1], cancel)
-                } else {
-                    decoder.step(&[1, 1, 0], &[9, 8, 7], &[Selection::Raw; 3], cancel)
-                };
+                let result = decoder.run(feed(prompt), cancel);
                 if result.is_err() {
-                    let logits = catch_unwind(AssertUnwindSafe(|| decoder.logits(0).len()));
-                    assert!(logits.is_err());
-                    let on = catch_unwind(AssertUnwindSafe(|| step(&mut decoder, &[0], &[1])));
-                    assert!(on.is_err());
+                    assert!(only_a_prompt_works(&mut decoder));
                 }
                 result
             });
             // Before each region of layers, and before scoring.
             assert_eq!(stops, regions + 1);
+            // The caller's question can also panic.
+            for at in 0..stops {
+                assert_eq!(scores(&mut decoder), expected);
+                let asked = std::cell::Cell::new(0);
+                let question = || {
+                    assert!(asked.replace(asked.get() + 1) < at, "the caller gives up");
+                    false
+                };
+                let run = || decoder.run(feed(prompt), Cancel::when(&question));
+                assert!(catch_unwind(AssertUnwindSafe(run)).is_err());
+                assert!(only_a_prompt_works(&mut decoder));
+            }
         }
     }
 }
 
-#[test]
-fn a_cancelled_batch_leaves_an_idle_stream_as_it_was() {
-    let compute = crate::kernels::tests::finely_cut(crate::kernels::Isa::detect(), 2);
-    let tiny = Tiny::new(&compute, TestWeights::F32);
-    let mut storage = [(); 3].map(|()| Storage::default());
-    let [left, right, alone] = &mut storage;
-    let mut models = [
-        with_storage(&tiny, &compute, left, &audio(6, 34), 2),
-        with_storage(&tiny, &compute, right, &audio(4, 35), 2),
-    ];
-    let mut alone = with_storage(&tiny, &compute, alone, &audio(4, 35), 2);
-    let prompt = [2, 4, 1];
-    prefill(&mut alone, &prompt, &[2]);
-    step(&mut alone, &[0], &[7]);
-    let expected = bits(alone.logits(0));
-    let stops = reference::stop_everywhere(|cancel| {
-        Decoder::prefill_batch(&mut models, &prompt, &[2], Cancel::never()).expect("prompt");
-        let steps = [
-            Step {
-                parents: vec![0, 0],
-                tokens: vec![5, 6],
-            },
-            Step::default(),
-        ];
-        let requests = [Selection::Raw; 2];
-        let result = Decoder::step_batch(&mut models, &steps, &requests, cancel);
-        let [busy, idle] = &mut models;
-        if result.is_err() {
-            assert!(catch_unwind(AssertUnwindSafe(|| busy.logits(0).len())).is_err());
-            assert!(catch_unwind(AssertUnwindSafe(|| step(busy, &[0], &[1]))).is_err());
-        }
-        step(idle, &[0], &[7]);
-        assert_eq!(bits(idle.logits(0)), expected);
-        result
-    });
-    assert_eq!(stops, reference::LAYERS + 1);
+fn only_a_prompt_works(decoder: &mut Decoder<'_>) -> bool {
+    let scores = catch_unwind(AssertUnwindSafe(|| {
+        matches!(decoder.scores(0), Scored::Raw(_))
+    }));
+    let step = catch_unwind(AssertUnwindSafe(|| step(decoder, &[0], &[1])));
+    let rewind = catch_unwind(AssertUnwindSafe(|| decoder.rewind(1)));
+    scores.is_err() && step.is_err() && rewind.is_err()
 }
 
 #[test]
@@ -601,13 +990,8 @@ fn bad_calls_panic_and_change_nothing() {
         assert!(bad.is_err(), "{prompt:?} {want:?}");
         intact(&mut decoder);
     }
-    let steps: [(&[usize], &[u32]); 5] = [
-        (&[], &[]),
-        (&[0], &[1, 2]),
-        (&[2], &[1]),
-        (&[0; 4], &[1; 4]),
-        (&[0], &[40]),
-    ];
+    let steps: [(&[usize], &[u32]); 4] =
+        [(&[], &[]), (&[2], &[1]), (&[0; 4], &[1; 4]), (&[0], &[40])];
     for (parents, tokens) in steps {
         scores(&mut decoder);
         let bad = catch_unwind(AssertUnwindSafe(|| step(&mut decoder, parents, tokens)));

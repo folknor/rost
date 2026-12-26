@@ -126,17 +126,23 @@ fn a_log_sum_does_not_depend_on_how_the_row_is_cut() {
     middle[3000..].iter_mut().for_each(|x| *x -= 30.0);
     let mut end = even.clone();
     end[4097] = 12.0;
-    let rows = [&even, &middle, &end];
-    for (isa, x) in vector_levels().flat_map(|isa| rows.map(|x| (isa, x))) {
-        let max = micro::highest(isa, x);
-        let expected = Isa::Vector(isa).log_mass(x);
+    // Either zero can come out as the highest of these.
+    let mut zeros: Vec<f32> = even.iter().map(|x| x.abs() - 5.0).collect();
+    (zeros[1023], zeros[1024]) = (-0.0, 0.0);
+    let rows = [&even, &middle, &end, &zeros];
+    for (isa, x) in Isa::all().flat_map(|isa| rows.map(|x| (isa, x))) {
+        let max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let expected = isa.log_mass(x);
         let scalar = Isa::Scalar.log_mass(x);
         assert!((expected.relative_to(max) - scalar.relative_to(max)).abs() < 1e-5);
-        for size in [8, 1024, 1032, 4096, 5000] {
-            assert_eq!(
-                isa.log_sum(max, x.chunks(size)).to_bits(),
-                expected.to_bits()
-            );
+        // The other zero, or the same number again.
+        for max in [max, if max == 0.0 { -max } else { max }] {
+            for size in [8, 1024, 1032, 4096, 5000] {
+                assert_eq!(
+                    isa.log_sum(max, x.chunks(size)).to_bits(),
+                    expected.to_bits()
+                );
+            }
         }
     }
 }

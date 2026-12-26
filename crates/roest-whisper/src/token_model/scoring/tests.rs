@@ -75,18 +75,17 @@ fn compare(c: &Compute, size: usize) {
             let input = Rows::dense(&x, 1);
             let mut raw = vec![0.; size * x.len()];
             c.linear(&layer, input, &mut raw, Epilogue::Store);
+            let mut logits = vec![0.; raw.len()];
             let answers = c
                 .pool()
-                .region(|| tiles.score(product, input, &requests))
+                .region(|| tiles.score(product, input, &requests, &mut logits))
                 .expect("rank requests");
             assert_eq!(answers.len(), requests.len());
             for (i, (request, answer)) in requests.iter().zip(answers).enumerate() {
                 let row = &mut raw[i * size..][..size];
                 match (request, answer) {
                     (Selection::Raw, Output::Raw) => {
-                        let mut got = vec![0.; size];
-                        tiles.raw(i, &mut got);
-                        assert_eq!(row, got);
+                        assert_eq!(row, &logits[i * size..][..size]);
                     }
                     (Selection::Rank(rank), Output::Ranked(result)) => {
                         let expected = rank.raw(c.isa(), row).expect("raw");

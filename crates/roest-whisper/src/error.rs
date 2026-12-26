@@ -35,7 +35,7 @@ pub enum Error {
     NonFiniteAudio,
     /// The final audio norm or projection produced nonfinite values.
     NonFiniteProjection,
-    /// The start-of-transcript scores (prefill row one) gave no probability of silence.
+    /// The scores after the start-of-transcript token gave no probability of silence.
     NoSpeechScores { window_start: Frames },
     /// Sampling failed. Attempts are numbered from one in ladder order, even across batches.
     /// The row is local to this step of the window and can change as earlier attempts finish.
@@ -104,7 +104,7 @@ impl fmt::Display for Error {
             Self::NonFiniteProjection => f.write_str("nonfinite projected audio"),
             Self::NoSpeechScores { window_start } => write!(
                 f,
-                "invalid decoder scores for no-speech probability at mel frame {window_start}, step 0, row 1 (prefill)"
+                "invalid decoder scores for no-speech probability at mel frame {window_start}, after the start-of-transcript token"
             ),
             Self::SamplingScores {
                 window_start,

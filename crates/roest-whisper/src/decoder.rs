@@ -1,16 +1,18 @@
 //! The text decoder.
 
 mod activations;
+mod pass;
 
 use crate::beams::BeamCache;
 use crate::cancel::Cancel;
 use crate::encoder::{Audio, EncoderState};
 use crate::error::Result;
-use crate::kernels::{CacheFormat, Compute, Epilogue, Rows};
+use crate::kernels::{BlockShape, CacheFormat, Compute, Epilogue, Rows};
 use crate::model::DecoderWeights;
 use crate::token_model::scoring::{Output, Tiles};
-use crate::token_model::{Scored, Selection, Step, TokenModel};
+use crate::token_model::{Feed, Scored, Selection, Submission, TokenModel};
 use activations::Activations;
+use pass::Pass;
 
 /// What a decoder computes in, kept from one transcription to the next so that it is allocated,
 /// and its pages touched, only once. The encoder writes fresh audio caches into this storage
@@ -22,10 +24,12 @@ pub struct Storage {
     /// The keys and values of the text.
     text: Option<BeamCache>,
     activations: Activations,
-    /// Raw rows keep their position in the batch, including in a mixed step.
-    logits: Vec<f32>,
     tiles: Tiles,
+    /// The answers to the last pass of this window.
     rows: Vec<Output>,
+    /// The scores of each row that is [`Output::Raw`], in the place with its number. The other places
+    /// hold whatever was there before, as does what lies after them.
+    logits: Vec<f32>,
 }
 
 impl std::fmt::Debug for Storage {
@@ -35,53 +39,37 @@ impl std::fmt::Debug for Storage {
 }
 
 impl Storage {
-    /// Normalizes the rows of the pass that are wanted, all if `want` is `None`, and scores them for
-    /// every stream. `None` if raw scores for each of them are in `logits`, or if none are wanted.
+    /// Answers each request from the row of the pass that `wanted` has for it. The raw ones are then
+    /// in `logits`, each in the place with the number of its request.
     fn score(
         &mut self,
         weights: &DecoderWeights,
         compute: &Compute,
-        inputs: &[&[u32]],
-        want: Option<&[usize]>,
+        block: BlockShape,
+        wanted: &[usize],
         requests: &[Selection<'_>],
-    ) -> Option<Vec<Output>> {
-        let total = inputs.iter().map(|t| t.len()).sum::<usize>();
-        let scored = want.map_or(total, |positions| positions.len() * inputs.len());
-        if scored == 0 {
-            return None;
+    ) -> Vec<Output> {
+        assert_eq!(wanted.len(), requests.len());
+        if wanted.is_empty() {
+            return Vec::new();
         }
-        let Self {
-            activations,
-            logits,
-            tiles,
-            ..
-        } = self;
-        let block = weights.layout.block(total);
-        let rows = if let Some(positions) = want {
-            let indices: Vec<_> = (0..inputs.len())
-                .flat_map(|i| positions.iter().map(move |p| i * inputs[0].len() + p))
-                .collect();
-            activations.finish_some(compute, &weights.norm, block, indices.into_iter())
-        } else {
-            activations.finish_some(compute, &weights.norm, block, 0..total)
-        };
+        let rows = wanted.iter().copied();
+        let rows = self
+            .activations
+            .finish_some(compute, &weights.norm, block, rows);
         let rows = Rows::dense(rows, block.state);
-        let fused = compute
-            .vector_product(&weights.embedding)
-            .and_then(|product| tiles.score(product, rows, requests));
-        if fused.is_none() {
-            let len = scored * weights.layout.dims().vocab;
-            if logits.len() < len {
-                logits.resize(len, 0.0);
-            }
-            compute.linear(
-                &weights.embedding,
-                rows,
-                &mut logits[..len],
-                Epilogue::Store,
-            );
+        let len = wanted.len() * weights.layout.dims().vocab;
+        if self.logits.len() < len {
+            self.logits.resize(len, 0.0);
         }
-        fused
+        let logits = &mut self.logits[..len];
+        if let Some(product) = compute.vector_product(&weights.embedding)
+            && let Some(outputs) = self.tiles.score(product, rows, requests, logits)
+        {
+            return outputs;
+        }
+        compute.linear(&weights.embedding, rows, logits, Epilogue::Store);
+        requests.iter().map(|_| Output::Raw).collect()
     }
 }
 
@@ -148,6 +136,24 @@ impl<'a> Decoder<'a> {
         Ok(decoder)
     }
 
+    /// One pass for several windows. Each has its own audio cache, live texts and scores, and gets the
+    /// same as it would alone. Only the products span windows.
+    ///
+    /// A window that is idle is left alone: it keeps its texts and its scores, whatever becomes of the
+    /// pass. The others are all checked before any of them changes.
+    ///
+    /// Panics if every window is idle, if they do not share weights and [`Compute`], and as
+    /// [`TokenModel::run`] does.
+    pub(crate) fn run_batch<'s>(
+        submissions: impl IntoIterator<Item = Submission<'s, Self>>,
+        cancel: Cancel<'_>,
+    ) -> Result<()>
+    where
+        'a: 's,
+    {
+        Pass::open(submissions).run(cancel)
+    }
+
     fn text(&mut self) -> &mut BeamCache {
         self.storage.text.as_mut().expect("made by `new`")
     }
@@ -156,173 +162,45 @@ impl<'a> Decoder<'a> {
         self.storage.text.as_ref().expect("made by `new`")
     }
 
-    fn check_tokens(&self, tokens: &[u32]) {
-        let vocab = self.vocab_size();
-        for &token in tokens {
+    /// Panics if the model cannot take `feed` now. The search and the engine keep to the limits:
+    /// the engine checks the full prompt length and bounds a speculative draft by the remaining space
+    /// and by the vocabulary, so this finds programming errors.
+    fn check(&self, feed: &Feed<'_>) {
+        match feed {
+            Feed::Prompt { tokens, want } => {
+                let limit = self.context_limit();
+                assert!(
+                    (1..=limit).contains(&tokens.len()),
+                    "a prompt of {} tokens, where the model takes 1 to {limit}",
+                    tokens.len()
+                );
+                assert!(
+                    want.iter().all(|&i| i < tokens.len()),
+                    "scores wanted after the prompt"
+                );
+            }
+            Feed::Rows(rows) => {
+                let parents: Vec<_> = rows.iter().map(|row| row.parent).collect();
+                self.text_ref().check(&parents);
+            }
+        }
+        let vocab = self.weights.layout.dims().vocab;
+        for i in 0..feed.tokens() {
+            let (token, _) = feed.token(i);
             assert!((token as usize) < vocab, "token {token} of {vocab}");
         }
     }
 
-    /// Each stream owns an audio cache and live paths. Only the row products
-    /// span streams. A finished stream contributes no more rows.
-    pub(crate) fn step_batch(
-        models: &mut [Self],
-        steps: &[Step],
-        requests: &[Selection<'_>],
-        cancel: Cancel<'_>,
-    ) -> Result<()> {
-        assert_eq!(models.len(), steps.len());
-        assert_eq!(
-            requests.len(),
-            steps.iter().map(|s| s.tokens.len()).sum::<usize>()
-        );
-        for (model, step) in models.iter().zip(steps) {
-            if !step.tokens.is_empty() {
-                model.check_step(&step.parents, &step.tokens);
+    /// Forgets the scores and starts to replace the live texts. They are gone until the pass commits.
+    fn open(&mut self, feed: &Feed<'_>) {
+        self.storage.rows.clear();
+        match feed {
+            Feed::Prompt { .. } => self.text().reset(),
+            Feed::Rows(rows) => {
+                let parents: Vec<_> = rows.iter().map(|row| row.parent).collect();
+                self.text().begin(&parents);
             }
         }
-        for (model, step) in models.iter_mut().zip(steps) {
-            if !step.tokens.is_empty() {
-                model.storage.rows.clear();
-                model.text().begin(&step.parents);
-            }
-        }
-        let inputs: Vec<_> = steps.iter().map(|s| s.tokens.as_slice()).collect();
-        Self::advance(models, &inputs, None, requests, cancel)
-    }
-
-    pub(crate) fn prefill_batch(
-        models: &mut [Self],
-        prompt: &[u32],
-        want: &[usize],
-        cancel: Cancel<'_>,
-    ) -> Result<()> {
-        for model in models.iter() {
-            model.check_prompt(prompt, want);
-        }
-        for model in models.iter_mut() {
-            model.storage.rows.clear();
-            model.text().reset();
-        }
-        Self::advance(models, &vec![prompt; models.len()], Some(want), &[], cancel)
-    }
-
-    /// Finish the open steps. During prefill, score the same positions
-    /// in each prompt. During generation, score all the new rows.
-    ///
-    /// The caller is asked between regions of the pool, the last time before
-    /// anything is scored. No scores or histories are visible until all are done.
-    fn advance(
-        models: &mut [Self],
-        inputs: &[&[u32]],
-        want: Option<&[usize]>,
-        requests: &[Selection<'_>],
-        cancel: Cancel<'_>,
-    ) -> Result<()> {
-        let weights = models[0].weights;
-        let compute = models[0].compute;
-        let vocab = weights.layout.dims().vocab;
-        let total = inputs.iter().map(|t| t.len()).sum::<usize>();
-        // Borrow the first stream's scratch for the whole batch.
-        let mut activations = std::mem::take(&mut models[0].storage.activations);
-        let block = weights.layout.block(total);
-        let result = activations.forward(weights, compute, block, models, inputs, cancel);
-        models[0].storage.activations = activations;
-        result?;
-        cancel.check()?;
-
-        let (first, rest) = models.split_first_mut().expect("at least one stream");
-        let storage = &mut *first.storage;
-        let fused = compute
-            .pool()
-            .region(|| storage.score(weights, compute, inputs, want, requests));
-        let Storage {
-            logits,
-            tiles,
-            rows: first_rows,
-            ..
-        } = storage;
-
-        let count = |tokens: &[u32]| want.map_or(tokens.len(), <[usize]>::len);
-        if let Some(outputs) = fused {
-            let mut outputs = outputs.into_iter().enumerate();
-            for ((rows, storage), tokens) in std::iter::once((first_rows, logits))
-                .chain(
-                    rest.iter_mut()
-                        .map(|model| (&mut model.storage.rows, &mut model.storage.logits)),
-                )
-                .zip(inputs)
-            {
-                rows.clear();
-                for (i, output) in outputs.by_ref().take(tokens.len()) {
-                    if matches!(output, Output::Raw) {
-                        let start = rows.len() * vocab;
-                        storage.resize(start + vocab, 0.0);
-                        tiles.raw(i, &mut storage[start..]);
-                    }
-                    rows.push(output);
-                }
-            }
-        } else {
-            let mut offset = count(inputs[0]) * vocab;
-            for (model, tokens) in rest.iter_mut().zip(&inputs[1..]) {
-                let len = count(tokens) * vocab;
-                model.storage.logits.clear();
-                model
-                    .storage
-                    .logits
-                    .extend_from_slice(&logits[offset..offset + len]);
-                offset += len;
-            }
-            for (model, tokens) in models.iter_mut().zip(inputs) {
-                model
-                    .storage
-                    .rows
-                    .resize_with(count(tokens), || Output::Raw);
-            }
-        }
-        for (model, tokens) in models.iter_mut().zip(inputs) {
-            if !tokens.is_empty() {
-                let text = model.text();
-                text.commit(tokens.len() / text.beams());
-            }
-        }
-        Ok(())
-    }
-
-    fn check_prompt(&self, prompt: &[u32], want: &[usize]) {
-        // TokenModel treats invalid calls as programmer errors. Engine checks the
-        // full prompt length and bounds a speculative draft by the remaining space
-        // and by the vocabulary before calling prefill.
-        let limit = self.context_limit();
-        assert!(
-            (1..=limit).contains(&prompt.len()),
-            "a prompt of {} tokens, where the model takes 1 to {limit}",
-            prompt.len()
-        );
-        assert!(
-            want.iter().all(|&i| i < prompt.len()),
-            "scores wanted after the prompt"
-        );
-        self.check_tokens(prompt);
-    }
-
-    fn check_step(&self, parents: &[usize], tokens: &[u32]) {
-        assert_eq!(parents.len(), tokens.len());
-        assert!((1..=self.max_beams()).contains(&parents.len()));
-        let live = self.text_ref().beams();
-        assert!(parents.iter().all(|&p| p < live), "{parents:?} of {live}");
-        assert!(
-            self.text_ref().len() < self.context_limit(),
-            "the texts are full"
-        );
-        self.check_tokens(tokens);
-    }
-}
-
-impl Decoder<'_> {
-    fn vocab_size(&self) -> usize {
-        self.weights.layout.dims().vocab
     }
 }
 
@@ -339,17 +217,8 @@ impl TokenModel for Decoder<'_> {
         self.text_ref().max_beams()
     }
 
-    fn prefill(&mut self, prompt: &[u32], want: &[usize], cancel: Cancel<'_>) -> Result<()> {
-        self.check_prompt(prompt, want);
-        self.storage.rows.clear();
-        self.text().reset();
-        Self::advance(
-            std::slice::from_mut(self),
-            &[prompt],
-            Some(want),
-            &[],
-            cancel,
-        )
+    fn run(&mut self, feed: Feed<'_>, cancel: Cancel<'_>) -> Result<()> {
+        Self::run_batch([Submission::new(self, feed)], cancel)
     }
 
     fn rewind(&mut self, len: usize) {
@@ -357,31 +226,11 @@ impl TokenModel for Decoder<'_> {
         self.storage.rows.clear();
     }
 
-    fn step(
-        &mut self,
-        parents: &[usize],
-        tokens: &[u32],
-        requests: &[Selection<'_>],
-        cancel: Cancel<'_>,
-    ) -> Result<()> {
-        assert_eq!(requests.len(), tokens.len());
-        self.check_step(parents, tokens);
-        self.storage.rows.clear();
-        self.text().begin(parents);
-        Self::advance(
-            std::slice::from_mut(self),
-            &[tokens],
-            None,
-            requests,
-            cancel,
-        )
-    }
-
     fn scores(&self, row: usize) -> Scored<'_> {
         match &self.storage.rows[row] {
             Output::Ranked(ranked) => Scored::Ranked(ranked),
             Output::Raw => {
-                let vocab = self.vocab_size();
+                let vocab = self.weights.layout.dims().vocab;
                 Scored::Raw(&self.storage.logits[row * vocab..][..vocab])
             }
         }

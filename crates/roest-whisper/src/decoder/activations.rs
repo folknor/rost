@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use super::Decoder;
+use super::pass::Stream;
 use crate::beams::BeamCache;
 use crate::kernels::{BlockShape, Compute, Epilogue, LayerNorm, Rows, Run};
 use crate::layers;
@@ -90,20 +90,18 @@ impl Activations {
         weights: &DecoderWeights,
         compute: &Compute,
         shape: BlockShape,
-        models: &mut [Decoder<'_>],
-        inputs: &[&[u32]],
+        streams: &mut [Stream<'_, '_>],
         cancel: Cancel<'_>,
     ) -> Result<()> {
         let BlockShape { count, state, .. } = shape;
-        let mut rows = self.start(count * state).chunks_exact_mut(state);
-        for (model, tokens) in models.iter().zip(inputs) {
-            assert!(std::ptr::eq(model.weights, weights));
-            let text = model.text_ref();
-            let each = tokens.len() / text.beams();
-            for (i, &token) in tokens.iter().enumerate() {
-                let row = rows.next().expect("one row per token");
+        let rows = self.start(count * state);
+        for stream in &*streams {
+            let len = stream.model.text_ref().len();
+            let own = &mut rows[stream.rows.start * state..stream.rows.end * state];
+            for (i, row) in own.chunks_exact_mut(state).enumerate() {
+                let (token, ahead) = stream.feed.token(i);
                 weights.embedding.weight.read_row(token as usize, row);
-                let position = &weights.positions[(text.len() + i % each) * state..][..state];
+                let position = &weights.positions[(len + ahead) * state..][..state];
                 for (x, position) in row.iter_mut().zip(position) {
                     *x += position;
                 }
@@ -117,7 +115,7 @@ impl Activations {
             let some = first..layers.min(first + together);
             compute
                 .pool()
-                .region(|| self.layers(weights, compute, shape, models, inputs, some));
+                .region(|| self.layers(weights, compute, shape, streams, some));
         }
         Ok(())
     }
@@ -128,17 +126,14 @@ impl Activations {
         weights: &DecoderWeights,
         compute: &Compute,
         shape: BlockShape,
-        models: &mut [Decoder<'_>],
-        inputs: &[&[u32]],
+        streams: &mut [Stream<'_, '_>],
         some: Range<usize>,
     ) {
         for i in some {
             let layer = &weights.layers[i];
-            let texts = models
+            let texts = streams
                 .iter_mut()
-                .zip(inputs)
-                .filter(|(_, tokens)| !tokens.is_empty())
-                .map(|(model, tokens)| (model.text(), tokens.len()));
+                .map(|stream| (stream.model.text(), stream.rows.clone()));
             self.self_attention(
                 compute,
                 &layer.self_attention_norm,
@@ -148,11 +143,9 @@ impl Activations {
                 texts,
             );
             let audio = Streams::collect(
-                models
+                streams
                     .iter()
-                    .zip(inputs)
-                    .filter(|(_, tokens)| !tokens.is_empty())
-                    .map(|(model, tokens)| model.storage.cross.layer(i).all(tokens.len())),
+                    .map(|stream| stream.model.storage.cross.layer(i).all(stream.rows.len())),
             );
             self.cross_attention(
                 compute,
@@ -179,7 +172,7 @@ impl Activations {
         shape: BlockShape,
         weights: &SelfAttention,
         layer: usize,
-        texts: impl Iterator<Item = (&'a mut BeamCache, usize)>,
+        texts: impl Iterator<Item = (&'a mut BeamCache, Range<usize>)>,
     ) {
         let state = shape.state;
         let queries = part(&mut self.queries, self.rows.len());
@@ -191,14 +184,9 @@ impl Activations {
             &self.rows,
             queries,
             |rows| {
-                let mut first = 0;
-                let runs = Streams::collect(texts.map(|(text, count)| {
-                    let run = text.layer(layer, rows.slice(first, count));
-                    first += count;
-                    run
-                }));
-                assert_eq!(first, rows.count());
-                runs
+                Streams::collect(
+                    texts.map(|(text, own)| text.layer(layer, rows.slice(own.start, own.len()))),
+                )
             },
         );
         let queries = Rows::dense(queries, state);

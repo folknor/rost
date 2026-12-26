@@ -55,16 +55,31 @@ impl Isa {
 
     /// Negative infinity contributes nothing. NaN and positive infinity invalidate the sum.
     pub(crate) fn log_mass(self, x: &[f32]) -> LogMass {
+        let max = match self {
+            Self::Scalar => x.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+            Self::Vector(isa) => micro::highest(isa, x),
+        };
+        self.log_sum(max, [x])
+    }
+
+    /// [`Self::log_mass`] of `parts` joined in order, to the bit, without joining them. See
+    /// [`VectorIsa::log_sum`] for what it needs of `max` and the parts.
+    pub(crate) fn log_sum<'a>(
+        self,
+        max: f32,
+        parts: impl IntoIterator<Item = &'a [f32]>,
+    ) -> LogMass {
         match self {
             Self::Scalar => {
-                let unit = log_sum_unit(x.iter().copied().fold(f32::NEG_INFINITY, f32::max));
-                let sum = x.iter().map(|&x| f64::from((x - unit).exp())).sum::<f64>();
+                let unit = log_sum_unit(max);
+                let scores = parts.into_iter().flatten();
+                let sum = scores.map(|&x| f64::from((x - unit).exp())).sum::<f64>();
                 LogMass {
                     unit,
                     relative: sum.ln(),
                 }
             }
-            Self::Vector(isa) => isa.log_sum(micro::highest(isa, x), [x]),
+            Self::Vector(isa) => isa.log_sum(max, parts),
         }
     }
 }
@@ -98,5 +113,7 @@ impl VectorIsa {
 /// Use a finite origin even for a fully masked row. Its sum is zero,
 /// while a row of NaNs still propagates NaN through the exponentials.
 fn log_sum_unit(max: f32) -> f32 {
-    max.max(f32::MIN)
+    // Adding zero makes a negative zero positive. Which of the two a maximum returns depends on the
+    // order it saw them in, and so on how a row was cut.
+    max.max(f32::MIN) + 0.0
 }

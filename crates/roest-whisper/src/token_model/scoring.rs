@@ -9,6 +9,7 @@ pub use rules::InvalidScores;
 pub(crate) use rules::{Last, Progress, Rules, index};
 pub(crate) use tiles::Tiles;
 
+#[derive(Clone)]
 pub struct Ranked {
     /// Log of the total weight before the timestamp group competes with words.
     pub(crate) total: LogMass,
@@ -52,6 +53,15 @@ struct Groups {
     times: LogMass,
 }
 
+/// Consecutive words before the final tile, masked, with the highest score among them and as many
+/// of the best as the request keeps.
+#[derive(Clone, Copy)]
+struct Words<'a> {
+    scores: &'a [f32],
+    max: f32,
+    best: &'a [(f32, u32)],
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Distribution {
     pub(crate) total: LogMass,
@@ -67,7 +77,7 @@ impl Rules<'_> {
         }
     }
 
-    /// The whole row is one tile for prefill, scalar steps and temperature draws.
+    /// What a temperature draws from: a row that is one tile, with what may not follow masked.
     pub(crate) fn restrict(
         &self,
         isa: Isa,
@@ -76,21 +86,32 @@ impl Rules<'_> {
     ) -> Result<Distribution, InvalidScores> {
         let groups = self.groups(isa, 0, scores, progress);
         let words = &mut scores[..self.timestamps(0)];
-        groups.normalise(isa.log_mass(words), words)
+        groups.normalise(isa, std::iter::empty(), words)
     }
 }
 
 impl Groups {
+    /// The one reduction of a row, however it is cut: `prefix` and then `words`, which end where the
+    /// timestamps begin. The maximum has to be known before the sum, and the sum runs in the order of
+    /// the tokens.
+    ///
     /// Timestamps compete as a group. The normaliser still includes
     /// words when they lose, so the model's confidence is unchanged.
-    fn normalise(&self, words: LogMass, tail: &mut [f32]) -> Result<Distribution, InvalidScores> {
-        let total = words.join(self.times);
+    fn normalise<'a>(
+        &self,
+        isa: Isa,
+        prefix: impl Iterator<Item = Words<'a>> + Clone,
+        words: &mut [f32],
+    ) -> Result<Distribution, InvalidScores> {
+        let max = prefix.clone().fold(self.max, |max, tile| max.max(tile.max));
+        let sum = isa.log_sum(max, prefix.map(|tile| tile.scores).chain([&*words]));
+        let total = sum.join(self.times);
         if !total.is_finite() {
             return Err(InvalidScores);
         }
-        let timestamps_only = self.times.relative_to(self.max) > 0.0;
+        let timestamps_only = self.times.relative_to(max) > 0.0;
         if timestamps_only {
-            tail.fill(f32::NEG_INFINITY);
+            words.fill(f32::NEG_INFINITY);
         }
         Ok(Distribution {
             total,
@@ -110,18 +131,29 @@ impl RankRequest<'_> {
         }
     }
 
-    pub(crate) fn raw(&self, isa: Isa, scores: &mut [f32]) -> Result<Ranked, InvalidScores> {
-        let distribution = self.rules.restrict(isa, scores, &self.progress)?;
-        Ok(self.finish(distribution, 0, scores, std::iter::empty()))
+    /// Where the vocabulary of its rules changes from words to the end token and to timestamps.
+    /// Requests that share a product have to agree on it.
+    pub(crate) fn layout(&self) -> [usize; 2] {
+        [self.rules.end_token(0), self.rules.timestamps(0)]
     }
 
-    fn finish(
+    /// Ranks a raw row, which is one tile.
+    pub(crate) fn raw(&self, isa: Isa, scores: &mut [f32]) -> Result<Ranked, InvalidScores> {
+        let groups = self.rules.groups(isa, 0, scores, &self.progress);
+        self.finish(isa, &groups, 0, scores, std::iter::empty())
+    }
+
+    /// Ranks a row from its final tile, which starts at token `offset`, and the tiles before it.
+    fn finish<'a>(
         &self,
-        distribution: Distribution,
+        isa: Isa,
+        groups: &Groups,
         offset: usize,
         suffix: &mut [f32],
-        prefix: impl Iterator<Item = (f32, u32)>,
-    ) -> Ranked {
+        prefix: impl Iterator<Item = Words<'a>> + Clone,
+    ) -> Result<Ranked, InvalidScores> {
+        let words = &mut suffix[..self.rules.timestamps(offset)];
+        let distribution = groups.normalise(isa, prefix.clone(), words)?;
         let count = self.count();
         let endings = if self.beam == BeamWidth::GREEDY {
             0
@@ -133,7 +165,8 @@ impl RankRequest<'_> {
         let end = self.rules.end_token(offset);
         let (words, rest) = suffix.split_at(end);
         if !distribution.timestamps_only {
-            extend_best(&mut best, count, prefix);
+            let earlier = prefix.flat_map(|tile| tile.best.iter().copied());
+            extend_best(&mut best, count, earlier);
             extend_best(&mut best, count, words.iter().copied().zip(ids(offset)));
         }
         extend_best(
@@ -141,10 +174,10 @@ impl RankRequest<'_> {
             count + endings,
             rest.iter().copied().zip(ids(offset + end)),
         );
-        Ranked {
+        Ok(Ranked {
             total: distribution.total,
             best,
-        }
+        })
     }
 }
 

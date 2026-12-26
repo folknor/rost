@@ -90,37 +90,24 @@ pub(crate) fn decode_window(
     decode_one(model, vocab, &plan, window, &Draft::default(), cancel)
 }
 
-/// Finds the text of one window. Only a preview has a draft that is not empty, since only its
-/// search can verify one. The draft never changes the text, just how many passes it takes.
-pub(crate) fn decode_one(
-    model: &mut dyn TokenModel,
+/// Finds the text of one window. The draft never changes the text, just how many passes it takes.
+/// Only a preview has one that is not empty.
+pub(crate) fn decode_one<M: TokenModel + ?Sized>(
+    model: &mut M,
     vocab: &Vocab,
     plan: &Plan,
     window: Window,
     draft: &Draft,
     cancel: Cancel<'_>,
 ) -> Result<DecodedWindow> {
-    let prompt = &plan.prompt;
-    let mut tokens = std::borrow::Cow::Borrowed(prompt.tokens.as_slice());
-    let len = prompt.tokens.len();
-    let mut want = vec![len - 1, prompt.start];
-    let draft = draft.tokens();
-    if !draft.is_empty() {
-        let room = draft.len().min(plan.draft_tokens);
-        tokens.to_mut().extend_from_slice(&draft[..room]);
-        want.extend(len..tokens.len());
-    }
-    model.prefill(&tokens, &want, cancel)?;
-    let mut session = Session::new(model, vocab, plan, window)?;
-    let mut step = session.verify(model, &tokens[len..], cancel)?;
-    while !step.tokens.is_empty() {
-        model.step(
-            &step.parents,
-            &step.tokens,
-            &session.selections().collect::<Vec<_>>(),
-            cancel,
-        )?;
-        step = session.next(model, cancel)?;
+    let speculation = draft.open(model, plan, cancel)?;
+    let mut session = Session::new(model, vocab, plan, window, speculation)?;
+    loop {
+        let step = session.next(cancel)?;
+        if step.is_idle() {
+            break;
+        }
+        step.run(cancel)?;
     }
     session.finish()
 }

@@ -5,8 +5,8 @@ use super::plan::prompt;
 use super::*;
 use crate::language::Language;
 use crate::options::{AverageLogProb, PreviewOptions, Prompt, TemperatureLadder, Timing};
-use crate::token_model::scoring::Progress;
-use crate::token_model::{Scored, Selection};
+use crate::token_model::scoring::{Last, Progress};
+use crate::token_model::{Feed, Ranked, Row, Scored, Selection};
 use crate::vocab::SpecialTokens;
 use crate::{Frames, Positions};
 
@@ -70,11 +70,14 @@ struct Scripted<F> {
     script: F,
     context: usize,
     live: Vec<Vec<u32>>,
-    logits: Vec<Vec<f32>>,
+    answers: Vec<Answer>,
     no_speech: f32,
     prompts: Vec<Vec<u32>>,
     widest: usize,
     steps: usize,
+    /// For each row of each step, how many texts it ranks for and what its text ends with. `None` if
+    /// it wants raw scores.
+    asked: Vec<Vec<Option<(u8, Last)>>>,
     capacity: usize,
 }
 
@@ -84,11 +87,12 @@ impl<F: Fn(&[u32]) -> Vec<(u32, f32)>> Scripted<F> {
             script,
             context: 448,
             live: Vec::new(),
-            logits: Vec::new(),
+            answers: Vec::new(),
             no_speech: 0.1,
             prompts: Vec::new(),
             widest: 0,
             steps: 0,
+            asked: Vec::new(),
             capacity: 5,
         }
     }
@@ -100,6 +104,66 @@ impl<F: Fn(&[u32]) -> Vec<(u32, f32)>> Scripted<F> {
         }
         scores
     }
+
+    /// The prompt ends with the last token that is neither text nor a time. What comes after it is a
+    /// draft.
+    fn read(&mut self, tokens: &[u32], want: &[usize]) {
+        assert!(!tokens.is_empty() && tokens.len() <= self.context);
+        let special =
+            |&id: &u32| (SPECIAL.start_of_transcript..SPECIAL.timestamp_begin).contains(&id);
+        let len = tokens.iter().rposition(special).expect("a prompt") + 1;
+        let (prompt, draft) = tokens.split_at(len);
+        self.prompts.push(prompt.to_vec());
+        self.live = vec![draft.to_vec()];
+        self.answers = want
+            .iter()
+            .map(|&at| {
+                Answer::Raw(if at >= len - 1 {
+                    Self::scores(&(self.script)(&tokens[len..=at]))
+                } else {
+                    assert_eq!(tokens[at], SPECIAL.start_of_transcript);
+                    Self::scores(&[
+                        (SPECIAL.no_speech, self.no_speech),
+                        (A, 1.0 - self.no_speech),
+                    ])
+                })
+            })
+            .collect();
+    }
+
+    /// Answers a rank request with ranks, under the rules and the progress that the row came with.
+    fn step(&mut self, rows: &[Row<'_>]) {
+        assert!((1..=5).contains(&rows.len()));
+        let prompt = self.prompts.last().expect("a prompt").len();
+        assert!(prompt + self.live[0].len() < self.context, "no room");
+        self.live = rows
+            .iter()
+            .map(|row| [&self.live[row.parent][..], &[row.token]].concat())
+            .collect();
+        self.answers = rows
+            .iter()
+            .zip(&self.live)
+            .map(|(row, text)| {
+                let mut scores = Self::scores(&(self.script)(text));
+                match row.selection {
+                    Selection::Raw => Answer::Raw(scores),
+                    Selection::Rank(rank) => Answer::Ranked(rank.raw(Isa::detect(), &mut scores)),
+                }
+            })
+            .collect();
+        let asked = rows.iter().map(|row| match row.selection {
+            Selection::Raw => None,
+            Selection::Rank(rank) => Some((rank.beam.get(), rank.progress.last)),
+        });
+        self.asked.push(asked.collect());
+        self.widest = self.widest.max(rows.len());
+        self.steps += 1;
+    }
+}
+
+enum Answer {
+    Raw(Vec<f32>),
+    Ranked(std::result::Result<Ranked, InvalidScores>),
 }
 
 impl<F: Fn(&[u32]) -> Vec<(u32, f32)>> TokenModel for Scripted<F> {
@@ -115,64 +179,26 @@ impl<F: Fn(&[u32]) -> Vec<(u32, f32)>> TokenModel for Scripted<F> {
         self.capacity
     }
 
-    fn prefill(&mut self, prompt: &[u32], want: &[usize], cancel: Cancel<'_>) -> Result<()> {
+    fn run(&mut self, feed: Feed<'_>, cancel: Cancel<'_>) -> Result<()> {
         cancel.check()?;
-        assert!(!prompt.is_empty() && prompt.len() <= self.context);
-        let len = want[0] + 1;
-        self.prompts.push(prompt[..len].to_vec());
-        self.live = vec![prompt[len..].to_vec()];
-        self.logits = want
-            .iter()
-            .map(|&at| {
-                if at >= len - 1 {
-                    Self::scores(&(self.script)(&prompt[len..=at]))
-                } else {
-                    assert_eq!(prompt[at], SPECIAL.start_of_transcript);
-                    Self::scores(&[
-                        (SPECIAL.no_speech, self.no_speech),
-                        (A, 1.0 - self.no_speech),
-                    ])
-                }
-            })
-            .collect();
+        match feed {
+            Feed::Prompt { tokens, want } => self.read(tokens, want),
+            Feed::Rows(rows) => self.step(&rows),
+        }
         Ok(())
     }
 
     fn rewind(&mut self, len: usize) {
         self.live.truncate(1);
         self.live[0].truncate(len - self.prompts.last().expect("prompt").len());
-        self.logits.clear();
-    }
-
-    fn step(
-        &mut self,
-        parents: &[usize],
-        tokens: &[u32],
-        _requests: &[Selection<'_>],
-        cancel: Cancel<'_>,
-    ) -> Result<()> {
-        cancel.check()?;
-        assert_eq!(parents.len(), tokens.len());
-        assert!((1..=5).contains(&parents.len()));
-        let prompt = self.prompts.last().expect("a prompt").len();
-        assert!(prompt + self.live[0].len() < self.context, "no room");
-        self.live = parents
-            .iter()
-            .zip(tokens)
-            .map(|(&parent, &token)| [&self.live[parent][..], &[token]].concat())
-            .collect();
-        self.logits = self
-            .live
-            .iter()
-            .map(|text| Self::scores(&(self.script)(text)))
-            .collect();
-        self.widest = self.widest.max(parents.len());
-        self.steps += 1;
-        Ok(())
+        self.answers.clear();
     }
 
     fn scores(&self, row: usize) -> Scored<'_> {
-        Scored::Raw(&self.logits[row])
+        match &self.answers[row] {
+            Answer::Raw(scores) => Scored::Raw(scores),
+            Answer::Ranked(ranked) => Scored::Ranked(ranked),
+        }
     }
 }
 
@@ -931,6 +957,39 @@ fn it_can_be_cancelled_at_every_token() {
     }
 }
 
+/// A search that asked for the wrong kind of scores would still find its text, only slower.
+#[test]
+fn each_row_asks_for_what_its_text_needs_next() {
+    let rank = |width, last| Some((width, last));
+    let said = [A, t(40), t(60), B];
+    let mut model = Scripted::new(says(&said));
+    decode(&mut model, &options(), whole());
+    let ends = [Last::Words, Last::Closing, Last::Opening, Last::Words];
+    assert_eq!(model.asked, ends.map(|last| vec![rank(1, last)]));
+
+    let mut model = Scripted::new(says(&[A]));
+    decode(&mut model, &beam(3), whole());
+    assert!(!model.asked.is_empty());
+    let mut rows = model.asked.iter().flatten();
+    assert!(rows.all(|row| matches!(row, Some((3, _)))));
+
+    // Two draws after a greedy text that is not good enough.
+    let mut opts = options();
+    opts.fallback = ladder(vec![1.0; 2]);
+    opts.thresholds.avg_logprob = AverageLogProb::ALWAYS_SUSPECT;
+    let mut model = Scripted::new(says(&[A]));
+    let asked = Cell::new(0);
+    let question = || {
+        asked.set(asked.get() + 1);
+        false
+    };
+    let cancel = Cancel::when(&question);
+    decode_window(&mut model, &vocab(), &opts, whole(), cancel).expect("decode");
+    assert_eq!(model.asked, [vec![rank(1, Last::Words)], vec![None, None]]);
+    // Once for the prompt and each step, and once for each token that an attempt picks.
+    assert_eq!(asked.get(), 3 + 2 * 3);
+}
+
 #[test]
 fn sampling_is_independent_of_batch_capacity_and_keeps_ladder_order() {
     let mut opts = options();
@@ -1004,7 +1063,8 @@ fn draft_verification_uses_the_greedy_rules_and_stops_at_the_first_mismatch() {
         assert_eq!(model.prompts.len(), 1);
         assert_eq!(model.steps, steps);
     }
-    for limit in 1..=5 {
+    // One question for the prompt, and one for each token and the end. There is no seventh.
+    for limit in 0..=6 {
         let asked = Cell::new(0);
         let stop = || asked.replace(asked.get() + 1) == limit;
         let mut model = Scripted::new(says(&tokens));
@@ -1016,7 +1076,86 @@ fn draft_verification_uses_the_greedy_rules_and_stops_at_the_first_mismatch() {
             &tokens,
             Cancel::when(&stop),
         );
-        assert!(matches!(result, Err(Error::Cancelled)));
+        assert_eq!(matches!(result, Err(Error::Cancelled)), limit < 6);
+        assert_eq!(result.is_ok(), limit == 6);
+    }
+}
+
+/// Decodes with any options after a draft, and checks that it gives what it gives without one.
+fn check_draft(
+    script: impl Fn(&[u32]) -> Vec<(u32, f32)>,
+    options: &TranscribeOptions,
+    draft: &[u32],
+    saved: usize,
+) -> DecodedWindow {
+    let mut plain = Scripted::new(&script);
+    let expected = decode(&mut plain, options, whole());
+    let mut model = Scripted::new(&script);
+    let vocab = vocab();
+    let plan = Plan::for_model(&model, &vocab, options.clone()).expect("plan");
+    let draft = Draft::new(vocab.special(), draft);
+    let decoded = decode_one(&mut model, &vocab, &plan, whole(), &draft, Cancel::never());
+    assert_eq!(decoded.expect("decode"), expected);
+    assert_eq!(model.steps, plain.steps - saved);
+    assert_eq!(model.widest, plain.widest);
+    expected
+}
+
+#[test]
+fn a_beam_can_follow_a_draft_until_it_branches() {
+    // Nothing but A can start the text. A beam of three has a single text until then.
+    let script = |text: &[u32]| match text {
+        [] => (0..)
+            .take(VOCAB)
+            .map(|id| (id, f32::from(u8::from(id == A))))
+            .collect(),
+        [A] => vec![(B, 0.4), (C, 0.35), (D, 0.25)],
+        [A, C] => vec![(END, 0.99)],
+        [A, _] => vec![(A, 0.5), (B, 0.3), (END, 0.2)],
+        _ => vec![(END, 0.6), (A, 0.4)],
+    };
+    let decoded = check_draft(script, &beam(3), &[A, B, A], 1);
+    assert_eq!(decoded.tokens, [A, C, END]);
+}
+
+#[test]
+fn a_text_from_a_draft_is_tried_again_like_any_other() {
+    let script = |text: &[u32]| match text {
+        [] => vec![(A, 0.5), (B, 0.49)],
+        [A, ..] if text.len() < 3 => vec![(C, 0.28), (D, 0.24), (B, 0.24), (A, 0.24)],
+        [A, ..] if text.len() == 3 => vec![(END, 0.28), (D, 0.24), (B, 0.24), (A, 0.24)],
+        [B] => vec![(C, 0.99)],
+        _ => vec![(END, 0.99)],
+    };
+    let retries = TranscribeOptions {
+        fallback: ladder(vec![1.0; 8]),
+        ..options()
+    };
+    let decoded = check_draft(script, &retries, &[A, C, C], 3);
+    assert_eq!(decoded.tokens, [B, C, END]);
+    assert!(decoded.report.fallbacks >= 2);
+}
+
+#[test]
+fn an_error_after_a_draft_names_the_row_of_the_text() {
+    let script = |text: &[u32]| match text {
+        [A, B] => vec![(C, f32::NAN)],
+        _ => says(&[A, B, C])(text),
+    };
+    let preview = PreviewOptions::from(&options());
+    for draft in [&[][..], &[A], &[A, B, C]] {
+        let mut model = Scripted::new(script);
+        let cancel = Cancel::never();
+        let result =
+            decode_window_with_draft(&mut model, &vocab(), &preview, whole(), draft, cancel);
+        assert!(matches!(
+            result,
+            Err(Error::Scores {
+                step: 2,
+                row: 0,
+                ..
+            })
+        ));
     }
 }
 

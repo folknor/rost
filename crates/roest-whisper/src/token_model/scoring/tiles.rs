@@ -1,7 +1,7 @@
 //! The output product can consume word tiles as soon as they finish.
 //! Only raw requests need to reassemble the full row.
 
-use super::{Groups, Output, Selection, extend_best, ids};
+use super::{Groups, Output, Selection, Words, extend_best, ids};
 use crate::kernels::{Isa, PANEL, Rows, VectorProduct};
 
 /// Scores per tile, in whole panels of weights since the product cannot start inside one.
@@ -30,6 +30,10 @@ impl std::fmt::Debug for Tiles {
 }
 
 impl Tiles {
+    /// Answers each request from the row of `input` with its number. A row that was asked for raw goes
+    /// to its place in `logits`, which has room for all of them. What is in the places of the others
+    /// means nothing.
+    ///
     /// Returns None when all rows need raw logits. The ordinary product
     /// can then write them directly to the destination.
     pub(crate) fn score(
@@ -37,6 +41,7 @@ impl Tiles {
         product: VectorProduct<'_>,
         input: Rows<'_>,
         requests: &[Selection<'_>],
+        logits: &mut [f32],
     ) -> Option<Vec<Output>> {
         let rank = requests.iter().find_map(|request| match request {
             Selection::Raw => None,
@@ -99,16 +104,22 @@ impl Tiles {
             }
         });
 
-        Some(finish(product, tiles, requests, last * WORDS))
-    }
-
-    /// A sampling search sharing products with a beam search still
-    /// needs its raw row for the temperature draw.
-    pub(crate) fn raw(&self, i: usize, out: &mut [f32]) {
-        for (n, tile) in self.0.iter().enumerate() {
-            let width = tile.scores.len() / tile.rows.len();
-            out[n * WORDS..][..width].copy_from_slice(&tile.scores[i * width..][..width]);
+        // A sampling search sharing products with a beam search still needs its raw row for the
+        // temperature draw. One such row is enough for the tiles to cover the whole vocabulary.
+        for (i, request) in requests.iter().enumerate() {
+            if !matches!(request, Selection::Raw) {
+                continue;
+            }
+            let mut row = &mut logits[i * vocab..][..vocab];
+            for tile in &*tiles {
+                let width = tile.scores.len() / requests.len();
+                let (out, rest) = row.split_at_mut(width);
+                out.copy_from_slice(&tile.scores[i * width..][..width]);
+                row = rest;
+            }
+            assert!(row.is_empty(), "a raw row without all its scores");
         }
+        Some(finish(product, tiles, requests, last * WORDS))
     }
 }
 
@@ -120,7 +131,7 @@ fn finish(
     requests: &[Selection<'_>],
     offset: usize,
 ) -> Vec<Output> {
-    let isa = product.reductions();
+    let isa = Isa::Vector(product.reductions());
     let (suffix, words) = tiles.split_last_mut().expect("suffix");
     let words = &*words;
     let width = suffix.scores.len() / requests.len();
@@ -136,20 +147,13 @@ fn finish(
                 return;
             };
             let (tail, out) = &mut answer[0];
-            let end = &mut tail[..rank.rules.timestamps(offset)];
-            let prefix = words.iter().map(|tile| &tile.rows[i]);
-            let last = &suffix.rows[i].groups;
-            let groups = Groups {
-                max: prefix
-                    .clone()
-                    .fold(last.max, |max, row| max.max(row.groups.max)),
-                times: last.times,
-            };
-            let parts = words.iter().map(|tile| &tile.scores[i * WORDS..][..WORDS]);
-            let sum = isa.log_sum(groups.max, parts.chain([&*end]));
-            let distribution = groups.normalise(sum, end);
-            let best = prefix.flat_map(|row| row.best.iter().copied());
-            *out = Output::Ranked(distribution.map(|d| rank.finish(d, offset, tail, best)));
+            let prefix = words.iter().map(|tile| Words {
+                scores: &tile.scores[i * WORDS..][..WORDS],
+                max: tile.rows[i].groups.max,
+                best: &tile.rows[i].best,
+            });
+            let groups = &suffix.rows[i].groups;
+            *out = Output::Ranked(rank.finish(isa, groups, offset, tail, prefix));
         });
     answers.into_iter().map(|(_, out)| out).collect()
 }
@@ -205,7 +209,7 @@ mod tests {
                     let product = compute.vector_product(&layer).expect("vector kernel");
                     let input = Rows::dense(&[1.0], 1);
                     let answers = Tiles::default()
-                        .score(product, input, &[Selection::Rank(request)])
+                        .score(product, input, &[Selection::Rank(request)], &mut [])
                         .expect("rank");
                     let Output::Ranked(answer) = &answers[0] else {
                         panic!("expected ranked scores");
@@ -260,8 +264,10 @@ mod tests {
             let mut rows = vec![0.0; size * x.len()];
             compute.linear(&layer, input, &mut rows, Epilogue::Store);
             let product = compute.vector_product(&layer).expect("vector kernel");
-            let mut tiles = Tiles::default();
-            let answers = tiles.score(product, input, &requests).expect("ranks");
+            let mut logits = vec![0.0; rows.len()];
+            let answers = Tiles::default()
+                .score(product, input, &requests, &mut logits)
+                .expect("ranks");
             for (i, (row, answer)) in rows.chunks_exact_mut(size).zip(answers).enumerate() {
                 match (requests[i], answer) {
                     (Selection::Rank(rank), Output::Ranked(got)) => {
@@ -271,9 +277,7 @@ mod tests {
                         assert_eq!(got.best, expected.best);
                     }
                     (Selection::Raw, Output::Raw) => {
-                        let mut got = vec![0.0; size];
-                        tiles.raw(i, &mut got);
-                        assert_eq!(bits(&got), bits(row));
+                        assert_eq!(bits(&logits[i * size..][..size]), bits(row));
                     }
                     _ => panic!("wrong row kind"),
                 }
@@ -319,7 +323,12 @@ mod tests {
                 };
                 let product = compute.vector_product(&layer).expect("vector kernel");
                 let answers = Tiles::default()
-                    .score(product, Rows::dense(&[1.0], 1), &[Selection::Rank(request)])
+                    .score(
+                        product,
+                        Rows::dense(&[1.0], 1),
+                        &[Selection::Rank(request)],
+                        &mut [],
+                    )
                     .expect("a ranked request");
                 assert!(
                     matches!(answers[..], [Output::Ranked(Err(_))]),

@@ -106,11 +106,6 @@ impl BeamCache {
         self.len
     }
 
-    /// Live texts.
-    pub fn beams(&self) -> usize {
-        self.live
-    }
-
     /// Forgets everything and starts a step with one empty text, for a prompt of any length.
     pub fn reset(&mut self) {
         for layer in &mut self.layers {
@@ -142,12 +137,18 @@ impl BeamCache {
         self.len = len;
     }
 
-    /// Starts a step in which text `i` continues what was text `parents[i]`.
-    pub fn begin(&mut self, parents: &[usize]) {
+    /// Panics if [`Self::begin`] would, so that a batch can check every cache before it changes one.
+    pub fn check(&self, parents: &[usize]) {
+        let live = self.live;
         assert!(!self.stepping, "the last step was not committed");
         assert!((1..=self.max_beams()).contains(&parents.len()));
-        assert!(parents.iter().all(|&p| p < self.live));
+        assert!(parents.iter().all(|&p| p < live), "{parents:?} of {live}");
         assert!(self.len < self.capacity(), "the texts are full");
+    }
+
+    /// Starts a step in which text `i` continues what was text `parents[i]`.
+    pub fn begin(&mut self, parents: &[usize]) {
+        self.check(parents);
         self.stepping = true;
         if self.live == 1 && parents.len() == 1 && self.packed == 0 {
             return;
@@ -372,7 +373,7 @@ mod tests {
         }
 
         fn check(&self) {
-            assert_eq!(self.cache.beams(), self.texts.len());
+            assert_eq!(self.cache.live, self.texts.len());
             for (text, tokens) in self.texts.iter().enumerate() {
                 for (layer, cache) in self.cache.layers.iter().enumerate() {
                     // Every prefix, so that each position is checked and not only the sum.
