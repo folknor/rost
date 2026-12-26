@@ -6,7 +6,7 @@ mod inputs;
 use super::buffer::{self, LINE, Line};
 use super::matrix::{GROUP, Packed, Panels, Product, ScalarProduct, VectorProduct};
 use super::q5_0::{BLOCK, QUAD};
-use super::{AudioCache, Compute, Epilogue, Linear, Rows, Schedule, VectorIsa, micro};
+use super::{Compute, Epilogue, Linear, Rows, Schedule, VectorIsa, micro};
 use encoder::{Consumer, Gemm};
 pub(crate) use inputs::Inputs;
 

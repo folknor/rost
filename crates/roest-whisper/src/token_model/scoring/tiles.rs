@@ -2,7 +2,7 @@
 //! Only raw requests need to reassemble the full row.
 
 use super::{Groups, Output, Selection, Words, extend_best, ids};
-use crate::kernels::{Isa, PANEL, Rows, VectorProduct};
+use crate::kernels::{Isa, PANEL, Rows, VectorProduct, unwritten};
 
 /// Scores per tile, in whole panels of weights since the product cannot start inside one.
 const WORDS: usize = 1024;
@@ -76,7 +76,7 @@ impl Tiles {
             let suffix = first + i == last;
             let size = if suffix { after - offset } else { WORDS };
             tile.scores.resize(size * requests.len(), 0.0);
-            product(offset, &mut tile.scores);
+            product(offset, unwritten(&mut tile.scores));
             tile.rows.resize_with(requests.len(), Summary::default);
             for ((scores, row), request) in tile
                 .scores

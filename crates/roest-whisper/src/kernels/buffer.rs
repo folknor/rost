@@ -166,6 +166,68 @@ fn floats_mut(lines: &mut [Line]) -> &mut [f32] {
     unsafe { std::slice::from_raw_parts_mut(lines.as_mut_ptr().cast(), lines.len() * LINE) }
 }
 
+/// Elements of memory that is used again without being cleared.
+pub(crate) trait Scratch: Clone + Default {
+    /// Element `i` of what tests leave behind in such memory.
+    #[cfg(test)]
+    fn stale(i: usize) -> Self;
+}
+
+impl Scratch for f32 {
+    /// Large, so that a result it gets into with any weight is far off. It has to be finite: attention
+    /// replays a query whose result is not, from the visible positions alone, and that would hide the
+    /// mistake. Both signs come up, since a softmax does not show a large negative score.
+    #[cfg(test)]
+    fn stale(i: usize) -> Self {
+        if i.is_multiple_of(2) { 1e12 } else { -1e12 }
+    }
+}
+
+impl Scratch for Line {
+    #[cfg(test)]
+    fn stale(i: usize) -> Self {
+        Self(std::array::from_fn(|lane| f32::stale(i + lane)))
+    }
+}
+
+impl Scratch for InputBlock {
+    #[cfg(test)]
+    fn stale(i: usize) -> Self {
+        Self {
+            scale: f32::stale(i),
+            correction: 12_345,
+            values: [[101; _]; _],
+        }
+    }
+}
+
+impl Scratch for Group {
+    #[cfg(test)]
+    fn stale(i: usize) -> Self {
+        Self {
+            scales: std::array::from_fn(|row| f32::stale(i + row)),
+            weights: [[23; _]; _],
+        }
+    }
+}
+
+/// Hands `values` to a producer that writes all of them. What they hold until then means nothing,
+/// and in tests it is replaced, to help show a value which the producer skips.
+#[inline(always)]
+pub(crate) fn unwritten<T: Scratch>(values: &mut [T]) -> &mut [T] {
+    #[cfg(test)]
+    {
+        use std::cell::Cell;
+        // Every other time the signs change, so that two runs are less likely to agree on a wrong result.
+        thread_local!(static TURN: Cell<usize> = const { Cell::new(0) });
+        let turn = TURN.replace(TURN.get() ^ 1);
+        for (i, value) in values.iter_mut().enumerate() {
+            *value = T::stale(i + turn);
+        }
+    }
+    values
+}
+
 thread_local! {
     static LINES: Free<Line> = const { RefCell::new(Vec::new()) };
     static INPUTS: Free<InputBlock> = const { RefCell::new(Vec::new()) };
@@ -177,7 +239,7 @@ type Free<T> = RefCell<Vec<Vec<T>>>;
 
 /// Calls `task` with `len` values that hold anything. Calls can be nested: each gets memory of its
 /// own, and nothing stays borrowed from the thread while `task` runs.
-fn reuse<T: Clone + Default, R>(
+fn reuse<T: Scratch, R>(
     free: &'static LocalKey<Free<T>>,
     len: usize,
     task: impl FnOnce(&mut [T]) -> R,
@@ -186,7 +248,7 @@ fn reuse<T: Clone + Default, R>(
     if buffer.len() < len {
         buffer.resize(len, T::default());
     }
-    let result = task(&mut buffer[..len]);
+    let result = task(unwritten(&mut buffer[..len]));
     free.with_borrow_mut(|free| free.push(buffer));
     result
 }
@@ -218,6 +280,14 @@ mod tests {
             Buffer::zeroed_lines(usize::MAX).expect_err("too many lines"),
             MatrixError::Allocation
         );
+    }
+
+    #[test]
+    fn what_a_producer_skips_is_large_and_changes_sign() {
+        let skip = || with_floats(3, |values| (values[1], values[2]));
+        let (first, second) = (skip(), skip());
+        assert!(first.0.abs() > 1e11 && first.1.abs() > 1e11);
+        assert!((first.0 - second.0).abs() > 1e11 && (first.1 - second.1).abs() > 1e11);
     }
 
     #[test]

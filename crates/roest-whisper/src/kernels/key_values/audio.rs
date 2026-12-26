@@ -1,4 +1,5 @@
 use super::*;
+use crate::kernels::stacked::Kv;
 use crate::pool::Pool;
 use crate::{Cancel, Error, Result};
 
@@ -48,6 +49,16 @@ impl AudioData {
     }
 }
 
+impl Parts for AudioData {
+    fn part(&mut self, at: Elements, len: Elements) -> Head<'_> {
+        match self {
+            Self::Floats(data) => Head::Floats(&mut data[at.0..][..len.0]),
+            Self::Rounded(data) => Head::Rounded(&mut data[at.0..][..len.0]),
+            Self::Bf16(data) => Head::Bf16(&mut data[at.lines().0..][..len.lines().0]),
+        }
+    }
+}
+
 impl Storage for AudioData {
     fn initialize(&mut self, elements: Elements) {
         match self {
@@ -58,6 +69,14 @@ impl Storage for AudioData {
                     data.resize(lines, Bf16Line::default());
                 }
             }
+        }
+    }
+
+    #[cfg(test)]
+    fn initialized(&self) -> Elements {
+        match self {
+            Self::Floats(data) | Self::Rounded(data) => Elements(data.len()),
+            Self::Bf16(data) => Elements(data.len() * LINE),
         }
     }
 }
@@ -79,16 +98,20 @@ impl Compute {
 }
 
 impl AudioCache {
+    /// The keys and values of every position, in the order of the rows they came in.
     #[cfg(test)]
     pub(crate) fn bits(&self) -> Vec<u32> {
-        match self.source() {
-            Source::Rows(rows) => rows.iter().map(|x| x.to_bits()).collect(),
-            Source::Floats(lines) => lines
-                .iter()
-                .flat_map(|line| line.0.map(f32::to_bits))
-                .collect(),
-            Source::Bf16(lines) => lines.iter().flat_map(|line| line.0).collect(),
-        }
+        let run = self.all(1);
+        (0..self.len())
+            .flat_map(|position| run.position(position))
+            .map(f32::to_bits)
+            .collect()
+    }
+
+    /// Elements that are initialized, whether they are visible or not.
+    #[cfg(test)]
+    pub(super) fn initialized(&self) -> usize {
+        self.0.data.initialized().0
     }
 
     /// Every query sees the entire encoded window.
@@ -99,21 +122,17 @@ impl AudioCache {
             source: self.source(),
             len: self.len(),
             queries,
-            seen: Seen::First(self.len()),
+            seen: Seen::All,
         }
     }
 
     pub(crate) fn fits(&self, compute: &Compute, request: CacheShape, format: CacheFormat) -> bool {
         self.0.shape.fits(compute, request)
             && self.0.capacity >= request.capacity
-            && self.format() == format
+            && self.0.data.format() == format
     }
 
-    pub(in crate::kernels) fn format(&self) -> CacheFormat {
-        self.0.data.format()
-    }
-
-    pub(in crate::kernels) fn shape(&self) -> Shape {
+    fn shape(&self) -> Shape {
         self.0.shape
     }
 
@@ -125,62 +144,136 @@ impl AudioCache {
         self.len() == 0
     }
 
-    pub(in crate::kernels) fn source(&self) -> Source<'_> {
+    /// Every position, in whole chunks. Lanes after them in the last chunk hold anything.
+    fn source(&self) -> Source<'_> {
+        let shape = self.shape();
         match &self.0.data {
             AudioData::Floats(data) | AudioData::Rounded(data) => {
-                Source::floats(self.shape(), data)
+                Source::floats(shape, data, self.len())
             }
-            AudioData::Bf16(data) => Source::Bf16(data),
+            AudioData::Bf16(data) => Source::Bf16(&data[..shape.size(self.len()).lines().0]),
         }
     }
 
-    /// Replace everything from `first` on. Each row is a key followed by its value.
+    /// Replace everything from `first` on. Each row is a key followed by its value. The engine only
+    /// ever replaces whole windows, see [`Self::begin`].
+    #[cfg(any(test, feature = "bench"))]
     pub fn store(&mut self, first: usize, rows: Rows<'_>) {
-        let shape = self.shape();
-        let write = self.0.begin(first, rows.count());
-        match &mut write.cache.data {
-            AudioData::Floats(data) => shape.store(data, first, rows),
-            AudioData::Rounded(data) => shape.scatter(first, rows, |at, lane, key, value| {
-                Head::Rounded(&mut data[at.0..][..shape.part().0]).pair(shape, lane, key, value);
-            }),
-            AudioData::Bf16(data) => shape.scatter(first, rows, |at, lane, key, value| {
-                let part = &mut data[at.lines().0..][..shape.part().lines().0];
-                Head::Bf16(part).pair(shape, lane, key, value);
-            }),
-        }
+        let mut write = self.0.begin(first, rows.count());
+        write.append(rows);
         write.commit();
     }
 
-    /// Give each worker one head across every chunk, and ask the caller whether to stop
-    /// between loops over `per_loop` heads. No layer is visible until all
-    /// the workers have returned with finite projections.
-    pub(in crate::kernels) fn write_heads(
-        caches: &mut [Self],
-        count: usize,
+    /// Hides what `caches` hold, one for each decoder layer, for a window of `positions` to take its
+    /// place in all of them.
+    pub(crate) fn begin(caches: &mut [Self], positions: usize) -> AudioWrite<'_> {
+        AudioWrite {
+            writes: caches
+                .iter_mut()
+                .map(|cache| cache.0.begin(0, positions))
+                .collect(),
+            taken: 0,
+        }
+    }
+}
+
+/// One window on its way into the caches of all decoder layers. However many products make it, and
+/// whichever way each of them goes, the caches show nothing before [`Self::publish`], and then all of it.
+#[must_use]
+pub(crate) struct AudioWrite<'a> {
+    writes: Vec<Write<'a, AudioData>>,
+    /// Layers that products have been given.
+    taken: usize,
+}
+
+impl<'a> AudioWrite<'a> {
+    /// The next `layers` layers, as the destination of one stacked product.
+    pub(crate) fn next(&mut self, layers: usize) -> AudioLayers<'_, 'a> {
+        let first = self.taken;
+        self.taken += layers;
+        AudioLayers(&mut self.writes[first..self.taken])
+    }
+
+    /// Panics, and shows nothing, if a position is missing in any layer.
+    pub(crate) fn publish(self) {
+        assert!(
+            self.writes.iter().all(Write::is_complete),
+            "positions are missing"
+        );
+        for write in self.writes {
+            write.commit();
+        }
+    }
+}
+
+/// The destination of one stacked product, which has a key and a value for each of these layers. The
+/// layers are numbered as in the product, not as in the decoder.
+pub(crate) struct AudioLayers<'w, 'a>(&'w mut [Write<'a, AudioData>]);
+
+impl AudioLayers<'_, '_> {
+    fn kv(&self) -> Kv {
+        Kv(self.0[0].cache.shape.state())
+    }
+
+    /// Columns of the product.
+    pub(in crate::kernels) fn width(&self) -> usize {
+        self.kv().width() * self.0.len()
+    }
+
+    pub(in crate::kernels) fn head_width(&self) -> usize {
+        self.0[0].cache.shape.head_width
+    }
+
+    /// Positions that every layer needs in all.
+    pub(in crate::kernels) fn positions(&self) -> usize {
+        self.0[0].end
+    }
+
+    /// Writes the next positions, from whole rows of the product.
+    pub(in crate::kernels) fn append(&mut self, rows: Rows<'_>) -> Result<()> {
+        assert_eq!(rows.width(), self.width());
+        let kv = self.kv();
+        for (layer, write) in self.0.iter_mut().enumerate() {
+            let rows = kv.layer(rows, layer);
+            let format = write.cache.data.format();
+            if !(0..rows.count()).all(|i| format.keeps_finite(rows.row(i))) {
+                return Err(Error::NonFiniteProjection);
+            }
+            write.append(rows);
+        }
+        Ok(())
+    }
+
+    /// Writes all positions, `N` columns of the product at a time. Each task has one head of one layer
+    /// across every chunk. It calls `project` for one strip after another, and does not go on
+    /// before a strip has all its positions. The caller is asked whether to stop between loops
+    /// over `per_loop` heads.
+    pub(in crate::kernels) fn fill<const N: usize>(
+        &mut self,
         pool: &Pool,
         per_loop: usize,
         cancel: Cancel<'_>,
-        project: impl Fn(&mut AudioHead<'_>) + Sync,
+        project: impl Fn(&mut AudioStrip<'_, '_, N>) + Sync,
     ) -> Result<()> {
-        let mut writes = Vec::with_capacity(caches.len());
-        for cache in caches {
+        for write in &mut *self.0 {
             // The first window of a length zeroes its storage here, megabytes per layer.
             cancel.check()?;
-            writes.push(cache.0.begin(0, count));
+            assert_eq!(write.next, 0);
+            write.reserve(write.end);
         }
         let mut heads = Vec::new();
-        for (layer, write) in writes.iter_mut().enumerate() {
+        for (layer, write) in self.0.iter_mut().enumerate() {
             write.split_heads(layer, &mut heads);
         }
         for heads in heads.chunks_mut(per_loop) {
             cancel.check()?;
-            pool.for_each_chunk(heads, 1, &|_, dst| project(&mut dst[0]));
+            pool.for_each_chunk(heads, 1, &|_, dst| dst[0].fill(&project));
         }
         if !heads.iter().all(|head| head.finite) {
-            return Err(Error::NonFiniteAudio);
+            return Err(Error::NonFiniteProjection);
         }
-        for write in writes {
-            write.commit();
+        for write in &mut *self.0 {
+            write.next = write.end;
         }
         Ok(())
     }
@@ -193,13 +286,16 @@ impl Write<'_, AudioData> {
         let format = self.cache.data.format();
         let chunks = shape.chunks(self.end);
         let first = out.len();
-        out.extend((0..shape.heads).map(|head| AudioHead {
-            layer,
-            head,
-            shape,
-            format,
-            finite: true,
-            chunks: Vec::with_capacity(chunks),
+        out.extend((0..shape.heads).map(|head| {
+            let (key, value) = Kv(shape.state()).head(shape, layer, head);
+            AudioHead {
+                columns: [(key, true), (value, false)],
+                shape,
+                format,
+                positions: self.end,
+                finite: true,
+                chunks: Vec::with_capacity(chunks),
+            }
         }));
         let heads = &mut out[first..];
         match &mut self.cache.data {
@@ -226,26 +322,61 @@ impl Write<'_, AudioData> {
     }
 }
 
-pub(in crate::kernels) struct AudioHead<'a> {
-    pub layer: usize,
-    pub head: usize,
+/// One head of one layer over the whole window.
+struct AudioHead<'a> {
+    /// Where its keys and its values begin among the columns of the product, and which are the keys.
+    columns: [(usize, bool); 2],
     shape: Shape,
     format: CacheFormat,
+    positions: usize,
     finite: bool,
     chunks: Vec<Head<'a>>,
 }
 
-impl AudioHead<'_> {
+impl<'a> AudioHead<'a> {
     #[inline(always)]
-    pub(in crate::kernels) fn write(
-        &mut self,
-        position: usize,
-        col: usize,
-        key: bool,
-        row: &[f32],
-    ) {
-        let slot = self.shape.slot(position);
-        self.finite &= self.format.keeps_finite(row);
-        self.chunks[slot.chunk].write(self.shape, slot.lane, col, key, row);
+    fn fill<const N: usize>(&mut self, project: &impl Fn(&mut AudioStrip<'_, 'a, N>)) {
+        let width = self.shape.head_width;
+        assert!(width.is_multiple_of(N));
+        for (first, key) in self.columns {
+            for col in (0..width).step_by(N) {
+                let mut strip = AudioStrip {
+                    source: first + col,
+                    col,
+                    key,
+                    next: 0,
+                    head: self,
+                };
+                project(&mut strip);
+                assert_eq!(strip.next, strip.head.positions, "positions are missing");
+            }
+        }
+    }
+}
+
+/// `N` columns of the keys or the values of one head, for every position in order.
+pub(in crate::kernels) struct AudioStrip<'h, 'a, const N: usize> {
+    head: &'h mut AudioHead<'a>,
+    source: usize,
+    col: usize,
+    key: bool,
+    next: usize,
+}
+
+impl<const N: usize> AudioStrip<'_, '_, N> {
+    /// The first of the columns of the product that belong here.
+    pub(in crate::kernels) fn source(&self) -> usize {
+        self.source
+    }
+
+    #[inline(always)]
+    pub(in crate::kernels) fn write(&mut self, position: usize, row: &[f32; N]) {
+        // A chunk has lanes after the last position, so this needs its own check.
+        assert!(position == self.next && position < self.head.positions);
+        let head = &mut *self.head;
+        let slot = head.shape.slot(position);
+        head.finite &= head.format.keeps_finite(row);
+        head.chunks[slot.chunk].write(head.shape, slot.lane, self.col, self.key, row);
+        self.next += 1;
     }
 }

@@ -79,36 +79,19 @@ fn vector_levels_can_share_weights_and_caches() {
             capacity: 1,
         });
         cache.store(0, Rows::dense(&[1., 2., 3., 4.], 4));
-        let beams = pack.beam_cache(
-            2,
-            1,
-            CacheShape {
-                heads: 1,
-                state: 2,
-                capacity: 4,
-            },
-        );
+        let shape = CacheShape {
+            heads: 1,
+            state: 2,
+            capacity: 4,
+        };
+        let mut beams = crate::beams::BeamStorage::default();
+        assert!(!beams.fits(&pack, 1, shape));
+        beams.texts(&pack, 2, 1, shape);
         assert!(!cache.shape().accepts(&scalar));
-        assert!(!beams.fits(
-            &scalar,
-            1,
-            CacheShape {
-                heads: 1,
-                state: 2,
-                capacity: 4
-            }
-        ));
+        assert!(!beams.fits(&scalar, 1, shape));
         for target in vectors() {
             let run = compute(target, 1);
-            assert!(beams.fits(
-                &run,
-                1,
-                CacheShape {
-                    heads: 1,
-                    state: 2,
-                    capacity: 4
-                }
-            ));
+            assert!(beams.fits(&run, 1, shape));
             let mut out = [0.; 2];
             let view = cache.first(1, 1);
             run.attention(Rows::dense(&[1., 1.], 2), &[view], &mut out);

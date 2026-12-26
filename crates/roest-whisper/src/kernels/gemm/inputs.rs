@@ -16,14 +16,14 @@ pub(crate) struct Inputs {
 impl Inputs {
     pub(crate) fn floats(&mut self, len: usize) -> &mut [f32] {
         self.floats.grow(len);
-        &mut self.floats[..len]
+        buffer::unwritten(&mut self.floats[..len])
     }
 
     fn blocks(&mut self, Blocks(count): Blocks) -> &mut [InputBlock] {
         if self.blocks.len() < count {
             self.blocks.resize(count, InputBlock::default());
         }
-        &mut self.blocks[..count]
+        buffer::unwritten(&mut self.blocks[..count])
     }
 
     pub(crate) fn normalize<'a>(

@@ -93,16 +93,17 @@ fn attention() {
             &mut out,
         );
         result.extend_from_slice(&out);
-        let mut beams = team.beam_cache(2, 1, shape);
-        beams.reset();
-        beams.layer(0, rows.slice(0, prefix));
-        beams.commit(prefix);
+        let mut storage = crate::beams::BeamStorage::default();
+        let mut beams = storage.texts(team, 2, 1, shape);
+        let mut prompt = beams.prompt(prefix);
+        prompt.layer(0, rows.slice(0, prefix));
+        prompt.finish().publish();
         let mut pair = [0.; 80];
         for step in 0..steps {
-            beams.begin(if step == 0 { &[0, 0] } else { &[1, 0] });
-            let run = beams.layer(0, rows.slice(prefix + step, 2));
+            let mut open = beams.begin(if step == 0 { &[0, 0] } else { &[1, 0] });
+            let run = open.layer(0, rows.slice(prefix + step, 2));
             team.attention(queries.slice(0, 2), &[run], &mut pair);
-            beams.commit(1);
+            open.finish().publish();
             result.extend(pair);
         }
         for format in [CacheFormat::F32, CacheFormat::Bf16] {

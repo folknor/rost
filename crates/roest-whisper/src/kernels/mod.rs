@@ -50,6 +50,7 @@ pub(crate) mod tests;
 pub(crate) use attention::{POSITIONS, WHOLE};
 pub use isa::{Isa, VectorIsa};
 pub use key_values::{AudioCache, CacheFormat, CacheShape, Run, TextCache, WindowCache};
+pub(crate) use key_values::{AudioLayers, AudioWrite};
 pub use matrix::{Matrix, MatrixError};
 pub(crate) use q5_0::nonfinite_scale;
 pub use q5_0::{BLOCK as Q5_0_BLOCK, BLOCK_BYTES as Q5_0_BLOCK_BYTES, dequantize, f16_to_f32};
@@ -58,7 +59,7 @@ use schedule::Schedule;
 pub use stacked::Qkv;
 use std::num::NonZeroUsize;
 
-pub(crate) use buffer::with_floats;
+pub(crate) use buffer::{unwritten, with_floats};
 pub(crate) use gemm::Inputs;
 pub(crate) use key_values::StepTable;
 pub(crate) use log_sum::LogMass;

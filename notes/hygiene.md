@@ -56,13 +56,3 @@ assumes. Nothing explores the interleavings and the weaker orders that it allows
 *Hold it with* Miri over the tests in `W/pool`, with several seeds, for aliasing, lifetimes and some weak orders, and loom, which explores
 interleavings and orders on small cases within its own model, over `loan.rs` and `parking.rs` themselves rather than a copy. loom is a dependency, which the engine may not have, so it needs a harness outside the workspace.
 brokkr can run neither yet, which is filed there.
-
-## HYG-045 - Caches rely on being reset
-
-Encoder, decoder step, search. After a cancel, storage is half written and safe only because encode, project, reset and prefill always follow. Only the projected audio refuses to be read before it is whole. `EncoderState` can be read with another
-model's decoder of equal width. Commit does not check that every row and column was written, and the two projection paths publish at different points.
-`BeamCache` uses one flag for open, abandoned and empty. Prefix length has two owners. Scratch readers and writers compute offsets separately. Returned views
-include old data past the visible end. No fault was seen today.
-
-Return a finished window or a ready stream as a type, and let the destination drive what must be written. *Hold it with* compile-fail tests and poisoned
-buffers over shrinking windows.

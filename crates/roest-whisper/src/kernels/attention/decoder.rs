@@ -97,8 +97,46 @@ struct Batch<'a> {
     queries: Rows<'a>,
     groups: &'a [Group<'a>],
     width: usize,
-    /// One line for max and denominator, then one per strip of the value.
-    lines: usize,
+}
+
+/// What one piece of one head has for the queries of a group: a line of statistics for each query,
+/// then for each strip of the value a line for each query. Written through `&mut` lines and read
+/// through `&` lines, both made here.
+///
+/// Only the pieces of a split history have statistics. A whole one leaves those lines unwritten.
+#[derive(Clone, Copy)]
+pub(super) struct GroupSums<T> {
+    stats: T,
+    /// `[strip][query]`
+    strips: T,
+}
+
+type Sums<'a> = GroupSums<&'a [[f32; LINE]]>;
+type SumsMut<'a> = GroupSums<&'a mut [[f32; LINE]]>;
+
+/// Where a line of statistics has the largest score and the denominator.
+const MAX: usize = 0;
+const DENOMINATOR: usize = 1;
+
+/// Lines for each query of a group when the value has `width` columns.
+fn lines_per_query(width: usize) -> usize {
+    1 + width.div_ceil(LINE)
+}
+
+impl<'a> Sums<'a> {
+    #[inline(always)]
+    fn new(lines: &'a [[f32; LINE]], queries: usize) -> Self {
+        let (stats, strips) = lines.split_at(queries);
+        Self { stats, strips }
+    }
+}
+
+impl<'a> SumsMut<'a> {
+    #[inline(always)]
+    fn new(lines: &'a mut [[f32; LINE]], queries: usize) -> Self {
+        let (stats, strips) = lines.split_at_mut(queries);
+        Self { stats, strips }
+    }
 }
 
 pub(super) fn compute(
@@ -138,9 +176,8 @@ pub(super) fn compute(
         queries,
         groups,
         width,
-        lines: 1 + width.div_ceil(LINE),
     };
-    let size = batch.lines * rows;
+    let size = batch.size();
     let pieces = if groups.iter().all(|group| group.split == Split::Whole) {
         1
     } else {
@@ -174,8 +211,19 @@ pub(super) fn compute(
 }
 
 impl Batch<'_> {
+    /// Lines that one piece of one head takes.
+    fn size(&self) -> usize {
+        self.queries.count() * lines_per_query(self.width)
+    }
+
+    /// The lines of `group` among those of a piece.
+    fn lines(&self, group: &Group<'_>) -> Range<usize> {
+        let each = lines_per_query(self.width);
+        group.first * each..(group.first + group.run.queries) * each
+    }
+
     /// Each task owns one head and one piece, including all queries that
-    /// share the same cache. Result layout per group is [strip][query].
+    /// share the same cache.
     /// What belongs to a whole group stays unwritten in all pieces but the first.
     fn part(&self, isa: VectorIsa, head: usize, piece: usize, out: &mut [[f32; LINE]]) {
         let queries = self.queries.columns(head * self.width, self.width);
@@ -183,13 +231,12 @@ impl Batch<'_> {
             let Some(positions) = group.positions(piece) else {
                 continue;
             };
-            let first = group.first;
             let count = group.run.queries;
-            let sums = &mut out[first * self.lines..][..count * self.lines];
+            let sums = &mut out[self.lines(group)];
             buffer::with_floats(count * positions.len().next_multiple_of(LINE), |scores| {
                 attention(
                     isa,
-                    queries.slice(first, count),
+                    queries.slice(group.first, count),
                     *group,
                     head,
                     positions,
@@ -200,32 +247,38 @@ impl Batch<'_> {
         }
     }
 
+    /// `parts` holds the pieces of one head, one after another.
     fn finish(&self, isa: VectorIsa, head: usize, parts: &[[f32; LINE]], out: &mut Tile<'_, f32>) {
-        let stride = self.queries.count() * self.lines;
-        for &Group {
-            first, run, split, ..
-        } in self.groups
-        {
-            let count = run.queries;
-            for i in 0..count {
-                let at = first * self.lines + i;
-                let row = out.row(first + i);
-                match split {
-                    Split::Whole => {
-                        let found = parts[at + count..].iter().step_by(count).flatten();
-                        for (to, &x) in row.iter_mut().zip(found) {
+        for group in self.groups {
+            let &Group {
+                first, run, split, ..
+            } = group;
+            let queries = run.queries;
+            let of_piece =
+                |piece: usize| Sums::new(&parts[piece * self.size()..][self.lines(group)], queries);
+            match split {
+                Split::Whole => {
+                    let Sums { strips, .. } = of_piece(0);
+                    for query in 0..queries {
+                        let found = strips_of(strips, queries, query).flatten();
+                        for (to, &x) in out.row(first + query).iter_mut().zip(found) {
                             *to = x;
                         }
                     }
-                    Split::Pieces { .. } => {
-                        let pieces =
-                            std::array::from_fn(|piece| &parts[piece * stride..][..stride][at..]);
-                        merge(isa, pieces, count, row);
+                }
+                Split::Pieces { .. } => {
+                    let pieces = std::array::from_fn(of_piece);
+                    for query in 0..queries {
+                        merge(isa, &pieces, queries, query, out.row(first + query));
                     }
                 }
+            }
+            for query in 0..queries {
+                let row = out.row(first + query);
                 if row.iter().any(|x| !x.is_finite()) {
-                    let query = &self.queries.row(first + i)[head * self.width..][..self.width];
-                    wide::retry(isa, run, i, head, query, row);
+                    let all = self.queries.row(first + query);
+                    let own = &all[head * self.width..][..self.width];
+                    wide::retry(isa, run, query, head, own, row);
                 }
             }
         }
@@ -241,33 +294,41 @@ entry! {
     )
 }
 entry! {
-    /// One query, with each piece's maximum and denominator followed by value strips.
+    /// One query over all pieces of its history.
     merge => merge_body(
-        pieces: [&[[f32; LINE]]; PIECES], count: usize, out: &mut [f32]
+        pieces: &[Sums<'_>; PIECES], queries: usize, query: usize, out: &mut [f32]
     )
 }
 
 /// Rescale the unnormalized value sums of all pieces to the largest score, then
 /// normalize once. Always accumulate in position order, even on one thread.
 #[inline(always)]
-fn merge_body<S: Simd>(s: S, pieces: [&[[f32; LINE]]; PIECES], count: usize, out: &mut [f32]) {
-    let mut max = pieces[0][0][0];
+fn merge_body<S: Simd>(
+    s: S,
+    pieces: &[Sums<'_>; PIECES],
+    queries: usize,
+    query: usize,
+    out: &mut [f32],
+) {
+    let mut max = pieces[0].stats[query][MAX];
     for piece in &pieces[1..] {
-        max = max.max(piece[0][0]);
+        max = max.max(piece.stats[query][MAX]);
     }
     let mut ratios = [0.0; LANES];
     for (ratio, piece) in ratios.iter_mut().zip(pieces) {
-        *ratio = piece[0][0] - max;
+        *ratio = piece.stats[query][MAX] - max;
     }
     s.store(exp(s, s.load(&ratios)), &mut ratios);
-    let mut sum = pieces[0][0][1] * ratios[0];
+    let mut sum = pieces[0].stats[query][DENOMINATOR] * ratios[0];
     for (piece, &ratio) in pieces[1..].iter().zip(&ratios[1..PIECES]) {
-        sum = s.mul_add_scalar(piece[0][1], ratio, sum);
+        sum = s.mul_add_scalar(piece.stats[query][DENOMINATOR], ratio, sum);
     }
     let inverse = s.splat(1.0 / sum);
     for (strip, row) in out.chunks_mut(LINE).enumerate() {
-        let at = (strip + 1) * count;
-        let lines = pieces.map(|piece| piece[at].as_chunks::<LANES>().0);
+        let at = strip * queries + query;
+        let lines = pieces
+            .each_ref()
+            .map(|piece| piece.strips[at].as_chunks::<LANES>().0);
         for (i, to) in row.chunks_mut(LANES).enumerate() {
             let mut x = s.mul(s.load(&lines[0][i]), s.splat(ratios[0]));
             // Plain slices rather than `skip`, whose state would stay in the loop.
@@ -324,9 +385,9 @@ fn attention_in<S: Simd, U: Unit>(
     let len = positions.len();
     let seen = len.min(run.len.saturating_sub(start));
     let count = queries.count();
-    let (stats, sums) = result.split_at_mut(count);
+    let result = SumsMut::new(result, count);
     let suffix = match run.seen {
-        Seen::Branches(b) if seen < len => Some(b),
+        Seen::Branches(b) if seen < len => Some(Panels::new(b, run.len, start, len)),
         _ => None,
     };
     let lines_of = if seen > 0 {
@@ -337,18 +398,20 @@ fn attention_in<S: Simd, U: Unit>(
     let scale = source.attention_scale();
     // The last panel can have positions that are not seen. They get scores, which nothing reads.
     let lines = len.div_ceil(LINE);
-    let tile = &mut sums[..count];
+    // The first strip is also where scores are made, until the sums begin.
+    let tile = &mut result.strips[..count];
     let keys = (0..seen.div_ceil(LINE)).map(|line| &lines_of[source.key_lines(head, line * LINE)]);
     score_keys(s, queries, keys, lines, scores, tile);
     let scores = scores.as_flattened_mut();
     let stride = lines * LINE;
-    let recent = if let Some(branches) = suffix {
-        score_panels(s, branches, head, queries, start, scores, stride, tile, len)
+    let recent = if let Some(panels) = &suffix {
+        score_panels(s, panels, head, queries, scores, stride, tile);
+        panels.recent()
     } else {
         seen
     };
     for (i, scores) in scores.chunks_exact_mut(stride).enumerate() {
-        if let Some(branches) = suffix {
+        if let Some(Panels { branches, .. }) = suffix {
             let query = queries.row(i);
             for (j, score) in scores[recent..len].iter_mut().enumerate() {
                 let (key, _) = branches.row(head, i, start + recent - run.len + j);
@@ -365,11 +428,13 @@ fn attention_in<S: Simd, U: Unit>(
             Split::Whole => softmax_body(s, row, scale),
             Split::Pieces { .. } => {
                 let max = scale_scores(s, row, scale);
-                stats[i][0] = max;
-                stats[i][1] = total(s, powers(s, row, max, s.splat(0.0)));
+                let stats = &mut result.stats[i];
+                stats[MAX] = max;
+                stats[DENOMINATOR] = total(s, powers(s, row, max, s.splat(0.0)));
             }
         }
     }
+    let sums = result.strips;
     sums.fill([0.0; LINE]);
     let common = seen.min(run.seen(0) - start);
     sum_values(
@@ -386,15 +451,10 @@ fn attention_in<S: Simd, U: Unit>(
             sums,
         );
     }
-    if let Some(branches) = suffix {
-        sum_panels(
-            s,
-            branches,
-            head,
-            Rows::dense(scores, stride).columns(0, len),
-            start,
-            sums,
-        );
+    if let Some(panels) = &suffix {
+        let branches = panels.branches;
+        let seen = Rows::dense(scores, stride).columns(0, len);
+        sum_panels(s, panels, head, seen, sums);
         for (i, scores) in scores.chunks_exact(stride).enumerate() {
             for (j, &weight) in scores[recent..len].iter().enumerate() {
                 let (_, value) = branches.row(head, i, start + recent - run.len + j);
@@ -487,19 +547,29 @@ fn causal_values<S: Simd, U: Unit>(
     }
 }
 
-/// Panels begin immediately after the shared prefix, which need not end
-/// at a multiple of LINE. A position range may cut either end of a panel.
-struct Panels {
+/// The part of a range of positions that is in packed panels, and where its scores go. Panels begin
+/// immediately after the shared prefix, which need not end at a multiple of `LINE`. The
+/// range may cut either end of a panel, and goes on into the recent rows.
+struct Panels<'a> {
+    branches: Branches<'a>,
+    /// Positions before the first panel.
+    prefix: usize,
+    start: usize,
+    len: usize,
     offset: usize,
     end: usize,
 }
 
-impl Panels {
+impl<'a> Panels<'a> {
     #[inline(always)]
-    fn new(branches: Branches<'_>, start: usize, len: usize) -> Self {
+    fn new(branches: Branches<'a>, prefix: usize, start: usize, len: usize) -> Self {
         Self {
-            offset: start.saturating_sub(branches.prefix_len),
-            end: (start + len - branches.prefix_len).min(branches.panels.len() * HISTORY),
+            branches,
+            prefix,
+            start,
+            len,
+            offset: start.saturating_sub(prefix),
+            end: (start + len - prefix).min(branches.panel_count() * HISTORY),
         }
     }
 
@@ -508,37 +578,41 @@ impl Panels {
         self.offset / HISTORY..self.end.div_ceil(HISTORY)
     }
 
+    /// The lanes of a block, from the first to before the second, and which score the first one has.
     #[inline(always)]
-    fn lanes(&self, block: usize) -> (usize, usize) {
+    fn lanes(&self, block: usize) -> (usize, usize, usize) {
+        let first = self.offset.saturating_sub(block * HISTORY);
         (
-            self.offset.saturating_sub(block * HISTORY),
+            first,
             HISTORY.min(self.end - block * HISTORY),
+            self.prefix + block * HISTORY + first - self.start,
         )
+    }
+
+    /// The first score to fill from recent rows.
+    #[inline(always)]
+    fn recent(&self) -> usize {
+        let packed = self.prefix + self.branches.panel_count() * HISTORY;
+        packed.saturating_sub(self.start).min(self.len)
     }
 }
 
-/// Returns the first score to fill from recent rows.
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
 fn score_panels<S: Simd>(
     s: S,
-    branches: Branches<'_>,
+    panels: &Panels<'_>,
     head: usize,
     queries: Rows<'_>,
-    start: usize,
     scores: &mut [f32],
     stride: usize,
     tile: &mut [[f32; LINE]],
-    len: usize,
-) -> usize {
+) {
     let count = queries.count();
-    let mut recent = branches.prefix_len.saturating_sub(start);
-    let panels = Panels::new(branches, start, len);
     for block in panels.blocks() {
-        let (lo, hi) = panels.lanes(block);
+        let (lo, hi, at) = panels.lanes(block);
         let mut first = 0;
         while first < count {
-            let (panel, stop) = panel_group(branches, block, first, count);
+            let (panel, stop) = panel_group(panels.branches, block, first, count);
             let data = panel.lines();
             let keys = &data[panel.shape().key_lines(head, 0)];
             let local = &mut tile[..stop - first];
@@ -550,37 +624,31 @@ fn score_panels<S: Simd>(
                 local,
             );
             for (i, t) in local.iter().enumerate() {
-                let at = (first + i) * stride + recent;
+                let at = (first + i) * stride + at;
                 scores[at..][..hi - lo].copy_from_slice(&t[lo..hi]);
             }
             first = stop;
         }
-        recent += hi - lo;
     }
-    recent
 }
 
 /// Continue the sums in order, one packed block per ancestry group.
 #[inline(always)]
 fn sum_panels<S: Simd>(
     s: S,
-    branches: Branches<'_>,
+    panels: &Panels<'_>,
     head: usize,
     scores: Rows<'_>,
-    start: usize,
     sums: &mut [[f32; LINE]],
 ) {
     let count = scores.count();
-    let panels = Panels::new(branches, start, scores.width());
     for block in panels.blocks() {
-        let (lo, hi) = panels.lanes(block);
+        let (lo, hi, at) = panels.lanes(block);
         let mut first = 0;
         while first < count {
-            let (panel, end) = panel_group(branches, block, first, count);
+            let (panel, end) = panel_group(panels.branches, block, first, count);
             let data = panel.lines();
-            let weights = scores
-                .slice(first, end - first)
-                .columns(branches.prefix_len + block * HISTORY + lo - start, hi - lo);
+            let weights = scores.slice(first, end - first).columns(at, hi - lo);
             for (strip, out) in sums.chunks_exact_mut(count).enumerate() {
                 let values = Panel {
                     data: &data[panel.shape().value_line(head, lo, strip)..],

@@ -53,7 +53,7 @@ positions, and many workers read the same input together.
   other workers write. Adjacent blocks often share a 64-byte line, down the whole window, and dynamic assignment
   makes concurrent ownership likely. `Inputs::attend` can give adjacent heads two blocks each with the same effect.
   Even 128-byte float strips can share boundary lines when the base is an ordinary `Vec<f32>`, as for
-  `EncoderState::rows` and `convolved`. `Buffer(Vec<Line>)` is aligned, but alignment alone cannot separate
+  the `rows` and `convolved` of `encoder::Storage`. `Buffer(Vec<Line>)` is aligned, but alignment alone cannot separate
   40-byte blocks.
 - *Work share.* In units of N D^2 the fixed linear terms of small total 171.625, 96 of them the feed-forward pair
   and 24 the final projection. Attention adds 4.69 at N=150 and 46.88 at 1500. The pair is then about 54% and 44%
@@ -271,8 +271,8 @@ them distinct.
 
 Reported by encoder, live and search. Exact, bounded reuse.
 
-**Bottleneck.** `Engine::spare` reuses allocations only. `Decoder::new` calls `next_window`, which resets text and
-runs `EncoderState::finish` into `Storage.cross`, so projected audio is bound to one search. The draft is checked
+**Bottleneck.** `Engine::spare` reuses allocations only. `Decoder::new` starts without texts and
+runs `Encoded::project` into `Storage.cross`, so projected audio is bound to one search. The draft is checked
 only after the encoding is paid for.
 
 **Redesign.** Split immutable projected audio from the per-search text cache, activations and scores, so a fresh

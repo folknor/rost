@@ -3,7 +3,7 @@ use std::cell::{Cell, RefCell};
 use super::*;
 use crate::decoder::{self, Decoder};
 use crate::decoding::{self, Window};
-use crate::encoder::{EncoderState, encode};
+use crate::encoder::{self, encode};
 use crate::language::Language;
 use crate::loader::tests::sample_model;
 use crate::mel::log_mel;
@@ -113,9 +113,9 @@ fn with_fresh_state(engine: &Engine, samples: &[f32], options: &TranscribeOption
     };
     Walk::new(samples, options.audio_context, policy)
         .finish(None, cancel, |window| {
-            let mut audio = EncoderState::default();
-            encode(
-                &model.encoder,
+            let mut audio = encoder::Storage::default();
+            let encoded = encode(
+                &model.network,
                 compute,
                 mel.section(window.start..window.start + window.longest_advance()),
                 window.length,
@@ -123,15 +123,7 @@ fn with_fresh_state(engine: &Engine, samples: &[f32], options: &TranscribeOption
                 cancel,
             )?;
             let mut storage = decoder::Storage::default();
-            let mut decoder = Decoder::new(
-                &model.decoder,
-                compute,
-                &mut storage,
-                &audio,
-                2,
-                *audio_cache,
-                cancel,
-            )?;
+            let mut decoder = Decoder::new(&encoded, &mut storage, 2, *audio_cache, cancel)?;
             decoding::decode_window(&mut decoder, &model.vocab, options, window, cancel)
         })
         .expect("it decodes")
@@ -426,7 +418,7 @@ fn a_failed_encode_identifies_the_longer_half_on_either_side() {
     let long = Frames::new(90);
     let end = short + long;
     // Only the longer half reads this positional embedding.
-    let encoder = &mut engine.model.encoder;
+    let encoder = &mut engine.model.network.encoder;
     let index = FIT.length(short).positions().get() * encoder.conv2.weight.rows();
     encoder.positions[index] = f32::NAN;
     let samples = sound(end.get());

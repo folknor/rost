@@ -370,14 +370,16 @@ fn stacked_audio_matches_independent_products_bit_for_bit() {
                     let mut got: Vec<_> = expected.iter().map(|_| cache()).collect();
                     let mut inputs = Inputs::default();
                     for compute in [&serial, &parallel] {
+                        let mut window = AudioCache::begin(&mut got, count);
                         audio(
                             &mut inputs,
                             uncancelled(compute, block(count)),
                             &projection,
                             &rows,
-                            &mut got,
+                            &mut window,
                         )
                         .expect("finite");
+                        window.publish();
                         for (actual, reference) in got.iter().zip(&expected) {
                             assert_eq!(actual.len(), count);
                             assert_eq!(actual.bits(), reference.bits());
@@ -436,14 +438,17 @@ fn layers_across_threads() {
                 };
                 let mut audio_cache = team.audio_cache(shape, CacheFormat::Bf16);
                 let before = noise(51 * STATE, 43);
+                let caches = std::slice::from_mut(&mut audio_cache);
+                let mut window = AudioCache::begin(caches, 51);
                 audio(
                     &mut inputs,
                     uncancelled(team, block(51)),
                     &projection,
                     &before,
-                    std::slice::from_mut(&mut audio_cache),
+                    &mut window,
                 )
                 .expect("finite");
+                window.publish();
                 result.extend(audio_cache.bits().into_iter().map(f32::from_bits));
 
                 let mut text = team.text_cache(shape);

@@ -4,10 +4,14 @@ use super::*;
 use crate::beams::Branches;
 
 /// Consecutive queries over one cache.
+///
+/// It has the chunks with the positions that some query of the run sees, and no others. A part of a run
+/// keeps those of the whole. What each query sees of them is up to [`Self::seen`].
 #[derive(Clone, Copy, Debug)]
 pub struct Run<'a> {
     pub(in crate::kernels) shape: &'a Shape,
     pub(in crate::kernels) source: Source<'a>,
+    /// Positions in `source`. With branches they are the common prefix.
     pub(in crate::kernels) len: usize,
     pub(in crate::kernels) queries: usize,
     pub(in crate::kernels) seen: Seen<'a>,
@@ -15,8 +19,11 @@ pub struct Run<'a> {
 
 #[derive(Clone, Copy, Debug)]
 pub(in crate::kernels) enum Seen<'a> {
-    First(usize),
-    Causal { before: usize },
+    /// Every query sees all of the source.
+    All,
+    Causal {
+        before: usize,
+    },
     Branches(Branches<'a>),
 }
 
@@ -29,26 +36,26 @@ impl TextCache {
             "a query sees {positions} of {} positions",
             self.len()
         );
-        self.run(queries, Seen::First(positions))
+        self.run(positions, queries, Seen::All)
     }
 
     /// Query i sees all positions up to and including position `before + i`.
     pub fn causal(&self, before: usize, queries: usize) -> Run<'_> {
         assert!(before <= self.len() && queries <= self.len() - before);
-        self.run(queries, Seen::Causal { before })
+        self.run(before + queries, queries, Seen::Causal { before })
     }
 
     pub(crate) fn branching<'a>(&'a self, branches: Branches<'a>) -> Run<'a> {
         assert!(!self.is_empty());
-        debug_assert_eq!(branches.prefix_len, self.len());
-        self.run(branches.paths.len(), Seen::Branches(branches))
+        let queries = branches.queries();
+        self.run(self.len(), queries, Seen::Branches(branches))
     }
 
-    fn run<'a>(&'a self, queries: usize, seen: Seen<'a>) -> Run<'a> {
+    fn run<'a>(&'a self, positions: usize, queries: usize, seen: Seen<'a>) -> Run<'a> {
         Run {
             shape: &self.0.shape,
-            source: Source::floats(self.shape(), &self.0.data),
-            len: self.len(),
+            source: self.0.source(positions),
+            len: positions,
             queries,
             seen,
         }
@@ -60,10 +67,10 @@ impl WindowCache {
         assert!(self.len() > 0);
         Run {
             shape: &self.0.shape,
-            source: Source::floats(self.shape(), &self.0.data),
+            source: self.0.source(self.len()),
             len: self.len(),
             queries,
-            seen: Seen::First(self.len()),
+            seen: Seen::All,
         }
     }
 }
@@ -72,6 +79,26 @@ impl<'a> Run<'a> {
     #[cfg(any(test, feature = "bench"))]
     pub fn queries(&self) -> usize {
         self.queries
+    }
+
+    /// The keys of every head at `position` of the source, then the values.
+    #[cfg(test)]
+    pub(crate) fn position(&self, position: usize) -> Vec<f32> {
+        assert!(position < self.len);
+        let shape = *self.shape;
+        let slot = shape.slot(position);
+        let get = |head: usize, offset: usize| {
+            let at = shape.head(head, slot).0 + offset;
+            match self.source {
+                Source::Rows(data) => data[at],
+                Source::Floats(data) => data[at / LINE].0[at % LINE],
+                Source::Bf16(data) => f32::from(data[at / LINE].get(at % LINE)),
+            }
+        };
+        let columns = || (0..shape.heads).flat_map(|h| (0..shape.head_width).map(move |c| (h, c)));
+        let keys = columns().map(|(head, col)| get(head, shape.key(slot.lane, col)));
+        let values = columns().map(|(head, col)| get(head, shape.value(slot.lane, col)));
+        keys.chain(values).collect()
     }
 
     /// Select scalar storage once, before iterating over positions.
@@ -95,7 +122,7 @@ impl<'a> Run<'a> {
     /// How many positions query `i` of the run looks at.
     pub(in crate::kernels) fn seen(&self, i: usize) -> usize {
         match self.seen {
-            Seen::First(count) => count,
+            Seen::All => self.len,
             Seen::Branches(b) => self.len + b.len(),
             Seen::Causal { before } => before + i + 1,
         }
@@ -117,7 +144,7 @@ impl<'a> Run<'a> {
                 some[n] = Self {
                     queries: end - start - skip,
                     seen: match run.seen {
-                        Seen::First(count) => Seen::First(count),
+                        Seen::All => Seen::All,
                         Seen::Branches(b) => Seen::Branches(b.slice(skip..end - start)),
                         Seen::Causal { before } => Seen::Causal {
                             before: before + skip,

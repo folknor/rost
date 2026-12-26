@@ -66,10 +66,7 @@ pub(in crate::kernels) fn heads<T: Send>(
                 let sums = sums.as_chunks_mut().0;
                 flash(isa, q, source, head, compute.schedule.value_positions, sums);
                 for (i, dst) in out[..n].iter_mut().enumerate() {
-                    for (to, from) in row
-                        .chunks_mut(buffer::LINE)
-                        .zip(sums[i..].iter().step_by(n))
-                    {
+                    for (to, from) in row.chunks_mut(LINE).zip(strips_of(sums, n, i)) {
                         to.copy_from_slice(&from[..to.len()]);
                     }
                     if row.iter().any(|x| !x.is_finite()) {
@@ -114,7 +111,8 @@ fn flash_body<S: Simd>(
     let mut maxima = [f32::NEG_INFINITY; QUERIES];
     // Keep the eight running sums in the same position order as softmax.
     let mut totals = [s.splat(0.0); QUERIES];
-    // The last panel may read stale lanes, which are excluded from both softmax and the product.
+    // The last panel has lanes after the window that hold anything. They get dots like the others, but
+    // are excluded from both softmax and the product.
     let mut scores = [[0.0; LINE]; QUERIES * POSITIONS / LINE];
     let mut dots = [[0.0; LINE]; QUERIES];
     let scale = shape.attention_scale();

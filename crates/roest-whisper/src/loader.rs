@@ -27,7 +27,7 @@ use crate::kernels::{
 };
 use crate::model::{
     AudioProjection, AudioStack, CONV_KERNEL, CrossAttention, DecoderLayer, DecoderWeights, Dims,
-    EncoderLayer, EncoderWeights, FeedForward, Layout, Model, SelfAttention,
+    EncoderLayer, EncoderWeights, FeedForward, Model, Network, SelfAttention,
 };
 
 pub(crate) use file::ModelFile;
@@ -127,19 +127,18 @@ pub(crate) fn build(
         compute,
         format: encoder_weights,
     }
-    .encoder(layout)?;
+    .encoder(layout.dims())?;
     let decoder = Weights {
         file: &mut file,
         compute,
         format: decoder_weights,
     }
-    .decoder(layout)?;
+    .decoder(layout.dims())?;
     let (mel_filters, vocab) = file.finish()?;
     Ok(Model {
         mel_filters,
         vocab,
-        encoder,
-        decoder,
+        network: Network::new(layout, encoder, decoder),
     })
 }
 
@@ -162,11 +161,9 @@ struct Weights<'a, 'p, R> {
 }
 
 impl<R: Read + Seek> Weights<'_, '_, R> {
-    fn encoder(mut self, layout: Layout) -> Result<EncoderWeights> {
-        let dims = layout.dims();
+    fn encoder(mut self, dims: &Dims) -> Result<EncoderWeights> {
         let state = dims.state;
         Ok(EncoderWeights {
-            layout,
             conv1: self.convolution("encoder.conv1", state, dims.mel_bins)?,
             conv2: self.convolution("encoder.conv2", state, state)?,
             positions: self.floats("encoder.positional_embedding", &[state, dims.audio_context])?,
@@ -185,12 +182,10 @@ impl<R: Read + Seek> Weights<'_, '_, R> {
         })
     }
 
-    fn decoder(mut self, layout: Layout) -> Result<DecoderWeights> {
-        let dims = layout.dims();
+    fn decoder(mut self, dims: &Dims) -> Result<DecoderWeights> {
         let state = dims.state;
         let embedding = self.matrix(&["decoder.token_embedding.weight"], dims.vocab, state)?;
         Ok(DecoderWeights {
-            layout,
             audio: self.audio(dims)?,
             embedding: Linear {
                 weight: embedding,

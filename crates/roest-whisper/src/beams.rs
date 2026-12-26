@@ -13,6 +13,53 @@ struct Layer {
     panels: Vec<Vec<TextCache>>,
 }
 
+/// Memory for a [`BeamCache`], kept from one window to the next. It does not know what it holds.
+#[derive(Debug, Default)]
+pub struct BeamStorage {
+    layers: Vec<Layer>,
+    /// Per text, one index per packed panel followed by one row per recent
+    /// position, including the row reserved for the open step.
+    paths: Vec<Vec<usize>>,
+    /// Space for the next generation, so no parent is overwritten while still needed.
+    next: Vec<Vec<usize>>,
+}
+
+impl BeamStorage {
+    /// A cache without a text yet, for up to `max_beams` texts of `shape.capacity` tokens.
+    pub(crate) fn texts(
+        &mut self,
+        compute: &Compute,
+        max_beams: usize,
+        layers: usize,
+        shape: CacheShape,
+    ) -> BeamCache<'_> {
+        assert!(max_beams > 0 && layers > 0);
+        if !self.fits(compute, layers, shape) {
+            self.layers.clear();
+            self.layers.resize_with(layers, || Layer {
+                prefix: compute.text_cache(shape),
+                steps: Vec::new(),
+                panels: Vec::new(),
+            });
+        }
+        if self.paths.len() < max_beams {
+            self.paths.resize_with(max_beams, Vec::new);
+            self.next.resize_with(max_beams, Vec::new);
+        }
+        BeamCache {
+            storage: self,
+            max_beams,
+            live: None,
+        }
+    }
+
+    /// Whether it has caches of this shape, for any number of texts.
+    /// The prefix determines layout compatibility. Step tables always use rows.
+    pub(crate) fn fits(&self, compute: &Compute, layers: usize, shape: CacheShape) -> bool {
+        self.layers.len() == layers && self.layers.iter().all(|l| l.prefix.fits(compute, shape))
+    }
+}
+
 /// Keys and values for up to `max_beams` texts of equal length, in every decoder layer.
 ///
 /// Forking copies only indices. While all survivors agree on the first few recent
@@ -26,154 +73,139 @@ struct Layer {
 /// Keep text rows in f32 throughout. Rounding when a row changes layout would
 /// make its value depend on which of the other beams survived.
 ///
-/// One step is [`Self::begin`], then [`Self::layer`] for each layer, then [`Self::commit`].
-/// After an abandoned step, only [`Self::reset`] can start another.
+/// The texts are replaced through a [`Step`], from [`Self::prompt`] or [`Self::begin`]. Opening one
+/// takes the live texts away, and only [`Finished::publish`] gives new ones. So
+/// whatever becomes of a step that does not get there, also if it is forgotten, there is no text
+/// then, as in a new cache, and only a prompt can follow.
 #[derive(Debug)]
-pub struct BeamCache {
-    layers: Vec<Layer>,
+pub struct BeamCache<'a> {
+    storage: &'a mut BeamStorage,
     max_beams: usize,
-    /// Per text, one index per packed panel followed by one row per recent
-    /// position, including the row reserved for the open step.
-    paths: Vec<Vec<usize>>,
-    /// Space for the next generation, so no parent is overwritten while still needed.
-    next: Vec<Vec<usize>>,
-    live: usize,
+    live: Option<Live>,
+}
+
+/// The texts that can be continued, and where the storage has them.
+#[derive(Debug)]
+struct Live {
+    texts: usize,
     /// Number of panel indices at the start of each path.
     packed: usize,
+    /// Positions of each text.
     len: usize,
     /// How much of the original prompt survives, even as the prefix grows.
     retained: usize,
-    stepping: bool,
 }
 
-impl Compute {
-    /// Room for texts of `shape.capacity` tokens.
-    pub(crate) fn beam_cache(
-        &self,
-        max_beams: usize,
-        layers: usize,
-        shape: CacheShape,
-    ) -> BeamCache {
-        assert!(max_beams > 0 && layers > 0);
-        BeamCache {
-            layers: (0..layers)
-                .map(|_| Layer {
-                    prefix: self.text_cache(shape),
-                    steps: Vec::new(),
-                    panels: Vec::new(),
-                })
-                .collect(),
-            max_beams,
-            paths: vec![Vec::new(); max_beams],
-            next: vec![Vec::new(); max_beams],
-            live: 0,
-            packed: 0,
-            len: 0,
-            retained: 0,
-            stepping: false,
-        }
-    }
-}
-
-impl BeamCache {
+impl BeamCache<'_> {
     pub fn capacity(&self) -> usize {
-        self.layers[0].prefix.capacity()
+        self.storage.layers[0].prefix.capacity()
     }
 
     pub fn max_beams(&self) -> usize {
         self.max_beams
     }
 
-    /// Whether it holds caches of this shape, for any number of texts.
-    /// The prefix determines layout compatibility. Step tables always use rows.
-    pub fn fits(&self, compute: &Compute, layers: usize, shape: CacheShape) -> bool {
-        self.layers.len() == layers && self.layers[0].prefix.fits(compute, shape)
-    }
-
-    /// Keeps the storage for a new search, which may have a different width.
-    pub fn prepare(&mut self, max_beams: usize) {
-        assert!(max_beams > 0);
-        if self.paths.len() < max_beams {
-            self.paths.resize_with(max_beams, Vec::new);
-            self.next.resize_with(max_beams, Vec::new);
-        }
-        self.max_beams = max_beams;
-        self.reset();
-    }
-
-    /// Positions that are complete, and so the position the next row goes to.
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Forgets everything and starts a step with one empty text, for a prompt of any length.
-    pub fn reset(&mut self) {
-        for layer in &mut self.layers {
+    /// Forgets every text and starts a step for the `len` rows of one new text.
+    pub fn prompt(&mut self, len: usize) -> Step<'_> {
+        assert!((1..=self.capacity()).contains(&len), "a prompt of {len}");
+        self.live = None;
+        for layer in &mut self.storage.layers {
             layer.prefix.truncate(0);
         }
         // With no path, none of the step tables are reachable.
-        self.paths[0].clear();
-        self.packed = 0;
-        self.live = 1;
-        self.len = 0;
-        self.retained = 0;
-        self.stepping = true;
+        self.storage.paths[0].clear();
+        let next = Live {
+            texts: 1,
+            packed: 0,
+            len,
+            retained: len,
+        };
+        self.step(0, len, next)
+    }
+
+    fn step(&mut self, start: usize, rows: usize, next: Live) -> Step<'_> {
+        Step {
+            layers: &mut self.storage.layers,
+            paths: &self.storage.paths[..next.texts],
+            live: &mut self.live,
+            next,
+            start,
+            rows,
+            written: 0,
+        }
     }
 
     /// Drop all forks, keeping only the given part of the shared prefix.
     /// The whole prompt remains there even when the live paths have diverged.
     pub(crate) fn rewind(&mut self, len: usize) {
-        assert!(
-            !self.stepping && (1..=self.retained).contains(&len),
-            "outside retained prompt"
-        );
-        self.retained = len;
-        for layer in &mut self.layers {
+        let retained = self.live.as_ref().map_or(0, |live| live.retained);
+        assert!((1..=retained).contains(&len), "outside retained prompt");
+        self.live = None;
+        for layer in &mut self.storage.layers {
             layer.prefix.truncate(len);
         }
-        self.paths[0].clear();
-        self.packed = 0;
-        self.live = 1;
-        self.len = len;
+        self.storage.paths[0].clear();
+        self.live = Some(Live {
+            texts: 1,
+            packed: 0,
+            len,
+            retained: len,
+        });
     }
 
     /// Panics if [`Self::begin`] would, so that a batch can check every cache before it changes one.
     pub fn check(&self, parents: &[usize]) {
-        let live = self.live;
-        assert!(!self.stepping, "the last step was not committed");
-        assert!((1..=self.max_beams()).contains(&parents.len()));
-        assert!(parents.iter().all(|&p| p < live), "{parents:?} of {live}");
-        assert!(self.len < self.capacity(), "the texts are full");
+        let live = self.live.as_ref().expect("no text to continue");
+        let texts = live.texts;
+        assert!((1..=self.max_beams).contains(&parents.len()));
+        assert!(parents.iter().all(|&p| p < texts), "{parents:?} of {texts}");
+        assert!(live.len < self.capacity(), "the texts are full");
     }
 
-    /// Starts a step in which text `i` continues what was text `parents[i]`.
-    pub fn begin(&mut self, parents: &[usize]) {
+    /// Starts a step in which text `i` continues what was text `parents[i]`, with one row each.
+    pub fn begin(&mut self, parents: &[usize]) -> Step<'_> {
         self.check(parents);
-        self.stepping = true;
-        if self.live == 1 && parents.len() == 1 && self.packed == 0 {
-            return;
+        let Live {
+            texts,
+            packed,
+            len,
+            retained,
+        } = self.live.take().expect("checked");
+        let mut next = Live {
+            texts: parents.len(),
+            packed,
+            len: len + 1,
+            retained,
+        };
+        if texts == 1 && parents.len() == 1 && packed == 0 {
+            return self.step(len, 1, next);
         }
 
-        let first = &self.paths[parents[0]];
+        let BeamStorage {
+            layers,
+            paths,
+            next: new_paths,
+        } = &mut *self.storage;
+        let first = &paths[parents[0]];
         // After the first panel, even a panel that becomes common stays in
         // place. All descendants already address it with the same index.
-        let common = if self.packed == 0 {
+        let common = if packed == 0 {
             (0..first.len())
-                .take_while(|&i| parents.iter().all(|&p| self.paths[p][i] == first[i]))
+                .take_while(|&i| parents.iter().all(|&p| paths[p][i] == first[i]))
                 .count()
         } else {
             0
         };
-        let recent = first.len() - self.packed;
+        let recent = first.len() - packed;
         let pack = recent - common == HISTORY;
         let depth = if pack { 0 } else { recent - common };
-        let branching = parents.len() > 1 || self.packed > 0;
+        let branching = parents.len() > 1 || packed > 0;
         let mut representatives = Vec::new();
         for (i, &p) in parents.iter().enumerate() {
-            let path = &mut self.next[i];
+            let path = &mut new_paths[i];
             path.clear();
             if pack {
-                path.extend_from_slice(&self.paths[p][..self.packed]);
+                path.extend_from_slice(&paths[p][..packed]);
                 let index = representatives
                     .iter()
                     .position(|&other| other == p)
@@ -183,30 +215,30 @@ impl BeamCache {
                     });
                 path.push(index);
             } else {
-                path.extend_from_slice(&self.paths[p][common..]);
+                path.extend_from_slice(&paths[p][common..]);
             }
             if branching {
                 path.push(i);
             }
         }
-        for layer in &mut self.layers {
+        for layer in layers {
             for (&row, table) in first[..common].iter().zip(&layer.steps) {
                 layer.prefix.append_row(table, row);
             }
             // Only the descriptors move. All other rows stay where they were written.
             layer.steps[..recent].rotate_left(common);
             if pack {
-                if layer.panels.len() == self.packed {
+                if layer.panels.len() == packed {
                     layer.panels.push(Vec::new());
                 }
-                let panels = &mut layer.panels[self.packed];
+                let panels = &mut layer.panels[packed];
                 for (slot, &p) in representatives.iter().enumerate() {
                     if slot == panels.len() {
                         panels.push(layer.prefix.panel());
                     }
                     let panel = &mut panels[slot];
                     panel.truncate(0);
-                    for (table, &row) in layer.steps.iter().zip(&self.paths[p][self.packed..]) {
+                    for (table, &row) in layer.steps.iter().zip(&paths[p][packed..]) {
                         panel.append_row(table, row);
                     }
                 }
@@ -217,78 +249,113 @@ impl BeamCache {
                     steps.push(layer.prefix.step_table(self.max_beams));
                 } else if steps[depth].capacity() < self.max_beams {
                     steps[depth] = layer.prefix.step_table(self.max_beams);
-                } else {
-                    steps[depth].clear();
                 }
             }
         }
-        self.packed += usize::from(pack);
-        self.live = parents.len();
-        std::mem::swap(&mut self.paths, &mut self.next);
+        next.packed += usize::from(pack);
+        std::mem::swap(paths, new_paths);
+        self.step(len, parents.len(), next)
+    }
+}
+
+/// One step of every text, or a prompt, while its rows are written. The cache has no text meanwhile.
+#[must_use]
+pub struct Step<'c> {
+    layers: &'c mut [Layer],
+    /// One for each of the new texts.
+    paths: &'c [Vec<usize>],
+    live: &'c mut Option<Live>,
+    /// What is live once all layers have their rows.
+    next: Live,
+    start: usize,
+    /// Rows that each layer gets.
+    rows: usize,
+    /// Layers that have them.
+    written: usize,
+}
+
+impl<'c> Step<'c> {
+    /// The position of the first new row in its text.
+    pub fn start(&self) -> usize {
+        self.start
     }
 
-    /// Store one layer's projected rows. A prompt or greedy search extends
+    /// Store one layer's projected rows. The layers come in order. A prompt or greedy search extends
     /// the prefix. With paths each beam writes one row of the newest table.
     pub fn layer(&mut self, layer: usize, rows: Rows<'_>) -> Run<'_> {
-        assert!(self.stepping, "no step to write for");
+        assert_eq!(layer, self.written, "layers out of order");
+        assert_eq!(rows.count(), self.rows, "rows of layer {layer}");
         let Layer {
             prefix,
             steps,
             panels,
         } = &mut self.layers[layer];
         if self.paths[0].is_empty() {
-            assert_eq!(prefix.len(), self.len, "this step has already written here");
-            prefix.store(self.len, rows);
-            prefix.causal(self.len, rows.count())
+            assert_eq!(prefix.len(), self.start);
+            prefix.store(self.start, rows);
+            self.written += 1;
+            prefix.causal(self.start, rows.count())
         } else {
-            let depth = self.paths[0].len() - self.packed;
-            let steps = &mut steps[..depth];
-            let current = &mut steps[depth - 1];
-            assert_eq!(current.len(), 0, "this step has already written here");
-            current.store(rows);
+            let packed = self.next.packed;
+            let depth = self.paths[0].len() - packed;
+            steps[depth - 1].store(rows);
+            self.written += 1;
             prefix.branching(Branches {
-                prefix_len: prefix.len(),
-                panels: &panels[..self.packed],
-                steps,
-                paths: &self.paths[..self.live][..rows.count()],
+                panels: &panels[..packed],
+                steps: &steps[..depth],
+                paths: self.paths,
             })
         }
     }
 
-    /// Ends a prompt or one step of every live text. Nothing can continue a partial write.
-    pub fn commit(&mut self, added: usize) {
-        assert!(self.stepping && added > 0, "no step to commit");
-        assert!(added <= self.capacity() - self.len);
-        for layer in &self.layers {
-            if self.paths[0].is_empty() {
-                assert_eq!(layer.prefix.len(), self.len + added);
-            } else {
-                assert_eq!(added, 1);
-                assert_eq!(
-                    layer.steps[self.paths[0].len() - self.packed - 1].len(),
-                    self.live
-                );
-            }
+    /// Panics if a layer lacks its rows. The texts can still not be continued, so that whoever works on
+    /// several caches at once can be done with all that may fail before the first changes.
+    pub fn finish(self) -> Finished<'c> {
+        assert_eq!(self.written, self.layers.len(), "layers are missing");
+        Finished {
+            live: self.live,
+            next: self.next,
         }
-        if self.len == 0 {
-            self.retained = added;
-        }
-        self.len += added;
-        self.stepping = false;
+    }
+}
+
+/// A step with all its rows.
+#[must_use]
+pub struct Finished<'c> {
+    live: &'c mut Option<Live>,
+    next: Live,
+}
+
+impl Finished<'_> {
+    /// Makes the new texts the live ones. This cannot fail.
+    pub fn publish(self) {
+        *self.live = Some(self.next);
     }
 }
 
 /// Positions after a shared prefix. Each path selects one panel per
 /// complete block and one row per recent step, including the newest.
+///
+/// The storage can have more panels in a block than there are paths, with texts of before.
+/// So they are private, and only a path leads to one.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Branches<'a> {
-    pub(crate) prefix_len: usize,
-    pub(crate) panels: &'a [Vec<TextCache>],
+    panels: &'a [Vec<TextCache>],
     steps: &'a [StepTable],
-    pub(crate) paths: &'a [Vec<usize>],
+    paths: &'a [Vec<usize>],
 }
 
 impl<'a> Branches<'a> {
+    pub(crate) fn queries(self) -> usize {
+        self.paths.len()
+    }
+
+    /// Complete blocks, each of `HISTORY` positions.
+    #[inline(always)]
+    pub(crate) fn panel_count(self) -> usize {
+        self.panels.len()
+    }
+
     pub(crate) fn len(self) -> usize {
         self.panels.len() * HISTORY + self.steps.len()
     }
@@ -325,45 +392,45 @@ mod tests {
 
     const LAYERS: usize = 2;
 
+    const SHAPE: CacheShape = CacheShape {
+        heads: 1,
+        state: 2,
+        capacity: 32,
+    };
+
     /// A cache next to the texts it should hold. A row's value is its token, so attention with a
     /// query that likes all keys equally gives the mean of the tokens seen.
-    struct Checked {
-        cache: BeamCache,
+    struct Checked<'a> {
+        cache: BeamCache<'a>,
         texts: Vec<Vec<u8>>,
         compute: Compute,
     }
 
-    impl Checked {
-        fn new(max_beams: usize, prompt: &[u8]) -> Self {
+    impl<'a> Checked<'a> {
+        fn new(storage: &'a mut BeamStorage, max_beams: usize, prompt: &[u8]) -> Self {
             let compute = compute(1);
-            let mut cache = compute.beam_cache(
-                max_beams,
-                LAYERS,
-                CacheShape {
-                    heads: 1,
-                    state: 2,
-                    capacity: 32,
-                },
-            );
-            cache.reset();
-            for layer in 0..LAYERS {
-                let rows: Vec<f32> = prompt.iter().flat_map(|&t| row(layer, t)).collect();
-                cache.layer(layer, Rows::dense(&rows, 4));
-            }
-            cache.commit(prompt.len());
-            Self {
+            let cache = storage.texts(&compute, max_beams, LAYERS, SHAPE);
+            let mut checked = Self {
                 cache,
-                texts: vec![prompt.to_vec()],
+                texts: Vec::new(),
                 compute,
-            }
+            };
+            checked.prompt(prompt);
+            checked
+        }
+
+        fn prompt(&mut self, prompt: &[u8]) {
+            let step = self.cache.prompt(prompt.len());
+            assert_eq!(step.start(), 0);
+            write_all(step, prompt);
+            self.texts = vec![prompt.to_vec()];
+            self.check();
         }
 
         fn step(&mut self, parents: &[usize], tokens: &[u8]) {
-            self.cache.begin(parents);
-            for layer in 0..LAYERS {
-                write(&mut self.cache, layer, tokens);
-            }
-            self.cache.commit(1);
+            let step = self.cache.begin(parents);
+            assert_eq!(step.start(), self.texts[0].len());
+            write_all(step, tokens);
             self.texts = parents
                 .iter()
                 .zip(tokens)
@@ -372,10 +439,19 @@ mod tests {
             self.check();
         }
 
+        fn live(&self) -> &Live {
+            self.cache.live.as_ref().expect("a live text")
+        }
+
+        fn layers(&self) -> &[Layer] {
+            &self.cache.storage.layers
+        }
+
         fn check(&self) {
-            assert_eq!(self.cache.live, self.texts.len());
+            assert_eq!(self.live().texts, self.texts.len());
             for (text, tokens) in self.texts.iter().enumerate() {
-                for (layer, cache) in self.cache.layers.iter().enumerate() {
+                assert_eq!(self.live().len, tokens.len());
+                for (layer, cache) in self.layers().iter().enumerate() {
                     // Every prefix, so that each position is checked and not only the sum.
                     for len in 1..=tokens.len() {
                         let mut out = [0.0; 2];
@@ -383,10 +459,9 @@ mod tests {
                             cache.prefix.first(len, 1)
                         } else {
                             cache.prefix.branching(Branches {
-                                prefix_len: cache.prefix.len(),
                                 panels: &[],
                                 steps: &cache.steps[..len - cache.prefix.len()],
-                                paths: &self.cache.paths[text..=text],
+                                paths: &self.cache.storage.paths[text..=text],
                             })
                         };
                         self.compute
@@ -398,26 +473,47 @@ mod tests {
                 }
             }
         }
+
+        /// Nothing can follow but a prompt, and that leaves nothing of the texts before.
+        fn check_empty(&mut self) {
+            use std::panic::{AssertUnwindSafe, catch_unwind};
+
+            assert!(self.cache.live.is_none());
+            let step = AssertUnwindSafe(|| self.cache.begin(&[0]).start());
+            assert!(catch_unwind(step).is_err());
+            let rewind = AssertUnwindSafe(|| self.cache.rewind(1));
+            assert!(catch_unwind(rewind).is_err());
+            self.prompt(&[7]);
+            self.step(&[0, 0], &[8, 9]);
+            self.step(&[1, 0], &[10, 11]);
+        }
     }
 
     fn value(layer: usize, token: u8) -> f32 {
         f32::from(token) + if layer == 0 { 0.0 } else { 100.0 }
     }
 
-    fn row(layer: usize, token: u8) -> [f32; 4] {
-        [value(layer, token); 4]
+    /// One row for each token.
+    fn rows(layer: usize, tokens: &[u8]) -> Vec<f32> {
+        tokens.iter().flat_map(|&t| [value(layer, t); 4]).collect()
     }
 
-    /// Adds one position to the first texts, as many as there are `tokens`.
-    fn write(cache: &mut BeamCache, layer: usize, tokens: &[u8]) {
-        let rows: Vec<f32> = tokens.iter().flat_map(|&token| row(layer, token)).collect();
-        cache.layer(layer, Rows::dense(&rows, 4));
+    fn write(step: &mut Step<'_>, layer: usize, tokens: &[u8]) {
+        step.layer(layer, Rows::dense(&rows(layer, tokens), 4));
+    }
+
+    fn write_all(mut step: Step<'_>, tokens: &[u8]) {
+        for layer in 0..LAYERS {
+            write(&mut step, layer, tokens);
+        }
+        step.finish().publish();
     }
 
     #[test]
     #[should_panic(expected = "outside retained prompt")]
     fn greedy_steps_cannot_restore_a_discarded_prompt() {
-        let mut t = Checked::new(1, &[1, 2, 3]);
+        let mut storage = BeamStorage::default();
+        let mut t = Checked::new(&mut storage, 1, &[1, 2, 3]);
         t.cache.rewind(1);
         t.texts[0].truncate(1);
         t.step(&[0], &[4]);
@@ -428,100 +524,137 @@ mod tests {
     #[test]
     #[should_panic(expected = "outside retained prompt")]
     fn collapsed_beams_do_not_extend_the_prompt() {
-        let mut t = Checked::new(2, &[1, 2]);
+        let mut storage = BeamStorage::default();
+        let mut t = Checked::new(&mut storage, 2, &[1, 2]);
         t.step(&[0, 0], &[3, 4]);
         t.step(&[1], &[5]);
-        assert_eq!(t.cache.layers[0].prefix.len(), 4);
+        assert_eq!(t.layers()[0].prefix.len(), 4);
         t.cache.rewind(3);
     }
 
     #[test]
     fn texts_keep_their_own_history() {
-        let mut t = Checked::new(3, &[1, 2]);
+        let mut storage = BeamStorage::default();
+        let mut t = Checked::new(&mut storage, 3, &[1, 2]);
         t.step(&[0, 0, 0], &[3, 4, 5]);
         t.step(&[1, 0, 2], &[6, 7, 8]);
         t.step(&[1, 0, 1], &[9, 10, 11]);
-        assert_eq!(t.cache.layers[0].prefix.len(), 2);
+        assert_eq!(t.layers()[0].prefix.len(), 2);
         t.step(&[2, 2, 2], &[12, 13, 14]);
-        assert_eq!(t.cache.layers[0].prefix.len(), 5);
-        assert_eq!(t.cache.paths[2], [2]);
+        assert_eq!(t.layers()[0].prefix.len(), 5);
+        assert_eq!(t.cache.storage.paths[2], [2]);
         t.step(&[2, 0], &[15, 16]);
         t.step(&[1, 1, 0], &[17, 18, 19]);
         t.step(&[0], &[20]);
-        assert_eq!(t.cache.layers[0].prefix.len(), t.cache.len());
+        assert_eq!(t.layers()[0].prefix.len(), t.live().len);
         t.step(&[0, 0, 0], &[21, 22, 23]);
     }
 
     #[test]
     fn common_rows_move_even_when_the_survivors_have_different_parents() {
-        let mut t = Checked::new(3, &[1; 15]);
+        let mut storage = BeamStorage::default();
+        let mut t = Checked::new(&mut storage, 3, &[1; 15]);
         for i in 0..5 {
             t.step(&[0, 0, 0], &[i, 25, 26]);
             t.step(&[1, 1, 0], &[27, 28, 29]);
             t.step(&[1, 0, 1], &[30, 31, 32]);
-            for layer in &t.cache.layers {
-                assert_eq!(layer.prefix.len(), t.cache.len() - 2);
+            for layer in t.layers() {
+                assert_eq!(layer.prefix.len(), t.live().len - 2);
                 assert_eq!(layer.steps.len(), 2);
             }
         }
     }
 
+    /// Before the first layer or after some, over the prefix or over branches,
+    /// and also when the memory goes to a cache for more texts.
     #[test]
-    fn an_abandoned_step_leaves_nothing_behind() {
-        let mut t = Checked::new(2, &[1, 2, 3]);
-        t.step(&[0, 0], &[4, 5]);
-        // One layer of one text is written, then the step is given up.
-        t.cache.begin(&[1, 1]);
-        write(&mut t.cache, 0, &[99]);
-        t.cache.reset();
-        assert!(t.cache.layers[0].prefix.is_empty());
-        for layer in 0..LAYERS {
-            write(&mut t.cache, layer, &[7]);
+    fn a_step_that_is_given_up_leaves_no_text() {
+        for written in 0..=LAYERS {
+            for branches in [false, true] {
+                let mut storage = BeamStorage::default();
+                let mut t = Checked::new(&mut storage, 2, &[1, 2, 3]);
+                if branches {
+                    t.step(&[0, 0], &[4, 5]);
+                }
+                let give_up = |mut step: Step<'_>, tokens: &[u8]| {
+                    for layer in 0..written {
+                        write(&mut step, layer, tokens);
+                    }
+                };
+                give_up(t.cache.begin(&[0, 0]), &[98, 99]);
+                t.check_empty();
+                give_up(t.cache.prompt(2), &[96, 97]);
+                t.check_empty();
+                let mut wider = Checked::new(&mut storage, 3, &[12]);
+                wider.step(&[0, 0, 0], &[13, 14, 15]);
+            }
         }
-        t.cache.commit(1);
-        t.texts = vec![vec![7]];
-        t.check();
-        t.step(&[0, 0], &[8, 9]);
-        t.step(&[1, 0], &[10, 11]);
+    }
+
+    /// So that nobody moves this into a `Drop`, which safe code can avoid.
+    #[test]
+    #[allow(clippy::forget_non_drop)]
+    fn a_forgotten_step_leaves_no_text() {
+        let mut storage = BeamStorage::default();
+        let mut t = Checked::new(&mut storage, 2, &[1, 2]);
+        std::mem::forget(t.cache.begin(&[0, 0]));
+        t.check_empty();
     }
 
     #[test]
-    fn a_partial_write_after_packing_cannot_commit_or_escape_reset() {
-        let mut t = Checked::new(2, &[1]);
-        t.step(&[0, 0], &[2, 3]);
-        for _ in 1..HISTORY {
-            t.step(&[0, 1], &[4, 5]);
-        }
-        t.cache.begin(&[1, 0]);
-        assert_eq!(t.cache.packed, 1);
-        write(&mut t.cache, 0, &[6, 7]);
-        write(&mut t.cache, 1, &[8]);
-        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| t.cache.commit(1)));
-        assert!(failed.is_err());
-        t.cache.prepare(3);
+    fn a_finished_step_is_not_live_before_it_is_published() {
+        let mut storage = BeamStorage::default();
+        let mut t = Checked::new(&mut storage, 2, &[1, 2]);
+        let mut step = t.cache.begin(&[0, 0]);
         for layer in 0..LAYERS {
-            write(&mut t.cache, layer, &[9]);
+            write(&mut step, layer, &[3, 4]);
         }
-        t.cache.commit(1);
-        t.texts = vec![vec![9]];
-        t.step(&[0, 0, 0], &[10, 11, 12]);
-        assert_eq!(t.cache.packed, 0);
+        let _finished = step.finish();
+        t.check_empty();
     }
 
     #[test]
-    #[should_panic(expected = "already written")]
+    fn a_step_after_packing_needs_every_row_of_every_layer() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        type Fault = fn(Step<'_>);
+        let faults: [Fault; 4] = [
+            |step| {
+                let _finished = step.finish();
+            },
+            |mut step| {
+                write(&mut step, 0, &[6, 7]);
+                let _finished = step.finish();
+            },
+            // One text without a row in the last layer.
+            |mut step| {
+                write(&mut step, 0, &[6, 7]);
+                write(&mut step, 1, &[8]);
+            },
+            |mut step| write(&mut step, 1, &[6, 7]),
+        ];
+        for fault in faults {
+            let mut storage = BeamStorage::default();
+            let mut t = Checked::new(&mut storage, 2, &[1]);
+            t.step(&[0, 0], &[2, 3]);
+            for _ in 1..HISTORY {
+                let step = t.cache.begin(&[0, 1]);
+                write_all(step, &[4, 5]);
+            }
+            let step = t.cache.begin(&[1, 0]);
+            assert_eq!(step.next.packed, 1);
+            assert!(catch_unwind(AssertUnwindSafe(|| fault(step))).is_err());
+            t.check_empty();
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "out of order")]
     fn rows_that_were_written_stay() {
-        let mut t = Checked::new(2, &[1]);
-        t.cache.begin(&[0]);
-        write(&mut t.cache, 1, &[2]);
-        write(&mut t.cache, 1, &[3]);
-    }
-
-    #[test]
-    #[should_panic(expected = "not committed")]
-    fn a_step_cannot_start_inside_another() {
-        let mut t = Checked::new(2, &[1]);
-        t.cache.begin(&[0]);
-        t.cache.begin(&[0]);
+        let mut storage = BeamStorage::default();
+        let mut t = Checked::new(&mut storage, 2, &[1]);
+        let mut step = t.cache.begin(&[0]);
+        write(&mut step, 0, &[2]);
+        write(&mut step, 0, &[3]);
     }
 }

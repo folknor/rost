@@ -72,14 +72,6 @@ impl<'a> Feed<'a> {
         }
     }
 
-    /// How much longer the live texts get.
-    pub fn growth(&self) -> usize {
-        match self {
-            Self::Prompt { tokens, .. } => tokens.len(),
-            Self::Rows(_) => 1,
-        }
-    }
-
     /// How many rows of scores it asks for.
     pub fn requests(&self) -> usize {
         match self {
@@ -99,6 +91,7 @@ impl<'a> Feed<'a> {
 
 /// What a window has for a pass, tied to the model with its audio and its texts. Rows of two windows
 /// can look alike, so they stay together with their model from the search to the pass.
+#[must_use]
 pub struct Submission<'a, M: ?Sized> {
     model: &'a mut M,
     feed: Feed<'a>,

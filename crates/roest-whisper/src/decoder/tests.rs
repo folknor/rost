@@ -1,6 +1,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use super::*;
+use crate::encoder::Encoded;
 use crate::kernels::Isa;
 use crate::reference::{
     self, AUDIO_CONTEXT, STATE, TEXT_CONTEXT, TestWeights, Tiny, VOCAB, bits, compute,
@@ -18,29 +19,22 @@ impl Decoder<'_> {
     }
 }
 
-/// An encoded window that is nothing but noise.
-fn audio(positions: usize, seed: u32) -> EncoderState {
-    let mut state = EncoderState::default();
-    state.length = Some(positions.try_into().expect("a context length"));
-    state.rows = reference::noise(positions * STATE, seed);
-    state
+/// The rows of an encoded window that is nothing but noise.
+fn audio(positions: usize, seed: u32) -> Vec<f32> {
+    reference::noise(positions * STATE, seed)
 }
 
 fn extend_context(tiny: &mut Tiny, text_context: usize, seed: u32) {
-    let layout = crate::model::Layout::synthetic(crate::model::Dims {
-        text_context,
-        ..*tiny.decoder.layout.dims()
-    });
-    tiny.encoder.layout = layout;
-    tiny.decoder.layout = layout;
-    tiny.decoder.positions = reference::noise(text_context * STATE, seed);
+    tiny.network
+        .change_dims(|dims| dims.text_context = text_context);
+    tiny.network.decoder.positions = reference::noise(text_context * STATE, seed);
 }
 
 fn with_storage<'a>(
     tiny: &'a Tiny,
     compute: &'a Compute,
     storage: &'a mut Storage,
-    audio: &EncoderState,
+    audio: &[f32],
     beams: usize,
 ) -> Decoder<'a> {
     in_format(tiny, compute, storage, audio, beams, F32)
@@ -50,13 +44,12 @@ fn in_format<'a>(
     tiny: &'a Tiny,
     compute: &'a Compute,
     storage: &'a mut Storage,
-    audio: &EncoderState,
+    audio: &[f32],
     beams: usize,
     audio_cache: crate::kernels::CacheFormat,
 ) -> Decoder<'a> {
-    let (weights, cancel) = (&tiny.decoder, Cancel::never());
-    Decoder::new(weights, compute, storage, audio, beams, audio_cache, cancel)
-        .expect("not cancelled")
+    let window = Encoded::of_rows(&tiny.network, compute, audio);
+    Decoder::new(&window, storage, beams, audio_cache, Cancel::never()).expect("not cancelled")
 }
 
 /// Rows that ask for raw scores.
@@ -138,7 +131,7 @@ fn prompts_and_branching_beams_match_the_reference() {
             let tiny = Tiny::new(&compute, format);
             for positions in [AUDIO_CONTEXT, 5, 1] {
                 let audio = audio(positions, 21);
-                let (rows, _) = audio.rows.as_chunks::<STATE>();
+                let (rows, _) = audio.as_chunks::<STATE>();
                 let mut slot = Storage::default();
                 let mut t = Checked {
                     decoder: with_storage(&tiny, &compute, &mut slot, &audio, 3),
@@ -876,17 +869,8 @@ fn storage_that_was_used_changes_nothing() {
             audio_cache,
         ));
         let stops = reference::stop_everywhere(|cancel| {
-            let weights = &tiny.decoder;
-            let made = Decoder::new(
-                weights,
-                &compute,
-                &mut storage,
-                &long,
-                3,
-                audio_cache,
-                cancel,
-            )
-            .map(drop);
+            let long = Encoded::of_rows(&tiny.network, &compute, &long);
+            let made = Decoder::new(&long, &mut storage, 3, audio_cache, cancel).map(drop);
             let mut next = in_format(&tiny, &compute, &mut storage, &short, 3, audio_cache);
             assert_eq!(three_beams(&mut next), expected);
             made
@@ -902,7 +886,8 @@ fn after_a_cancel_only_a_new_prompt_works() {
     let audio = audio(6, 27);
     let made = reference::stop_everywhere(|cancel| {
         let mut slot = Storage::default();
-        Decoder::new(&tiny.decoder, &compute, &mut slot, &audio, 2, F32, cancel).map(drop)
+        let window = Encoded::of_rows(&tiny.network, &compute, &audio);
+        Decoder::new(&window, &mut slot, 2, F32, cancel).map(drop)
     });
     assert!(made > 0);
 

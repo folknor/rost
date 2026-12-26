@@ -1,27 +1,13 @@
-use super::super::{Isa, tests::compute};
+use super::super::{
+    Isa,
+    tests::{compute, noise},
+};
 use super::*;
 use crate::Cancel;
 
 /// Rows of 8 values, all different.
 fn rows(count: u8) -> Vec<f32> {
     (0..count * 8).map(f32::from).collect()
-}
-
-/// What `cache`, with two heads of two values, holds at `position`, laid out as it was stored.
-fn read(run: Run<'_>, position: usize) -> Vec<f32> {
-    let shape = *run.shape;
-    let lane = position % shape.lanes();
-    let get = |i: usize, offset| {
-        let at: usize = shape.head(i / 2, shape.slot(position)).0 + offset;
-        match run.source {
-            Source::Rows(data) => data[at],
-            Source::Floats(data) => data[at / LINE].0[at % LINE],
-            Source::Bf16(data) => f32::from(data[at / LINE].get(at % LINE)),
-        }
-    };
-    let keys = (0..4).map(|i| get(i, shape.key(lane, i % 2)));
-    let values = (0..4).map(|i| get(i, shape.value(lane, i % 2)));
-    keys.chain(values).collect()
 }
 
 /// What the cache keeps of `rows`.
@@ -87,7 +73,7 @@ fn check(cache: Run<'_>, expected: &[&[f32]]) {
     let expected = expected.concat();
     assert_eq!(cache.len * 8, expected.len());
     for (i, expected) in expected.as_chunks::<8>().0.iter().enumerate() {
-        assert_eq!(read(cache, i), expected, "position {i}");
+        assert_eq!(cache.position(i), expected, "position {i}");
     }
 }
 
@@ -120,7 +106,8 @@ fn abandoned_writes_hide_the_suffix_and_can_be_retried() {
         });
         cache.store(0, Rows::dense(&rows, 8));
         {
-            let _abandoned = cache.0.begin(18, 15);
+            let mut abandoned = cache.0.begin(18, 15);
+            abandoned.append(Rows::dense(&rows[..8 * 14], 8));
         }
         check(cache.first(cache.len(), 1), &[&rows[..8 * 18]]);
         cache.store(18, Rows::dense(&rows[..8], 8));
@@ -154,15 +141,6 @@ fn runs_can_be_cut_anywhere() {
     }
 }
 
-/// Lines that are initialized.
-fn touched(cache: &AudioCache) -> usize {
-    match cache.source() {
-        Source::Rows(data) => data.len().div_ceil(LINE),
-        Source::Floats(data) => data.len(),
-        Source::Bf16(data) => data.len(),
-    }
-}
-
 #[test]
 fn only_chunks_that_were_written_are_initialized() {
     let rows = rows(20);
@@ -176,15 +154,63 @@ fn only_chunks_that_were_written_are_initialized() {
                 },
                 format,
             );
-            assert_eq!(touched(&cache), 0);
+            assert_eq!(cache.initialized(), 0);
             cache.store(0, Rows::dense(&rows, 8));
-            let lines = cache.shape().size(20).0.div_ceil(LINE);
-            assert_eq!(touched(&cache), lines);
+            let shape = *cache.all(1).shape;
+            let elements = shape.size(20).0.next_multiple_of(LINE);
+            assert_eq!(cache.initialized(), elements);
             // Used again, it keeps what it has and shows only what is written now.
             let other: Vec<f32> = rows[..24].iter().map(|x| -x).collect();
             cache.store(0, Rows::dense(&other, 8));
-            assert_eq!(touched(&cache), lines);
-            check(cache.all(1), &[&kept(format, &other)]);
+            assert_eq!(cache.initialized(), elements);
+            let run = cache.all(1);
+            check(run, &[&kept(format, &other)]);
+            let visible = match run.source {
+                Source::Rows(data) => data.len(),
+                Source::Floats(data) => data.len() * LINE,
+                Source::Bf16(data) => data.len() * LINE,
+            };
+            assert_eq!(visible, shape.size(3).0);
+        }
+    }
+}
+
+/// The memory of a longer use is out of reach, but for lanes in the last chunk.
+#[test]
+fn views_end_with_the_chunk_of_the_last_visible_position() {
+    let rows = vec![0.0; 8 * 100];
+    let rows = Rows::dense(&rows, 8);
+    let shape = CacheShape {
+        heads: 2,
+        state: 4,
+        capacity: 100,
+    };
+    let elements = |run: Run<'_>| match run.source {
+        Source::Rows(data) => data.len(),
+        Source::Floats(data) => data.len() * LINE,
+        Source::Bf16(data) => data.len() * LINE,
+    };
+    for isa in Isa::all() {
+        let compute = compute(isa, 1);
+        let mut window = compute.window_cache(shape);
+        let mut text = compute.text_cache(shape);
+        window.store(&compute, rows);
+        text.store(0, rows);
+        let size = |positions| text.shape().size(positions).0;
+        for positions in [1, 16, 17, 40, 100] {
+            assert_eq!(elements(text.first(positions, 2)), size(positions));
+            assert_eq!(elements(text.causal(positions - 1, 1)), size(positions));
+        }
+        let sizes = [17, 3].map(size);
+        for (positions, size) in [17, 3].into_iter().zip(sizes) {
+            window.store(&compute, rows.slice(0, positions));
+            text.store(0, rows.slice(0, positions));
+            assert_eq!(elements(window.all(1)), size);
+            assert_eq!(elements(text.causal(0, positions)), size);
+            if isa != Isa::Scalar {
+                assert_eq!(window.lines().len() * LINE, size);
+                assert_eq!(text.lines().len() * LINE, size);
+            }
         }
     }
 }
@@ -210,41 +236,185 @@ fn gaps_are_refused() {
     cache.store(1, Rows::dense(&[0.0; 4], 4));
 }
 
+/// Writes a whole window with `project`, as one product into all of `caches`.
+fn project<const N: usize>(
+    caches: &mut [AudioCache],
+    positions: usize,
+    compute: &Compute,
+    per_loop: usize,
+    project: impl Fn(&mut audio::AudioStrip<'_, '_, N>) + Sync,
+) -> crate::Result<()> {
+    let layers = caches.len();
+    let mut window = AudioCache::begin(caches, positions);
+    window
+        .next(layers)
+        .fill(compute.pool(), per_loop, Cancel::never(), project)?;
+    window.publish();
+    Ok(())
+}
+
 #[test]
-fn each_destination_identifies_its_layer_head_and_roles() {
+fn each_strip_knows_its_columns_of_the_product() {
+    const LAYERS: usize = 2;
+    const HEADS: usize = 2;
+    const STATE: usize = 4;
     for isa in Isa::all().filter(|isa| matches!(isa, Isa::Vector(_))) {
         let compute = compute(isa, 3);
-        let mut caches = [(); 2].map(|()| {
+        let mut caches = [(); LAYERS].map(|()| {
             compute.audio_cache(
                 CacheShape {
-                    heads: 2,
-                    state: 4,
+                    heads: HEADS,
+                    state: STATE,
                     capacity: 1,
                 },
                 CacheFormat::F32,
             )
         });
+        let product = noise(LAYERS * 2 * STATE, 3);
         // Three heads in the first loop, one in the next.
-        AudioCache::write_heads(&mut caches, 1, compute.pool(), 3, Cancel::never(), |dst| {
-            let key = [[11., 12.], [21., 22.]][dst.layer][dst.head];
-            dst.write(0, 0, true, &[key; 2]);
-            dst.write(0, 0, false, &[-key; 2]);
+        project::<2>(&mut caches, 1, &compute, 3, |strip| {
+            let row = product[strip.source()..].first_chunk().expect("a strip");
+            strip.write(0, row);
         })
         .expect("finite");
-        assert_eq!(
-            read(caches[0].all(1), 0),
-            [11., 11., 12., 12., -11., -11., -12., -12.]
-        );
-        assert_eq!(
-            read(caches[1].all(1), 0),
-            [21., 21., 22., 22., -21., -21., -22., -22.]
-        );
+        for (cache, row) in caches.iter().zip(product.as_chunks::<{ 2 * STATE }>().0) {
+            assert_eq!(cache.all(1).position(0), row);
+        }
+    }
+}
+
+/// Every way to leave a window incomplete, or to write more than it has, over a longer one.
+#[test]
+fn a_window_with_a_position_wrong_is_never_shown() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    type Strip<'h, 'a> = audio::AudioStrip<'h, 'a, 2>;
+    // The last strip of the last head of the last layer, over 17 positions.
+    let positions = |strip: &Strip<'_, '_>, last: &[usize]| {
+        if strip.source() == 14 {
+            last.to_vec()
+        } else {
+            (0..17).collect()
+        }
+    };
+    let all: Vec<_> = (0..17).collect();
+    let swapped: Vec<_> = (0..15).chain([16, 15]).collect();
+    let twice: Vec<_> = (0..17).chain([16]).collect();
+    let shape = CacheShape {
+        heads: 2,
+        state: 4,
+        capacity: 33,
+    };
+    for isa in Isa::all().filter(|isa| matches!(isa, Isa::Vector(_))) {
+        let compute = compute(isa, 1);
+        let cases: [(&[usize], bool); 5] = [
+            (&all, true),
+            (&[], false),
+            (&all[..16], false),
+            (&swapped, false),
+            (&twice, false),
+        ];
+        for format in [CacheFormat::F32, CacheFormat::Bf16] {
+            for (last, good) in cases {
+                let mut caches = [(); 2].map(|()| {
+                    let mut cache = compute.audio_cache(shape, format);
+                    cache.store(0, Rows::dense(&[1.0; 8 * 33], 8));
+                    cache
+                });
+                let run = AssertUnwindSafe(|| {
+                    project(&mut caches, 17, &compute, 2, |strip: &mut Strip<'_, '_>| {
+                        for position in positions(strip, last) {
+                            strip.write(position, &[2.0; 2]);
+                        }
+                        // Refused at once, though the last chunk has a lane for it.
+                        let extra = AssertUnwindSafe(|| strip.write(17, &[9.0; 2]));
+                        assert!(catch_unwind(extra).is_err());
+                    })
+                });
+                assert_eq!(catch_unwind(run).is_ok(), good, "{last:?}");
+                for cache in &caches {
+                    assert_eq!(cache.len(), if good { 17 } else { 0 });
+                }
+            }
+        }
+    }
+}
+
+/// Neither a layer that no product took nor one with rows missing.
+#[test]
+fn a_window_is_shown_in_every_layer_or_in_none() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let product = noise(20 * 16, 9);
+    let rows = Rows::dense(&product, 16);
+    let shape = CacheShape {
+        heads: 2,
+        state: 4,
+        capacity: 33,
+    };
+    for isa in Isa::all() {
+        let compute = compute(isa, 1);
+        for (layers, last, good) in [(2, 20, true), (2, 19, false), (1, 20, false)] {
+            let mut caches = [(); 2].map(|()| {
+                let mut cache = compute.audio_cache(shape, CacheFormat::Bf16);
+                cache.store(0, Rows::dense(&[1.0; 8 * 33], 8));
+                cache
+            });
+            let run = AssertUnwindSafe(|| {
+                let mut window = AudioCache::begin(&mut caches, 20);
+                for layer in 0..layers {
+                    let rows = rows.columns(8 * layer, 8);
+                    let mut to = window.next(1);
+                    to.append(rows.slice(0, 7)).expect("finite");
+                    let end = if layer == 1 { last } else { 20 };
+                    to.append(rows.slice(7, end - 7)).expect("finite");
+                }
+                window.publish();
+            });
+            assert_eq!(catch_unwind(run).is_ok(), good);
+            for (layer, cache) in caches.iter().enumerate() {
+                assert_eq!(cache.is_empty(), !good);
+                if good {
+                    let own: Vec<_> = (0..20)
+                        .flat_map(|i| rows.columns(8 * layer, 8).row(i))
+                        .copied()
+                        .collect();
+                    check(cache.all(1), &[&kept(CacheFormat::Bf16, &own)]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_row_without_room_is_refused() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    for layout in [Layout::Rows, Layout::Panels] {
+        let shape = Shape::new(layout, 1, 19);
+        let mut data = vec![0.0; shape.chunk().0];
+        for (col, len, good) in [(0, 19, true), (17, 2, true), (17, 3, false), (19, 1, false)] {
+            for key in [true, false] {
+                let row = vec![1.0; len];
+                let write = AssertUnwindSafe(|| {
+                    Head::Floats(&mut data).write(shape, 0, col, key, &row);
+                });
+                assert_eq!(catch_unwind(write).is_ok(), good, "{col}, {len}");
+            }
+        }
+        // Memory that is too short for the layout.
+        let short = data.len() / 2;
+        let write = AssertUnwindSafe(|| {
+            Head::Floats(&mut data[..short / 2]).write(shape, 0, 0, true, &[1.0; 19]);
+        });
+        assert!(catch_unwind(write).is_err());
     }
 }
 
 #[test]
 fn audio_strips_can_start_inside_a_line_and_leave_padding() {
-    const WIDTH: usize = 51;
+    const STRIP: usize = 17;
+    const WIDTH: usize = 3 * STRIP;
     const HEADS: usize = 2;
     const STATE: usize = HEADS * WIDTH;
     const COUNT: usize = LINE + 1;
@@ -262,24 +432,13 @@ fn audio_strips_can_start_inside_a_line_and_leave_padding() {
                 },
                 format,
             );
-            AudioCache::write_heads(
-                std::slice::from_mut(&mut cache),
-                COUNT,
-                compute.pool(),
-                HEADS,
-                Cancel::never(),
-                |dst| {
-                    assert_eq!(dst.layer, 0);
-                    let h = dst.head;
-                    for (position, row) in rows.as_chunks::<{ 2 * STATE }>().0.iter().enumerate() {
-                        for (offset, key) in [(0, true), (STATE, false)] {
-                            let head = &row[offset + h * WIDTH..][..WIDTH];
-                            dst.write(position, 0, key, &head[..7]);
-                            dst.write(position, 7, key, &head[7..]);
-                        }
-                    }
-                },
-            )
+            let caches = std::slice::from_mut(&mut cache);
+            project::<STRIP>(caches, COUNT, &compute, HEADS, |strip| {
+                for (position, row) in rows.as_chunks::<{ 2 * STATE }>().0.iter().enumerate() {
+                    let part = row[strip.source()..].first_chunk().expect("a strip");
+                    strip.write(position, part);
+                }
+            })
             .expect("finite");
             let run = cache.all(1);
             let get = |line: usize, lane: usize| match run.source {

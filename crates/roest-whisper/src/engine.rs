@@ -149,7 +149,7 @@ impl Engine {
     }
 
     fn plan(&self, options: TranscribeOptions) -> Result<Plan> {
-        let text_context = self.model.decoder.layout.dims().text_context;
+        let text_context = self.model.network.layout().dims().text_context;
         Plan::new(&self.model.vocab, options, text_context)
     }
 

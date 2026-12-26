@@ -5,7 +5,7 @@ use super::{ModelFile, frames_first, load, read};
 use crate::error::{Error, ModelError, Result, chain};
 use crate::kernels::{Compute, LayerNorm, Linear, Matrix, dequantize, f16_to_f32};
 use crate::loader::WeightFormat::{self, AsStored, F32};
-use crate::model::{Model, SelfAttention};
+use crate::model::{Model, Network, SelfAttention};
 
 const VOCAB: usize = 51_865;
 const STATE: usize = 32;
@@ -310,7 +310,7 @@ fn convolutions_get_whole_frames() {
 fn check(sample: &Sample, model: &Model) {
     let values = |name: &str| sample.values(name);
 
-    let encoder = &model.encoder;
+    let encoder = &model.network.encoder;
     let conv = values("encoder.conv1.weight");
     assert_same(
         &rows(&encoder.conv1.weight),
@@ -331,9 +331,9 @@ fn check(sample: &Sample, model: &Model) {
         assert_same(conv.bias.as_deref().expect("a bias"), &values(name));
     }
     assert_same(&encoder.positions, &values("encoder.positional_embedding"));
-    check_norm(sample, &model.decoder.audio.norm, "encoder.ln_post");
+    check_norm(sample, &model.network.decoder.audio.norm, "encoder.ln_post");
 
-    let decoder = &model.decoder;
+    let decoder = &model.network.decoder;
     let embedding = values("decoder.token_embedding.weight");
     assert_same(&rows(&decoder.embedding.weight), &embedding);
     assert!(decoder.embedding.bias.is_none());
@@ -405,13 +405,12 @@ fn every_tensor_goes_to_its_place() {
             check(&sample, &model);
             let quantized = matrix == TYPE_Q5_0 && format == AsStored;
             for part in [
-                &model.encoder.layers[0].attention.query_key_value,
-                &model.decoder.audio.stacks[0].projection,
+                &model.network.encoder.layers[0].attention.query_key_value,
+                &model.network.decoder.audio.stacks[0].projection,
             ] {
                 assert_eq!(part.weight.is_quantized(), quantized);
             }
-            let dims = model.encoder.layout.dims();
-            assert_eq!(dims, model.decoder.layout.dims());
+            let dims = model.network.layout().dims();
             assert_eq!((dims.audio_heads, dims.text_heads), (2, 4));
             assert_same(model.mel_filters.weights(), &sample.filters());
             assert_eq!(model.vocab.text(&[12, 50_256, 50_257]), "\x0c<50256>");
@@ -440,7 +439,10 @@ fn quantized_blocks_are_read_as_ggml_writes_them() {
     expected[31] = 7.5;
     for format in [AsStored, F32] {
         let model = sample.load(format).expect("a good file");
-        let weight = &model.encoder.layers[0].attention.query_key_value.weight;
+        let weight = &model.network.encoder.layers[0]
+            .attention
+            .query_key_value
+            .weight;
         let mut row = [0.0; 32];
         weight.read_row(STATE + 1, &mut row);
         assert_same(&row, &expected);
@@ -477,7 +479,7 @@ fn stacks_stop_at_changes_of_cross_attention_format() {
         sample.tensors.extend(layer);
     }
     let model = sample.load(AsStored).expect("mixed layers");
-    let stacks = &model.decoder.audio.stacks;
+    let stacks = &model.network.decoder.audio.stacks;
     assert_eq!(stacks.len(), 2);
     assert_eq!((stacks[0].layers, stacks[1].layers), (2, 1));
     check_linear(
@@ -514,12 +516,12 @@ fn each_side_has_its_own_weight_format() {
     let bytes = Sample::new(TYPE_Q5_0).bytes();
     let path = Path::new("sample.bin");
     let model = read(Cursor::new(bytes), path, &compute(), F32, AsStored).expect("a good file");
-    let encoder = &model.encoder.layers[0].feed_forward.expand.weight;
-    let decoder = &model.decoder.layers[0].feed_forward.expand.weight;
+    let encoder = &model.network.encoder.layers[0].feed_forward.expand.weight;
+    let decoder = &model.network.decoder.layers[0].feed_forward.expand.weight;
     assert!(!encoder.is_quantized());
     assert!(decoder.is_quantized());
     assert!(
-        model.decoder.audio.stacks[0]
+        model.network.decoder.audio.stacks[0]
             .projection
             .weight
             .is_quantized()
@@ -850,12 +852,13 @@ fn check_norwegian_model(
     let path = installed_model(&format!("nb-whisper-{size}-q5_0.bin"));
     let Model {
         vocab,
-        encoder,
-        decoder,
+        network,
         mel_filters,
     } = load(&path, &compute(), AsStored, AsStored).expect("a good file");
-    let dims = encoder.layout.dims();
-    assert_eq!(dims, decoder.layout.dims());
+    let dims = network.layout().dims();
+    let Network {
+        encoder, decoder, ..
+    } = &network;
     // OpenAI's tokens for these, from its ranks.
     let names = " Horpestad, Pollestad, Vigrestad, Undheim, Nærbø, Jæren.";
     let mixed = "Det er'ke 12 kr  i  hjørnet\n";

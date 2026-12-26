@@ -9,6 +9,7 @@ mod shape;
 mod tests;
 
 pub use audio::{AudioCache, CacheFormat};
+pub(crate) use audio::{AudioLayers, AudioWrite};
 pub use run::Run;
 pub(super) use run::Seen;
 use shape::Elements;
@@ -34,13 +35,39 @@ struct Cache<S> {
     data: S,
 }
 
-trait Storage {
+/// Memory that keys and values are written to.
+trait Parts {
+    /// One head of one chunk, which has `len` elements.
+    fn part(&mut self, at: Elements, len: Elements) -> Head<'_>;
+}
+
+impl Parts for [f32] {
+    fn part(&mut self, at: Elements, len: Elements) -> Head<'_> {
+        Head::Floats(&mut self[at.0..][..len.0])
+    }
+}
+
+trait Storage: Parts {
     fn initialize(&mut self, elements: Elements);
+
+    #[cfg(test)]
+    fn initialized(&self) -> Elements;
+}
+
+impl Parts for Buffer {
+    fn part(&mut self, at: Elements, len: Elements) -> Head<'_> {
+        self[..].part(at, len)
+    }
 }
 
 impl Storage for Buffer {
     fn initialize(&mut self, elements: Elements) {
         self.grow(elements.0);
+    }
+
+    #[cfg(test)]
+    fn initialized(&self) -> Elements {
+        Elements(self.len())
     }
 }
 
@@ -56,41 +83,127 @@ impl<S: Storage> Cache<S> {
         }
     }
 
+    /// Hides everything from `first` on, for `count` new positions to take its place.
     fn begin(&mut self, first: usize, count: usize) -> Write<'_, S> {
         assert!(first <= self.len, "positions before {first} are missing");
         assert!(count <= self.capacity - first, "the cache is full");
         self.len = first;
-        let end = first + count;
-        self.data.initialize(self.shape.size(end));
-        Write { cache: self, end }
+        Write {
+            next: first,
+            end: first + count,
+            cache: self,
+        }
     }
 }
 
-/// The suffix stays invisible if a writer unwinds. Only the operation
-/// that owns the entire range can publish it, once and at its original end.
+/// The right to write a range of positions, and how far that has come. The cache does not show any of
+/// them before [`Self::commit`], also if the writer unwinds or is forgotten.
+///
+/// Positions count only through the functions here, each of which writes every head of a position
+/// or panics. So a commit has the whole range.
 #[must_use]
 struct Write<'a, S> {
     cache: &'a mut Cache<S>,
+    /// The first position that is still missing.
+    next: usize,
     end: usize,
 }
 
-impl<S> Write<'_, S> {
+impl<S: Storage> Write<'_, S> {
+    /// Initializes what the next `count` positions need, and no more than that.
+    fn reserve(&mut self, count: usize) {
+        assert!(count <= self.end - self.next, "positions after the range");
+        let end = self.next + count;
+        #[cfg(test)]
+        let used = self.cache.data.initialized();
+        self.cache.data.initialize(self.cache.shape.size(end));
+        #[cfg(test)]
+        self.leave_stale(used, end);
+    }
+
+    /// Fills the chunks up to `end` with what an earlier use could have left there, where there was
+    /// none and they would have zeros. What an earlier use did leave stays, so that a test can choose
+    /// it. Padding after a value is not filled.
+    #[cfg(test)]
+    fn leave_stale(&mut self, used: Elements, end: usize) {
+        let shape = self.cache.shape;
+        let used = used.0 / shape.chunk().0 * shape.lanes();
+        let mut row = vec![0.0; super::stacked::Kv(shape.state()).width()];
+        for position in self.next.max(used)..shape.chunks(end) * shape.lanes() {
+            super::unwritten(&mut row);
+            shape.write(&mut self.cache.data, position, shape.split(&row));
+        }
+    }
+
+    /// Writes the next positions. Each row is a key followed by its value.
+    fn append(&mut self, rows: Rows<'_>) {
+        self.reserve(rows.count());
+        let shape = self.cache.shape;
+        for i in 0..rows.count() {
+            let heads = shape.split(rows.row(i));
+            shape.write(&mut self.cache.data, self.next, heads);
+            self.next += 1;
+        }
+    }
+
+    /// Writes the next position, whose key and value come from `heads`.
+    fn append_heads<'r>(&mut self, heads: impl Fn(usize) -> (&'r [f32], &'r [f32])) {
+        self.reserve(1);
+        let shape = self.cache.shape;
+        shape.write(&mut self.cache.data, self.next, heads);
+        self.next += 1;
+    }
+
+    fn is_complete(&self) -> bool {
+        self.next == self.end
+    }
+
     fn commit(self) {
+        assert!(self.is_complete(), "positions are missing");
         self.cache.len = self.end;
+    }
+}
+
+impl Write<'_, Buffer> {
+    /// [`Self::append`] for the whole range at once, with a task for each chunk.
+    fn append_chunks(&mut self, compute: &Compute, rows: Rows<'_>) {
+        assert_eq!((self.next, self.end), (0, rows.count()));
+        self.reserve(rows.count());
+        let shape = self.cache.shape;
+        let chunks = &mut self.cache.data[..shape.size(self.end).0];
+        compute
+            .pool()
+            .for_each_chunk(chunks, shape.chunk().0, &|i, chunk| {
+                let first = i * shape.lanes();
+                for lane in 0..shape.lanes().min(rows.count() - first) {
+                    shape.write(chunk, lane, shape.split(rows.row(first + lane)));
+                }
+            });
+        self.next = self.end;
     }
 }
 
 impl Cache<Buffer> {
     fn store(&mut self, first: usize, rows: Rows<'_>) {
-        let shape = self.shape;
-        let write = self.begin(first, rows.count());
-        shape.store(&mut write.cache.data[..], first, rows);
+        let mut write = self.begin(first, rows.count());
+        write.append(rows);
         write.commit();
     }
 
     fn row(&self, head: usize, position: usize) -> (&[f32], &[f32]) {
         assert!(position < self.len);
         self.shape.row(&self.data, head, position)
+    }
+
+    /// The first `positions`, in whole chunks. Lanes after them in the last chunk hold anything.
+    fn source(&self, positions: usize) -> Source<'_> {
+        assert!(positions <= self.len);
+        Source::floats(self.shape, &self.data, positions)
+    }
+
+    /// All positions, in whole chunks of panels.
+    fn lines(&self) -> &[Line] {
+        &self.data.lines()[..self.shape.size(self.len).lines().0]
     }
 }
 
@@ -105,6 +218,7 @@ enum Head<'a> {
 impl Head<'_> {
     #[inline(always)]
     fn write(&mut self, shape: Shape, lane: usize, col: usize, key: bool, row: &[f32]) {
+        assert!(col < shape.head_width && row.len() <= shape.head_width - col);
         if key {
             self.put(shape.key(lane, col), shape.lanes(), row);
         } else if shape.layout == Layout::Rows {
@@ -124,17 +238,19 @@ impl Head<'_> {
 
     #[inline(always)]
     fn put(&mut self, at: usize, step: usize, row: &[f32]) {
+        // The exact extent, so that a row without room panics. The loops would stop short.
+        let end = at + (row.len() - 1) * step + 1;
         match self {
             Self::Floats(data) if step == 1 => {
-                data[at..][..row.len()].copy_from_slice(row);
+                data[at..end].copy_from_slice(row);
             }
             Self::Floats(data) => {
-                for (to, &x) in data[at..].iter_mut().step_by(step).zip(row) {
+                for (to, &x) in data[at..end].iter_mut().step_by(step).zip(row) {
                     *to = x;
                 }
             }
             Self::Rounded(data) => {
-                for (to, &x) in data[at..].iter_mut().step_by(step).zip(row) {
+                for (to, &x) in data[at..end].iter_mut().step_by(step).zip(row) {
                     *to = f32::from(Bf16::from(x));
                 }
             }
@@ -148,34 +264,35 @@ impl Head<'_> {
     }
 
     fn pair(&mut self, shape: Shape, lane: usize, key: &[f32], value: &[f32]) {
+        assert_eq!([key.len(), value.len()], [shape.head_width; 2]);
         self.write(shape, lane, 0, true, key);
         self.write(shape, lane, 0, false, value);
     }
 }
 
 impl Shape {
-    fn store(self, data: &mut [f32], first: usize, rows: Rows<'_>) {
-        self.scatter(first, rows, |at, lane, key, value| {
-            Head::Floats(&mut data[at.0..][..self.part().0]).pair(self, lane, key, value);
-        });
+    /// Writes every head of one position, whose key and value come from `heads`.
+    fn write<'r>(
+        self,
+        data: &mut (impl Parts + ?Sized),
+        position: usize,
+        heads: impl Fn(usize) -> (&'r [f32], &'r [f32]),
+    ) {
+        let slot = self.slot(position);
+        for head in 0..self.heads {
+            let (key, value) = heads(head);
+            data.part(self.head(head, slot), self.part())
+                .pair(self, slot.lane, key, value);
+        }
     }
 
-    fn scatter(
-        self,
-        first: usize,
-        rows: Rows<'_>,
-        mut put: impl FnMut(Elements, usize, &[f32], &[f32]),
-    ) {
-        let kv = super::stacked::Kv(self.state());
-        for i in 0..rows.count() {
-            let slot = self.slot(first + i);
-            let (keys, values) = kv.split(rows.row(i));
-            let heads = keys
-                .chunks_exact(self.head_width)
-                .zip(values.chunks_exact(self.head_width));
-            for (head, (key, value)) in heads.enumerate() {
-                put(self.head(head, slot), slot.lane, key, value);
-            }
+    /// The key and the value of each head in a row that has them for the whole state.
+    fn split<'r>(self, row: &'r [f32]) -> impl Fn(usize) -> (&'r [f32], &'r [f32]) {
+        let (keys, values) = super::stacked::Kv(self.state()).split(row);
+        let width = self.head_width;
+        move |head| {
+            let first = head * width;
+            (&keys[first..][..width], &values[first..][..width])
         }
     }
 }
@@ -224,23 +341,13 @@ impl WindowCache {
     }
 
     pub(super) fn lines(&self) -> &[Line] {
-        self.0.data.lines()
+        self.0.lines()
     }
 
     /// Replace the window. Each row is a key followed by its value.
     pub fn store(&mut self, compute: &Compute, rows: Rows<'_>) {
-        let shape = self.shape();
-        let write = self.0.begin(0, rows.count());
-        let size = shape.size(write.end);
-        let data = &mut write.cache.data;
-        let chunks = &mut data[..size.0];
-        compute
-            .pool()
-            .for_each_chunk(chunks, shape.chunk().0, &|i, chunk| {
-                let first = i * shape.lanes();
-                let count = shape.lanes().min(rows.count() - first);
-                shape.store(chunk, 0, rows.slice(first, count));
-            });
+        let mut write = self.0.begin(0, rows.count());
+        write.append_chunks(compute, rows);
         write.commit();
     }
 }
@@ -277,7 +384,7 @@ impl TextCache {
     }
 
     pub(super) fn lines(&self) -> &[Line] {
-        self.0.data.lines()
+        self.0.lines()
     }
 
     pub(crate) fn row(&self, head: usize, position: usize) -> (&[f32], &[f32]) {
@@ -296,16 +403,8 @@ impl TextCache {
     }
 
     pub(crate) fn append_row(&mut self, table: &StepTable, row: usize) {
-        let shape = self.shape();
-        let position = self.len();
-        let write = self.0.begin(position, 1);
-        let data = &mut write.cache.data;
-        for head in 0..shape.heads {
-            let (key, value) = table.row(head, row);
-            let slot = shape.slot(position);
-            let at = shape.head(head, slot);
-            Head::Floats(&mut data[at.0..][..shape.part().0]).pair(shape, slot.lane, key, value);
-        }
+        let mut write = self.0.begin(self.len(), 1);
+        write.append_heads(|head| table.row(head, row));
         write.commit();
     }
 }
@@ -313,14 +412,6 @@ impl TextCache {
 impl StepTable {
     pub(crate) fn capacity(&self) -> usize {
         self.0.capacity
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.0.len
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.0.len = 0;
     }
 
     pub(crate) fn store(&mut self, rows: Rows<'_>) {
@@ -347,10 +438,11 @@ impl std::fmt::Debug for Source<'_> {
 }
 
 impl<'a> Source<'a> {
-    fn floats(shape: Shape, data: &'a Buffer) -> Self {
+    fn floats(shape: Shape, data: &'a Buffer, positions: usize) -> Self {
+        let size = shape.size(positions);
         match shape.layout {
-            Layout::Rows => Self::Rows(data),
-            Layout::Panels => Self::Floats(data.lines()),
+            Layout::Rows => Self::Rows(&data[..size.0]),
+            Layout::Panels => Self::Floats(&data.lines()[..size.lines().0]),
         }
     }
 }

@@ -3,8 +3,8 @@
 use std::ops::Range;
 
 use super::pass::Stream;
-use crate::beams::BeamCache;
-use crate::kernels::{BlockShape, Compute, Epilogue, LayerNorm, Rows, Run};
+use crate::beams::Step;
+use crate::kernels::{BlockShape, Compute, Epilogue, LayerNorm, Rows, Run, unwritten};
 use crate::layers;
 use crate::model::{CrossAttention, DecoderWeights, SelfAttention};
 use crate::{Cancel, Result};
@@ -27,12 +27,12 @@ impl std::fmt::Debug for Activations {
     }
 }
 
-/// The first `len` values of a buffer that only grows. They hold whatever was there before.
+/// The first `len` values of a buffer that only grows, for the caller to write.
 fn part(buffer: &mut Vec<f32>, len: usize) -> &mut [f32] {
     if buffer.len() < len {
         buffer.resize(len, 0.0);
     }
-    &mut buffer[..len]
+    unwritten(&mut buffer[..len])
 }
 
 /// One search or the two halves of a recovery fit on the stack.
@@ -76,11 +76,10 @@ fn batches_keep_stream_order_across_the_stack_limit() {
 }
 
 impl Activations {
-    /// Replaces the rows with `len` values in all, for the caller to write. They hold whatever was
-    /// there before.
+    /// Replaces the rows with `len` values in all, for the caller to write.
     pub fn start(&mut self, len: usize) -> &mut [f32] {
         self.rows.resize(len, 0.0);
-        &mut self.rows
+        unwritten(&mut self.rows)
     }
 
     /// Reads the tokens and takes them through every layer, asking between groups of layers
@@ -90,18 +89,18 @@ impl Activations {
         weights: &DecoderWeights,
         compute: &Compute,
         shape: BlockShape,
-        streams: &mut [Stream<'_, '_>],
+        streams: &mut [Stream<'_>],
         cancel: Cancel<'_>,
     ) -> Result<()> {
         let BlockShape { count, state, .. } = shape;
         let rows = self.start(count * state);
         for stream in &*streams {
-            let len = stream.model.text_ref().len();
+            let start = stream.step.start();
             let own = &mut rows[stream.rows.start * state..stream.rows.end * state];
             for (i, row) in own.chunks_exact_mut(state).enumerate() {
                 let (token, ahead) = stream.feed.token(i);
                 weights.embedding.weight.read_row(token as usize, row);
-                let position = &weights.positions[(len + ahead) * state..][..state];
+                let position = &weights.positions[(start + ahead) * state..][..state];
                 for (x, position) in row.iter_mut().zip(position) {
                     *x += position;
                 }
@@ -110,7 +109,7 @@ impl Activations {
         let layers = weights.layers.len();
         let together = compute.layers_per_region(count);
         for first in (0..layers).step_by(together) {
-            // Nothing of the pool is held here. The histories stay open until the end of the pass.
+            // Nothing of the pool is held here. No text can be continued until the end of the pass.
             cancel.check()?;
             let some = first..layers.min(first + together);
             compute
@@ -126,14 +125,14 @@ impl Activations {
         weights: &DecoderWeights,
         compute: &Compute,
         shape: BlockShape,
-        streams: &mut [Stream<'_, '_>],
+        streams: &mut [Stream<'_>],
         some: Range<usize>,
     ) {
         for i in some {
             let layer = &weights.layers[i];
             let texts = streams
                 .iter_mut()
-                .map(|stream| (stream.model.text(), stream.rows.clone()));
+                .map(|stream| (&mut stream.step, stream.rows.clone()));
             self.self_attention(
                 compute,
                 &layer.self_attention_norm,
@@ -145,7 +144,7 @@ impl Activations {
             let audio = Streams::collect(
                 streams
                     .iter()
-                    .map(|stream| stream.model.storage.cross.layer(i).all(stream.rows.len())),
+                    .map(|stream| stream.audio.layer(i).all(stream.rows.len())),
             );
             self.cross_attention(
                 compute,
@@ -165,14 +164,14 @@ impl Activations {
     }
 
     /// Each stream writes and reads only its own history.
-    fn self_attention<'a>(
+    fn self_attention<'a, 'b: 'a>(
         &mut self,
         compute: &Compute,
         norm: &LayerNorm,
         shape: BlockShape,
         weights: &SelfAttention,
         layer: usize,
-        texts: impl Iterator<Item = (&'a mut BeamCache, Range<usize>)>,
+        texts: impl Iterator<Item = (&'a mut Step<'b>, Range<usize>)>,
     ) {
         let state = shape.state;
         let queries = part(&mut self.queries, self.rows.len());

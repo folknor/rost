@@ -1,6 +1,6 @@
 //! Keep both product inputs across layers, including quantized activations.
 use crate::kernels::{
-    AudioCache, BlockShape, Compute, Epilogue, Inputs, LayerNorm, Linear, Qkv, Rows, WindowCache,
+    AudioWrite, BlockShape, Compute, Epilogue, Inputs, LayerNorm, Linear, Qkv, Rows, WindowCache,
 };
 use crate::model::{AudioProjection, FeedForward, SelfAttention};
 use crate::{Cancel, Result};
@@ -8,7 +8,7 @@ use crate::{Cancel, Result};
 /// What every operation over one encoder window has in common.
 ///
 /// Each asks the caller whether to stop between its own products. The products are loops of their
-/// own, so nothing of the pool is held then. After an error the rows and caches
+/// own, so nothing of the pool is held then. After an error the rows
 /// that the operation writes hold parts of a window.
 #[derive(Clone, Copy)]
 pub(crate) struct WindowContext<'a> {
@@ -20,14 +20,12 @@ pub(crate) struct WindowContext<'a> {
 /// The final norm feeds all decoder layers. The usual single stack
 /// can consume blocks directly. For mixed stacks normalize once and
 /// reuse quantized blocks on vector paths. Scalar products quantize per stack.
-/// On an error, discard the partial projection, of which some layers can be
-/// complete. The caches can be reused.
 pub(crate) fn audio(
     inputs: &mut Inputs,
     window: WindowContext<'_>,
     projection: &AudioProjection,
     rows: &[f32],
-    mut caches: &mut [AudioCache],
+    to: &mut AudioWrite<'_>,
 ) -> Result<()> {
     let WindowContext {
         compute,
@@ -36,18 +34,16 @@ pub(crate) fn audio(
     } = window;
     let norm = &projection.norm;
     if let [stack] = projection.stacks.as_slice() {
-        assert_eq!(stack.layers, caches.len());
         return inputs
             .normalize(compute, norm, shape, rows, &stack.projection)
-            .audio(caches, cancel);
+            .audio(&mut to.next(stack.layers), cancel);
     }
     let mut shared = inputs.shared(compute, norm, shape, rows);
     for stack in &projection.stacks {
-        let (group, rest) = caches.split_at_mut(stack.layers);
-        caches = rest;
-        shared.product(&stack.projection).audio(group, cancel)?;
+        shared
+            .product(&stack.projection)
+            .audio(&mut to.next(stack.layers), cancel)?;
     }
-    assert!(caches.is_empty());
     Ok(())
 }
 

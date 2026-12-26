@@ -7,17 +7,16 @@ use super::recovery::Split;
 use crate::cancel::Cancel;
 use crate::decoder::{self, Decoder};
 use crate::decoding::{DecodedWindow, Draft, PairError, Plan, Window, decode_one, decode_pair};
-use crate::encoder::{EncoderState, encode};
+use crate::encoder::{self, encode};
 use crate::error::Result;
 use crate::mel::{Input, MelSection};
 use crate::{ContextLength, Frames};
 
-/// Reuse only the allocations. Cancellation can leave a partially written window or an
-/// open beam step. Each stream must start with `encode` and `Decoder::new` to replace
-/// the audio and reset the text cache before reading either.
+/// The allocations of a transcription, for the next one to use again. Nothing can be read from them:
+/// a window comes from [`encode`] and a decoder from [`Decoder::new`], which only return what is whole.
 #[derive(Default)]
 pub(super) struct Workspace {
-    pub audio: EncoderState,
+    pub audio: encoder::Storage,
     pub decoder: decoder::Storage,
     /// For the second of two parts decoded side by side.
     pub right: decoder::Storage,
@@ -29,29 +28,21 @@ impl Engine {
     pub(super) fn stream<'a>(
         &'a self,
         storage: &'a mut decoder::Storage,
-        audio: &mut EncoderState,
+        audio: &mut encoder::Storage,
         mel: MelSection<'_>,
         length: ContextLength,
         capacity: usize,
         cancel: Cancel<'_>,
     ) -> Result<Decoder<'a>> {
-        encode(
-            &self.model.encoder,
+        let window = encode(
+            &self.model.network,
             &self.compute,
             mel,
             length,
             audio,
             cancel,
         )?;
-        Decoder::new(
-            &self.model.decoder,
-            &self.compute,
-            storage,
-            audio,
-            capacity,
-            self.audio_cache,
-            cancel,
-        )
+        Decoder::new(&window, storage, capacity, self.audio_cache, cancel)
     }
 }
 
@@ -97,12 +88,12 @@ impl Pass<'_> {
         Ok(decoded)
     }
 
-    /// The encoder scratch can be reused immediately. The stream has
+    /// The encoder's storage is free again at once. The stream has
     /// its own projected audio, even when it runs beside another.
     pub fn stream<'a>(
         &'a self,
         storage: &'a mut decoder::Storage,
-        audio: &mut EncoderState,
+        audio: &mut encoder::Storage,
         mel: MelSection<'_>,
         length: ContextLength,
     ) -> Result<Decoder<'a>> {
@@ -120,7 +111,7 @@ impl Pass<'_> {
     pub fn pair(
         &self,
         storage: [&mut decoder::Storage; 2],
-        audio: &mut EncoderState,
+        audio: &mut encoder::Storage,
         parts: [Range<Frames>; 2],
     ) -> Result<[DecodedWindow; 2], PairError> {
         let windows = parts

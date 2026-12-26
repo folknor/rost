@@ -97,6 +97,17 @@ impl Block<'_> {
     }
 }
 
+/// The strips of one query in sums that are `[strip][query]`. The last one can be
+/// longer than what is left of the value.
+#[inline(always)]
+fn strips_of(
+    sums: &[[f32; LINE]],
+    queries: usize,
+    query: usize,
+) -> impl Iterator<Item = &[f32; LINE]> {
+    sums[query..].iter().step_by(queries)
+}
+
 /// The sums of the values of `seen` positions, weighted with `scores`, which has `stride` of them for
 /// each query. Accumulates into `[lines of a value][queries]`.
 #[inline(always)]

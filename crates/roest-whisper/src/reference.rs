@@ -7,7 +7,7 @@ use crate::error::{Error, Result};
 use crate::kernels::{Compute, Isa, LayerNorm, Linear, Q5_0_BLOCK, Q5_0_BLOCK_BYTES};
 use crate::model::{
     AudioProjection, CrossAttention, DecoderLayer, DecoderWeights, EncoderLayer, EncoderWeights,
-    FeedForward, SelfAttention,
+    FeedForward, Network, SelfAttention,
 };
 
 /// Calls `task` with a [`Cancel`] that stops at the first question, then one that stops at the
@@ -287,8 +287,7 @@ impl Hidden {
 
 /// The model in both forms.
 pub struct Tiny {
-    pub encoder: EncoderWeights,
-    pub decoder: DecoderWeights,
+    pub network: Network,
     conv1: Plain,
     conv2: Plain,
     audio_layers: Vec<(Attention, Hidden)>,
@@ -323,7 +322,6 @@ impl Tiny {
             mel_bins: BINS,
         });
         let encoder = EncoderWeights {
-            layout,
             conv1: Plain::pack(compute, TestWeights::F32, &[&conv1]),
             conv2: Plain::pack(compute, TestWeights::F32, &[&conv2]),
             positions: random.numbers(AUDIO_CONTEXT * STATE, 0.5, 0.0),
@@ -349,7 +347,6 @@ impl Tiny {
                     projection: Plain::pack(compute, format, &parts),
                 }],
             },
-            layout,
             embedding: Plain::pack(compute, format, &[&embedding]),
             positions: random.numbers(TEXT_CONTEXT * STATE, 0.5, 0.0),
             layers: text_layers
@@ -366,8 +363,7 @@ impl Tiny {
             norm: layer_norm(random),
         };
         Self {
-            encoder,
-            decoder,
+            network: Network::new(layout, encoder, decoder),
             conv1,
             conv2,
             audio_layers,
@@ -397,7 +393,7 @@ impl Tiny {
         x = convolve(&self.conv2, &x, 2);
         assert_eq!(x.len(), positions);
         for (i, x) in x.iter_mut().enumerate() {
-            add(x, &position(&self.encoder.positions, i));
+            add(x, &position(&self.network.encoder.positions, i));
         }
         for (attention, hidden) in &self.audio_layers {
             attention.run(AUDIO_HEADS, &mut x, None, false);
@@ -414,17 +410,18 @@ impl Tiny {
             .map(|(i, &token)| {
                 let row = &self.embedding.weights[token as usize * STATE..][..STATE];
                 let mut x: Vec<f64> = row.iter().copied().map(f64::from).collect();
-                add(&mut x, &position(&self.decoder.positions, i));
+                add(&mut x, &position(&self.network.decoder.positions, i));
                 x
             })
             .collect();
-        let audio = normalize(&self.decoder.audio.norm, audio);
+        let audio = normalize(&self.network.decoder.audio.norm, audio);
         for (attention, cross, hidden) in &self.text_layers {
             attention.run(TEXT_HEADS, &mut x, None, true);
             cross.run(TEXT_HEADS, &mut x, Some(&audio), false);
             hidden.run(&mut x);
         }
-        self.embedding.each(&normalize(&self.decoder.norm, &x))
+        self.embedding
+            .each(&normalize(&self.network.decoder.norm, &x))
     }
 }
 

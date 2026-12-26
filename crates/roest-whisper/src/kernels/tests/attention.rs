@@ -167,8 +167,9 @@ fn check_attention(heads: usize, state: usize, count: usize, len: usize) {
             state,
             capacity: 300,
         });
-        // What an earlier use left behind must not be seen.
-        let old = vec![f32::NAN; 2 * state * 300];
+        // What an earlier use left behind must not be seen. It is finite, since a result that is not
+        // makes the kernels replay the query from what is visible.
+        let old = vec![1e12; 2 * state * 300];
         cache.store(0, Rows::dense(&old, 2 * state));
         cache.store(0, Rows::dense(&rows, 2 * state));
         let run = if let Some(before) = seen {
@@ -196,10 +197,7 @@ fn check_attention(heads: usize, state: usize, count: usize, len: usize) {
 /// the prefix ends. A wide run is cut into different blocks by the two pools.
 #[test]
 fn shared_histories_match_independent_caches_bit_for_bit() {
-    use crate::beams::BeamCache;
-    fn write<'a>(cache: &'a mut BeamCache, rows: Rows<'_>) -> Run<'a> {
-        cache.layer(0, rows)
-    }
+    use crate::beams::BeamStorage;
     for isa in Isa::all() {
         let one = compute(isa, 1);
         let many = compute(isa, 4);
@@ -221,18 +219,16 @@ fn shared_histories_match_independent_caches_bit_for_bit() {
             let queries = noise(state * beams, 43);
             let queries = Rows::dense(&queries, state);
             let common = noise(stride * shared, 44);
-            let mut cache = one.beam_cache(
-                beams,
-                1,
-                CacheShape {
-                    heads,
-                    state,
-                    capacity: shared + depth,
-                },
-            );
-            cache.reset();
-            write(&mut cache, Rows::dense(&common, stride));
-            cache.commit(shared);
+            let shape = CacheShape {
+                heads,
+                state,
+                capacity: shared + depth,
+            };
+            let mut storage = BeamStorage::default();
+            let mut cache = storage.texts(&one, beams, 1, shape);
+            let mut prompt = cache.prompt(shared);
+            prompt.layer(0, Rows::dense(&common, stride));
+            prompt.finish().publish();
             let suffix = noise(stride * beams * depth, 45);
             let mut histories = vec![common];
             let mut got = vec![0.; state * beams];
@@ -249,7 +245,7 @@ fn shared_histories_match_independent_caches_bit_for_bit() {
                         _ => b,
                     })
                     .collect();
-                cache.begin(&parents);
+                let mut step = cache.begin(&parents);
                 histories = parents
                     .iter()
                     .zip(rows.chunks_exact(stride))
@@ -259,14 +255,14 @@ fn shared_histories_match_independent_caches_bit_for_bit() {
                         history
                     })
                     .collect();
-                let run = write(&mut cache, Rows::dense(rows, stride));
+                let run = step.layer(0, Rows::dense(rows, stride));
                 if i + 1 == depth {
                     one.attention(queries, &[run], &mut got);
                     let mut parallel = vec![0.; got.len()];
                     many.attention(queries, &[run], &mut parallel);
                     assert_eq!(bits(&got), bits(&parallel));
                 }
-                cache.commit(1);
+                step.finish().publish();
             }
             for (i, history) in histories.iter().enumerate() {
                 let mut cache = one.text_cache(CacheShape {
@@ -310,7 +306,7 @@ fn attention_to_bf16_matches_rounded_floats() {
                     },
                     format,
                 );
-                let old = vec![f32::NAN; 2 * state * 300];
+                let old = vec![-1e12; 2 * state * 300];
                 cache.store(0, Rows::dense(&old, 2 * state));
                 cache.store(0, Rows::dense(rows, 2 * state));
                 let run = cache.all(count);
@@ -353,7 +349,7 @@ fn flash_matches_scalar_across_tiles() {
                 });
                 source.store(
                     &compute,
-                    Rows::dense(&vec![f32::NAN; capacity * 2 * state], 2 * state),
+                    Rows::dense(&vec![1e12; capacity * 2 * state], 2 * state),
                 );
                 source.store(&compute, Rows::dense(&kv, 2 * state));
                 let mut out = vec![0.; count * state];
@@ -474,31 +470,130 @@ fn wide_attention_reads_the_last_strip_and_only_visible_positions() {
 fn wide_attention_follows_each_beam_through_panels_and_recent_rows() {
     for isa in vectors() {
         let team = compute(isa, 3);
-        let mut beams = team.beam_cache(
-            2,
-            1,
-            CacheShape {
-                heads: 1,
-                state: 1,
-                capacity: WHOLE + 1,
-            },
-        );
-        beams.reset();
+        let shape = CacheShape {
+            heads: 1,
+            state: 1,
+            capacity: WHOLE + 1,
+        };
+        let mut storage = crate::beams::BeamStorage::default();
+        let mut beams = storage.texts(&team, 2, 1, shape);
         let prefix = [[0., 1e37]; WHOLE - HISTORY];
-        beams.layer(0, Rows::dense(prefix.as_flattened(), 2));
-        beams.commit(prefix.len());
+        let mut prompt = beams.prompt(prefix.len());
+        prompt.layer(0, Rows::dense(prefix.as_flattened(), 2));
+        prompt.finish().publish();
         // The prefix overflows. The next panel shares the maximum
         // with the newest row, but their values follow different parents.
         for i in 0..HISTORY {
-            beams.begin(if i == 0 { &[0, 0] } else { &[0, 1] });
-            beams.layer(0, Rows::dense(&[120., 1., 120., -1.], 2));
-            beams.commit(1);
+            let mut step = beams.begin(if i == 0 { &[0, 0] } else { &[0, 1] });
+            step.layer(0, Rows::dense(&[120., 1., 120., -1.], 2));
+            step.finish().publish();
         }
-        beams.begin(&[1, 0]);
-        let run = beams.layer(0, Rows::dense(&[120., 33., 120., 18.], 2));
+        let mut step = beams.begin(&[1, 0]);
+        let run = step.layer(0, Rows::dense(&[120., 33., 120., 18.], 2));
         let mut out = [0.; 2];
         team.attention(Rows::dense(&[1.; 2], 1), &[run], &mut out);
         assert_close(&out, &[1., 2.], 1e-6);
-        beams.commit(1);
+    }
+}
+
+/// The same window after one of large positive numbers and after one of large negative ones. With
+/// queries of zeros every position counts the same, so one too many shows in the mean. The others like
+/// the keys of one of the old windows best.
+#[test]
+fn a_shorter_window_shows_nothing_of_the_ones_before() {
+    // Around a chunk, the tiles of the encoder and the split of the decoder.
+    let cuts = [HISTORY, 2 * HISTORY, POSITIONS, WHOLE];
+    let lengths = cuts.iter().flat_map(|&cut| [cut - 1, cut, cut + 1]);
+    let lengths: Vec<_> = [1].into_iter().chain(lengths).collect();
+    for (heads, width) in [(1, 1), (2, 17), (3, 19), (2, 32), (1, 51), (2, 64)] {
+        for &len in &lengths {
+            for isa in Isa::all() {
+                let team = compute(isa, 2);
+                for old in [1e12, -1e12] {
+                    check_after_a_longer_window(&team, heads, width, len, old);
+                }
+            }
+        }
+    }
+}
+
+fn check_after_a_longer_window(team: &Compute, heads: usize, width: usize, len: usize, old: f32) {
+    let state = heads * width;
+    let shape = CacheShape {
+        heads,
+        state,
+        capacity: len + 2 * HISTORY,
+    };
+    let old = vec![old; shape.capacity * 2 * state];
+    let old = Rows::dense(&old, 2 * state);
+    // Every key is zero, so no query tells them apart. The value is all that differs.
+    let values: Vec<_> = (0..5u8)
+        .cycle()
+        .map(|x| f32::from(x) + 1.0)
+        .take(len)
+        .collect();
+    let mut rows = vec![0.0; len * 2 * state];
+    for (row, &value) in rows.chunks_exact_mut(2 * state).zip(&values) {
+        row[state..].fill(value);
+    }
+    let rows = Rows::dense(&rows, 2 * state);
+    let mean = |seen: usize| {
+        let count = f32::from(u16::try_from(seen).expect("short"));
+        values[..seen].iter().sum::<f32>() / count
+    };
+    let count = 3.min(len);
+
+    let mut window = team.window_cache(shape);
+    window.store(team, old);
+    window.store(team, rows);
+    let mut text = team.text_cache(shape);
+    text.store(0, old);
+    text.store(0, rows);
+    let audio = [CacheFormat::F32, CacheFormat::Bf16].map(|format| {
+        let mut audio = team.audio_cache(shape, format);
+        audio.store(0, old);
+        audio.store(0, rows);
+        audio
+    });
+    for query in [0.0, 1.0, -1.0] {
+        let queries = vec![query; count * state];
+        let queries = Rows::dense(&queries, state);
+        let near = |out: &[f32], seen: &dyn Fn(usize) -> usize| {
+            out.chunks_exact(state).enumerate().all(|(i, row)| {
+                let expected = mean(seen(i));
+                row.iter().all(|x| (x - expected).abs() < 1e-4)
+            })
+        };
+        let context = format!("{:?}, {shape:?}, {len} seen, {query}", team.isa());
+        // Not a value that a kernel could leave as it is.
+        let blank = || vec![-7.0; count * state];
+
+        let mut out = blank();
+        team.window_attention(queries, &window, &mut out);
+        assert!(near(&out, &|_| len), "window, {context}");
+        for run in [
+            audio[0].all(count),
+            audio[1].all(count),
+            text.first(len, count),
+        ] {
+            let mut out = blank();
+            team.attention(queries, &[run], &mut out);
+            assert!(near(&out, &|_| len), "whole, {context}");
+            // With zeros this would show it if the kernels read one lane too many.
+            let spare = team.isa() != Isa::Scalar && !len.is_multiple_of(HISTORY);
+            if spare && query.abs() < 0.5 {
+                let more = Run {
+                    len: len + 1,
+                    ..run
+                };
+                let mut out = blank();
+                team.attention(queries, &[more], &mut out);
+                assert!(!near(&out, &|_| len), "control, {context}");
+            }
+        }
+        let before = len - count;
+        let mut out = blank();
+        team.attention(queries, &[text.causal(before, count)], &mut out);
+        assert!(near(&out, &|i| before + i + 1), "causal, {context}");
     }
 }

@@ -20,7 +20,7 @@ pub(crate) const fn hidden_width(state: usize) -> usize {
     4 * state
 }
 
-/// Only a validated header can supply the dimensions carried by both sets of weights.
+/// Only a validated header can supply the dimensions of a model.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Layout(Dims);
 
@@ -157,12 +157,44 @@ impl Dims {
 pub struct Model {
     pub(crate) mel_filters: MelFilters,
     pub(crate) vocab: Vocab,
-    pub(crate) encoder: EncoderWeights,
-    pub(crate) decoder: DecoderWeights,
+    pub(crate) network: Network,
+}
+
+/// Both halves of one model, with the sizes they share.
+///
+/// The rows of an encoder mean something only to the decoder it was trained with, and another one of
+/// the same width would read them without complaint. So nothing takes one half alone together with
+/// audio: an encoded window refers to the network that made it, and its decoder comes from there.
+pub struct Network {
+    /// Private, so that a network comes from [`Self::new`], with both halves at once.
+    layout: Layout,
+    pub encoder: EncoderWeights,
+    pub decoder: DecoderWeights,
+}
+
+impl Network {
+    /// The two halves have to come from one model, with the sizes in `layout`.
+    pub(crate) fn new(layout: Layout, encoder: EncoderWeights, decoder: DecoderWeights) -> Self {
+        Self {
+            layout,
+            encoder,
+            decoder,
+        }
+    }
+
+    pub(crate) fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    #[cfg(test)]
+    pub(crate) fn change_dims(&mut self, change: impl FnOnce(&mut Dims)) {
+        let mut dims = *self.layout.dims();
+        change(&mut dims);
+        self.layout = Layout::synthetic(dims);
+    }
 }
 
 pub struct EncoderWeights {
-    pub(crate) layout: Layout,
     /// `[state][CONV_KERNEL * mel_bins]`, moving one frame at a time.
     pub conv1: Linear,
     /// `[state][CONV_KERNEL * state]`, moving two frames at a time.
@@ -204,7 +236,6 @@ pub struct AudioStack {
 
 pub struct DecoderWeights {
     pub audio: AudioProjection,
-    pub(crate) layout: Layout,
     /// `[vocab][state]`, without bias. Reading a row embeds a token; the product with a row of
     /// activations gives the logits.
     pub embedding: Linear,

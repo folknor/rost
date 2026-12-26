@@ -30,11 +30,11 @@ fn retry_body<S: Simd>(
         Source::Bf16(lines) => packed(s, run.shape, lines, head, query, seen, &mut mean),
     }
     if let Seen::Branches(branches) = run.seen {
-        for block in 0..branches.panels.len() {
+        for block in 0..branches.panel_count() {
             let panel = branches.panel(index, block);
             packed(s, run.shape, panel.lines(), head, query, HISTORY, &mut mean);
         }
-        for at in branches.panels.len() * HISTORY..branches.len() {
+        for at in branches.panel_count() * HISTORY..branches.len() {
             let (key, value) = branches.row(head, index, at);
             let mut dot = 0.0;
             for (&q, &k) in query.iter().zip(key) {
