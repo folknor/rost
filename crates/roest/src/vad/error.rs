@@ -1,4 +1,5 @@
 use super::ModelError;
+use crate::audio::NotAudio;
 use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -21,8 +22,8 @@ pub enum Error {
     Model { path: PathBuf, source: ModelError },
     /// An option has a value that cannot work.
     Options(OptionError),
-    /// The samples cannot be audio with a full scale of 1.
-    Audio,
+    /// A sample in the clip or frame is not audio.
+    Audio(NotAudio),
     /// The detector produced a non-finite result or state.
     Diverged,
 }
@@ -30,14 +31,15 @@ pub enum Error {
 /// Why a single frame could not be scored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameError {
-    Audio,
+    /// Never from the listener, since the driver takes in only audio.
+    Audio(NotAudio),
     Diverged,
 }
 
 impl From<FrameError> for Error {
     fn from(error: FrameError) -> Self {
         match error {
-            FrameError::Audio => Self::Audio,
+            FrameError::Audio(bad) => Self::Audio(bad),
             FrameError::Diverged => Self::Diverged,
         }
     }
@@ -72,9 +74,7 @@ impl fmt::Display for Error {
             Self::Diverged => {
                 f.write_str("the speech detector produced a non-finite result or state")
             }
-            Self::Audio => {
-                f.write_str("the audio has samples that are not finite or far too large")
-            }
+            Self::Audio(bad) => bad.fmt(f),
         }
     }
 }
@@ -85,7 +85,7 @@ impl std::error::Error for Error {
             Self::Io { source, .. } => Some(source),
             Self::Model { source, .. } => Some(source),
             Self::Options(source) => Some(source),
-            Self::Audio | Self::Diverged => None,
+            Self::Audio(_) | Self::Diverged => None,
         }
     }
 }

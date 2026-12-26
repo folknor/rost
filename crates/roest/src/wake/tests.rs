@@ -148,8 +148,18 @@ fn wake_word_chunking_and_reset_preserve_the_embedding_windows() {
         }
         assert_eq!(found, expected);
     }
-    assert!(front_end.process(&[f32::NAN]).is_err());
-    assert_eq!(front_end.process(&audio).expect("after gap"), expected);
+    for bad in crate::audio::values::NOT_AUDIO {
+        front_end.process(&audio[..500]).expect("some audio");
+        assert!(front_end.process(&[0.0, bad]).is_err());
+        assert_eq!(front_end.process(&audio).expect("after gap"), expected);
+    }
+    // Past full scale the models hear the largest value they know.
+    let loud: Vec<_> = audio.iter().map(|x| x * 90.0).collect();
+    let full: Vec<_> = loud.iter().map(|x| x.clamp(-1.0, 1.0)).collect();
+    front_end.reset();
+    let expected = front_end.process(&full).expect("full scale");
+    front_end.reset();
+    assert_eq!(front_end.process(&loud).expect("overs"), expected);
 }
 
 #[test]

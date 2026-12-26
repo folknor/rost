@@ -119,16 +119,19 @@ impl Cleaner {
         clean(&first, len, cancel, observe)
     }
 
-    /// The clean text of 16 kHz mono audio.
+    /// The clean text of 16 kHz mono audio. Asks `cancel` before it looks at the
+    /// samples, and refuses a clip with one that is not audio before any work.
     pub fn transcribe(
         &self,
         engine: &Engine,
         audio: &[f32],
         cancel: Cancel<'_>,
         observe: &mut dyn FnMut(Note<'_>),
-    ) -> Result<Cleaned> {
+    ) -> Result<Cleaned, super::Error> {
+        cancel.check()?;
+        crate::audio::check(audio).map_err(super::Error::Audio)?;
         let first = engine.attempt(audio, &self.options, cancel)?;
-        clean(&first, audio.len(), cancel, observe)
+        Ok(clean(&first, audio.len(), cancel, observe)?)
     }
 }
 
@@ -404,6 +407,20 @@ mod tests {
         };
         let (full_text, full_work) = plain(&full);
         assert!(!full_text.is_empty());
+
+        // Refused before any work, but a stop comes first.
+        let cleaner = Cleaner::new(&engine, policy::Policy::default().options()).expect("options");
+        for bad in crate::audio::values::NOT_AUDIO {
+            let transcribe = |cancel| cleaner.transcribe(&engine, &[0.0, bad], cancel, &mut |_| {});
+            assert!(matches!(
+                transcribe(never),
+                Err(crate::transcribe::Error::Audio(bad)) if bad.at == 1
+            ));
+            assert!(matches!(
+                transcribe(Cancel::when(&|| true)),
+                Err(crate::transcribe::Error::Engine(Error::Cancelled))
+            ));
+        }
 
         for context in [AudioContext::Full, policy::fit(policy::CONTEXT_MARGIN)] {
             let options = prepare(context);

@@ -61,6 +61,8 @@ impl Overflow {
                     );
                 }
             }
+            // The capture has already ended at such a sample, so none gets here.
+            Err(PushError::NotAudio(error)) => warn!(%error, "The driver refused audio"),
             Err(PushError::Stopped) => {}
         }
         result

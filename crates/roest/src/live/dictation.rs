@@ -46,7 +46,7 @@ use roest_whisper::{
 use self::control::{Control, Decisions};
 use self::outbox::{Outbox, outbox};
 use super::job::{JobInfo, Reply};
-use crate::audio::SAMPLE_RATE;
+use crate::audio::{self, NotAudio, SAMPLE_RATE, Sample};
 use crate::listen::{DictationId, Dropped, Kept, Listener, Lost};
 use crate::live::{Job, ListenerEvent, LiveListener, Snapshot};
 use crate::transcribe::{Cleaned, Cleaner, FinalText, Note, policy, preview_text};
@@ -150,7 +150,8 @@ pub enum Source {
     /// cut into pieces as usual. For a file, use [`Dictation::run`], which
     /// reads the updates while it feeds.
     ///
-    /// After the first sample, [`Dictation::lost`] or a [`PushError::Overflow`]
+    /// After the first sample, [`Dictation::lost`], a [`PushError::Overflow`] or
+    /// a sample that is not audio
     /// ends the recording early with [`Update::Ended`]. The driver still accepts
     /// audio but ignores it. Call [`Dictation::end_of_input`] to let it stop.
     Whole { vad: Stream, threshold: Threshold },
@@ -203,6 +204,7 @@ pub enum JobOutcome {
 #[derive(Clone, Debug)]
 pub enum Diagnostic {
     /// A frame failed in [`Source::Whole`]. Its audio still goes to transcription.
+    /// It is never because of the audio, which was checked when it came in.
     VadFailed {
         at: crate::audio::StreamPosition,
         error: crate::vad::FrameError,
@@ -253,6 +255,11 @@ pub enum PushError {
     /// Too much audio is waiting. The current recording ends as interrupted.
     /// Keep sending new audio.
     Overflow,
+    /// A sample is not audio, see [`check`](audio::check). The samples before it
+    /// were taken, and [`NotAudio::at`] says how many. The current recording ends
+    /// there as interrupted, and what comes next counts as new audio. The rest of
+    /// this audio was refused, and can be sent again without the bad sample.
+    NotAudio(NotAudio),
     /// Input has ended, the driver was told to stop or one of its threads panicked.
     /// Stop sending audio. Joining or dropping from outside the driver
     /// propagates any driver panic.
@@ -263,6 +270,7 @@ impl std::fmt::Display for PushError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Overflow => std::fmt::Display::fmt(&Lost::Overflow, f),
+            Self::NotAudio(bad) => std::fmt::Display::fmt(bad, f),
             Self::Stopped => f.write_str("the dictation driver no longer accepts audio"),
         }
     }
@@ -271,7 +279,8 @@ impl std::fmt::Display for PushError {
 impl std::error::Error for PushError {}
 
 enum Message {
-    Audio(Vec<f32>),
+    /// Never empty. Everything behind the mailbox gets samples that were checked on their way in.
+    Audio(Vec<Sample>),
     /// Audio was refused here, or lost before it came.
     Lost(Lost),
     EndOfInput,
@@ -337,8 +346,8 @@ pub struct Dictation {
     worker: ThreadId,
 }
 
-fn audio_charge(audio: &[f32]) -> usize {
-    audio.len().max(MIN_CHARGE)
+fn audio_charge(samples: usize) -> usize {
+    samples.max(MIN_CHARGE)
 }
 
 fn thread(name: &str) -> io::Result<Builder> {
@@ -445,7 +454,10 @@ impl Dictation {
     /// It feeds on a thread of its own while it reads, so the updates of a long
     /// file need not wait for all of it to be fed. `Break` stops at once and abandons what
     /// is not done, and so does a [`StopHandle`] from another thread. Fails
-    /// only if a thread cannot start. A panic of any of the threads goes on here.
+    /// if a thread cannot start, and before anything starts, with
+    /// [`InvalidInput`](io::ErrorKind::InvalidInput) and a [`NotAudio`], if a
+    /// sample is not audio. If it was stopped before the call, nobody looks at the
+    /// samples. A panic of any of the threads goes on here.
     pub fn run(
         source: Source,
         decoders: Arc<Decoders>,
@@ -453,12 +465,28 @@ impl Dictation {
         samples: &[f32],
         each: impl FnMut(Update) -> ControlFlow<()>,
     ) -> io::Result<()> {
-        let (driver, updates) = Self::start(source, decoders, settings)?;
+        let control = Arc::clone(&settings.control);
+        let start = || Self::start(source, decoders, settings);
+        Self::run_from(&control, start, samples, each)
+    }
+
+    fn run_from(
+        control: &Control,
+        start: impl FnOnce() -> io::Result<(Self, Updates)>,
+        samples: &[f32],
+        each: impl FnMut(Update) -> ControlFlow<()>,
+    ) -> io::Result<()> {
+        if !control.stopped() {
+            audio::check(samples)
+                .map_err(|bad| io::Error::new(io::ErrorKind::InvalidInput, bad))?;
+        }
+        let (driver, updates) = start()?;
         driver.run_with(
             &updates,
             thread,
             |driver| {
-                driver.feed(samples);
+                // All of it was just checked.
+                driver.feed(samples).ok();
             },
             each,
         )
@@ -508,6 +536,11 @@ impl Dictation {
     /// audio had been interrupted there. With [`Source::Whole`], this ends
     /// the only dictation if it has started. The queue holds 30 seconds,
     /// counting each nonempty chunk as at least 20 ms.
+    ///
+    /// The audio ends in the same way at a sample that is not audio, see
+    /// [`PushError::NotAudio`]. What comes before it is taken if there is room
+    /// for that much, however long the rest is.
+    ///
     /// After [end of input](Self::end_of_input), a stop or a driver panic,
     /// returns [`PushError::Stopped`] even for an empty slice.
     pub fn push(&mut self, audio: &[f32]) -> Result<(), PushError> {
@@ -517,22 +550,39 @@ impl Dictation {
         if audio.is_empty() {
             return Ok(());
         }
-        if !self.fits(audio) {
-            if !self.gap(Lost::Overflow) {
-                return Err(PushError::Stopped);
-            }
-            return Err(PushError::Overflow);
+        // More than the budget is refused whatever comes after it, so nobody looks there.
+        let seen = audio.len().min(AUDIO_BUDGET + 1);
+        let (samples, bad) = audio::admit(&audio[..seen]);
+        let (reason, error) = if !self.fits(samples.len()) {
+            (Lost::Overflow, PushError::Overflow)
+        } else {
+            self.audio(samples)?;
+            let Some(bad) = bad else { return Ok(()) };
+            (Lost::Interrupted, PushError::NotAudio(bad))
+        };
+        // Right behind what was taken, so that the words and speech in it count as they would
+        // had the caller sent it alone.
+        if self.gap(reason) {
+            Err(error)
+        } else {
+            Err(PushError::Stopped)
         }
-        self.audio(audio)
     }
 
     /// Wait for room and return the number of samples accepted into the
     /// mailbox, a shorter prefix if the driver stopped. The updates wait
     /// meanwhile. [`Self::run`] reads them while it feeds.
-    pub fn feed(&mut self, audio: &[f32]) -> usize {
+    ///
+    /// The audio ends at a sample that is not audio, as in [`Self::push`]. The
+    /// samples before it were accepted.
+    pub fn feed(&mut self, audio: &[f32]) -> Result<usize, NotAudio> {
         let mut accepted = 0;
         for chunk in audio.chunks(SAMPLE_RATE) {
-            while !self.fits(chunk) {
+            if self.stopped() {
+                break;
+            }
+            let (samples, bad) = audio::admit(chunk);
+            while !self.fits(samples.len()) {
                 // Both room and a stop wake it.
                 if self.stopped()
                     || self
@@ -542,26 +592,39 @@ impl Dictation {
                         .recv()
                         .is_err()
                 {
-                    return accepted;
+                    return Ok(accepted);
                 }
             }
-            if self.stopped() || self.audio(chunk).is_err() {
+            let count = samples.len();
+            if self.stopped() || self.audio(samples).is_err() {
                 break;
             }
-            accepted += chunk.len();
+            // Taken, also if the driver goes away before the gap.
+            accepted += count;
+            if bad.is_some() {
+                if self.gap(Lost::Interrupted) {
+                    return Err(NotAudio { at: accepted });
+                }
+                break;
+            }
         }
-        accepted
+        Ok(accepted)
     }
 
-    fn fits(&self, audio: &[f32]) -> bool {
-        self.queued.load(Ordering::SeqCst) + audio_charge(audio) <= AUDIO_BUDGET
+    /// Nothing always fits.
+    fn fits(&self, samples: usize) -> bool {
+        samples == 0 || self.queued.load(Ordering::SeqCst) + audio_charge(samples) <= AUDIO_BUDGET
     }
 
-    /// Count `audio` as waiting and send it.
-    fn audio(&mut self, audio: &[f32]) -> Result<(), PushError> {
-        let charge = audio_charge(audio);
+    /// Count `samples` as waiting and send them. An empty message would divide two gaps that are
+    /// one, so none is sent.
+    fn audio(&mut self, samples: Vec<Sample>) -> Result<(), PushError> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        let charge = audio_charge(samples.len());
         self.queued.fetch_add(charge, Ordering::SeqCst);
-        if !send(&self.mailbox, Message::Audio(audio.to_vec())) {
+        if !send(&self.mailbox, Message::Audio(samples)) {
             self.queued.fetch_sub(charge, Ordering::SeqCst);
             return Err(PushError::Stopped);
         }
@@ -763,7 +826,7 @@ impl Owner {
         match message {
             Message::Audio(audio) => {
                 self.queued_audio
-                    .fetch_sub(audio_charge(&audio), Ordering::SeqCst);
+                    .fetch_sub(audio_charge(audio.len()), Ordering::SeqCst);
                 // One wake suffices: the sole producer rechecks capacity.
                 self.notify.try_send(()).ok();
                 if !self.input_ended {
@@ -786,7 +849,7 @@ impl Owner {
     /// At most one whole frame at a time, so that neither a stop, a cancel nor
     /// a finished job waits for the rest of a long chunk. Only guesses do: the
     /// rest is here already, and can prove them wrong.
-    fn audio(&mut self, audio: &[f32], jobs: &SyncSender<Job>) -> ControlFlow<()> {
+    fn audio(&mut self, audio: &[Sample], jobs: &SyncSender<Job>) -> ControlFlow<()> {
         let mut events = Vec::new();
         for part in audio.chunks(FRAME_SAMPLES) {
             self.live.process(part, |event| events.push(event));

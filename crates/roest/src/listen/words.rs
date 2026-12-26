@@ -1,4 +1,4 @@
-use crate::audio::StreamPosition;
+use crate::audio::{NotAudio, Sample, StreamPosition, admit};
 use crate::listen::{Classification, Role, Roles, WordObservation, Words};
 #[cfg(feature = "live")]
 use crate::listen::{WordKept, recording::LastSaid};
@@ -24,6 +24,7 @@ pub struct WakeWords {
     /// The standalone stream's clock. A listener takes just the detectors
     /// and supplies its own input clock.
     fed: StreamPosition,
+    pending_reset: bool,
 }
 
 impl WakeWords {
@@ -39,11 +40,11 @@ impl WakeWords {
                 front_end,
                 words: words.by_role().map(|_, word| word.map(Detector::new)),
                 classifications: Vec::new(),
-                pending_reset: false,
                 #[cfg(feature = "live")]
                 after_submit: None,
             },
             fed: StreamPosition::START,
+            pending_reset: false,
         }
     }
 
@@ -65,27 +66,64 @@ impl WakeWords {
     /// next call to [`Self::process`] reports [`WordObservation::Reset`] first.
     pub fn reset(&mut self) {
         self.detectors.reset();
-        self.detectors.pending_reset = true;
+        self.pending_reset = true;
     }
 
     /// Feed audio samples (16kHz mono f32) to every detector, and report
     /// each score and failure to `observe`, with the samples fed so far.
     ///
-    /// Each nonempty call is split at hop ends and invalid samples. The
-    /// next sample after a front end failure starts a fresh front end window.
-    /// A classifier error clears its window. A front end error clears all
-    /// windows. Each word keeps its last successful threshold state, so a
-    /// held word cannot fire again just because inference resumed.
+    /// Each nonempty call is split at hop ends and at each sample that is not
+    /// audio, see [`check`](crate::audio::check). The next sample after such a
+    /// sample or a front end failure starts a fresh front end window. A
+    /// classifier error clears its window. The other two clear all windows.
+    ///
+    /// Each word keeps its last successful threshold state through all of
+    /// them. So a word that is still held when the windows have filled again does
+    /// not count twice, at the cost of a new one that is said meanwhile. Nobody can
+    /// tell the two apart from here. If more than a few samples were bad, or some are
+    /// missing, call [`Self::reset`]. The driver does so at every bad sample, since
+    /// there the dictation ends.
     pub fn process(
         &mut self,
         audio: &[f32],
-        observe: impl FnMut(StreamPosition, WordObservation<'_>),
+        mut observe: impl FnMut(StreamPosition, WordObservation<'_>),
     ) -> Heard {
-        self.fed += audio.len();
-        self.detectors.hear(audio, self.fed, observe)
+        if std::mem::take(&mut self.pending_reset) {
+            observe(self.fed, WordObservation::Reset);
+        }
+        let mut heard = Heard::default();
+        let mut done = 0;
+        while done < audio.len() {
+            // A hop at a time, so that a long clip is not copied whole.
+            let rest = &audio[done..];
+            let (samples, bad) = admit(&rest[..rest.len().min(self.detectors.front_end.wanted())]);
+            done += samples.len();
+            self.fed += samples.len();
+            let words = self.detectors.hear(&samples, self.fed, &mut observe);
+            for (role, newly) in words {
+                *heard.get_mut(role) |= newly;
+            }
+            if bad.is_some() {
+                let error = NotAudio { at: done }.into();
+                done += 1;
+                self.fed += 1;
+                self.detectors.clear_windows();
+                observe(
+                    self.fed,
+                    WordObservation::Chunk {
+                        samples: 1,
+                        peak: 0.0,
+                        classifications: Err(&error),
+                    },
+                );
+            }
+        }
+        heard
     }
 
     /// Report each classifier score with its wake, submit or cancel role.
+    /// Failures and samples that are not audio show only as missing scores. Use
+    /// [`Self::process`] to hear of them.
     pub fn observe_scores(&mut self, audio: &[f32], mut observe: impl FnMut(Role, Score)) -> Heard {
         self.process(audio, |_, observation| {
             for (_, role, score) in observation.scores() {
@@ -101,7 +139,6 @@ pub(super) struct Detectors {
     front_end: FrontEnd,
     words: Roles<Option<Detector>>,
     classifications: Vec<Classification>,
-    pending_reset: bool,
     /// Samples of the last call after the embedding that the submit word was
     /// heard in, if it was. The front end can have moved on or failed since.
     #[cfg(feature = "live")]
@@ -112,7 +149,12 @@ impl Detectors {
     pub(super) fn reset(&mut self) {
         self.front_end.reset();
         self.for_each_detector(Detector::reset);
-        self.pending_reset = false;
+    }
+
+    /// Start afresh, but let a word that is held stay held.
+    fn clear_windows(&mut self) {
+        self.front_end.reset();
+        self.for_each_detector(Detector::clear_window);
     }
 
     fn for_each_detector(&mut self, mut f: impl FnMut(&mut Detector)) {
@@ -144,14 +186,11 @@ impl Detectors {
 
     pub(super) fn hear(
         &mut self,
-        audio: &[f32],
+        audio: &[Sample],
         at: StreamPosition,
         mut observe: impl FnMut(StreamPosition, WordObservation<'_>),
     ) -> Heard {
         let start = at.before(audio.len());
-        if std::mem::take(&mut self.pending_reset) {
-            observe(start, WordObservation::Reset);
-        }
         let mut heard = Heard::default();
         #[cfg(feature = "live")]
         {
@@ -178,11 +217,11 @@ impl Detectors {
                     Ok(self.classifications.as_slice())
                 }
                 Err(ref error) => {
-                    self.for_each_detector(Detector::clear_window);
+                    self.clear_windows();
                     Err(error)
                 }
             };
-            let peak = chunk.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+            let peak = chunk.iter().fold(0.0f32, |m, s| m.max(s.get().abs()));
             observe(
                 end,
                 WordObservation::Chunk {
@@ -229,29 +268,92 @@ mod tests {
 
     #[test]
     #[ignore = "requires the openWakeWord v0.5.1 files"]
-    fn word_held_across_a_front_end_error_only_rises_again_after_reset() {
+    fn word_held_across_a_failure_only_rises_again_after_reset() {
         let (mut words, first) = jarvis();
         let audio = vec![0.0; first];
-        assert!(words.process(&audio, |_, _| {}).wake);
-        let mut failed = false;
-        let heard = words.process(&[f32::NAN], |_, event| {
-            failed = matches!(
-                event,
-                WordObservation::Chunk {
-                    classifications: Err(_),
+        // A bad sample, and a model that fails on good ones.
+        for spoil in [false, true] {
+            words.reset();
+            assert!(words.process(&audio, |_, _| {}).wake);
+            let next = if spoil {
+                words.detectors.front_end.spoil();
+                vec![0.0; HOP]
+            } else {
+                vec![f32::NAN]
+            };
+            let mut failures = 0;
+            let heard = words.process(&next, |_, event| {
+                let WordObservation::Chunk {
+                    classifications: Err(error),
                     ..
-                }
-            );
-        });
-        assert!(failed && !heard.wake);
+                } = event
+                else {
+                    panic!("{event:?}");
+                };
+                failures += 1;
+                let source = std::error::Error::source(error);
+                let bad_audio = source.is_some_and(<dyn std::error::Error>::is::<NotAudio>);
+                assert_eq!(bad_audio, !spoil);
+            });
+            assert!(failures == 1 && !heard.wake);
 
-        let mut rises = Vec::new();
-        let heard = words.observe_scores(&audio, |_, score| rises.push(score.rose));
-        assert_eq!(rises, [false]);
-        assert!(!heard.wake);
-
+            let mut rises = Vec::new();
+            let heard = words.observe_scores(&audio, |_, score| rises.push(score.rose));
+            assert_eq!(rises, [false]);
+            assert!(!heard.wake);
+        }
         words.reset();
         assert!(words.process(&audio, |_, _| {}).wake);
+    }
+
+    #[test]
+    #[ignore = "requires the openWakeWord v0.5.1 files"]
+    fn bad_samples_are_reported_alone_and_the_audio_around_them_is_heard() {
+        /// Good audio after the first score, too little for another.
+        const PART: usize = 100;
+
+        /// Samples, their peak and where in the call a bad one was.
+        type Stretch = (usize, f32, Option<usize>);
+
+        let (mut words, first) = jarvis();
+        let bad_at = first + PART;
+        for bad in crate::audio::values::NOT_AUDIO {
+            let mut audio = vec![0.25; bad_at + 2 + first];
+            audio[bad_at..bad_at + 2].fill(bad);
+            words.reset();
+            let mut stretches: Vec<Stretch> = Vec::new();
+            words.process(&audio, |_, event| {
+                let WordObservation::Chunk {
+                    samples,
+                    peak,
+                    classifications,
+                } = event
+                else {
+                    return;
+                };
+                let at = classifications.err().map(|error| {
+                    let source = std::error::Error::source(error).expect("a cause");
+                    source.downcast_ref::<NotAudio>().expect("bad audio").at
+                });
+                stretches.push((samples, peak, at));
+            });
+            let part = stretches.iter().position(|(_, _, at)| at.is_some());
+            let part = part.expect("a bad sample");
+            assert_eq!(
+                stretches[part - 1..part + 2],
+                [
+                    (PART, 0.25, None),
+                    (1, 0.0, Some(bad_at)),
+                    (1, 0.0, Some(bad_at + 1))
+                ]
+            );
+            let good = |stretches: &[Stretch]| -> usize {
+                assert!(stretches.iter().all(|s| s.1.to_bits() == 0.25f32.to_bits()));
+                stretches.iter().map(|s| s.0).sum()
+            };
+            assert_eq!(good(&stretches[..part]), bad_at);
+            assert_eq!(good(&stretches[part + 2..]), first);
+        }
     }
 
     #[test]
@@ -307,15 +409,15 @@ mod tests {
         let (words, first) = jarvis();
         let mut detectors = words.detectors;
         detectors.words.submit = detectors.words.wake.take();
-        // The bad sample comes after the word in the same call.
-        let mut audio = vec![0.0; first + 10];
-        audio.push(f32::NAN);
+        // The front end goes on after the word in the same call.
+        let audio = vec![0.0; first + 10];
+        let samples = crate::audio::samples(&audio);
         assert!(
             detectors
-                .hear(&audio, StreamPosition::new(0) + audio.len(), |_, _| {})
+                .hear(&samples, StreamPosition::new(0) + audio.len(), |_, _| {})
                 .submit
         );
-        assert_eq!(detectors.after_submit, Some(audio.len() - first));
+        assert_eq!(detectors.after_submit, Some(10));
         let said = LastSaid {
             audio: audio[first - 20 * crate::vad::FRAME_SAMPLES..].to_vec(),
             start: 0,
@@ -326,7 +428,8 @@ mod tests {
             Err(WordKept::HeardWithoutBeginning)
         );
         // Nothing was heard in the next call.
-        detectors.hear(&[0.0], StreamPosition::new(0) + audio.len() + 1, |_, _| {});
+        let next = crate::audio::samples(&[0.0]);
+        detectors.hear(&next, StreamPosition::new(0) + audio.len() + 1, |_, _| {});
         assert_eq!(detectors.submit_alone(&said), Err(WordKept::CheckFailed));
     }
 
@@ -411,7 +514,7 @@ mod tests {
         let mut detectors = words.into_fresh_detectors();
         let mut at = StreamPosition::new(123);
         let mut scores = Vec::new();
-        for chunk in audio.chunks(crate::vad::FRAME_SAMPLES) {
+        for chunk in crate::audio::samples(&audio).chunks(crate::vad::FRAME_SAMPLES) {
             at += chunk.len();
             detectors.hear(chunk, at, |position, event| {
                 assert!(position <= at);

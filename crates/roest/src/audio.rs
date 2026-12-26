@@ -1,6 +1,15 @@
 //! The audio that every part of this crate takes, 16 kHz mono with a full scale of 1, and time in
 //! it. [`from_pcm16`] and [`to_pcm16`] are the only conversions to and from 16-bit samples.
 //!
+//! A sample is audio if it is finite and at most [`MAX_SAMPLE`] in size. Whatever takes samples
+//! refuses anything else by that one rule, which [`check`] applies to a slice. A bad sample is a hole
+//! in the audio, never silence and never sound. In audio that arrives bit by bit, what came before
+//! it still counts, and what comes after it does not follow. A clip that is all there is refused
+//! whole.
+//!
+//! Samples do not show at which rate they were taken or how many channels they hold, so nothing
+//! here can check that. Whoever opens the source has to, as `wav` does for files.
+//!
 //! A bare `usize` offset into audio is a number of samples from the start of the slice, clip or
 //! recording it belongs to. [`StreamPosition`] is the clock of a stream that goes on across
 //! recordings. The detector's frames are `vad::Frames`.
@@ -23,6 +32,65 @@ pub const fn duration(samples: usize) -> Duration {
     StreamPosition::new(samples as u64).time()
 }
 
+/// The largest magnitude that counts as audio, 40 dB over full scale. Resampling and a raised
+/// volume take real sound past 1, so that much is let through and nothing is cut off. This is no
+/// promise that the models do well on such audio. It finds gross mistakes, mostly audio in
+/// whole numbers of 16 bits that was not scaled down, and far beyond it a network's numbers overflow.
+pub const MAX_SAMPLE: f32 = 100.0;
+
+/// The first sample that is not audio, counted from the start of what was given. Its value is not
+/// kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotAudio {
+    pub at: usize,
+}
+
+impl fmt::Display for NotAudio {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "sample {} is not finite or more than {MAX_SAMPLE} times full scale",
+            self.at
+        )
+    }
+}
+
+impl std::error::Error for NotAudio {}
+
+fn is_audio(sample: f32) -> bool {
+    // Not a number is not in any range.
+    (-MAX_SAMPLE..=MAX_SAMPLE).contains(&sample)
+}
+
+/// Whether every sample is audio.
+pub fn check(audio: &[f32]) -> Result<(), NotAudio> {
+    match audio.iter().position(|&sample| !is_audio(sample)) {
+        Some(at) => Err(NotAudio { at }),
+        None => Ok(()),
+    }
+}
+
+/// A sample that is audio. Only [`admit`] makes one from a number, and the default is silence, so
+/// what takes them has nothing to check.
+#[cfg(feature = "wake")]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Sample(f32);
+
+#[cfg(feature = "wake")]
+impl Sample {
+    pub(crate) fn get(self) -> f32 {
+        self.0
+    }
+}
+
+/// The samples up to the first that is not audio, if there is one.
+#[cfg(feature = "wake")]
+pub(crate) fn admit(audio: &[f32]) -> (Vec<Sample>, Option<NotAudio>) {
+    let bad = check(audio).err();
+    let good = bad.map_or(audio.len(), |bad| bad.at);
+    (audio[..good].iter().copied().map(Sample).collect(), bad)
+}
+
 /// What a sample of 1.0 is in 16-bit PCM. The magnitude of `i16::MIN`, not `i16::MAX`: it is what
 /// sound servers and audio decoders use, every `i16` then has an exact `f32` within -1 to 1, and
 /// dividing by it and multiplying by it lose nothing.
@@ -34,11 +102,16 @@ pub fn from_pcm16(value: i16) -> f32 {
 }
 
 /// The nearest 16-bit PCM value. The ends of the range hold what lies beyond them, so 1.0 becomes
-/// `i16::MAX`. What is not a number becomes 0.
+/// `i16::MAX`.
+///
+/// This only converts. It has a value for everything, 0 for what is not a number, and does not say
+/// whether that was audio. Whoever has samples that nobody checked calls [`check`] first, as the
+/// writer of WAV files does.
 ///
 /// Recordings are written and the wake word models are fed through this one conversion, so the
-/// models get the same numbers from a recording as from the audio it was made of, if that was all
-/// finite.
+/// models get the same numbers from a recording as from the audio it was made of. Speech detection
+/// and transcription get the samples as they are. So for them a recording differs by the rounding,
+/// and by what it cuts off where the audio went past full scale.
 #[allow(clippy::cast_possible_truncation)]
 pub fn to_pcm16(sample: f32) -> i16 {
     // A cast from float to integer saturates.
@@ -95,9 +168,84 @@ impl fmt::Display for StreamPosition {
     }
 }
 
+/// The values that the entrances to this crate are tested with.
+#[cfg(test)]
+pub(crate) mod values {
+    use super::MAX_SAMPLE;
+
+    pub const AUDIO: [f32; 12] = [
+        0.0,
+        -0.0,
+        f32::MIN_POSITIVE / 2.0,
+        1.0,
+        -1.0,
+        1.01,
+        -1.01,
+        2.0,
+        MAX_SAMPLE.next_down(),
+        -MAX_SAMPLE.next_down(),
+        MAX_SAMPLE,
+        -MAX_SAMPLE,
+    ];
+
+    pub const NOT_AUDIO: [f32; 10] = [
+        MAX_SAMPLE.next_up(),
+        -MAX_SAMPLE.next_up(),
+        101.0,
+        i16::MIN as f32,
+        i16::MAX as f32,
+        f32::MAX,
+        f32::MIN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+}
+
+/// Samples for a test that starts behind the entrance.
+#[cfg(all(test, feature = "wake"))]
+pub(crate) fn samples(audio: &[f32]) -> Vec<Sample> {
+    let (samples, bad) = admit(audio);
+    assert_eq!(bad, None);
+    samples
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_bad_sample_is_found_wherever_it_is() {
+        assert_eq!(check(&[]), Ok(()));
+        assert_eq!(check(&values::AUDIO), Ok(()));
+        for bad in values::NOT_AUDIO {
+            for at in 0..=values::AUDIO.len() {
+                let mut audio = values::AUDIO.to_vec();
+                audio.insert(at, bad);
+                audio.push(f32::NAN);
+                assert_eq!(check(&audio), Err(NotAudio { at }), "{bad}");
+            }
+        }
+    }
+
+    #[cfg(feature = "wake")]
+    #[test]
+    fn what_is_admitted_is_unchanged_and_ends_before_the_bad_sample() {
+        let bits = |samples: &[Sample]| -> Vec<u32> {
+            samples
+                .iter()
+                .map(|sample| sample.get().to_bits())
+                .collect()
+        };
+        let expected = values::AUDIO.map(f32::to_bits);
+        assert_eq!(bits(&samples(&values::AUDIO)), expected);
+        for bad in values::NOT_AUDIO {
+            let audio = [&values::AUDIO[..], &[bad], &values::AUDIO].concat();
+            let (good, found) = admit(&audio);
+            assert_eq!(bits(&good), expected);
+            assert_eq!(found, Some(NotAudio { at: good.len() }));
+        }
+    }
 
     #[test]
     fn pcm16_survives_a_round_trip() {
@@ -110,6 +258,12 @@ mod tests {
         assert_eq!(to_pcm16(1.0), i16::MAX);
         assert_eq!(to_pcm16(-1.5), i16::MIN);
         assert_eq!(to_pcm16(0.6 / 32768.0), 1);
+        let clipped = values::AUDIO.map(to_pcm16);
+        let (low, high) = (i16::MIN, i16::MAX);
+        assert_eq!(
+            clipped,
+            [0, 0, 0, high, low, high, low, high, high, low, high, low]
+        );
     }
 
     #[test]

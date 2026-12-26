@@ -58,6 +58,15 @@ impl From<crate::onnx::recognize::ModelError> for Error {
     }
 }
 
+impl From<crate::audio::NotAudio> for Error {
+    fn from(error: crate::audio::NotAudio) -> Self {
+        Self {
+            message: Cow::Borrowed("cannot listen for words"),
+            source: Some(Box::new(error)),
+        }
+    }
+}
+
 impl From<std::io::Error> for Error {
     fn from(error: std::io::Error) -> Self {
         Self {

@@ -3,7 +3,7 @@ use std::io::{self, BufWriter, Seek, Write};
 use std::sync::Arc;
 
 use super::{MAX_MONO_SAMPLES, wav_header};
-use crate::audio::to_pcm16;
+use crate::audio::{check, to_pcm16};
 
 /// A 16 kHz mono PCM-16 recording. Finalizes the header on drop, on a write
 /// failure or at the RIFF size limit. Call `finish` to check for errors.
@@ -100,6 +100,11 @@ impl Writer {
 
     /// Append up to the RIFF limit and return the total sample count. At
     /// `MAX_MONO_SAMPLES` the file is closed and further samples are ignored.
+    ///
+    /// Full scale is the most a file can hold, so what is louder is cut off there. If a
+    /// sample that would be written is not audio, see [`check`](crate::audio::check),
+    /// nothing of the call is. The error is then an [`io::ErrorKind::InvalidInput`]
+    /// with a [`NotAudio`](crate::audio::NotAudio), and the recording can go on.
     pub fn write_samples(&mut self, samples: &[f32]) -> io::Result<u32> {
         self.0.write_samples(samples)
     }
@@ -120,6 +125,7 @@ impl<F: RecordingFile> Recording<F> {
         };
         let remaining = (MAX_MONO_SAMPLES - self.samples_written) as usize;
         let count = remaining.min(samples.len());
+        check(&samples[..count]).map_err(|bad| io::Error::new(io::ErrorKind::InvalidInput, bad))?;
         for &s in &samples[..count] {
             if let Err(e) = writer.write_all(&to_pcm16(s).to_le_bytes()) {
                 return self.finalize(Some(e)).map(|()| self.samples_written);
@@ -217,6 +223,37 @@ mod tests {
         assert_eq!(bytes[4..8], (u32::MAX - 1).to_le_bytes());
         assert_eq!(bytes[40..44], (MAX_MONO_SAMPLES * 2).to_le_bytes());
         assert_eq!(bytes[44..], i16::MAX.to_le_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn what_is_not_audio_is_refused_and_the_recording_goes_on() -> io::Result<()> {
+        use crate::audio::{NotAudio, values};
+
+        let (fixture, mut dump) = recording("not-audio")?;
+        dump.write_samples(&values::AUDIO)?;
+        for bad in values::NOT_AUDIO {
+            let error = dump.write_samples(&[0.5, bad]).expect_err("not audio");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            let cause = error.get_ref().and_then(|e| e.downcast_ref::<NotAudio>());
+            assert_eq!(cause, Some(&NotAudio { at: 1 }));
+        }
+        dump.write_samples(&[0.5])?;
+        let count = dump.finish()?;
+        let samples = crate::wav::read(&fixture.path()).map_err(io::Error::other)?;
+        assert_eq!(samples.len(), count as usize);
+        let written = values::AUDIO.iter().chain(&[0.5]);
+        let expected: Vec<_> = written
+            .map(|&s| crate::audio::from_pcm16(to_pcm16(s)))
+            .collect();
+        assert_eq!(samples, expected);
+
+        // What is past the limit would not be written, so it does not matter.
+        let (_fixture, mut dump) = recording("not-audio-past-the-limit")?;
+        dump.0.samples_written = MAX_MONO_SAMPLES - 1;
+        let written = dump.write_samples(&[0.5, f32::NAN])?;
+        assert_eq!(written, MAX_MONO_SAMPLES);
+        assert_eq!(dump.write_samples(&[f32::NAN])?, MAX_MONO_SAMPLES);
         Ok(())
     }
 

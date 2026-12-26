@@ -118,19 +118,50 @@ fn decode_bytes(path: &Path, bytes: Vec<u8>) -> Result<(Vec<f32>, u32)> {
             ClipTooLarge
         );
         audio.copy_to_vec_interleaved(&mut interleaved);
-        samples.extend(
-            interleaved
-                .chunks_exact(channels)
-                .map(|frame| frame.iter().sum::<f32>() / channels as f32),
-        );
+        mix(&interleaved, channels, &mut samples)?;
     }
     let rate = rate.filter(|&r| r > 0).context("There is no sound in it")?;
     Ok((samples, rate))
 }
 
+/// Average the channels. A file can hold floats of any value, and nobody wants to hear those that
+/// are no sound. What is only past full scale stays as it is, since the volume may bring it back.
+fn mix(interleaved: &[f32], channels: usize, samples: &mut Vec<f32>) -> Result<()> {
+    let start = samples.len();
+    samples.extend(
+        interleaved
+            .chunks_exact(channels)
+            .map(|frame| frame.iter().sum::<f32>() / channels as f32),
+    );
+    // The position counts from the start of the sound, not of this part.
+    roest::audio::check(&samples[start..])
+        .map_err(|bad| roest::audio::NotAudio { at: start + bad.at })?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sound_with_a_sample_that_is_none_is_refused() {
+        let mut samples = Vec::new();
+        mix(&[1.5, 0.5, 100.0, 100.0], 2, &mut samples).expect("only loud");
+        assert_eq!(samples, [1.0, 100.0]);
+        // The last two become infinite and not a number in the sum.
+        for bad in [
+            [f32::NAN, 0.0],
+            [201.0, 0.0],
+            [f32::MAX, f32::MAX],
+            [f32::INFINITY, f32::NEG_INFINITY],
+        ] {
+            let mut samples = vec![0.0; 3];
+            let interleaved = [[0.0, 0.0], bad].concat();
+            let error = mix(&interleaved, 2, &mut samples).expect_err("no sound");
+            let found = error.downcast_ref::<roest::audio::NotAudio>();
+            assert_eq!(found, Some(&roest::audio::NotAudio { at: 4 }));
+        }
+    }
 
     /// A WAV file with 16 bits per sample.
     fn wav(channels: u16, rate: u32, samples: &[i16]) -> Vec<u8> {

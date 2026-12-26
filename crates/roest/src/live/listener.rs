@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::ops::Range;
 
 use super::job::Reply;
+use crate::audio::Sample;
 use crate::listen::{DictationId, Dropped, Kept, Listener, Listening, Lost, RecordingHook};
 use crate::live::{Job, Snapshot, TextState};
 use crate::segmentation::{Boundary, Sealed};
@@ -81,7 +82,7 @@ impl LiveListener {
         }
     }
 
-    pub fn process(&mut self, audio: &[f32], handle: impl FnMut(ListenerEvent)) {
+    pub fn process(&mut self, audio: &[Sample], handle: impl FnMut(ListenerEvent)) {
         self.listener.process(
             audio,
             &mut Driver {

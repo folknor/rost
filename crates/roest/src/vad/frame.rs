@@ -83,28 +83,29 @@ impl Sub for Frames {
     }
 }
 
-/// Assembles whole VAD frames from successive chunks of mono audio.
-pub struct FrameBuffer {
-    samples: [f32; FRAME_SAMPLES],
+/// Assembles whole VAD frames from successive chunks of mono audio. It passes samples on without
+/// looking at them.
+pub struct FrameBuffer<T = f32> {
+    samples: [T; FRAME_SAMPLES],
     len: usize,
 }
 
-impl Default for FrameBuffer {
+impl<T: Copy + Default> Default for FrameBuffer<T> {
     fn default() -> Self {
         Self {
-            samples: [0.0; FRAME_SAMPLES],
+            samples: [T::default(); FRAME_SAMPLES],
             len: 0,
         }
     }
 }
 
-impl FrameBuffer {
+impl<T: Copy> FrameBuffer<T> {
     /// Advances the chunk by one frame, borrowing directly from it when possible.
     /// If no whole frame is available, retains the remaining samples and empties the chunk.
     pub fn next<'a, 'chunk: 'a>(
         &'a mut self,
-        chunk: &mut &'chunk [f32],
-    ) -> Option<&'a [f32; FRAME_SAMPLES]> {
+        chunk: &mut &'chunk [T],
+    ) -> Option<&'a [T; FRAME_SAMPLES]> {
         if self.len == 0
             && let Some((frame, rest)) = chunk.split_first_chunk()
         {
@@ -125,7 +126,7 @@ impl FrameBuffer {
     }
 
     /// Samples still waiting for a whole frame.
-    pub fn tail(&self) -> &[f32] {
+    pub fn tail(&self) -> &[T] {
         &self.samples[..self.len]
     }
 

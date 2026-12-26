@@ -16,6 +16,8 @@ The three crates share one version. Before 1.0 the API can change in any release
   that window. `Timing::Timed`, `Timing::Untimed`, fixed contexts and previews are as before.
 - Beam search keeps its full number of live texts when some of the likeliest tokens end a text. A pause to cut
   at is also found when a quieter place does not qualify. Both can change words.
+- Very loud samples no longer upset the search for a pause to cut at. It hears the same samples as the spectrogram, and
+  is more precise, which can change words in rare close cases.
 - Attention over finite values no longer overflows to infinity.
 - Two engines whose cancellation checks use each other no longer wait for each other forever. Nor does a check that
   waits for another thread using the same engine. The engine now asks only while it holds no threads or locks.
@@ -109,7 +111,19 @@ The three crates share one version. Before 1.0 the API can change in any release
   than 110 ms is padded with silence instead of always coming out empty.
 - No live text is shown before speech has been detected. The final text still has all of it.
 - A recording without speech ends one detector frame earlier, exactly at `EndpointOptions::no_speech_timeout`.
-- `WakeWords::process` reports one `WordObservation::Chunk` per hop or bad sample, so one call can give several.
+- A sample that is not finite, or is more than 100 times full scale, now means the same everywhere: it is not audio.
+  `audio::check` finds the first one, as an `audio::NotAudio` with its position, and `audio::MAX_SAMPLE` is the limit.
+  Everything that takes audio refuses it by that rule. Before, wake words, speech detection, transcription and WAV
+  files each did something else with such samples. `audio::to_pcm16` only converts, and still has a value for each.
+- `live::Dictation::push` has the new error `PushError::NotAudio`. The samples before the bad one are taken, and the
+  dictation ends there as interrupted. `feed` returns a `Result` and does the same. `run` refuses such audio before it
+  starts anything.
+- `transcribe::Cleaner::transcribe` has an error of its own, `transcribe::Error`: bad audio, or the error of the engine.
+- `vad::Error::Audio` and `vad::FrameError::Audio` say which sample it was. `wav::Writer::write_samples` refuses bad
+  samples instead of writing them as silence or full scale, and can go on after it.
+- `vad::FrameBuffer` holds any kind of sample, `f32` unless said otherwise.
+- `WakeWords::process` reports a `WordObservation::Chunk` at each hop, for each bad sample and for what is left before
+  one or at the end, so one call can give several.
   A bad sample no longer hides the scores of the good audio around it.
 - `Silero::file_fingerprint` returns a `vad::FileFingerprint`, no longer a `u64`. It and `Fingerprint` print as 16
   hexadecimal digits.
@@ -190,6 +204,8 @@ The three crates share one version. Before 1.0 the API can change in any release
   is gone is still tried every 2 seconds.
 - Ctrl+C no longer waits for a microphone that is being opened again. The sound server has 5 seconds for all of it,
   no longer for each step.
+- If the sound server sends numbers that cannot be sound, the recording ends as interrupted and the microphone is
+  opened again. A wake sound with such numbers is refused at the start.
 - The wake sound must be a regular file of at most 64 MiB.
 - Relative paths in the variables of PulseAudio are skipped, and a relative `PULSE_COOKIE` is an error. The variables
   are read once, but sockets and cookie files are tried again each time.

@@ -7,7 +7,10 @@ text while someone speaks. Use one part alone, or `live`, which runs them all fr
   dependency is [`roest-whisper`](https://crates.io/crates/roest-whisper), and only for
   `transcribe` and `live`.
 - You bring the audio. The crate opens no microphone and does not resample: everything takes
-  16 kHz mono `f32` samples from -1 to 1. `audio::from_pcm16` converts 16-bit samples.
+  16 kHz mono `f32` samples with a full scale of 1. `audio::from_pcm16` converts 16-bit samples. A
+  sample that is not finite, or is more than 100 times full scale, is refused by whatever takes audio,
+  and `audio::check` finds the first one. Another rate, or more channels than one, cannot be told
+  from the samples, so check that where you open the source.
 - You bring the models, see [below](#models). None are included and nothing is downloaded.
 
 It was made for [`roest-dictation`](https://crates.io/crates/roest-dictation), a program that
@@ -222,6 +225,7 @@ fn dictate(microphone: impl Iterator<Item = Vec<f32>>) -> Result<()> {
         match dictation.push(&chunk) {
             Ok(()) => {}
             Err(PushError::Overflow) => eprintln!("audio lost"),
+            Err(PushError::NotAudio(error)) => eprintln!("bad audio: {error}"),
             Err(PushError::Stopped) => break,
         }
     }
@@ -250,9 +254,12 @@ What to know when you build on it:
   waiting or the text is ready. It is never refused, and the dictation then ends as `Cancelled`. An
   `id` of another driver does nothing.
 - After `PushError::Overflow`, keep pushing new audio. After `PushError::Stopped`, stop.
+- After `PushError::NotAudio`, the samples before the bad one were taken and the rest was not. The audio
+  counts as interrupted there. If a microphone gives such samples, opening it again can help, since a
+  filter on the way may be stuck on them.
 - Call `Dictation::lost` when the microphone was interrupted. The dictation going on ends there and
-  keeps its text if there was enough speech in it. Consecutive losses, including overflow,
-  count as one gap with the first cause.
+  keeps its text if there was enough speech in it. Consecutive losses, including overflow and bad
+  samples, count as one gap with the first cause.
 - `Dictation::join` ends the input itself and waits until every dictation has ended.
 - To stop at once, drop the `Dictation`. What is not done is abandoned. Dropping waits for the
   driver's threads. To stop without waiting, or from another thread, take a `StopHandle` with

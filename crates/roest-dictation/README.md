@@ -171,7 +171,8 @@ If the microphone disappears, røst keeps the interrupted dictation only if the 
 already counted enough speech in one attempt (by default seven 32 ms frames). It tries to open the microphone
 again at once, and then every 2 seconds for as long as it is gone. A microphone that opens but gives no lasting
 sound is tried less and less often, at most 16 seconds apart. røst cannot hear the wake word until the log says
-"Waiting for the wake word" once more.
+"Waiting for the wake word" once more. If the sound server sends numbers that cannot be sound, røst treats that as
+an interruption too and opens the microphone again.
 
 Ctrl+C stops røst and drops the texts it has not started to type. A text that `ydotool` is already typing is
 finished first, so that you are not left with half of it. A second Ctrl+C exits at once, and `ydotool` can then
@@ -275,7 +276,8 @@ sound_volume = 1.0        # 0 to 1
 
 The sound can be WAV, MP3, Ogg Vorbis, FLAC, MP4 or AAC, in a regular file of at most 64 MiB. It
 must fit both limits after mixing to mono, 10 seconds and 1,920,000 samples. At 384 kHz that allows 5 seconds.
-The decoder skips damaged packets and logs them at debug level.
+The decoder skips damaged packets and logs them at debug level. røst does not start if the mix has numbers in it that
+cannot be sound.
 
 røst tries the speaker for the first time when it hears the wake word. The server must accept the file's sample rate.
 røst listens while the sound plays and skips a new sound if the previous one is still playing.

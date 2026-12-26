@@ -80,10 +80,54 @@ fn rest(stream: &mut AudioStream) -> (Vec<f32>, AudioError) {
     }
 }
 
+/// A sample that says where in the audio it belongs, within full scale.
+fn numbered(i: usize) -> f32 {
+    i as f32 / 4096.0
+}
+
+#[test]
+fn a_bad_sample_ends_the_capture_and_costs_no_audio_before_it() -> Result<()> {
+    let bad_samples = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::MAX,
+        101.0,
+        -32768.0,
+    ];
+    let whole = CHUNK_SAMPLES;
+    for (bad, at) in bad_samples
+        .into_iter()
+        .zip([0, 1, whole - 1, whole, whole + 1, 3 * whole + 7])
+    {
+        // Two frames and a part of one come first. Loud samples are still audio.
+        let before = 2 * whole + 100;
+        let mut sent: Vec<f32> = (0..before + at).map(numbered).collect();
+        sent[5] = 1.5;
+        sent[6] = -100.0;
+        let (mut stream, mut server) = stream()?;
+        server.send_audio(&sent[..before])?;
+        let last = [&sent[before..], &[bad, 0.5, 0.5]].concat();
+        server.send_audio(&last)?;
+        // Some of what follows can fail, once the capture has closed the connection.
+        server.send_audio(&[0.5; CHUNK_SAMPLES]).ok();
+        let (heard, why) = rest(&mut stream);
+        assert_eq!(heard, sent, "{bad} after {at}");
+        let AudioError::Lost(reason) = &why else {
+            panic!("expected lost capture, got {why:#}");
+        };
+        let found = reason.downcast_ref::<roest::audio::NotAudio>();
+        assert_eq!(found, Some(&roest::audio::NotAudio { at }));
+        let text = format!("{why:#}");
+        assert!(text.contains(&format!("sample {at} ")), "{text}");
+    }
+    Ok(())
+}
+
 #[test]
 fn audio_comes_whole_whatever_the_server_cuts_it_into() -> Result<()> {
     let (mut stream, mut server) = stream()?;
-    let sent: Vec<f32> = (0..2000).map(|i| i as f32).collect();
+    let sent: Vec<f32> = (0..2000).map(numbered).collect();
     let bytes: Vec<u8> = sent.iter().flat_map(|s| s.to_le_bytes()).collect();
     for part in bytes.chunks(777) {
         server.send_bytes(part)?;
@@ -340,14 +384,14 @@ fn audio_lost_under_load_ends_the_capture() -> Result<()> {
     let (mut stream, mut server) = stream()?;
     for i in 0..CHANNEL_CHUNKS + 20 {
         // Fails once the capture has ended and closed the connection.
-        if server.send_audio(&[i as f32; CHUNK_SAMPLES]).is_err() {
+        if server.send_audio(&[numbered(i); CHUNK_SAMPLES]).is_err() {
             break;
         }
     }
     wait_for_end(&stream)?;
     let (heard, why) = rest(&mut stream);
     let expected: Vec<f32> = (0..CHANNEL_CHUNKS)
-        .flat_map(|i| [i as f32; CHUNK_SAMPLES])
+        .flat_map(|i| [numbered(i); CHUNK_SAMPLES])
         .collect();
     assert!(heard == expected, "{} samples", heard.len());
     assert!(matches!(why, AudioError::TooSlow), "{why}");

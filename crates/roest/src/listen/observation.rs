@@ -12,8 +12,8 @@ pub struct Classification {
 }
 
 /// All word diagnostics for one stretch of audio. It ends where the front end
-/// has heard enough for its next result, at a sample it cannot take, or with the
-/// audio of the call, so one call can give several. Add up `samples` for a length.
+/// has heard enough for its next result or with the audio of the call. A sample that is
+/// not audio is a stretch of its own. So one call can give several. Add up `samples` for a length.
 #[derive(Debug, Clone, Copy)]
 pub enum WordObservation<'a> {
     /// The next audio does not follow the last.
@@ -22,6 +22,7 @@ pub enum WordObservation<'a> {
     /// clears only its own window. A warming window has no result yet.
     Chunk {
         samples: usize,
+        /// Zero for a sample that is not audio.
         peak: f32,
         classifications: Result<&'a [Classification], &'a Error>,
     },

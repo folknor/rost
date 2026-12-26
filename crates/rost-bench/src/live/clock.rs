@@ -110,7 +110,7 @@ pub(super) fn replay(
             if ClockTime::of_audio(next) > clock.now() {
                 break;
             }
-            pushed += dictation.feed(&samples[pushed..next]);
+            pushed += dictation.feed(&samples[pushed..next])?;
             ensure!(pushed == next, "driver stopped after {pushed} samples");
             if pushed == samples.len() {
                 dictation.end_of_input();

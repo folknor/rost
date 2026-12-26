@@ -267,13 +267,26 @@ fn scaled(
     ))
 }
 
+/// A sample as everything in this crate that looks at sound hears it. There is no full scale: the
+/// spectrogram and the search for pauses compare parts of a clip with each other. So every finite
+/// sample is sound, and one that is not finite counts as zero.
+///
+/// The number is an `f64` since the square of an `f32` can overflow one, and a sum of them.
+pub(crate) fn heard(sample: f32) -> f64 {
+    if sample.is_finite() {
+        f64::from(sample)
+    } else {
+        0.0
+    }
+}
+
 /// The samples frame `frame` sees. Before the clip they are its mirror image, without repeating the
 /// first sample. After it they are zeros, also in the mirror image of a very short clip.
 fn window_of(samples: &[f32], frame: usize) -> [f64; FFT_SIZE] {
     let start = frame * SAMPLES_PER_FRAME;
     std::array::from_fn(|i| {
         let sample = samples.get((start + i).abs_diff(HALF)).copied();
-        f64::from(sample.filter(|x| x.is_finite()).unwrap_or(0.0))
+        sample.map_or(0.0, heard)
     })
 }
 

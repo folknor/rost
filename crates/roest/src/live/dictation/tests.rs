@@ -198,9 +198,10 @@ fn a_failed_job_reports_its_cause_and_what_it_was_for() {
 
 fn assert_stopped(mut driver: Dictation, message: &str, stop: impl FnOnce(Dictation)) {
     assert!(driver.stopped());
-    assert_eq!(driver.feed(&[0.0]), 0);
+    // A stopped driver does not even look at the audio.
+    assert_eq!(driver.feed(&[f32::NAN]), Ok(0));
     assert!(driver.control.stopped());
-    assert_eq!(driver.push(&[0.0]), Err(PushError::Stopped));
+    assert_eq!(driver.push(&[f32::NAN]), Err(PushError::Stopped));
     assert_eq!(driver.push(&[]), Err(PushError::Stopped));
     let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| stop(driver)))
         .expect_err("original panic");
@@ -334,7 +335,7 @@ fn a_run_gives_every_update_until_it_is_told_to_stop() {
                 &updates,
                 thread,
                 |driver| {
-                    driver.feed(&[0.0; 20 * FRAME_SAMPLES]);
+                    driver.feed(&[0.0; 20 * FRAME_SAMPLES]).expect("audio");
                 },
                 |update| {
                     all.push(update);
@@ -387,7 +388,7 @@ fn a_feeder_that_fails_never_leaves_the_reader_waiting() {
             &updates,
             thread,
             |driver| {
-                driver.feed(&[0.0; 20 * FRAME_SAMPLES]);
+                driver.feed(&[0.0; 20 * FRAME_SAMPLES]).expect("audio");
                 panic!("feeder failed");
             },
             |_| ControlFlow::Continue(()),
@@ -600,11 +601,204 @@ fn stalled_owner_has_room_for_every_gap_and_the_end() {
 fn file_feed_counts_the_short_last_chunk() {
     let (mut driver, updates) = driver(speech(), |job| job.failed());
     let samples = vec![0.0; AUDIO_BUDGET + 1];
-    assert_eq!(driver.feed(&samples), samples.len());
+    assert_eq!(driver.feed(&samples), Ok(samples.len()));
     driver.end_of_input();
-    assert_eq!(driver.feed(&samples), 0);
+    assert_eq!(driver.feed(&samples), Ok(0));
     drain(&updates);
     driver.join();
+}
+
+/// The number of samples in each chunk that waits, or the gap between two.
+fn waiting(by_hand: &ByHand) -> Vec<Result<usize, Lost>> {
+    let messages = by_hand.messages.try_iter();
+    messages
+        .map(|message| match message {
+            Message::Audio(audio) => Ok(audio.len()),
+            Message::Lost(reason) => Err(reason),
+            Message::EndOfInput => Err(Lost::EndOfInput),
+            Message::Look => panic!("nothing was cancelled"),
+        })
+        .collect()
+}
+
+#[test]
+fn the_audio_ends_at_a_bad_sample_wherever_it_is() {
+    let gap = Err(Lost::Interrupted);
+    for bad in audio::values::NOT_AUDIO {
+        let mut by_hand = ByHand::new(speech());
+        let driver = &mut by_hand.handle;
+        driver.push(&audio::values::AUDIO).expect("audio");
+        // Three bad samples with nothing between them are one gap.
+        let refused = |at| Err(PushError::NotAudio(NotAudio { at }));
+        assert_eq!(driver.push(&[0.0, 0.0, bad]), refused(2));
+        assert_eq!(driver.push(&[bad, 0.0]), refused(0));
+        driver.push(&[]).expect("nothing");
+        assert_eq!(driver.push(&[bad]), refused(0));
+        // In the second chunk that a feeder makes of it.
+        let mut long = vec![0.0; SAMPLE_RATE + 9];
+        long[SAMPLE_RATE + 7] = bad;
+        let at = SAMPLE_RATE + 7;
+        assert_eq!(driver.feed(&long), Err(NotAudio { at }));
+        // The first reason stands until more audio is taken.
+        let mut oversized = vec![0.0; AUDIO_BUDGET + 2];
+        oversized[AUDIO_BUDGET + 1] = bad;
+        assert_eq!(driver.push(&oversized), Err(PushError::Overflow));
+        let charged = SAMPLE_RATE + 3 * MIN_CHARGE;
+        assert_eq!(driver.queued.load(Ordering::SeqCst), charged);
+        driver.end_of_input();
+        assert_eq!(driver.push(&[bad]), Err(PushError::Stopped));
+        assert_eq!(driver.feed(&[bad]), Ok(0));
+        let expected = [
+            Ok(audio::values::AUDIO.len()),
+            Ok(2),
+            gap,
+            Ok(SAMPLE_RATE),
+            Ok(7),
+            gap,
+            Err(Lost::EndOfInput),
+        ];
+        assert_eq!(waiting(&by_hand), expected);
+    }
+
+    let mut by_hand = ByHand::new(speech());
+    let mut oversized = vec![0.0; AUDIO_BUDGET + 1];
+    assert_eq!(by_hand.handle.push(&oversized), Err(PushError::Overflow));
+    assert!(by_hand.handle.push(&[f32::NAN]).is_err());
+    assert_eq!(waiting(&by_hand), [Err(Lost::Overflow)]);
+
+    // Room is needed only for what comes before it, also in a queue that is full.
+    let mut by_hand = ByHand::new(speech());
+    let driver = &mut by_hand.handle;
+    driver
+        .push(&oversized[..AUDIO_BUDGET - FRAME_SAMPLES])
+        .expect("audio");
+    oversized[FRAME_SAMPLES] = f32::NAN;
+    let at = FRAME_SAMPLES;
+    let refused = |at| Err(PushError::NotAudio(NotAudio { at }));
+    assert_eq!(driver.push(&oversized), refused(at));
+    assert_eq!(driver.push(&oversized), Err(PushError::Overflow));
+    assert_eq!(driver.push(&oversized[at..]), refused(0));
+    assert_eq!(driver.feed(&oversized[at..]), Err(NotAudio { at: 0 }));
+    let expected = [Ok(AUDIO_BUDGET - at), Ok(at), gap];
+    assert_eq!(waiting(&by_hand), expected);
+}
+
+/// Loud samples included, which stay as they are.
+#[test]
+fn speech_before_a_bad_sample_is_kept_whole_however_the_audio_is_divided() {
+    const TAIL: usize = 7;
+    let mut audio = vec![0.25; 20 * FRAME_SAMPLES + TAIL];
+    audio[2 * FRAME_SAMPLES..][..4].copy_from_slice(&[1.5, -2.0, 100.0, -100.0]);
+    // The first frame has the wake word.
+    let said = audio[FRAME_SAMPLES..].to_vec();
+    audio.extend([101.0, 0.5]);
+    for size in [160, FRAME_SAMPLES, 1000, audio.len()] {
+        let mut by_hand = ByHand::new(speech());
+        by_hand.owner.live = LiveListener::new(speech(), None);
+        let (jobs, work) = mpsc::sync_channel::<Job>(1);
+        for chunk in audio.chunks(size) {
+            let refused = by_hand.handle.push(chunk).is_err();
+            by_hand.handle_all(&jobs);
+            if refused {
+                break;
+            }
+        }
+        let all = by_hand.sent();
+        assert!(
+            matches!(
+                all.as_slice(),
+                [
+                    Update::Started { .. },
+                    Update::Ended {
+                        reason: Kept::AudioLost(Lost::Interrupted),
+                        ..
+                    }
+                ]
+            ),
+            "{size}: {all:?}"
+        );
+        assert_eq!(work.try_recv().expect("the final").samples(), said);
+    }
+}
+
+/// What was said decides, not where the caller divides the audio.
+#[test]
+fn words_right_before_a_bad_sample_count_however_the_audio_is_divided() {
+    for submit in [true, false] {
+        for size in [1, FRAME_SAMPLES, 2 * FRAME_SAMPLES, 2 * FRAME_SAMPLES + 1] {
+            let mut by_hand = ByHand::new(Listener::scripted(
+                {
+                    let mut frame = 0;
+                    let script = wake_then(submit);
+                    move || {
+                        frame += 1;
+                        script(frame)
+                    }
+                },
+                EndpointOptions::default(),
+            ));
+            let (jobs, _work) = mpsc::sync_channel(1);
+            let mut audio = vec![0.0; 2 * FRAME_SAMPLES];
+            audio.push(f32::NAN);
+            for chunk in audio.chunks(size) {
+                let refused = by_hand.handle.push(chunk).is_err();
+                assert_eq!(refused, chunk.iter().any(|x| x.is_nan()));
+                by_hand.handle_all(&jobs);
+            }
+            let all = by_hand.sent();
+            let kept = matches!(
+                all.as_slice(),
+                [
+                    Update::Started { .. },
+                    Update::Ended {
+                        reason: Kept::SubmitWord { .. },
+                        ..
+                    },
+                    Update::Done { .. }
+                ]
+            );
+            let cancelled = matches!(
+                all.as_slice(),
+                [
+                    Update::Started { .. },
+                    Update::Abandoned {
+                        reason: Dropped::CancelWord,
+                        ..
+                    }
+                ]
+            );
+            assert_eq!((kept, cancelled), (submit, !submit), "{size}: {all:?}");
+        }
+    }
+}
+
+#[test]
+fn a_run_refuses_bad_audio_before_it_starts_unless_it_was_stopped() {
+    let run = |settings: Settings, samples: &[f32]| {
+        let started = std::cell::Cell::new(false);
+        let control = Arc::clone(&settings.control);
+        let begin = || {
+            started.set(true);
+            Ok(start(speech(), settings, |job| job.failed()))
+        };
+        let result = Dictation::run_from(&control, begin, samples, |_| ControlFlow::Continue(()));
+        (started.get(), result)
+    };
+    for bad in audio::values::NOT_AUDIO {
+        let (started, result) = run(Settings::default(), &[0.0, bad]);
+        assert!(!started);
+        let error = result.expect_err("not audio");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let cause = error.get_ref().and_then(|e| e.downcast_ref::<NotAudio>());
+        assert_eq!(cause, Some(&NotAudio { at: 1 }));
+    }
+    let (started, result) = run(Settings::default(), &audio::values::AUDIO);
+    assert!(started && result.is_ok());
+
+    let settings = Settings::default();
+    settings.stop_handle().stop();
+    let (started, result) = run(settings, &[f32::NAN]);
+    assert!(started && result.is_ok());
 }
 
 #[test]
@@ -614,7 +808,7 @@ fn detector_failures_share_the_diagnostic_limit() {
     let dropped = AtomicUsize::new(0);
     let event = Diagnostic::VadFailed {
         at: crate::audio::StreamPosition::START + FRAME_SAMPLES,
-        error: crate::vad::FrameError::Audio,
+        error: crate::vad::FrameError::Diverged,
     };
     report(&channel, &dropped, event.clone());
     report(&channel, &dropped, event);
@@ -838,7 +1032,7 @@ fn a_stop_wakes_a_feeder_that_waits_for_room() {
     let queued = Arc::clone(&driver.queued);
     let samples = vec![0.0; 2 * AUDIO_BUDGET];
     let feeding = std::thread::spawn(move || {
-        let accepted = driver.feed(&samples);
+        let accepted = driver.feed(&samples).expect("audio");
         (driver, accepted)
     });
     let id = end.recv_timeout(Duration::from_secs(5)).expect("id");
@@ -862,7 +1056,7 @@ fn a_reader_that_panics_stops_the_feeder() {
             thread,
             |driver| {
                 // Only a stop ends this.
-                while driver.feed(&[0.0; SAMPLE_RATE]) > 0 {}
+                while driver.feed(&[0.0; SAMPLE_RATE]).expect("audio") > 0 {}
             },
             |_| panic!("reader failed"),
         )
@@ -886,7 +1080,7 @@ fn a_run_is_stopped_from_another_thread_between_updates() {
             &updates,
             thread,
             |driver| {
-                driver.feed(&[0.0; 20 * FRAME_SAMPLES]);
+                driver.feed(&[0.0; 20 * FRAME_SAMPLES]).expect("audio");
             },
             |update| {
                 all.push(update);
@@ -1218,7 +1412,8 @@ fn the_mailbox_has_exactly_the_room_that_is_reserved() {
         messages,
         updates: _updates,
     } = ByHand::new(speech());
-    owner.live.process(&[0.0; 20 * FRAME_SAMPLES], |_| {});
+    let audio = audio::samples(&[0.0; 20 * FRAME_SAMPLES]);
+    owner.live.process(&audio, |_| {});
     let id = owner.live.active().expect("recording");
     let job = owner.live.job().expect("preview");
     handle.lost();

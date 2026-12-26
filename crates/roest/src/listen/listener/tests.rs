@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use super::*;
+use crate::audio::samples;
 use crate::vad::Frames;
 
 const WAKE: Heard = Heard {
@@ -88,7 +89,7 @@ fn simultaneous_words_take_precedence_over_the_endpoint() {
     let listener = Listener::scripted(move || input.next().expect("frame"), endpoint());
     let mut log = Log::default();
     let mut listening = Listening::new(listener);
-    listening.process(&[0.0; 5 * FRAME_SAMPLES], &mut log);
+    listening.process(&samples(&[0.0; 5 * FRAME_SAMPLES]), &mut log);
     assert_eq!(log.starts, [1, 2]);
     assert_eq!(
         log.ends,
@@ -116,7 +117,7 @@ fn faults_and_audio_loss_keep_only_qualified_speech_after_a_wake() {
             let mut listening = Listening::new(listener);
             let mut log = Log::default();
             let frames = if fault { 70 } else { 2 };
-            listening.process(&vec![0.0; frames * FRAME_SAMPLES], &mut log);
+            listening.process(&samples(&vec![0.0; frames * FRAME_SAMPLES]), &mut log);
             listening.lost(Lost::Interrupted, &mut log);
             let expected = match (qualified, fault) {
                 (true, true) => Ok(Kept::VadFault),
@@ -140,7 +141,7 @@ fn whole_input_starts_on_the_first_sample_and_keeps_a_partial_frame_once() {
     let mut log = Log::default();
     listening.process(&[], &mut log);
     assert!(log.starts.is_empty());
-    listening.process(&[0.2; 5], &mut log);
+    listening.process(&samples(&[0.2; 5]), &mut log);
     assert!(listening.active().is_some());
     listening.lost(Lost::EndOfInput, &mut log);
     listening.lost(Lost::EndOfInput, &mut log);
@@ -164,9 +165,10 @@ struct LastWord {
 }
 
 impl FrameSource for LastWord {
-    fn words(&mut self, audio: &[f32], at: StreamPosition, _: &mut Observer) -> Heard {
+    fn words(&mut self, audio: &[Sample], at: StreamPosition, _: &mut Observer) -> Heard {
         assert!(!audio.is_empty());
-        assert!(audio.iter().all(|s| s.to_bits() == 0.5_f32.to_bits()));
+        let half = 0.5_f32.to_bits();
+        assert!(audio.iter().all(|s| s.get().to_bits() == half));
         let start = self.samples;
         self.samples += audio.len();
         assert_eq!(at, StreamPosition::START + self.samples);
@@ -212,7 +214,7 @@ fn last_word(wake_at: Option<usize>, word: Heard, samples: usize, reason: Lost) 
 fn last_word_checked(
     wake_at: Option<usize>,
     word: Heard,
-    samples: usize,
+    len: usize,
     reason: Lost,
     alone: Result<(), WordKept>,
 ) -> Log {
@@ -220,16 +222,16 @@ fn last_word_checked(
         wake_at,
         word,
         samples: 0,
-        expected: samples,
+        expected: len,
         alone,
     };
     let listener = Listener::from_source(Mode::Wake(endpoint()), source, true);
     let mut listening = Listening::new(listener);
     let mut log = Log::default();
-    for chunk in vec![0.5; samples].chunks(160) {
+    for chunk in samples(&vec![0.5; len]).chunks(160) {
         listening.process(chunk, &mut log);
     }
-    if samples.is_multiple_of(FRAME_SAMPLES) {
+    if len.is_multiple_of(FRAME_SAMPLES) {
         assert_eq!(log.ends.len(), 1);
     }
     listening.lost(reason, &mut log);
@@ -300,7 +302,7 @@ fn a_submit_word_is_reported_between_the_reset_and_the_end() {
     );
     let mut listening = Listening::new(listener);
     let mut log = Log::default();
-    listening.process(&vec![0.5; RISE], &mut log);
+    listening.process(&samples(&vec![0.5; RISE]), &mut log);
     listening.lost(Lost::EndOfInput, &mut log);
 
     let end = RISE - JUST_BEFORE_RISE.next_multiple_of(FRAME_SAMPLES);
@@ -359,7 +361,7 @@ fn commands_and_limit_use_the_last_whole_frame_before_loss() {
             let listener = Listener::scripted(move || input.next().expect("frame"), policy);
             let mut listening = Listening::new(listener);
             let mut log = Log::default();
-            listening.process(&[0.0; 3 * FRAME_SAMPLES], &mut log);
+            listening.process(&samples(&[0.0; 3 * FRAME_SAMPLES]), &mut log);
             listening.lost(Lost::Interrupted, &mut log);
             assert_eq!(log.ends, [(1, expected)]);
         }
@@ -371,7 +373,7 @@ fn cancellation_is_local_to_each_listener() {
     let start = || {
         let listener = Listener::scripted(|| (WAKE, QUIET), endpoint());
         let mut listening = Listening::new(listener);
-        listening.process(&[0.0; FRAME_SAMPLES], &mut Log::default());
+        listening.process(&samples(&[0.0; FRAME_SAMPLES]), &mut Log::default());
         let id = listening.active().expect("recording");
         (listening, id)
     };

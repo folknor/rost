@@ -25,13 +25,13 @@ hand. `Frames` of `roest` are detector frames of 32 ms, and those of
 |---|---|---|---|
 | `SAMPLE_RATE` | `16_000` | `roest/src/audio.rs` | Samples per second everywhere |
 | `PCM16_FULL_SCALE` | `-(i16::MIN as f32)` | `roest/src/audio.rs` | The 16-bit value of full scale, 32768 |
+| `MAX_SAMPLE` | `100.0` | `roest/src/audio.rs` | Largest sample magnitude that counts as audio, from the microphone, in the wake sound once it is mono, and in what a program gives `roest`. The engine has no limit |
 | `DEFAULT_SAMPLES` | `(512 << 20) / size_of::<f32>()` | `roest/src/wav/reader.rs` | Most samples read from a WAV file unless the caller gives a limit |
 | `MAX_BYTES` | `16 << 20` | `roest/src/onnx/mod.rs` | Bytes in a wake word or Silero model file |
 | `MAX_RANK` | `32` | `roest/src/onnx/mod.rs` | Dimensions of a tensor in one |
 | `MAX_DEPTH` | `32` | `roest/src/onnx/graph.rs` | How deep its graphs can be nested |
 | `FRAME_SAMPLES` | `512` | `roest/src/vad/mod.rs` | Samples per detector frame |
 | `CONTEXT` | `64` | `roest/src/vad/network.rs` | Samples of the frame before that Silero sees |
-| `MAX_SAMPLE` | `100.0` | `roest/src/vad/silero.rs` | Largest sample magnitude Silero is given |
 | `MIN_PAUSE` | `Frames::new(3)` | `roest/src/vad/policy/cut.rs` | Shortest pause to cut at |
 | `MAX_ATTEMPT_GAP` | `Frames::floor(Duration::from_millis(320))` | `roest/src/vad/policy/attempt.rs` | Longest gap inside one attempt to speak |
 | `VAD_FAILURE_LIMIT` | `Frames::floor(Duration::from_secs(2))` | `roest/src/vad/policy/endpoint.rs` | Failed frames since the last speech that end a recording |

@@ -94,7 +94,8 @@ const CHANNEL_CHUNKS: usize = (8 * crate::SAMPLE_RATE)
 
 /// Captures from the microphone and provides 16kHz mono f32 chunks.
 ///
-/// Between errors or calls to `reopen`, `recv` delivers contiguous audio.
+/// Between errors or calls to `reopen`, `recv` delivers contiguous audio, in which
+/// every sample is audio by [`roest::audio::check`].
 /// An interruption is reported before any audio from after the gap.
 pub struct AudioStream {
     input: DeviceChoice,
@@ -369,7 +370,11 @@ fn read_audio(
         if watchdog.expired(now) {
             break AudioError::TimedOut(watchdog.timeout);
         }
-        let mut rest = audio.as_slice();
+        // Where such a sample is, there was sound that nobody has, so it is a gap like any other.
+        // Silence in its place would pass for a working microphone, and if a filter of the server
+        // is stuck on it, only opening the stream again can help.
+        let bad = roest::audio::check(&audio).err();
+        let mut rest = &audio[..bad.map_or(audio.len(), |bad| bad.at)];
         let mut prior = frames.tail().len();
         while let Some(frame) = frames.next(&mut rest) {
             match sender.try_send(frame.to_vec()) {
@@ -385,6 +390,10 @@ fn read_audio(
                     return (rejected, AudioError::TooSlow);
                 }
             }
+        }
+        if let Some(bad) = bad {
+            let error = anyhow::Error::new(bad);
+            break lost(error.context("The sound server sent something else than sound"));
         }
     };
     (frames.tail().to_vec(), gap)

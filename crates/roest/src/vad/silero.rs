@@ -4,15 +4,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::Probability;
+use crate::audio;
 use crate::vad::network::{Network, State};
 use crate::vad::{
     ClipOptions, Error, FRAME_SAMPLES, Fingerprint, FrameBuffer, FrameError, ModelError, Score,
     file, policy,
 };
-
-/// No audio with a full scale of 1 has samples beyond this. Far beyond it the network's numbers
-/// overflow. Loud audio in whole numbers of 16 bits, not scaled down, also ends up here.
-const MAX_SAMPLE: f32 = 100.0;
 
 /// FNV-1a over every byte of an ONNX file, including the trained weights.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,18 +98,19 @@ impl Silero {
     }
 
     fn map_frames<T>(&self, clip: &[f32], map: fn(Probability) -> T) -> Result<Vec<T>, FrameError> {
+        audio::check(clip).map_err(FrameError::Audio)?;
         let mut stream = self.stream();
         let mut samples = clip;
         let mut frames = FrameBuffer::default();
         let mut probabilities = Vec::with_capacity(clip.len().div_ceil(FRAME_SAMPLES));
         while let Some(frame) = frames.next(&mut samples) {
-            probabilities.push(map(stream.push(frame)?));
+            probabilities.push(map(stream.score(frame)?));
         }
         let rest = frames.tail();
         if !rest.is_empty() {
             let mut last = [0.0; FRAME_SAMPLES];
             last[..rest.len()].copy_from_slice(rest);
-            probabilities.push(map(stream.push(&last)?));
+            probabilities.push(map(stream.score(&last)?));
         }
         Ok(probabilities)
     }
@@ -152,13 +150,25 @@ impl Stream {
     ///
     /// On an error it forgets the earlier audio, so that one bad frame cannot spoil the later ones.
     pub fn push(&mut self, frame: &[f32; FRAME_SAMPLES]) -> Result<Probability, FrameError> {
-        // Not a number is not in any range.
-        let is_audio = frame.iter().all(|s| (-MAX_SAMPLE..=MAX_SAMPLE).contains(s));
-        let result = if is_audio {
-            self.network.run(&mut self.state, frame)
-        } else {
-            Err(FrameError::Audio)
-        };
+        if let Err(bad) = audio::check(frame) {
+            self.reset();
+            return Err(FrameError::Audio(bad));
+        }
+        self.score(frame)
+    }
+
+    /// [`Self::push`] for a frame that was checked when it came in.
+    #[cfg(feature = "live")]
+    pub(crate) fn push_samples(
+        &mut self,
+        frame: &[audio::Sample; FRAME_SAMPLES],
+    ) -> Result<Probability, FrameError> {
+        self.score(&frame.map(audio::Sample::get))
+    }
+
+    /// Only for samples that are audio.
+    fn score(&mut self, frame: &[f32; FRAME_SAMPLES]) -> Result<Probability, FrameError> {
+        let result = self.network.run(&mut self.state, frame);
         if result.is_err() {
             self.reset();
         }
@@ -180,6 +190,7 @@ impl fmt::Debug for Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::NotAudio;
 
     fn model() -> Vec<u8> {
         let dir = crate::fixtures::model_dir("ROST_TEST_VAD_MODEL_DIR", "vad");
@@ -341,11 +352,19 @@ mod tests {
         for (i, frame) in signal.as_chunks().0.iter().enumerate() {
             assert_eq!(one.push(frame).ok().map(Probability::get), Some(alone[i]));
             if i == 7 {
-                for bad in [f32::NAN, f32::INFINITY, -32768.0] {
+                for bad in audio::values::NOT_AUDIO {
+                    // Each in a stream of its own, which has heard as much as the second.
+                    let mut warm = two.clone();
                     let mut frame = *frame;
                     frame[300] = bad;
-                    assert!(matches!(two.push(&frame), Err(FrameError::Audio)));
+                    let expected = FrameError::Audio(NotAudio { at: 300 });
+                    assert_eq!(warm.push(&frame).err(), Some(expected));
+                    let fresh = warm.push(&signal.as_chunks().0[0]);
+                    assert_eq!(fresh.ok().map(Probability::get), Some(alone[0]), "{bad}");
                 }
+                let mut frame = *frame;
+                frame[300] = f32::NAN;
+                assert!(two.push(&frame).is_err());
             }
             // From frame 8 the second has heard nothing before, so it is at the start of the signal.
             let frame = &signal.as_chunks().0[if i < 8 { i } else { i - 8 }];
@@ -361,5 +380,23 @@ mod tests {
         let mut filled = signal[..1000].to_vec();
         filled.resize(1024, 0.0);
         assert_eq!(Some(short), silero.probabilities(&filled).ok());
+        // In a clip the position counts from its start, also in the last frame.
+        for at in [0, 1023, 1030] {
+            let mut clip = signal[..1031].to_vec();
+            clip[at] = f32::NAN;
+            assert!(matches!(silero.probabilities(&clip), Err(Error::Audio(bad)) if bad.at == at));
+            assert!(
+                matches!(silero.speech(&clip, &options), Err(Error::Audio(bad)) if bad.at == at)
+            );
+        }
+        assert!(silero.probabilities(&audio::values::AUDIO).is_ok());
+        // The network hears audio past full scale as it is.
+        let loud: Vec<_> = signal.iter().map(|x| x * 20.0).collect();
+        let clipped: Vec<_> = loud.iter().map(|x| x.clamp(-1.0, 1.0)).collect();
+        assert_ne!(loud, clipped);
+        assert_ne!(
+            silero.probabilities(&loud).expect("loud"),
+            silero.probabilities(&clipped).expect("clipped")
+        );
     }
 }

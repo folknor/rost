@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use super::*;
+use crate::audio::samples;
 use crate::listen::Heard;
 use crate::live::PreviewPolicy;
 use crate::vad::{EndpointOptions, FRAME_SAMPLES, Score, Threshold};
@@ -39,6 +40,11 @@ fn frames(range: &Range<usize>) -> String {
         range.start / FRAME_SAMPLES,
         range.end / FRAME_SAMPLES
     )
+}
+
+/// The sample that stands for the number of a frame. Even a long recording stays within full scale.
+fn numbered(frame: usize) -> f32 {
+    frame as f32 / 4096.0
 }
 
 /// The final text, with failed pieces marked.
@@ -84,7 +90,7 @@ impl Script {
     fn frame(&mut self, score: Score, heard: Heard) {
         self.scores.send((heard, score)).expect("listener");
         self.live
-            .process(&[self.frames as f32; FRAME_SAMPLES], |event| {
+            .process(&samples(&[numbered(self.frames); FRAME_SAMPLES]), |event| {
                 self.events.push(event);
             });
         self.frames += 1;
@@ -97,8 +103,8 @@ impl Script {
     }
 
     fn lost(&mut self, tail: usize) {
-        self.live
-            .process(&vec![self.frames as f32; tail], |_| panic!("partial frame"));
+        let tail = samples(&vec![numbered(self.frames); tail]);
+        self.live.process(&tail, |_| panic!("partial frame"));
         self.events.extend(self.live.audio_lost(Lost::Interrupted));
     }
 
@@ -111,7 +117,7 @@ impl Script {
                 break;
             }
             // Every sample holds the number of its frame.
-            let expected: Vec<f32> = job.range().map(|i| (i / FRAME_SAMPLES) as f32).collect();
+            let expected: Vec<f32> = job.range().map(|i| numbered(i / FRAME_SAMPLES)).collect();
             assert_eq!(job.samples(), expected);
             let text = frames(&job.range());
             self.live.complete(job.answer(text));
@@ -528,10 +534,10 @@ fn the_public_loop_divides_chunked_audio_and_keeps_the_tail_at_a_loss() {
 
     // Every sample holds the number of its frame, the wake frame being 0.
     let audio: Vec<f32> = (0..(1 + spoken) * FRAME_SAMPLES + TAIL)
-        .map(|i| (i / FRAME_SAMPLES) as f32)
+        .map(|i| numbered(i / FRAME_SAMPLES))
         .collect();
     let mut events = Vec::new();
-    for chunk in audio.chunks(333) {
+    for chunk in samples(&audio).chunks(333) {
         live.process(chunk, |event| events.push(event));
     }
     let id = live.active().expect("first dictation");

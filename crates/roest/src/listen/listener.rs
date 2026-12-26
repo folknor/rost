@@ -1,4 +1,4 @@
-use crate::audio::StreamPosition;
+use crate::audio::{Sample, StreamPosition};
 
 use super::recording::{LastSaid, Progress, Recording};
 use super::words::Detectors;
@@ -35,10 +35,10 @@ pub(crate) trait RecordingHook {
 }
 
 type Observer = dyn FnMut(StreamPosition, Observation<'_>) + Send;
-type Frame = [f32; FRAME_SAMPLES];
+type Frame = [Sample; FRAME_SAMPLES];
 
 trait FrameSource: Send {
-    fn words(&mut self, audio: &[f32], at: StreamPosition, observe: &mut Observer) -> Heard;
+    fn words(&mut self, audio: &[Sample], at: StreamPosition, observe: &mut Observer) -> Heard;
 
     fn frame(
         &mut self,
@@ -61,7 +61,7 @@ struct Models {
 }
 
 impl FrameSource for Models {
-    fn words(&mut self, audio: &[f32], at: StreamPosition, observe: &mut Observer) -> Heard {
+    fn words(&mut self, audio: &[Sample], at: StreamPosition, observe: &mut Observer) -> Heard {
         self.words.as_mut().map_or_else(Heard::default, |words| {
             words.hear(audio, at, |pos, words| {
                 observe(pos, Observation::Words(words));
@@ -84,7 +84,7 @@ impl FrameSource for Models {
             }
             return (heard, Score::Failed);
         };
-        let result = self.vad.push(frame);
+        let result = self.vad.push_samples(frame);
         observe(at, Observation::Vad { id, result });
         (heard, result.map_or(Score::Failed, Score::Heard))
     }
@@ -202,7 +202,7 @@ impl<F: FnMut() -> (Heard, Score) + Send> FrameSource for F {
     }
 
     // These scripts supply one result per whole frame only.
-    fn words(&mut self, _: &[f32], _: StreamPosition, _: &mut Observer) -> Heard {
+    fn words(&mut self, _: &[Sample], _: StreamPosition, _: &mut Observer) -> Heard {
         Heard::default()
     }
 
@@ -226,7 +226,7 @@ struct Active<T> {
 /// The single owner of the active recording and its identity.
 pub(crate) struct Listening<T> {
     listener: Listener,
-    partial: FrameBuffer,
+    partial: FrameBuffer<Sample>,
     position: StreamPosition,
     last_id: Option<DictationId>,
     active: Option<Active<T>>,
@@ -274,7 +274,7 @@ impl<T> Listening<T> {
         });
     }
 
-    pub fn process(&mut self, mut audio: &[f32], hook: &mut impl RecordingHook<State = T>) {
+    pub fn process(&mut self, mut audio: &[Sample], hook: &mut impl RecordingHook<State = T>) {
         if let Mode::Whole(threshold) = self.listener.mode
             && self.position == StreamPosition::START
             && !audio.is_empty()
@@ -317,7 +317,10 @@ impl<T> Listening<T> {
         };
         let source = &mut self.listener.source;
         let alone = |said: &LastSaid| source.submit_alone(said);
-        match active.recording.advance(frame, score, heard, alone) {
+        // From here on the samples are only kept and cut, never judged. The engine that gets them
+        // takes plain numbers, and the check of a submit word goes through an entrance again.
+        let frame = frame.map(Sample::get);
+        match active.recording.advance(&frame, score, heard, alone) {
             Progress::Continued(cut) => {
                 if cut.as_ref().is_some_and(|piece| piece.kind == Seal::Forced) {
                     (self.listener.observer)(at, Observation::ForcedCut { id: active.id });
@@ -338,17 +341,18 @@ impl<T> Listening<T> {
     pub fn lost(&mut self, reason: Lost, hook: &mut impl RecordingHook<State = T>) {
         let whole = matches!(self.listener.mode, Mode::Whole(_));
         let partial = std::mem::take(&mut self.partial);
-        let tail = partial.tail();
+        let samples = partial.tail();
+        let tail: Vec<f32> = samples.iter().copied().map(Sample::get).collect();
         let mut command = None;
         if !whole {
             if !tail.is_empty() {
                 let at = self.position;
                 let source = &mut self.listener.source;
-                let heard = source.words(tail, at, &mut *self.listener.observer);
+                let heard = source.words(samples, at, &mut *self.listener.observer);
                 // Before the reset, while the words know where one was heard.
                 command = self.active.as_mut().and_then(|active| {
                     let alone = |said: &LastSaid| source.submit_alone(said);
-                    active.recording.command(heard, tail, alone)
+                    active.recording.command(heard, &tail, alone)
                 });
             }
             self.listener.source.reset();
@@ -362,7 +366,7 @@ impl<T> Listening<T> {
             } else {
                 Err(Dropped::AudioLost(reason))
             };
-            self.end(active, self.position, tail, outcome, hook);
+            self.end(active, self.position, &tail, outcome, hook);
         }
     }
 

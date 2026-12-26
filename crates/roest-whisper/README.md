@@ -73,6 +73,9 @@ fn main() -> roest_whisper::Result<()> {
 
 `Language::from_code` takes Whisper's code for any other language, such as `de`.
 
+Samples are normally from -1 to 1, but the engine has no full scale and refuses none. Louder audio is heard as
+it is, and a sample that is not finite counts as zero. If you would rather find out, check them first.
+
 **Build with optimizations.** Without them a transcription can take minutes. Use `cargo run --release`, or
 put this in the `Cargo.toml` of your program, at the root of the workspace:
 
