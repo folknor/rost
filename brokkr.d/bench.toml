@@ -229,8 +229,9 @@ params.context = { choices = ["fit", "full"], default = "fit", help = "fit: what
 #
 # The wall is not what to read: a faster engine runs more jobs in the same audio, and brokkr keeps
 # the record of the fastest round, which may be one where a slow job held back later ones. Read the
-# records of all rounds: per replay `final_after_end_us` (how long after the end of the speech the
-# final text was there), `gap_median_us` and `gap_max_us` between changes of the text on screen
+# records of all rounds. Each replay ends the dictation at EOF, even if speech ends earlier.
+# Read per replay `final_after_end_us` (time from the end of the recording, after any trailing silence,
+# until the driver sends the final text), `gap_median_us` and `gap_max_us` between changes of the text on screen
 # while speaking, `age_median_us` and `age_max_us` (how old the newest audio on screen was),
 # where the median of an even number of times is the longer of the two in the middle,
 # `busy_us` (time in jobs on this machine), `jobs`, `cancelled` and `withdrawals`. `--slowdown 4`
