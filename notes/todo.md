@@ -17,7 +17,7 @@ in the code and remove it here.
   `roest`. Hey Jarvis is licensed for non-commercial use only.
 - **Nordlyd**, the National Library's newer Norwegian model. The user said no to trying it on the recordings on
   20 December. See `research/nordlyd.md`, on bygg only.
-- **bygg: accuracy and speed after the nine waves of fixes.** Score small and medium with `rost-bench score`, and run the
+- **Accuracy and speed after the nine waves of fixes**, on bygg or plantasjen. Score small and medium with `rost-bench score`, and run the
   `kernel`, `encode`, `transcribe` and `live` benchmarks, against `975440f`, the commit before them. Beam endings, pauses,
   recovery, sums of probabilities and layer normalization can all change words. New checks of broken arithmetic and rewritten
   kernel entries can change speed. The digests of the kernel cases should be the same but for `log-sum-exp`. After those waves
@@ -25,7 +25,9 @@ in the code and remove it here.
   retry and `84c2233` on the caches. They were meant to keep every word, so compare the digests of `transcribe` across them, and the speed, which nobody
   has measured. `3a17b24` on bad samples also makes the pause search compute in `f64`, which can change a cut, and so words,
   in rare close cases. `db376ff` on clocks changed the checks in the thread pool's waits, and gave the `live` benchmark a new
-  version that measures differently, so its results from before and after that commit are not the same thing.
+  version that measures differently, so its results from before and after that commit are not the same thing. `5600f26`, which
+  leaves out silence after the last sound, and `ceecb10`, which rounds probabilities differently, can both change words, and
+  neither has been scored as committed.
 - **A real sound server, PulseAudio and PipeWire.** The code that reads its messages was rewritten and has only met the fake
   server. Try `rost devices`, a dictation, the wake sound, a chosen speaker, unplugging the microphone, and restarting the server.
 - **The submit word with a live microphone.** Say it after a pause, straight after speech, and alone right after the wake

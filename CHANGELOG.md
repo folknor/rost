@@ -24,11 +24,15 @@ The three crates share one version. Before 1.0 the API can change in any release
 - A cancelled transcription stops sooner: the check is also asked during the projection of the audio for the decoder,
   between the convolutions, inside the encoder's layers and before scoring. An ordinary decoder step asks twice, no
   longer once per layer.
+- The encoder takes 4 to 7 percent less time on a Ryzen 5900X with 12 threads, with the same results. In windows of
+  more than 12 seconds the check is also asked inside the products between two attentions.
 - Transcriptions of one `GrowingClip` at the same time all reuse its frames. `MelWork::cache_bypassed` is gone.
 - A prompt gets the same room with and without timestamps, so previews no longer refuse one that finals take.
 - More threads than the pool can count is `Error::Threads` with `worker: 0`, no longer a panic.
 - Probabilities are summed more precisely, and no longer depend on how large the model's scores are. In rare
   close cases this changes words, or whether a window counts as silence.
+- The decoder's choice of the next token is divided better between the threads and no longer reads all scores twice.
+  Probabilities are added up in parts for that, which in very rare close cases can change words.
 - A window is no longer replaced by two halves of it if either half was stopped by repetition or a limit.
 - The default number of threads follows the CPUs that the thread loading the engine may use, not the main thread.
 - `Frames` and `Positions` panic if a sum, difference or conversion does not fit, also in release builds, where
@@ -111,6 +115,12 @@ The three crates share one version. Before 1.0 the API can change in any release
 - `live::Decoders::preview_options` gives the prepared options of the previews.
 - A cut leaves at least four detector frames behind, so that what follows it can be transcribed. A final shorter
   than 110 ms is padded with silence instead of always coming out empty.
+- The final text can come sooner after the end of a dictation. It is made from the audio up to 1.2 s after the last
+  sound, however the dictation ends, so the transcription begins in the pause, before the end is certain. More silence
+  than that is no longer transcribed, which can change words. `live::Source::Whole` has the same rule, so a program
+  that decides itself when someone has finished gains as well. If the pause was not the end, the work is dropped.
+- In a pause of 1.2 s live text gets no more previews for silence alone, and shows the last guess without waiting for
+  another to confirm it.
 - No live text is shown before speech has been detected. The final text still has all of it.
 - A recording without speech ends one detector frame earlier, exactly at `EndpointOptions::no_speech_timeout`.
 - A sample that is not finite, or is more than 100 times full scale, now means the same everywhere: it is not audio.
@@ -139,8 +149,11 @@ The three crates share one version. Before 1.0 the API can change in any release
   pause is listened to again without its beginning, and stays if the word is still heard. Very short words can
   still be lost. A lone submit word stays in the recording a little more often, mostly right after the wake word.
 - `listen::Observation::SubmitWord` is new. It says what a submit word took with it, or why it stays, with the
-  new `listen::SubmitWord` and `listen::WordKept`. `wake::FrontEnd` is `Clone`.
+  new `listen::SubmitWord` and `listen::WordKept`. `wake::FrontEnd` is `Clone`, and clones share the models.
+- Listening for wake words takes less than half the processor time, with the same scores.
 - `vad::EndpointOptions::effective` gives the times as they are used, in whole detector frames.
+- Speech detection is tested for use in a browser. With `vad` as the only feature the crate builds for
+  `wasm32-unknown-unknown`, where `vad::Silero::from_bytes` takes the model, and its tests run there too.
 - `listen::Words` takes any type, and `Words::try_map` loads each word with its role.
 - Files are read up to a limit, and only regular ones: 16 MiB for ONNX models, also from memory, and 1 MiB for the
   JSON file. `wav::read` and `wav::parse` give at most 512 MiB of samples, a little over two hours, with the new

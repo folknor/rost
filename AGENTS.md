@@ -49,6 +49,8 @@ Use `brokkr` (not `cargo`) for check/test/clippy. Output is never capped or scop
 A healthy `brokkr check` finishes well under 4 minutes. If it does not, something is wrong - kill it and investigate.
 
 The brokkr lock serializes demanding work across all the user's projects. Before a benchmark, work out rounds x arms x the time of one run, and keep it to what the spread needs, usually one to three rounds.
+No benchmark holds the lock for more than 15 minutes at a time. Split a longer one into several invocations, so that
+others get their turn in between.
 
 ## Before a release
 
@@ -60,8 +62,9 @@ The crates depend on each other by exact version, such as `=0.1.0`. Raise those 
 
 ## Machines
 
-- **bygg** - Development, and where benchmarks run. Ryzen 9950X3D2, 16 cores, 192 MB L3. The ignored parts of `research/` and `recordings/` exist only here
-- **plantasjen** - Where røst runs, the user's own working machine. Ryzen 5900X. Do not touch the natle servers on it
+- **bygg** - Development and benchmarks. Ryzen 9950X3D2, 16 cores, 192 MB L3
+- **plantasjen** - Where røst runs, the user's own working machine. Development and benchmarks too: with everything demanding behind the brokkr lock, nothing else disturbs a run. Ryzen 5900X, 12 cores in two groups of 6 with 32 MB L3 each. Do not touch the natle servers on it
+- The ignored parts of `research/` and `recordings/` are not in git, so each machine has its own
 - **kdbrain** - The customer's machine, which runs the second program. Xeon E5-1650 (Sandy Bridge): AVX, no AVX2, FMA or F16C, 6 cores, 12 MB L3. CPU only, since its Quadro 4000 is no help. A run takes 3 to 4 times as long as on bygg, and whisper.cpp far longer. A non-interactive ssh shell needs `PATH=$HOME/.cargo/bin:$PATH`
 
 Code reaches other machines only through `cowbell --apply -p røst`, never by copying files. The user allows that command at any time, always scoped with `-p røst`. Models are not in git: they are copied by hand, and only with the user's yes.
@@ -129,6 +132,7 @@ The main loop also logs a `Word detector diag` line per configured word roughly 
 
 Requires the system package `ydotool`. `crates/rost-bench` with its feature `comparison`, and so
 `brokkr check`, also needs `libopenblas-dev`, cmake and libclang for whisper.cpp. Its BLAS include path is set in `.cargo/config.toml`.
+`brokkr check` also compiles speech detection for a browser, which needs `rustup target add wasm32-unknown-unknown`.
 Runtime requires a PulseAudio server or PipeWire with `pipewire-pulse` (`crates/roest-dictation/src/pulse.rs` speaks its protocol over the socket, nothing native is linked), `ydotoold` running and the user in the `input` group (or some other path to `/dev/uinput`).
 
 ## Key Concepts
