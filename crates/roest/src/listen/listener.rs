@@ -297,67 +297,54 @@ impl<T> Listening<T> {
         self.position += audio.len();
         // A rise inside an unfinished frame cannot start a recording yet.
         // If a gap comes first, lost() honors only the ending words.
-        let mut partial = std::mem::take(&mut self.partial);
-        while let Some(frame) = partial.next(&mut audio) {
+        while let Some(frame) = self.partial.next(&mut audio) {
             let at = self.position.before(audio.len());
+            let id = self.active.as_ref().map(|active| active.id);
             let (heard, score) =
                 self.listener
                     .source
-                    .frame(frame, at, self.active(), &mut *self.listener.observer);
-            self.step(frame, at, heard, score, hook);
-        }
-        self.partial = partial;
-    }
-
-    fn step(
-        &mut self,
-        frame: &Frame,
-        at: StreamPosition,
-        heard: Heard,
-        score: Score,
-        hook: &mut impl RecordingHook<State = T>,
-    ) {
-        // A wake during a dictation must never cost the speech so far.
-        let Some(mut active) = self.active.take() else {
-            if heard.wake
-                && let Mode::Wake(options) = &self.listener.mode
-            {
-                self.start(Recording::endpointed(options), at, hook);
-            }
-            return;
-        };
-        let source = &mut self.listener.source;
-        let alone = |said: &LastSaid| source.submit_alone(said);
-        // From here on the samples are only kept and cut, never judged. The engine that gets them
-        // takes plain numbers, and the check of a submit word goes through an entrance again.
-        let frame = frame.map(Sample::get);
-        match active.recording.advance(&frame, score, heard, alone) {
-            Progress::Continued(cut) => {
-                if cut.as_ref().is_some_and(|piece| piece.kind == Seal::Forced) {
-                    (self.listener.observer)(at, Observation::ForcedCut { id: active.id });
+                    .frame(frame, at, id, &mut *self.listener.observer);
+            // A wake during a dictation must never cost the speech so far.
+            let Some(mut active) = self.active.take() else {
+                if heard.wake
+                    && let Mode::Wake(options) = &self.listener.mode
+                {
+                    self.start(Recording::endpointed(options), at, hook);
                 }
-                let sealed = cut.is_some();
-                hook.continued(
-                    active.id,
-                    &mut active.state,
-                    active.recording.boundary(),
-                    cut,
-                    active.recording.silence_left(),
-                );
-                if sealed {
-                    active.recording.release_cut();
+                continue;
+            };
+            let source = &mut self.listener.source;
+            let alone = |said: &LastSaid| source.submit_alone(said);
+            // From here on the samples are only kept and cut, never judged. The engine that gets them
+            // takes plain numbers, and the check of a submit word goes through an entrance again.
+            let frame = frame.map(Sample::get);
+            match active.recording.advance(&frame, score, heard, alone) {
+                Progress::Continued(cut) => {
+                    if cut.as_ref().is_some_and(|piece| piece.kind == Seal::Forced) {
+                        (self.listener.observer)(at, Observation::ForcedCut { id: active.id });
+                    }
+                    let sealed = cut.is_some();
+                    hook.continued(
+                        active.id,
+                        &mut active.state,
+                        active.recording.boundary(),
+                        cut,
+                        active.recording.silence_left(),
+                    );
+                    if sealed {
+                        active.recording.release_cut();
+                    }
+                    self.active = Some(active);
                 }
-                self.active = Some(active);
+                Progress::Ended(outcome) => self.end(active, at, &[], outcome, hook),
             }
-            Progress::Ended(outcome) => self.end(active, at, &[], outcome, hook),
         }
     }
 
     /// End at a gap in the audio. [`Listener`] says what survives it.
     pub fn lost(&mut self, reason: Lost, hook: &mut impl RecordingHook<State = T>) {
         let whole = matches!(self.listener.mode, Mode::Whole(_));
-        let partial = std::mem::take(&mut self.partial);
-        let samples = partial.tail();
+        let samples = self.partial.tail();
         let tail: Vec<f32> = samples.iter().copied().map(Sample::get).collect();
         let mut command = None;
         if !whole {
@@ -374,6 +361,7 @@ impl<T> Listening<T> {
             self.listener.source.reset();
             (self.listener.observer)(self.position, Observation::Words(WordObservation::Reset));
         }
+        self.partial.clear();
         if let Some(active) = self.active.take() {
             let outcome = if let Some(command) = command {
                 command

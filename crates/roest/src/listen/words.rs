@@ -1,4 +1,4 @@
-use crate::audio::{NotAudio, Sample, StreamPosition, admit};
+use crate::audio::{NotAudio, Sample, StreamPosition, until_bad};
 use crate::listen::{Classification, Role, Roles, WordObservation, Words};
 #[cfg(feature = "live")]
 use crate::listen::{WordKept, recording::LastSaid};
@@ -94,16 +94,16 @@ impl WakeWords {
         let mut heard = Heard::default();
         let mut done = 0;
         while done < audio.len() {
-            // A hop at a time, so that a long clip is not copied whole.
             let rest = &audio[done..];
-            let (samples, bad) = admit(&rest[..rest.len().min(self.detectors.front_end.wanted())]);
-            done += samples.len();
-            self.fed += samples.len();
-            let words = self.detectors.hear(&samples, self.fed, &mut observe);
+            let (used, words) =
+                self.detectors
+                    .feed(until_bad(rest), rest.len(), self.fed, &mut observe);
+            done += used;
+            self.fed += used;
             for (role, newly) in words {
                 *heard.get_mut(role) |= newly;
             }
-            if bad.is_some() {
+            if done < audio.len() {
                 let error = NotAudio { at: done }.into();
                 done += 1;
                 self.fed += 1;
@@ -138,6 +138,8 @@ impl WakeWords {
 pub(super) struct Detectors {
     front_end: FrontEnd,
     words: Roles<Option<Detector>>,
+    // One reusable slice for all roles. Observers see it immediately,
+    // including failures, before another hop can overwrite it.
     classifications: Vec<Classification>,
     /// Samples of the last call after the embedding that the submit word was
     /// heard in, if it was. The front end can have moved on or failed since.
@@ -184,22 +186,41 @@ impl Detectors {
         }
     }
 
+    #[cfg(any(feature = "live", test))]
     pub(super) fn hear(
         &mut self,
         audio: &[Sample],
         at: StreamPosition,
-        mut observe: impl FnMut(StreamPosition, WordObservation<'_>),
+        observe: impl FnMut(StreamPosition, WordObservation<'_>),
     ) -> Heard {
-        let start = at.before(audio.len());
+        self.feed(
+            audio.iter().copied(),
+            audio.len(),
+            at.before(audio.len()),
+            observe,
+        )
+        .1
+    }
+
+    /// Deliver each hop up to the first gap, keeping the caller's clock.
+    fn feed(
+        &mut self,
+        mut audio: impl Iterator<Item = Sample>,
+        len: usize,
+        start: StreamPosition,
+        mut observe: impl FnMut(StreamPosition, WordObservation<'_>),
+    ) -> (usize, Heard) {
         let mut heard = Heard::default();
         #[cfg(feature = "live")]
         {
             self.after_submit = None;
         }
         let mut offset = 0;
-        while offset < audio.len() {
-            let (used, result) = self.front_end.next_hop(&audio[offset..]);
-            let chunk = &audio[offset..offset + used];
+        while offset < len {
+            let (used, peak, result) = self.front_end.next_hop(&mut audio);
+            if used == 0 {
+                break;
+            }
             offset += used;
             let end = start + offset;
             self.classifications.clear();
@@ -211,7 +232,7 @@ impl Detectors {
                         self.classify(end, &embedding, &mut heard);
                         #[cfg(feature = "live")]
                         if heard.submit && !before {
-                            self.after_submit = Some(audio.len() - offset);
+                            self.after_submit = Some(len - offset);
                         }
                     }
                     Ok(self.classifications.as_slice())
@@ -221,7 +242,6 @@ impl Detectors {
                     Err(error)
                 }
             };
-            let peak = chunk.iter().fold(0.0f32, |m, s| m.max(s.get().abs()));
             observe(
                 end,
                 WordObservation::Chunk {
@@ -231,7 +251,7 @@ impl Detectors {
                 },
             );
         }
-        heard
+        (offset, heard)
     }
 
     /// Whether the submit word heard in the last call is all there is in what

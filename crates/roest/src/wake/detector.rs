@@ -71,6 +71,8 @@ pub struct Detector {
     window: Vec<Embedding>,
     edge: RisingEdge,
     first_frame: usize,
+    identical: usize,
+    constant_score: Option<Probability>,
 }
 
 impl Detector {
@@ -80,6 +82,8 @@ impl Detector {
             word,
             edge: RisingEdge::default(),
             first_frame: 0,
+            identical: 0,
+            constant_score: None,
         }
     }
 
@@ -91,7 +95,31 @@ impl Detector {
     /// A failed classification calls [`Self::clear_window`]. The next score
     /// is compared with the last successful one.
     pub fn push(&mut self, embedding: &Embedding) -> Result<Option<Score>> {
+        let Some(confidence) = self.advance(embedding)? else {
+            return Ok(None);
+        };
+        let rose = self.edge.update(confidence >= self.word.threshold);
+        Ok(Some(Score { confidence, rose }))
+    }
+
+    fn advance(&mut self, embedding: &Embedding) -> Result<Option<Probability>> {
         let size = self.word.window();
+        // Only a full window of identical embeddings is unchanged by
+        // another copy. Compare bits, including the signs of zeros.
+        if self.window.last().is_some_and(|last| {
+            last.iter()
+                .zip(embedding)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        }) {
+            if let Some(confidence) = self.constant_score {
+                self.first_frame += 1;
+                return Ok(Some(confidence));
+            }
+            self.identical += 1;
+        } else {
+            self.identical = 1;
+            self.constant_score = None;
+        }
         if self.window.len() == size {
             // A 16-frame word shifts 5760 bytes every 80 ms. Keeping this
             // contiguous lets each word refill independently after failure
@@ -115,8 +143,10 @@ impl Detector {
                 )
             })
             .inspect_err(|_| self.clear_window())?;
-        let rose = self.edge.update(confidence >= self.word.threshold);
-        Ok(Some(Score { confidence, rose }))
+        if self.identical == size {
+            self.constant_score = Some(confidence);
+        }
+        Ok(Some(confidence))
     }
 
     /// Score embeddings that are not the next of the stream, and leave the
@@ -133,6 +163,8 @@ impl Detector {
     /// firing again during a dictation and discarding it.
     pub fn clear_window(&mut self) {
         self.first_frame = 0;
+        self.identical = 0;
+        self.constant_score = None;
         self.window.clear();
     }
 

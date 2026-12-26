@@ -9,7 +9,7 @@ mod tests;
 
 use std::path::Path;
 
-use super::{Classifier, Dense, Hidden, Network};
+use super::{Classifier, Dense, Hidden, Network, PANEL};
 use crate::diagnostic::name as label;
 use crate::onnx::recognize::finite_weight;
 use crate::onnx::{Graph, Model, Node, Tensor, Value};
@@ -176,16 +176,7 @@ impl<'a> Reader<'a> {
             "wrong matrix dimensions for {}: got {shape:?}, expected {expected} inputs",
             label(name)
         );
-        let mut weights = self.weights(name, shape)?;
-        if transpose {
-            let raw = weights;
-            weights = zeros(raw.len())?;
-            for (i, row) in weights.chunks_exact_mut(outputs).enumerate() {
-                for (j, w) in row.iter_mut().enumerate() {
-                    *w = raw[j * inputs + i];
-                }
-            }
-        }
+        let weights = pack(self.weights(name, shape)?, inputs, outputs, transpose)?;
         let bias = self.weights(n.inputs[2], &[outputs])?;
         Ok((Dense { weights, bias }, n.outputs[0]))
     }
@@ -261,6 +252,27 @@ impl<'a> Reader<'a> {
         let add = self.take("Add", &[mul.outputs[0]], 1)?;
         Ok((mul.inputs[1], add.inputs[1], add.outputs[0]))
     }
+}
+
+fn pack(raw: Vec<f32>, inputs: usize, outputs: usize, transpose: bool) -> Result<Vec<f32>> {
+    if outputs == 1 || (!transpose && outputs <= PANEL) {
+        return Ok(raw);
+    }
+    let mut weights = zeros(raw.len())?;
+    for (p, panel) in weights.chunks_mut(inputs * PANEL).enumerate() {
+        let width = panel.len() / inputs;
+        for (i, row) in panel.chunks_exact_mut(width).enumerate() {
+            for (j, w) in row.iter_mut().enumerate() {
+                let output = p * PANEL + j;
+                *w = raw[if transpose {
+                    output * inputs + i
+                } else {
+                    i * outputs + output
+                }];
+            }
+        }
+    }
+    Ok(weights)
 }
 
 fn zeros(len: usize) -> Result<Vec<f32>> {

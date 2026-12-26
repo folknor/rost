@@ -42,6 +42,7 @@ hand. `Frames` of `roest` are detector frames of 32 ms, and those of
 | `MEL_OFFSET` | `2.0` | `roest/src/wake/embedding.rs` | Mel normalization, added after that |
 | `INITIAL_MEL_FRAMES_TO_SKIP` | `4` | `roest/src/wake/embedding.rs` | Mel rows left out at the start |
 | `RECEPTIVE_FIELD` | `76` | `roest/src/wake/embedding.rs` | Mel rows behind one embedding |
+| `PANEL` | `32` | `roest/src/wake/classifier.rs` | Outputs accumulated together in a dense layer of a word classifier |
 | `MIN_PIECE_FRAMES` | `Frames::floor(Duration::from_secs(10))` | `roest/src/segmentation.rs` | Earliest cut in a piece |
 | `CUT_HEAD_START` | `Frames::floor(Duration::from_secs(2))` | `roest/src/segmentation.rs` | How long before a piece is full the worker speculates |
 | `PREFER` | `Frames::ceil(Duration::from_secs(6))` | `roest/src/segmentation.rs` | From here a preview window rolls at a pause |
@@ -188,7 +189,10 @@ down, minus one token for the previous-text marker.
 - The first wake word embedding takes the rows skipped at the start and the
   receptive field, together ten hops, plus history. A classifier with a window
   of N embeddings needs another N - 1 hops (see `wake/classifier.rs` and
-  `listen/words.rs` in the library).
+  `listen/words.rs` in the library). After ten consecutive all-zero PCM windows including
+  history, the front end repeats the last embedding until a nonzero sample enters a window.
+  Each classifier can repeat a successful score only while its entire window stays bitwise
+  identical. The scores and threshold crossings still follow the same clock.
 - `cli/pulse/discover.rs` selects local Unix sockets from `PULSE_SERVER` or
   searches runtime directories starting with `PULSE_RUNTIME_PATH` and
   `XDG_RUNTIME_DIR`. `PULSE_COOKIE` overrides the search for a cookie.

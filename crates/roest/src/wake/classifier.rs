@@ -18,6 +18,10 @@ struct Network {
     output: Dense,
 }
 
+// A panel holds adjacent outputs for every input, with a short last
+// panel when needed. Packing happens once, when reading the model.
+const PANEL: usize = 32;
+
 struct Dense {
     weights: Vec<f32>,
     bias: Vec<f32>,
@@ -92,13 +96,28 @@ impl Hidden {
     }
 }
 
-/// All outputs for one input are adjacent, so the compiler can vectorize
-/// across independent outputs without changing the order of additions.
 fn accumulate(output: &mut [f32], input: &[f32], weights: &[f32]) {
     debug_assert_eq!(weights.len(), input.len() * output.len());
-    for (&x, row) in input.iter().zip(weights.chunks_exact(output.len())) {
-        for (y, &w) in output.iter_mut().zip(row) {
-            *y += w * x;
+    for (panel, weights) in output
+        .chunks_mut(PANEL)
+        .zip(weights.chunks(PANEL * input.len()))
+    {
+        // Keep the bias and running sums local across all inputs. Only
+        // different outputs are independent. Never reassociate the sum.
+        if let Some(full) = panel.first_chunk_mut::<PANEL>() {
+            let mut sums = *full;
+            for (&x, row) in input.iter().zip(weights.as_chunks::<PANEL>().0) {
+                for (sum, &w) in sums.iter_mut().zip(row) {
+                    *sum += w * x;
+                }
+            }
+            *full = sums;
+        } else {
+            for (&x, row) in input.iter().zip(weights.chunks_exact(panel.len())) {
+                for (y, &w) in panel.iter_mut().zip(row) {
+                    *y += w * x;
+                }
+            }
         }
     }
 }
@@ -147,6 +166,7 @@ mod tests {
         let mut push = |x| detector.push(&[x; DIM]).map(|score| score.map(|s| s.rose));
         assert_eq!(push(0.0).expect("warming"), None);
         assert_eq!(push(0.0).expect("first high"), Some(true));
+        assert_eq!(push(0.0).expect("identical window"), Some(false));
         assert!(push(f32::NAN).is_err());
         assert_eq!(push(0.0).expect("refilling"), None);
         assert_eq!(push(1.0).expect("still high"), Some(false));
@@ -154,6 +174,16 @@ mod tests {
         assert!(push(f32::NAN).is_err());
         assert_eq!(push(0.0).expect("refilling"), None);
         assert_eq!(push(0.0).expect("new high"), Some(true));
+        assert_eq!(push(0.0).expect("held"), Some(false));
+        detector.reset();
+        assert!(detector.push(&[0.0; DIM]).expect("empty").is_none());
+        assert!(
+            detector
+                .push(&[0.0; DIM])
+                .expect("refilled")
+                .expect("score")
+                .rose
+        );
     }
 
     #[test]

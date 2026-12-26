@@ -138,3 +138,39 @@ fn word_branch_cannot_hide_outer_weight() {
         graph.initializers.push(tensor);
     });
 }
+
+#[test]
+fn word_panels_preserve_every_sum_in_both_matrix_orders() {
+    let input: Vec<_> = (0..97).map(|i| (i as f32 * 0.37).sin()).collect();
+    for width in [1, 7, PANEL - 1, PANEL, PANEL + 1, 2 * PANEL, 3 * PANEL + 7] {
+        let weight = |i: usize, j: usize| ((i * width + j) as f32 * 0.13).cos();
+        let bias: Vec<_> = (0..width).map(|j| j as f32 / 7.0).collect();
+        let mut expected = bias.clone();
+        for (j, y) in expected.iter_mut().enumerate() {
+            for (i, x) in input.iter().enumerate() {
+                *y += weight(i, j) * x;
+            }
+        }
+        for transpose in [false, true] {
+            let n = input.len();
+            let raw = (0..n * width)
+                .map(|k| {
+                    if transpose {
+                        weight(k % n, k / n)
+                    } else {
+                        weight(k / width, k % width)
+                    }
+                })
+                .collect();
+            let weights = pack(raw, n, width, transpose).expect("packed");
+            let mut actual = bias.clone();
+            super::super::accumulate(&mut actual, &input, &weights);
+            assert!(
+                actual
+                    .iter()
+                    .zip(&expected)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
+    }
+}

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use super::error::{Context, Result};
 use super::{Embedding, HISTORY, HOP, SAMPLES, embedding::Encoder, file, mel::Mel};
-use crate::audio::{Sample, admit, check, to_pcm16};
+use crate::audio::{Sample, checked, to_pcm16};
 
 pub const MEL_FILE: &str = "melspectrogram.onnx";
 pub const ENCODER_FILE: &str = "embedding_model.onnx";
@@ -20,6 +20,8 @@ pub struct FrontEnd {
     mel: Arc<Mel>,
     encoder: Encoder,
     audio: Vec<f32>,
+    silent_hops: usize,
+    silence: Option<Embedding>,
 }
 
 impl FrontEnd {
@@ -48,6 +50,8 @@ impl FrontEnd {
             mel: Arc::new(mel),
             encoder,
             audio: Vec::with_capacity(SAMPLES),
+            silent_hops: 0,
+            silence: None,
         }
     }
 
@@ -58,16 +62,11 @@ impl FrontEnd {
     /// A sample that is not audio, see [`check`](crate::audio::check), refuses
     /// the whole chunk before any of it is heard.
     pub fn process(&mut self, audio: &[f32]) -> Result<Vec<(usize, Embedding)>> {
-        if let Err(bad) = check(audio) {
-            self.reset();
-            return Err(bad.into());
-        }
+        let mut samples = checked(audio).inspect_err(|_| self.reset())?;
         let mut embeddings = Vec::new();
         let mut end = 0;
         while end < audio.len() {
-            let rest = &audio[end..];
-            let (samples, _) = admit(&rest[..rest.len().min(self.wanted())]);
-            let (used, result) = self.next_hop(&samples);
+            let (used, _, result) = self.next_hop(&mut samples);
             end += used;
             if let Some(embedding) = result? {
                 embeddings.push((end, embedding));
@@ -80,12 +79,8 @@ impl FrontEnd {
     pub fn reset(&mut self) {
         self.audio.clear();
         self.encoder.reset();
-    }
-
-    /// The samples through the next hop, never zero. No more than that need be
-    /// admitted at a time.
-    pub(crate) fn wanted(&self) -> usize {
-        SAMPLES - self.audio.len()
+        self.silent_hops = 0;
+        self.silence = None;
     }
 
     /// Make the next hop fail as a model does that goes wrong.
@@ -96,32 +91,53 @@ impl FrontEnd {
 
     /// Consume through one hop or the end of the slice.
     /// On failure the next sample starts a fresh window.
-    pub(crate) fn next_hop(&mut self, audio: &[Sample]) -> (usize, Result<Option<Embedding>>) {
-        let (used, window) = fill(&mut self.audio, audio);
-        let result = match window {
-            Some(window) => self
-                .mel
-                .compute(window)
-                .and_then(|frames| self.encoder.push_hop(&frames)),
-            None => Ok(None),
+    pub(crate) fn next_hop(
+        &mut self,
+        audio: impl Iterator<Item = Sample>,
+    ) -> (usize, f32, Result<Option<Embedding>>) {
+        let (used, peak) = fill(&mut self.audio, audio);
+        let Some(window) = self.audio.first_chunk::<SAMPLES>() else {
+            return (used, peak, Ok(None));
         };
+        // Ten complete zero windows (history included) replace all 76 rows
+        // the encoder can see. Its stride is exactly one hop, so another
+        // such hop leaves every convolution history and pool phase unchanged.
+        if window.iter().all(|&x| x == 0.0) {
+            if let Some(embedding) = self.silence {
+                self.audio.truncate(HISTORY);
+                return (used, peak, Ok(Some(embedding)));
+            }
+            self.silent_hops += 1;
+        } else {
+            self.silent_hops = 0;
+            self.silence = None;
+        }
+        let result = self
+            .mel
+            .compute(window)
+            .and_then(|frames| self.encoder.push_hop(&frames));
         match &result {
             Err(_) => self.reset(),
-            Ok(_) if self.audio.len() == SAMPLES => {
+            Ok(embedding) => {
+                if self.silent_hops == Encoder::HOPS_TO_FIRST_EMBEDDING {
+                    self.silence = *embedding;
+                }
                 self.audio.drain(..HOP);
             }
-            Ok(_) => {}
         }
-        (used, result)
+        (used, peak, result)
     }
 }
 
-/// openWakeWord expects whole PCM-16 amplitudes, which end at full scale.
-fn fill<'a>(buffer: &'a mut Vec<f32>, audio: &[Sample]) -> (usize, Option<&'a [f32; SAMPLES]>) {
-    let take = audio.len().min(SAMPLES - buffer.len());
-    let pcm = audio[..take].iter().map(|sample| to_pcm16(sample.get()));
-    buffer.extend(pcm.map(f32::from));
-    (take, buffer.first_chunk())
+/// Measure the original peak even when PCM conversion clips or rounds it.
+fn fill(buffer: &mut Vec<f32>, audio: impl Iterator<Item = Sample>) -> (usize, f32) {
+    let before = buffer.len();
+    let mut peak = 0.0f32;
+    buffer.extend(audio.take(SAMPLES - before).map(|sample| {
+        peak = peak.max(sample.get().abs());
+        f32::from(to_pcm16(sample.get()))
+    }));
+    (buffer.len() - before, peak)
 }
 
 #[cfg(test)]
@@ -181,6 +197,45 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the two openWakeWord base models"]
+    fn word_silence_repeats_exactly_and_leaves_the_same_history() {
+        let mut cached = fixtures::front_end(&fixtures::model_dir());
+        let mut full = cached.clone();
+        let lead = sweep(SAMPLES + 11 * HOP, 0.1);
+        assert_eq!(hear(&mut cached, &lead), hear(&mut full, &lead));
+        // Below half a PCM unit, then exactly half in the history
+        // carried into the following hop.
+        let quiet = vec![0.25 / 32768.0; HOP];
+        for hop in 0..20 {
+            full.silent_hops = 0;
+            assert_eq!(hear(&mut cached, &quiet), hear(&mut full, &quiet));
+            assert_eq!(
+                cached.silence.is_some(),
+                hop >= Encoder::HOPS_TO_FIRST_EMBEDDING
+            );
+        }
+        let mut changed = quiet;
+        changed[HOP - 1] = -0.5 / 32768.0;
+        assert_eq!(hear(&mut cached, &changed), hear(&mut full, &changed));
+        assert!(cached.silence.is_none());
+        assert_eq!(hear(&mut cached, &lead), hear(&mut full, &lead));
+        cached.reset();
+        assert!(hear(&mut cached, &vec![0.0; HOP * 10]).is_empty());
+    }
+
+    #[test]
+    fn word_peak_is_before_pcm_conversion_and_only_for_the_new_samples() {
+        let mut buffer = vec![0.0; SAMPLES - 2];
+        let mut samples = checked(&[-2.0, 1.0, 0.00001]).expect("audio");
+        let (used, peak) = fill(&mut buffer, &mut samples);
+        assert_eq!((used, peak.to_bits()), (2, 2.0f32.to_bits()));
+        buffer.drain(..HOP);
+        let (used, peak) = fill(&mut buffer, samples);
+        assert_eq!((used, peak.to_bits()), (1, 0.00001f32.to_bits()));
+        assert_eq!(buffer.last().copied().map(f32::to_bits), Some(0));
+    }
+
+    #[test]
     fn mel_inputs_overlap_by_the_history_for_any_chunk_size() {
         let audio: Vec<_> = (0..SAMPLES + 3 * HOP).map(|i| i as f32 / 32768.0).collect();
         let pcm: Vec<_> = audio.iter().map(|&s| f32::from(to_pcm16(s))).collect();
@@ -190,9 +245,9 @@ mod tests {
             let mut start = 0;
             for mut chunk in samples.chunks(chunk_size) {
                 while !chunk.is_empty() {
-                    let (used, input) = fill(&mut buffer, chunk);
+                    let (used, _) = fill(&mut buffer, chunk.iter().copied());
                     chunk = &chunk[used..];
-                    if let Some(input) = input {
+                    if let Some(input) = buffer.first_chunk::<SAMPLES>() {
                         assert_eq!(input[..], pcm[start..start + SAMPLES]);
                         start += HOP;
                         buffer.drain(..HOP);

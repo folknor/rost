@@ -70,7 +70,7 @@ pub fn check(audio: &[f32]) -> Result<(), NotAudio> {
     }
 }
 
-/// A sample that is audio. Only [`admit`] makes one from a number, and the default is silence, so
+/// A sample that is audio. Only this module makes one from a number, and the default is silence, so
 /// what takes them has nothing to check.
 #[cfg(feature = "wake")]
 #[derive(Clone, Copy, Default)]
@@ -83,8 +83,25 @@ impl Sample {
     }
 }
 
-/// The samples up to the first that is not audio, if there is one.
+/// A whole clip must pass before a model hears any of it.
 #[cfg(feature = "wake")]
+pub(crate) fn checked(audio: &[f32]) -> Result<impl Iterator<Item = Sample> + '_, NotAudio> {
+    check(audio)?;
+    Ok(audio.iter().copied().map(Sample))
+}
+
+/// Stop at the first gap as the samples are consumed.
+#[cfg(feature = "listen")]
+pub(crate) fn until_bad(audio: &[f32]) -> impl Iterator<Item = Sample> + '_ {
+    audio
+        .iter()
+        .copied()
+        .map_while(|x| is_audio(x).then_some(Sample(x)))
+        .fuse()
+}
+
+/// The samples up to the first that is not audio, if there is one.
+#[cfg(all(feature = "wake", any(feature = "live", test)))]
 pub(crate) fn admit(audio: &[f32]) -> (Vec<Sample>, Option<NotAudio>) {
     let bad = check(audio).err();
     let good = bad.map_or(audio.len(), |bad| bad.at);
