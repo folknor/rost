@@ -197,7 +197,7 @@ fn dictate(microphone: impl Iterator<Item = Vec<f32>>) -> Result<()> {
     let (mut dictation, updates) = Dictation::start(source, decoders, Settings::default())?;
 
     // Updates come while the audio goes in, so read them on a thread of their own.
-    let shown = std::thread::Builder::new().spawn(move || {
+    let show = move || {
         for update in &updates {
             match update {
                 Update::Started { id } => println!("{id}: listening"),
@@ -220,19 +220,22 @@ fn dictate(microphone: impl Iterator<Item = Vec<f32>>) -> Result<()> {
                 Update::Cut { .. } => {}
             }
         }
-    })?;
-    for chunk in microphone {
-        match dictation.push(&chunk) {
-            Ok(()) => {}
-            Err(PushError::Overflow) => eprintln!("audio lost"),
-            Err(PushError::NotAudio(error)) => eprintln!("bad audio: {error}"),
-            Err(PushError::Stopped) => break,
+    };
+    std::thread::scope(move |scope| {
+        let shown = std::thread::Builder::new().spawn_scoped(scope, show)?;
+        for chunk in microphone {
+            match dictation.push(&chunk) {
+                Ok(()) => {}
+                Err(PushError::Overflow) => eprintln!("audio lost"),
+                Err(PushError::NotAudio(error)) => eprintln!("bad audio: {error}"),
+                Err(PushError::Stopped) => break,
+            }
         }
-    }
-    dictation.end_of_input();
-    dictation.join();
-    shown.join().expect("display thread panicked");
-    Ok(())
+        dictation.end_of_input();
+        dictation.join();
+        shown.join().expect("display thread panicked");
+        Ok(())
+    })
 }
 ```
 
@@ -269,6 +272,10 @@ What to know when you build on it:
 - If one of its threads panics, the open dictations are abandoned, the updates end, and `join` or
   dropping the `Dictation` passes the panic on. `StopHandle::stopped` is then true too: check it if
   your microphone can go quiet, since `push` cannot tell you while you are not calling it.
+- If another thread reads the updates, a panic passed on to the main thread can end the program
+  before the reader finishes handling a `Done` already sent. In the example, `std::thread::scope`
+  waits for the reader even if `dictation.join()` panics. Move the driver into the scope so that
+  even on an early return it drops and ends the updates before the scope waits for the reader.
 - A listener observer and `Settings::notes` run on the driver's own threads. Never wait for
   updates or feed a file from either callback. Dropping or joining there stops the driver
   without waiting, so it cannot pass on a later panic. Join from another thread to wait. After a
