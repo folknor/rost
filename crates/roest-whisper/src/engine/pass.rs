@@ -73,6 +73,10 @@ impl Pass<'_> {
         // silence, keeping the same scale as the other windows of the clip.
         let end = window.start + window.longest_advance();
         let mel = self.input.mel.section(window.start..end);
+        // A preview rechecks its draft over a fresh encoding. Even with the same
+        // scaled mel prefix, new keys change old rows from the first attention on.
+        // Limiting their future context to reuse them lost words on growing
+        // dialect clips. See "Block attention in previews" in reference/performance.md.
         let mut stream = self.stream(decoder, audio, mel, window.length)?;
         let hint = draft.as_deref().cloned().unwrap_or_default();
         let mut decoded = decode_one(&mut stream, vocab, self.plan, window, &hint, self.cancel)?;
