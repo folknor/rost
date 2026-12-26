@@ -179,7 +179,7 @@ impl TextState {
             .predictions
             .drain(..)
             .find(|piece| piece.range == range);
-        let mut inputs = std::mem::take(&mut self.inputs);
+        let mut inputs = self.inputs.seal(boundary);
         if kind == Seal::Quiet {
             return;
         }

@@ -1503,6 +1503,29 @@ fn silence_stops_refreshes_until_even_a_trace_of_speech() {
 }
 
 #[test]
+fn a_cut_and_repair_keep_the_growing_preview_clip() {
+    let mut live = live();
+    live.push_frames(&[SPEECH; 780]);
+    run_all(&mut live);
+    live.push_frames(&[SPEECH; 10]);
+    let tail = live.job().expect("rolled preview");
+    assert_eq!(frames(&tail.range()), (780, 790));
+    let clip = Arc::as_ptr(&tail.request().clip);
+    live.apply(&tail, &said(&tail.range()));
+    drop(tail);
+
+    live.push_frames(&[SPEECH; PIECE_FRAMES - 790]);
+    for expected in [(0, 313), (313, 502)] {
+        let job = live.job().expect("cut then repair");
+        assert_eq!(frames(&job.range()), expected);
+        live.apply(&job, &said(&job.range()));
+    }
+    let longer = live.job().expect("continued preview");
+    assert_eq!(frames(&longer.range()), (780, PIECE_FRAMES));
+    assert_eq!(Arc::as_ptr(&longer.request().clip), clip);
+}
+
+#[test]
 fn a_failed_repair_marks_only_the_missing_speech_before_the_surviving_window() {
     let mut live = live();
     live.push_frames(&[SPEECH; 800]);

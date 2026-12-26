@@ -15,20 +15,38 @@ pub(super) struct Inputs {
 }
 
 impl Inputs {
+    /// Give the sealed piece its input. A preview wholly beyond the cut can
+    /// still grow from the same absolute start, even across a repair of the
+    /// speech before it. Keep its samples, mel frames and draft together.
+    pub fn seal(&mut self, boundary: &Boundary) -> Self {
+        let mut sealed = std::mem::take(self);
+        if !boundary.ended() && sealed.tail.start >= boundary.open() {
+            let input = self.preview_input(boundary, sealed.tail.start);
+            std::mem::swap(input, &mut sealed.tail);
+        }
+        sealed
+    }
+
     pub fn piece(&mut self, boundary: &Boundary, range: &Range<usize>) -> Arc<GrowingClip> {
         self.piece
             .through(boundary.samples(range.clone()), range.start)
     }
 
     pub fn preview(&mut self, boundary: &Boundary, range: &Range<usize>) -> Arc<GrowingClip> {
-        // A preview can roll or skip leading silence. It can share mel
-        // with the final exactly when their absolute starts coincide.
-        let input = if range.start == boundary.open() {
+        // A roll starts at or after the end of the previous window. Its
+        // draft describes other audio. A cut through a window can leave
+        // some of its speech, but untimed tokens cannot locate the cut.
+        self.preview_input(boundary, range.start)
+            .through(boundary.samples(range.clone()), range.start)
+    }
+
+    // Share mel with the final exactly when the absolute starts coincide.
+    fn preview_input(&mut self, boundary: &Boundary, start: usize) -> &mut Input {
+        if start == boundary.open() {
             &mut self.piece
         } else {
             &mut self.tail
-        };
-        input.through(boundary.samples(range.clone()), range.start)
+        }
     }
 }
 
@@ -83,6 +101,23 @@ mod tests {
         let tail = inputs.preview(&boundary, &skipped);
         assert_eq!(tail.samples(), &boundary.audio()[skipped]);
         assert!(Arc::ptr_eq(&piece, &inputs.preview(&boundary, &whole)));
+    }
+
+    #[test]
+    fn a_tail_starting_at_the_cut_becomes_the_piece_input() {
+        let mut boundary = Boundary::new(Threshold::default());
+        for _ in 0..crate::segmentation::PIECE_FRAMES.get() {
+            boundary.push_frame(&[1.0; FRAME_SAMPLES], Score::heard(0.9));
+        }
+        let mut inputs = Inputs::default();
+        let range = 313 * FRAME_SAMPLES..500 * FRAME_SAMPLES;
+        let tail = inputs.preview(&boundary, &range);
+        let cut = boundary.cut().expect("full piece");
+        assert_eq!(cut.range.end, range.start);
+        let mut sealed = inputs.seal(&boundary);
+        assert!(!Arc::ptr_eq(&tail, &sealed.piece(&boundary, &cut.range)));
+        assert!(Arc::ptr_eq(&tail, &inputs.piece(&boundary, &range)));
+        assert!(Arc::ptr_eq(&tail, &inputs.preview(&boundary, &range)));
     }
 
     #[test]

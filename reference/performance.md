@@ -93,6 +93,27 @@ second could reuse mel work. One round, 73 calls per arm per model.
 All paired transcripts and window reports agreed. Four small drafts and no medium drafts exceeded
 32 tokens. No matching prefix exceeded 32. The saving here came from resuming after a correction.
 
+## When a preview draft can follow a cut
+
+On plantasjen, Ryzen 5900X, 27 December 2026, a temporary engine test under `brokkr test`
+used the first 28 seconds or less of each of the 22 standard clips, 12 threads, small and
+medium q5_0, fitted margin 100. It split previews every 8 seconds, omitting tails shorter
+than a second. At each roll it compared the previous preview's raw text tokens with the
+first second of the next window. It also compared the concatenated previews with the first
+window of a beam 5 final on the whole excerpt, before recovery. Counts sum matching prefix
+lengths, starting over at each comparison.
+
+| Model | Across 19 rolls | Across 22 finals | Same finals with timestamps removed |
+|---|---|---|---|
+| small | 0 of 113 | 0 | 277 of 708 text tokens |
+| medium | 1 of 74 | 0 | 267 of 711 text tokens |
+
+Every final began with a timestamp and branched five ways on the first choice. The text
+agreement after stripping timestamps cannot save a pass while those paths compete.
+An ordinary roll hears different speech. A piece cut can leave the growing preview intact,
+though. In that case the driver keeps its clip so the next preview can check the draft
+from the same start, even if the driver first has to fill a gap before that window.
+
 ## Waiting for agreement in live text
 
 One round on bygg on 22 December 2026, before the 0.1.0 release: nb-whisper-small, `npsc-window`,

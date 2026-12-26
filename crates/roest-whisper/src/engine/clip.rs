@@ -24,7 +24,8 @@ pub struct GrowingClip {
     preview: Mutex<Option<Remembered>>,
 }
 
-/// A draft is only good for the engine and the start it was made with.
+/// A draft belongs to one engine and start. A rolled preview hears new speech,
+/// and the tokens have no times to find a suffix if a cut divides a preview.
 struct Remembered {
     engine: Arc<()>,
     start: usize,

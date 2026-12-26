@@ -305,6 +305,8 @@ impl Engine {
     }
 
     /// Only a preview has a draft, and only its first window uses and replaces it.
+    /// A dictation final usually chooses a timestamp first and branches immediately.
+    /// Even a perfect guess of its words cannot skip a pass with competing parents.
     fn run(
         &self,
         input: &Input<'_>,
