@@ -124,7 +124,8 @@ enum Mode {
 ///   window, which typically takes about two seconds.
 /// - Otherwise a recording is kept if it had enough speech in its
 ///   whole frames, and then ends with the samples of the unfinished frame,
-///   which the VAD never judges. An unfinished frame never continues after the gap.
+///   which the VAD never judges. What of its end is transcribed is another
+///   matter, see [`live`](crate::live). An unfinished frame never continues after the gap.
 /// - The VAD keeps its state until the next wake word resets it. Until then it
 ///   gets no audio.
 /// - Positions and dictation IDs go on. A position counts every sample

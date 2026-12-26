@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -6,13 +7,14 @@ use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 use roest::live::{Decoders, Dictation, Settings, Source, Update};
 use roest::transcribe::{Cleaner, policy};
-use roest::vad::{Silero, Threshold};
+use roest::vad::{Frames, Silero, Threshold};
 use roest_whisper::{
     BeamWidth, Cancel, Engine, EngineOptions, Language, Positions, Prompt, SAMPLE_RATE,
     TranscribeOptions,
 };
 
 use super::align::{Counts, Reference};
+use super::quiet::Quiet;
 use crate::cli::{self, Cache, Switch, Tail};
 use crate::corpus::{self, Clip};
 use crate::live::complete_text;
@@ -70,6 +72,12 @@ pub struct Args {
     /// loaded model. None given means the engine's default
     #[arg(long)]
     tail: Vec<Tail>,
+    /// End every clip this many detector frames of 32 ms after its last frame that is not clearly
+    /// quiet, with room sound from the folder's clips where it is shorter. After 62 the listener has
+    /// ended a dictation too, since it also counts unsure frames as silence. Repeat to compare on one
+    /// loaded model
+    #[arg(long, requires = "live", conflicts_with = "join")]
+    quiet: Vec<usize>,
 }
 
 fn speech_threshold(text: &str) -> Result<Threshold> {
@@ -242,6 +250,13 @@ pub fn run(args: &Args) -> Result<()> {
     };
 
     let silero = args.live.as_deref().map(Silero::load).transpose()?;
+    let ends = match &silero {
+        Some(silero) if !args.quiet.is_empty() => ends(args, silero, &clips)?,
+        _ => vec![End {
+            quiet: None,
+            clips: clips.iter().map(|clip| Cow::from(&clip.samples)).collect(),
+        }],
+    };
     for model in &args.model {
         say!("\nModel: {}", model.display())?;
         let options = EngineOptions {
@@ -250,12 +265,16 @@ pub fn run(args: &Args) -> Result<()> {
         };
         let mut engine = Arc::new(Engine::load(model, &options)?);
         say!("Whisper compute {}", report::compute(&engine))?;
-        for ((index, prompt), tail) in prompts
+        for (((index, prompt), tail), end) in prompts
             .iter()
             .enumerate()
             .flat_map(|entry| tails.iter().map(move |tail| (entry, tail)))
+            .flat_map(|run| ends.iter().map(move |end| (run, end)))
         {
             say!("\nPrompt {}", index + 1)?;
+            if let Some(quiet) = end.quiet {
+                say!("Quiet at the end: {} frames", quiet.get())?;
+            }
             if let Some(tail) = tail {
                 // The decoders of the run before are gone, and with them the other owners.
                 tail.set(Arc::get_mut(&mut engine).context("the engine is still in use")?);
@@ -273,8 +292,8 @@ pub fn run(args: &Args) -> Result<()> {
                 None if args.clean => How::Clean(Cleaner::new(engine, raw)?),
                 None => How::Raw(engine.prepare_options(raw)?),
             };
-            for item in &clips {
-                let transcript = transcribe(engine, &how, &item.samples)
+            for (item, samples) in clips.iter().zip(&end.clips) {
+                let transcript = transcribe(engine, &how, samples)
                     .with_context(|| format!("cannot transcribe {}", item.name))?;
                 let counts = item.reference.score(&transcript);
                 counts.print(&item.name)?;
@@ -290,6 +309,52 @@ pub fn run(args: &Args) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The clips with one length of quiet at the end, or as they are.
+struct End<'a> {
+    quiet: Option<Frames>,
+    clips: Vec<Cow<'a, [f32]>>,
+}
+
+/// The clips with each length of `--quiet`.
+fn ends<'a>(args: &Args, silero: &Silero, clips: &[Item]) -> Result<Vec<End<'a>>> {
+    let threshold = args.speech_threshold.unwrap_or_default();
+    let mut found = Vec::new();
+    for clip in clips {
+        let quiet =
+            Quiet::find(silero, threshold, &clip.samples).with_context(|| clip.name.clone())?;
+        say!(
+            "{}: {} frames of quiet at the end, {}",
+            clip.name,
+            quiet.own.get(),
+            if quiet.borrows() {
+                "more from another clip"
+            } else {
+                "more from itself"
+            }
+        )?;
+        found.push((clip, quiet));
+    }
+    // The clips of a folder are from the same rooms.
+    let rooms = found.iter().map(|(_, quiet)| &quiet.room);
+    let room = rooms.max_by_key(|room| room.len()).context("no clips")?;
+    ensure!(
+        !room.is_empty(),
+        "no clip has room sound to end the others with"
+    );
+    Ok(args
+        .quiet
+        .iter()
+        .map(|&length| {
+            let length = Frames::new(length);
+            let end = |(clip, quiet): &(&Item, Quiet)| quiet.end(&clip.samples, length, room);
+            End {
+                quiet: Some(length),
+                clips: found.iter().map(|clip| Cow::from(end(clip))).collect(),
+            }
+        })
+        .collect())
 }
 
 /// How a clip becomes text.
@@ -373,6 +438,8 @@ mod tests {
         let base = ["rost-bench", "score", "--folder", ".", "--model", "model"];
         let parse = |extra: &[&str]| crate::Cli::try_parse_from(base.iter().chain(extra));
         assert!(parse(&["--clean", "--live", "vad", "--tail", "off"]).is_err());
+        assert!(parse(&["--quiet", "10"]).is_err());
+        assert!(parse(&["--clean", "--live", "vad", "--quiet", "10", "--join", "9"]).is_err());
         let cli = parse(&[]).expect("valid arguments");
         let crate::Command::Score(args) = cli.command else {
             panic!("expected score");

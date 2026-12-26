@@ -21,8 +21,10 @@ pub(super) struct TextState {
     /// The text of those, as a view without anything tentative.
     committed: Snapshot,
     preview: Preview,
-    /// A possible upcoming cut or submit boundary, never published on a guess.
+    /// Where the growing piece may turn out to end, never published on a guess.
     candidate: Option<Piece>,
+    /// One more preview may start before the final of a pause.
+    preview_first: bool,
     submit: bool,
     /// None disables preview jobs. Piece cuts and speculation are independent.
     preview_wait: Option<Frames>,
@@ -43,6 +45,7 @@ impl TextState {
             committed: Snapshot::default(),
             preview: Preview::default(),
             candidate: None,
+            preview_first: false,
             submit,
             preview_wait,
             shown: None,
@@ -76,7 +79,11 @@ impl TextState {
         if self.candidate.as_ref().map(|p| &p.range) != range.as_ref() {
             // Dropping the old candidate revokes its request.
             self.candidate = range.map(Piece::new);
-            if self.candidate.is_some() {
+            // In a pause the speaker gets to see the last words first, if no preview has
+            // heard them yet. A slow worker that is several windows behind shows one of
+            // them and leaves the rest to the final, which may be what is waited for.
+            self.preview_first = boundary.paused();
+            if self.candidate.is_some() && !self.preview_first {
                 self.preview.revoke();
             }
         }
@@ -156,19 +163,30 @@ impl TextState {
     }
 
     /// Work that the next frame can make useless, for when there is nothing
-    /// certain to do. A possible final takes priority over a fresh preview.
+    /// certain to do. A possible final takes priority over a fresh preview, but for
+    /// one at the start of a pause.
     pub fn guess(&mut self, boundary: &Boundary) -> Option<Job> {
         let open = self.pieces.len();
+        if std::mem::take(&mut self.preview_first)
+            && boundary.paused()
+            && let Some(job) = self.preview_job(boundary)
+        {
+            return Some(job);
+        }
         let about = self.about(open, Phase::Speculative);
         if let Some(candidate) = &mut self.candidate
             && let Some(job) = candidate.job(about, &mut self.inputs, boundary.audio())
         {
             return Some(job);
         }
+        self.preview_job(boundary)
+    }
+
+    fn preview_job(&mut self, boundary: &Boundary) -> Option<Job> {
         if boundary.ended() || self.preview_wait.is_none() {
             return None;
         }
-        let about = self.about(open, Phase::Preview);
+        let about = self.about(self.pieces.len(), Phase::Preview);
         self.preview.job(about, &mut self.inputs, boundary)
     }
 
@@ -214,6 +232,9 @@ impl TextState {
         // has changed until then is shown with the first speech.
         if !boundary.heard_speech() {
             return None;
+        }
+        if boundary.paused() {
+            self.preview.settle(boundary);
         }
         // Nothing else that a view is made of changes with more audio.
         let preview = self.preview.take_changed();

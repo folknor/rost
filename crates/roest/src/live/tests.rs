@@ -10,8 +10,12 @@ use crate::vad::{FRAME_SAMPLES, FrameBuffer, Score, Threshold};
 
 /// Frames in a full piece, to index scripted scores with.
 const PIECE_FRAMES: usize = crate::segmentation::PIECE_FRAMES.get();
+/// Silent frames that are kept at the end.
+const KEPT: usize = crate::segmentation::KEPT_SILENCE.get();
 const SPEECH: Score = Score::heard(0.9);
-const QUIET: Score = Score::heard(0.1);
+const QUIET: Score = Score::heard(0.05);
+/// Quiet, but not so much that it goes unheard.
+const TRACE: Score = Score::heard(0.1);
 
 fn dictation() -> DictationId {
     DictationId::first()
@@ -471,27 +475,281 @@ fn submit_candidates_are_used_only_at_the_exact_submit_boundary() {
     for submit in [false, true] {
         let mut live = live().with_submit_word();
         live.push_frames(&[SPEECH; 50]);
-        live.push_frames(&[QUIET; 10]);
+        live.push_frames(&[QUIET; KEPT]);
         let preview = live.job().expect("preview");
         assert!(preview.is_preview());
-        live.push_frames(&[SPEECH; 12]);
-        assert!(preview.cancelled());
-        let candidate = live.job().expect("possible submit");
-        assert_eq!(frames(&candidate.range()), (0, 60));
+        let candidate = live.job().expect("possible end");
+        assert_eq!(frames(&candidate.range()), (0, 50 + KEPT));
         assert!(!candidate.is_preview());
+        // It may begin too softly for the detector to be sure.
+        live.push_frames(&[Score::heard(0.4), Score::Failed]);
+        live.push_frames(&[SPEECH; 10]);
+        assert!(!preview.cancelled() && !candidate.cancelled());
         if submit {
             assert!(live.submit());
             assert!(!candidate.cancelled());
             live.apply(&candidate, &said(&candidate.range()));
-            assert_eq!(live.text().as_deref(), Some("0-60"));
+            assert_eq!(live.text(), Some(format!("0-{}", 50 + KEPT)));
         } else {
             live.end();
             assert!(candidate.cancelled());
             live.apply(&candidate, &said(&candidate.range()));
             run_all(&mut live);
-            assert_eq!(live.text().as_deref(), Some("0-72"));
+            assert_eq!(live.text(), Some(format!("0-{}", 62 + KEPT)));
         }
     }
+}
+
+#[test]
+fn a_shorter_gap_can_end_before_a_submit_word_too() {
+    let mut live = live().with_submit_word();
+    live.push_frames(&[SPEECH; 50]);
+    live.push_frames(&[QUIET; 10]);
+    let preview = live.job().expect("preview");
+    assert!(preview.is_preview());
+    // Nothing is certain to be a gap before something follows it.
+    assert!(live.job().is_none());
+    live.push_frames(&[SPEECH]);
+    assert!(preview.cancelled());
+    let candidate = live.job().expect("possible submit");
+    assert_eq!(frames(&candidate.range()), (0, 60));
+    live.push_frames(&[SPEECH; 11]);
+    assert!(live.submit());
+    assert!(!candidate.cancelled());
+    live.apply(&candidate, &said(&candidate.range()));
+    assert_eq!(live.text().as_deref(), Some("0-60"));
+}
+
+#[test]
+fn a_pause_is_transcribed_before_anyone_knows_that_it_is_the_end() {
+    let end = 50 + KEPT;
+    for previews in [None, Some(PreviewPolicy::default().agreement)] {
+        for submit in [false, true] {
+            let mut live = live();
+            live.text = TextState::new(dictation(), submit, previews);
+            live.push_frames(&[SPEECH; 50]);
+            live.push_frames(&[QUIET; KEPT - 1]);
+            assert!(run_all(&mut live).len() == usize::from(previews.is_some()));
+            live.push_frames(&[QUIET]);
+            let guess = live.job().expect("the possible end");
+            assert_eq!(guess.request().about.phase, Phase::Speculative);
+            assert_eq!(frames(&guess.range()), (0, end));
+            // Neither more quiet nor less than a frame at the end changes it, and there
+            // is nothing new to show.
+            live.push_frames(&[QUIET; 100]);
+            live.push(&[0.5; FRAME_SAMPLES - 1]);
+            assert!(live.job().is_none());
+            assert!(live.snapshot().committed.is_empty());
+            live.end();
+            assert!(!guess.cancelled());
+            live.apply(&guess, &said(&guess.range()));
+            assert!(live.job().is_none());
+            assert_eq!(live.text(), Some(format!("0-{end}")));
+        }
+    }
+}
+
+#[test]
+fn the_text_does_not_depend_on_whether_a_pause_was_transcribed_in_time() {
+    let end = (50 + KEPT) * FRAME_SAMPLES;
+    for (quiet, tail, end) in [
+        (KEPT - 1, 0, end - FRAME_SAMPLES),
+        (KEPT - 1, 7, end - FRAME_SAMPLES + 7),
+        (KEPT, 0, end),
+        (KEPT, 7, end),
+        (KEPT + 51, 7, end),
+    ] {
+        let mut live = live();
+        live.push_frames(&[SPEECH; 50]);
+        live.push_frames(&vec![QUIET; quiet]);
+        live.push(&vec![0.5; tail]);
+        live.end();
+        assert_eq!(run_all(&mut live), std::slice::from_ref(&(0..end)));
+    }
+}
+
+#[test]
+fn even_a_trace_of_speech_ends_a_pause() {
+    for sound in [SPEECH, Score::heard(0.4), TRACE, Score::Failed] {
+        let mut live = live();
+        live.push_frames(&[SPEECH; 50]);
+        live.push_frames(&[QUIET; 40]);
+        assert!(live.job().expect("preview").is_preview());
+        let old = live.job().expect("the possible end");
+        live.push_frames(&[sound]);
+        assert!(old.cancelled());
+        live.push_frames(&[QUIET; 40]);
+        live.end();
+        let last = live.job().expect("final").range();
+        assert_eq!(frames(&last), (0, 91 + KEPT));
+    }
+}
+
+#[test]
+fn a_possible_submit_word_keeps_the_final_before_it_for_as_long_as_a_word() {
+    let mut live = live().with_submit_word();
+    live.push_frames(&[SPEECH; 50]);
+    live.push_frames(&[QUIET; KEPT]);
+    assert!(live.job().expect("preview").is_preview());
+    let before = live.job().expect("the possible end");
+    live.push_frames(&[SPEECH; 62]);
+    assert!(!before.cancelled());
+    live.push_frames(&[SPEECH]);
+    assert!(before.cancelled());
+}
+
+#[test]
+fn a_trace_in_the_gap_before_a_submit_word_is_kept_with_what_was_said() {
+    for gap in [
+        [vec![QUIET; 40], vec![TRACE], vec![QUIET; 5]].concat(),
+        [vec![QUIET; 5], vec![TRACE], vec![QUIET; 40]].concat(),
+    ] {
+        let trace = 50 + gap.iter().position(|&p| p == TRACE).expect("a trace") + 1;
+        for submit in [false, true] {
+            let mut live = live().with_submit_word();
+            live.push_frames(&[SPEECH; 50]);
+            live.push_frames(&gap);
+            live.push_frames(&[SPEECH; 10]);
+            let end = if submit {
+                assert!(live.submit());
+                96.min(trace + KEPT)
+            } else {
+                live.end();
+                106
+            };
+            let last = run_all(&mut live).pop().expect("final");
+            assert_eq!(frames(&last), (0, end));
+        }
+    }
+}
+
+#[test]
+fn a_noise_starts_no_final_before_the_end() {
+    let mut live = live();
+    live.push_frames(&[Score::heard(0.4); 20]);
+    live.push_frames(&[QUIET; 40]);
+    assert!(live.job().is_none());
+    live.end();
+    let last = live.job().expect("final").range();
+    assert_eq!(frames(&last), (0, 20 + KEPT));
+}
+
+#[test]
+fn a_piece_that_fills_up_in_a_pause_is_cut_where_it_always_was() {
+    let live = |before: &[Score], speech: usize| {
+        let mut live = live();
+        live.push_frames(before);
+        live.push_frames(&vec![SPEECH; speech]);
+        live.push_frames(&vec![QUIET; PIECE_FRAMES - before.len() - speech - 1]);
+        assert!(live.job().expect("preview").is_preview());
+        let guess = live.job().expect("the possible end");
+        assert_eq!(frames(&guess.range()), (0, before.len() + speech + KEPT));
+        live.push_frames(&[QUIET]);
+        assert!(guess.cancelled());
+        live
+    };
+    let cut = |live: &Script| live.recording.boundary().open() / FRAME_SAMPLES;
+    // In the middle of this pause, and what is left of it is quiet.
+    let mut only = live(&[], PIECE_FRAMES - 60);
+    assert_eq!(cut(&only), PIECE_FRAMES - 30);
+    only.end();
+    run_all(&mut only);
+    assert_eq!(only.text(), Some(format!("0-{}", PIECE_FRAMES - 30)));
+    // In a longer one further back.
+    let earlier = [vec![SPEECH; 400], vec![QUIET; 50]].concat();
+    assert_eq!(cut(&live(&earlier, PIECE_FRAMES - 450 - 45)), 425);
+}
+
+#[test]
+fn a_pause_shows_the_correction_that_no_later_guess_can_confirm() {
+    let answer = |live: &mut Script, text: &str| {
+        let job = live.job().expect("preview");
+        assert!(job.is_preview());
+        let mut result = said(&job.range());
+        result.segments[0].text = text.to_owned();
+        live.apply(&job, &result);
+    };
+    let shown = |live: &mut Script| {
+        let shown = live.snapshot();
+        let range = shown.tentative_range.expect("visible");
+        (shown.tentative, frames(&range).1)
+    };
+    let mut live = live();
+    let speech = 186 - (KEPT - 11);
+    live.push_frames(&vec![SPEECH; speech]);
+    live.push_frames(&[QUIET; KEPT - 11]);
+    answer(&mut live, "vi såg");
+    live.push_frames(&[QUIET; 5]);
+    answer(&mut live, "vi så");
+    live.push_frames(&[QUIET; 5]);
+    // The window is so long that the next one starts in the pause, without speech.
+    assert!(live.job().is_none());
+    assert_eq!(shown(&mut live), ("vi såg".into(), 186));
+    live.push_frames(&[QUIET]);
+    // What is shown covers what was heard, not all of the pause.
+    let first = 191;
+    assert_eq!(shown(&mut live), ("vi så".into(), first));
+
+    // No text is a correction too.
+    live.push_frames(&[SPEECH; 50]);
+    live.push_frames(&[QUIET; KEPT - 4]);
+    answer(&mut live, "og");
+    live.push_frames(&[QUIET; 3]);
+    answer(&mut live, "");
+    assert_eq!(shown(&mut live).0, "vi så og");
+    live.push_frames(&[QUIET]);
+    assert_eq!(shown(&mut live), ("vi så".into(), first));
+}
+
+#[test]
+fn a_preview_goes_before_the_final_of_a_pause_only_for_words_no_preview_has_heard() {
+    for (heard, fails) in [(true, false), (false, false), (false, true)] {
+        let mut live = live();
+        live.push_frames(&[SPEECH; 50]);
+        if heard {
+            live.push_frames(&[QUIET]);
+        }
+        let running = live.job().expect("preview");
+        live.push_frames(&[SPEECH; 5][..usize::from(!heard) * 5]);
+        live.push_frames(&[QUIET; KEPT]);
+        // It may be what shows the last words.
+        assert!(!running.cancelled());
+        live.apply(&running, &said(&running.range()));
+        if !heard {
+            let preview = live.job().expect("the last words");
+            assert!(preview.is_preview());
+            assert_eq!(frames(&preview.range()), (0, 55 + KEPT));
+            if fails {
+                live.fail(&preview);
+            } else {
+                live.apply(&preview, &said(&preview.range()));
+            }
+        }
+        assert!(!live.job().expect("the possible end").is_preview());
+        assert!(live.job().is_none());
+    }
+}
+
+#[test]
+fn a_slow_worker_shows_one_window_and_then_begins_the_final_of_a_pause() {
+    let mut live = live();
+    live.push_frames(&[SPEECH; 700]);
+    live.push_frames(&[QUIET; KEPT]);
+    let phases: Vec<_> = std::iter::from_fn(|| {
+        let job = live.job()?;
+        live.apply(&job, &said(&job.range()));
+        Some(job.request().about.phase)
+    })
+    .collect();
+    assert_eq!(
+        phases,
+        [
+            Phase::Preview,
+            Phase::Speculative,
+            Phase::Preview,
+            Phase::Preview
+        ]
+    );
 }
 
 #[test]

@@ -44,6 +44,18 @@ const _: () = {
     assert!(LIMIT.get() <= PIECE_FRAMES.get());
 };
 
+/// How much of the silence after the last sound of a dictation is transcribed. From here on a pause can
+/// be the end, so the final can start long before the end is certain. What follows is left out however
+/// the dictation ends, so that the text does not depend on that or on when the final was started.
+// The measurements are in reference/whisper-omissions.md.
+pub(crate) const KEPT_SILENCE: Frames = Frames::floor(Duration::from_millis(1200));
+
+/// From this score on a frame has a trace of speech, though it can be clearly quiet. Audio is left out
+/// only without one, since Whisper can hear words that are too soft for the detector.
+// In the room sound later than that after the last word of 32 recordings, 2 of 351 frames got this
+// score. It is a property of the network and does not follow the speech threshold.
+const TRACE: f32 = 0.1;
+
 /// The shortest quiet that sets the submit word apart from what was
 /// said before it. A phrase like "Hey Jarvis" can have a pause of 260ms inside.
 const MIN_WORD_GAP: Frames = Frames::floor(Duration::from_millis(320));
@@ -208,6 +220,27 @@ impl Boundary {
                 .is_some()
     }
 
+    /// The frames right before `end` that are quiet without a trace of speech.
+    fn silence_until(&self, end: Frames) -> Frames {
+        let silent = |p: Score| {
+            self.threshold.verdict(p) == Verdict::Quiet
+                && matches!(p, Score::Heard(p) if p.get() < TRACE)
+        };
+        let frames = self.scores(Frames::ZERO..end).iter().rev();
+        Frames::new(frames.take_while(|&&p| silent(p)).count())
+    }
+
+    /// Where the transcribed part ends if the dictation has nothing after `end`.
+    fn heard_until(&self, end: Frames) -> Frames {
+        let silence = self.silence_until(end);
+        end - silence + silence.min(KEPT_SILENCE)
+    }
+
+    /// Whether it has been silent for so long that this can be the end.
+    pub(crate) fn paused(&self) -> bool {
+        self.silence_until(self.frames()) >= KEPT_SILENCE
+    }
+
     fn proposed_cut(&self) -> Cut {
         let latest = PIECE_FRAMES - MIN_WINDOW;
         let cut = cut_point(&self.scores, self.threshold, MIN_PIECE_FRAMES);
@@ -223,30 +256,49 @@ impl Boundary {
         )
     }
 
-    /// Only speculate on an end already in the audio. Ordinary trailing
-    /// silence is part of the final, so predicting its length is unsafe.
+    /// Where the open piece may turn out to end. In a pause that is where the
+    /// dictation would end now. With a submit word that stands after the pause too,
+    /// as long as what follows can be the word, and a shorter pause can then be the
+    /// end as well. Otherwise it is the cut that is near.
+    ///
+    /// A piece that fills up in a pause is cut in the middle of it, so what was begun
+    /// for an end there is usually dropped. The cut does not move to save that work, since
+    /// where it falls also decides what the next cut can choose.
     pub(crate) fn candidate(&self, submit: bool) -> Option<Range<usize>> {
-        let word = submit.then(|| self.last_word_start().ok()).flatten();
-        let at = word.or_else(|| {
+        let before_word = || {
+            // Until something follows, the quiet before it still grows.
+            let start = submit.then(|| self.after_last_gap()).flatten();
+            start.filter(|&start| start < self.frames())
+        };
+        let end = self
+            .paused()
+            .then(|| self.frames())
+            .or_else(before_word)
+            .map(|end| self.heard_until(end))
+            // A noise after the wake word starts no work.
+            .filter(|&at| self.first_speech(Frames::ZERO..at).is_some());
+        let at = end.or_else(|| {
             if self.frames() < PIECE_FRAMES - CUT_HEAD_START {
                 return None;
             }
             let at = self.proposed_cut().at;
             // The midpoint of a growing pause moves every other frame.
             // A full piece has already been cut before we get here.
-            self.audible(at..self.frames()).then_some(at)
+            (self.audible(at..self.frames()) && self.audible(Frames::ZERO..at)).then_some(at)
         })?;
-        self.audible(Frames::ZERO..at)
-            .then(|| self.open..self.sample_of(at))
+        Some(self.open..self.sample_of(at))
     }
 
     /// Refresh the last preview window, rolling over at a pause after
     /// 6 seconds or unconditionally after 8. Bound each decode to 10 seconds
     /// when the worker is catching up. Convert the previous sample range
     /// to whole frames in the open piece and return an absolute sample range.
+    /// In a pause, silence alone gives no new preview.
     pub(crate) fn preview(&self, previous: &Range<usize>) -> Option<Range<usize>> {
         let through = self.frame_of(previous.end.max(self.open));
-        if through == self.frames() {
+        let mut end = self.heard_until(self.frames());
+        let last_sound = end - self.silence_until(end);
+        if through >= end || (self.paused() && through >= last_sound) {
             return None;
         }
         let from = self.frame_of(previous.start.max(self.open));
@@ -255,11 +307,10 @@ impl Boundary {
             length >= ROLL || (length >= PREFER && !self.audible(through - MIN_PAUSE..through));
         let mut start = if roll { through } else { from };
         // Skip long silence but leave a little lead-in for soft beginnings.
-        let first = self.first_speech(start..self.frames())?;
+        let first = self.first_speech(start..end)?;
         if first - start >= ROLL {
             start = first - LEAD_IN;
         }
-        let mut end = self.frames();
         if end - start > LIMIT {
             let window = self.scores(start..start + LIMIT);
             end = start + cut_point(window, self.threshold, ROLL).at;
@@ -300,19 +351,23 @@ impl Boundary {
         })
     }
 
-    /// Seal the rest with a final incomplete frame. It is quiet if every
-    /// whole frame is. Panics for a tail of a frame or more, or any
-    /// tail after removing a submit word.
+    /// Seal the rest. It is quiet if every whole frame is. Otherwise it ends
+    /// `KEPT_SILENCE` after the last sound, or with a final incomplete frame if there
+    /// is less silence than that. An incomplete frame after so much silence is too
+    /// short for a word. Panics for a tail of a frame or more, or any tail after
+    /// removing a submit word.
     pub(crate) fn finish(&mut self, tail: &[f32]) -> Sealed {
         assert!(!self.ended(), "already finished");
         assert!(tail.len() < FRAME_SAMPLES, "tail contains a whole frame");
         // A tail alone is too short to transcribe. It only extends an audible piece.
         let quiet = !self.audible(Frames::ZERO..self.frames());
+        let pause = self.paused().then(|| self.heard_until(self.frames()));
         if !tail.is_empty() {
             self.append(tail);
         }
-        let range = self.open..self.audio.len();
-        self.open = range.end;
+        let end = pause.map_or(self.audio.len(), |end| self.sample_of(end));
+        let range = self.open..end;
+        self.open = self.audio.len();
         self.scores.clear();
         self.state = State::Ended;
         self.check_alignment();
@@ -354,6 +409,15 @@ impl Boundary {
     /// spoken word may look like that, and what comes before was dictated. So
     /// may a word heard long after it was said.
     fn last_word_start(&self) -> Result<Frames, NoWord> {
+        let start = self.after_last_gap().ok_or(NoWord::Pause)?;
+        self.first_speech(start..self.frames())
+            .map(|_| start)
+            .ok_or(NoWord::Speech)
+    }
+
+    /// The first sound after the last quiet that can set a submit word apart, or
+    /// the end while there has been none. `None` if that is too long ago for a word.
+    fn after_last_gap(&self) -> Option<Frames> {
         let mut start = self.frames();
         let mut gap = Frames::ZERO;
         for (i, &p) in self.scores.iter().enumerate().rev() {
@@ -371,12 +435,7 @@ impl Boundary {
             // Quiet all the way back to the last cut.
             gap += self.quiet_before;
         }
-        if gap < MIN_WORD_GAP || self.frames() - start > MAX_WORD_FRAMES {
-            return Err(NoWord::Pause);
-        }
-        self.first_speech(start..self.frames())
-            .map(|_| start)
-            .ok_or(NoWord::Speech)
+        (gap >= MIN_WORD_GAP && self.frames() - start <= MAX_WORD_FRAMES).then_some(start)
     }
 }
 

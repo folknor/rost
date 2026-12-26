@@ -106,6 +106,11 @@ the 30 seconds Whisper hears at a time. At 28 seconds the driver looks for a cut
 least three quiet frames (96 ms). Without one it may cut through a word. The last piece can be
 shorter. Changing the final search options leaves those boundaries in place.
 
+The final text is made from the audio up to 1.2 s after the last sound. So its transcription begins in a
+pause that may turn out to be the end, and the text is there sooner once it is, also with `Source::Whole`,
+where your program decides when that is. If it was not the end, that work is dropped. With pauses in the
+speech, the worker is therefore busy more often than there are pieces.
+
 For a list like the program's `vocabulary`, set `Policy::prompt` with
 `roest::transcribe::vocabulary(&["Varhaug", "Vigrestad"])?`. This gives the model the same
 prompt as `roest::transcribe::raw_prompt("Varhaug, Vigrestad.")?`. Both check the 4096-byte

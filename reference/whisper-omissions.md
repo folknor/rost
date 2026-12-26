@@ -162,6 +162,48 @@ particular pauses. Before reducing the margin, check new voices, a new
 model or different decoding settings against human keys, including short
 phrases and genuine repetitions.
 
+### How much of the silence at the end to transcribe
+
+A dictation ends after two seconds without speech. Its text is made from the audio up to 1.2 s after the
+last sound (`KEPT_SILENCE` in `segmentation.rs`), so that the final can begin while the listener still waits.
+The rest of the silence is left out and nothing replaces it. The margin above comes on top.
+
+On a Ryzen 5900X on 26 December 2026, with a working tree based on 37bfd50, cleaned text through the driver, beam 5. `rost-bench
+score --live VAD --clean --quiet N` ends every clip N detector frames after its last sound, with the clip's own
+quiet and then room sound from the clips. The last column has the 62 frames of an end by silence. The first
+two rows are whole recordings of 4 to 37 s (the user's 42 with speech and four in dialect), each length averaged with its
+neighbours, since single clips jump back and forth between two texts from one length to the next. The other two
+are 130 phrases of 0.6 to 5 s cut from them at pauses, against the best matching part of the key, which cannot
+show words missing at either end. All of `N` was transcribed. With today's rule nothing after 1.2 s is, so to repeat
+this, build with a longer `KEPT_SILENCE`. **Wrong / missing / invented**, or all errors:
+
+| | 10 to 12 | 23 to 27 | 36 to 40 | 60 to 64 |
+|---|---:|---:|---:|---:|
+| Small, 46 recordings | 79 / 38 / 43 | 78 / 41 / 41 | 78 / 32 / 42 | 80 / 33 / 45 |
+| Medium, 46 recordings | 53 / 32 / 39 | 52 / 31 / 38 | 54 / 28 / 38 | 54 / 26 / 41 |
+| Small, 130 phrases | 204 (10 only) | 181 | 183 | 184 |
+| Medium, 130 phrases | 142 (10 only) | 128 | 129 | 127 |
+
+Ten frames, the shortest pause that sets a submit word apart, cost the short phrases more errors than the whole
+silence did. From 31 to 40 frames every length was level with the longest. Ten frames with the rest made up by a
+larger margin came close to that, without saving work.
+
+The detector can find a word clearly quiet that Whisper still hears. In 32 recordings the last words after a
+pause were turned down by 25 dB, with the room sound filled in again. Cut 25 frames after the last frame that
+was not clearly quiet, medium missed 173 words instead of 159. So a frame counts as silent only below a score of
+0.1 (`TRACE`), which 349 of 351 frames of real room sound do. With that and 37 frames it missed 161, and small 163
+instead of 161. Turned down by 15 dB instead, the two missed 62 words with the rule and 70 without.
+
+With both rules, and against the whole silence, the 46 recordings and the five NPSC clips gave
+
+| Model | Whole silence | Up to 1.2 s |
+|---|---:|---:|
+| Small | 90 / 38 / 44 | 89 / 39 / 40 |
+| Medium | 61 / 34 / 42 | 62 / 37 / 42 |
+
+The three words more that medium missed are all in one dialect recording of 37 s, where each length gives another
+mix of missing and invented words. The scorer counts repeated words as invented.
+
 ### Cost on a short dictation
 
 On the same engine and host, use `brokkr bench --iterations 1 encode` and

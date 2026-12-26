@@ -32,8 +32,14 @@
 //!   transcribed on its own and the texts are joined.
 //! - A clearly quiet recording can skip the call, and removing a submit word can shorten the
 //!   audio sent to it.
+//! - The last piece is transcribed up to 1.2 s (37 detector frames) after its last sound, however
+//!   the dictation ends. Anything counts as sound in which the detector finds even a trace of speech. So the final
+//!   can begin in a pause that may turn out to be the end, before the listener or the caller knows
+//!   that it is, and is ready sooner. It is dropped if someone speaks on, though with a submit word
+//!   only once what is said is too long for the word. Whether it began early never changes the text.
 //! - A piece is left out if every whole frame of it is clearly quiet. A frame the detector failed on
-//!   is not quiet. Less than a frame at the very end goes with the last piece.
+//!   is not quiet. Less than a frame at the very end goes with the last piece, unless that ends
+//!   in 1.2 s of silence.
 //!   An audible final shorter than 110 ms is padded with silence to 110 ms for decoding.
 //! - Each piece is cleaned by [`Cleaner`](crate::transcribe::Cleaner). A piece whose final failed is
 //!   [`PieceText::Failed`](crate::transcribe::PieceText::Failed), which
@@ -53,7 +59,8 @@
 //!   in [`Snapshot::tentative_gaps`] until the piece is replaced, and [`Snapshot::tentative_with`]
 //!   marks it. The gap is known when the next window starts, so it can show from the update
 //!   after that. At either kind of rollover the display keeps the visible guess and discards
-//!   unconfirmed corrections.
+//!   unconfirmed corrections. In a pause of 1.2 s the last guess is shown without waiting, since
+//!   more silence gives no other.
 //!   All of it can change at the final decode.
 //!   When a cut falls inside that text, the display holds it until the cut and the
 //!   remaining speech have replacement text or the recording ends.

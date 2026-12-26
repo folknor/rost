@@ -5,7 +5,7 @@ The program's sources are in `crates/roest-dictation/src/`, written `cli/` below
 | Area | Where to look |
 | --- | --- |
 | Dictation endpoint | `roest::vad::EndpointOptions::default()` sets the dictation defaults, including the 300-second cap. The `[vad]` table in `config.toml` can override speech threshold, trailing silence, minimum speech and time to first speech. |
-| Piece cutting | `crates/roest/src/segmentation.rs` defines `PIECE_FRAMES`, `MIN_PIECE_FRAMES`, `MIN_WORD_GAP`, `MAX_WORD_FRAMES` and `MIN_WINDOW`, the least a cut leaves behind. The maximum piece size follows `roest::transcribe::policy::LONGEST_CLIP`, and `SHORTEST_CLIP` beside it is what a shorter final is padded to. |
+| Piece cutting | `crates/roest/src/segmentation.rs` defines `PIECE_FRAMES`, `MIN_PIECE_FRAMES`, `KEPT_SILENCE`, `TRACE`, `MIN_WORD_GAP`, `MAX_WORD_FRAMES` and `MIN_WINDOW`, the least a cut leaves behind. The maximum piece size follows `roest::transcribe::policy::LONGEST_CLIP`, and `SHORTEST_CLIP` beside it is what a shorter final is padded to. |
 | Transcription | [Whisper tunables](whisper-tunables.md) covers the decoder and context policy. `crates/roest/src/transcribe/filter.rs` owns the phrase list, bracketed segment byte limit, and n-gram size and repetition bounds. The speech rate that triggers a second transcription is `roest_whisper::transcript::fits_speech_rate`, shared with engine recovery. See [dictation filtering](dictation-filtering.md). |
 | Driver backlog and output | `crates/roest/src/live/dictation.rs` sets how much audio may wait for the driver before it is refused (`AUDIO_BUDGET`) and the least each chunk counts for (`MIN_CHARGE`). The updates for the consumer have no limit: of the texts of a dictation only the newest waits, and nothing else is dropped. `cli/stt.rs` sets the gap marker for failed pieces and previews, and how many finished jobs may wait to be logged (`JOBS_WAITING`, more for a file). `cli/sink.rs` sets how many log lines may wait while røst listens, and `cli/audio/dump.rs` how much audio the dump may be behind (`WAITING`). `cli/output.rs` sets how many finished texts may wait to be typed (`WAITING`) and how long each may be (`MAX_BYTES`). |
 | Typing timeouts | `cli/ydotool.rs` sets `BASE_LIMIT`, `LIMIT_PER_BYTE`, `POLL_INTERVAL` and `REAP_LIMIT`. |
@@ -48,6 +48,8 @@ hand. `Frames` of `roest` are detector frames of 32 ms, and those of
 | `ROLL` | `Frames::floor(Duration::from_secs(8))` | `roest/src/segmentation.rs` | From here it rolls even during speech |
 | `LIMIT` | `Frames::floor(Duration::from_secs(10))` | `roest/src/segmentation.rs` | Most audio in one preview when catching up |
 | `LEAD_IN` | `Frames::floor(Duration::from_millis(320))` | `roest/src/segmentation.rs` | Audio kept before speech |
+| `KEPT_SILENCE` | `Frames::floor(Duration::from_millis(1200))` | `roest/src/segmentation.rs` | Silence transcribed after the last sound of a dictation. From here a pause can be the end |
+| `TRACE` | `0.1` | `roest/src/segmentation.rs` | A detector score that counts as sound there, though it is quiet for all else |
 | `MIN_WORD_GAP` | `Frames::floor(Duration::from_millis(320))` | `roest/src/segmentation.rs` | Quiet that sets the submit word apart |
 | `MAX_WORD_FRAMES` | `Frames::floor(Duration::from_secs(2))` | `roest/src/segmentation.rs` | Most audio discarded as a submit word, in whole frames |
 | `WORD_LEAD_IN` | `Frames::new(6)` | `roest/src/listen/recording.rs` | Quiet before a possible submit word that is checked with it |
@@ -141,6 +143,7 @@ Each detector frame lasts 32 ms. Tune these decisions independently.
 |---|---|
 | Count speech across a pause | VAD policy `attempt.rs`, `MAX_ATTEMPT_GAP`. Clip grouping and live qualification both retain speech through 10 frames (320 ms) and forget it on frame 11. |
 | Set the submit word apart | `segmentation.rs`, `MIN_WORD_GAP`. A gap before the word counts from 10 quiet frames on, and so does the start of the recording. |
+| Transcribe silence after speech | `segmentation.rs`, `KEPT_SILENCE` keeps 37 silent frames (1.2 s rounded down) after the last other one, and the final can start then, 25 frames before the default `silence` ends the recording. More silence, and less than a frame at the end, are left out. A frame is silent if it is clearly quiet and scores below `TRACE`. |
 | Include audio before speech | `segmentation.rs`, `LEAD_IN` keeps 10 frames of context. |
 | End after speech | VAD policy `endpoint.rs`, default `silence` ends at 62 quiet or unsure frames (2 seconds rounded down). |
 | Stop on detector failure | VAD policy `endpoint.rs`, `VAD_FAILURE_LIMIT` counts 62 failed frames since the last speech, even with quiet frames between failures. Changing silence leaves this limit fixed. |
@@ -161,6 +164,8 @@ VAD policy `cut.rs`, which is also the shortest pause to cut at.
 At 250 frames (8 s) it rolls even during speech. When catching up, one decode
 covers at most 312 frames (10 s rounded down). These are `PREFER`,
 `ROLL` and `LIMIT` in `segmentation.rs`. A preview needs at least 4 frames.
+In a pause of `KEPT_SILENCE`, a preview starts before the final only if none has heard the last sound, and
+only one. Silence alone gives no more previews.
 
 `transcribe/prompt.rs` bounds the trimmed prompt (`MAX_PROMPT_BYTES`) before
 tokenization in the program and benchmarks. The engine counts the extra leading

@@ -4,6 +4,19 @@ For each piece, including the last one, the live driver skips transcription
 when all its complete frames are known to be quiet. A failed detector frame
 counts as unknown.
 
+The last piece is transcribed up to 37 detector frames (1.2 s) after its last sound. What comes after that is not
+transcribed, whether the dictation ended by silence, a submit word, the length limit, lost audio or the end
+of the input. The same goes for a rest of less than a frame, which the detector never judged. With less
+silence than that at the end, everything is transcribed. The audio before a removed submit word ends in the
+same way. This depends on the detector's scores alone, so the text is the same whether or not the final
+began before the end was certain.
+
+Silence is stricter than clear quiet here: a score of 0.1 or more is a trace of speech and counts as sound,
+and so does a failed frame. A word so soft that the detector finds no trace of it, more than 1.2 s after
+everything else that was said, is lost. See [how much of the silence at the end to
+transcribe](whisper-omissions.md#how-much-of-the-silence-at-the-end-to-transcribe). The speech rate below is
+judged by the audio that is transcribed.
+
 Whisper can discard a window based on its silence and text confidence scores.
 Decoder non-speech suppression masks specific tokens. `roest::transcribe::Cleaner`
 examines each complete rendered segment as well. It drops known hallucination phrases

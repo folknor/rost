@@ -8,8 +8,10 @@ use crate::vad::{EndpointOptions, FRAME_SAMPLES, Score, Threshold};
 
 /// Frames in a full piece, to index scripted scores with.
 const PIECE_FRAMES: usize = crate::segmentation::PIECE_FRAMES.get();
+/// Silent frames that are kept at the end.
+const KEPT: usize = crate::segmentation::KEPT_SILENCE.get();
 const SPEECH: Score = Score::heard(0.9);
-const QUIET: Score = Score::heard(0.1);
+const QUIET: Score = Score::heard(0.05);
 
 fn endpoint() -> EndpointOptions {
     EndpointOptions {
@@ -271,6 +273,42 @@ fn an_outstanding_final_survives_the_end_and_a_new_wake() {
     assert_eq!(final_text(finished), "one");
     assert!(!second.cancelled());
     assert!(script.live.active().is_some());
+}
+
+#[test]
+fn the_final_of_a_pause_is_the_text_when_the_silence_wait_is_over() {
+    // Also if the last frames are only unsure, which the endpoint counts as silence too.
+    for last in [QUIET, Score::heard(0.4)] {
+        let mut script = Script::new();
+        script.wake();
+        script.feed(&[SPEECH; 50]);
+        script.feed(&[QUIET; KEPT]);
+        assert!(script.live.job().expect("a preview").is_preview());
+        let guess = script.live.job().expect("the possible end");
+        assert_eq!(frames(&guess.range()), format!("0-{}", 50 + KEPT));
+        script.live.complete(guess.answer("done".into()));
+        script.feed(&[QUIET; 61 - KEPT]);
+        assert!(script.live.active().is_some());
+        assert!(script.live.pop_finished().is_none());
+        script.feed(&[last]);
+        assert!(matches!(
+            script.events.last(),
+            Some(ListenerEvent::Finished {
+                reason: Kept::Silence,
+                ..
+            })
+        ));
+        if last == QUIET {
+            assert!(script.live.job().is_none());
+        } else {
+            let all = script.live.job().expect("all of it");
+            assert_eq!(frames(&all.range()), "0-112");
+            script.live.complete(all.answer("again".into()));
+        }
+        let finished = script.live.pop_finished().expect("done");
+        let expected = if last == QUIET { "done" } else { "again" };
+        assert_eq!(final_text(finished), expected);
+    }
 }
 
 #[test]

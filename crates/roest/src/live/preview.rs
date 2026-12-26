@@ -121,27 +121,47 @@ impl Preview {
         self.range = range;
     }
 
+    /// The next window to decode, and whether the one that failed is passed over for it.
+    ///
+    /// The same audio would fail the same way. A window that ends with
+    /// the audio grows with the next frame. One that was cut short to
+    /// catch up never changes, so go on after it: its words are missing
+    /// until the final, but the speaker sees the ones that follow.
+    fn next(&self, boundary: &Boundary) -> Option<(Range<usize>, bool)> {
+        let range = boundary.preview(&self.from)?;
+        if self.failed.as_ref() == Some(&range) {
+            Some((boundary.preview(&range)?, true))
+        } else {
+            Some((range, false))
+        }
+    }
+
+    /// In a pause, show a correction that waits for another guess to confirm it, if no
+    /// other is to come. It covers only what it was made from.
+    pub fn settle(&mut self, boundary: &Boundary) {
+        if self.pending.is_none() && self.tail != self.visible && self.next(boundary).is_none() {
+            self.visible.clone_from(&self.tail);
+            self.visible_end = self.range.end;
+            self.changed = true;
+        }
+    }
+
     pub fn job(&mut self, about: JobInfo, inputs: &mut Inputs, boundary: &Boundary) -> Option<Job> {
         if self.pending.is_some() {
             return None;
         }
-        let mut range = boundary.preview(&self.from)?;
-        if self.failed.as_ref() == Some(&range) {
-            // The same audio would fail the same way. A window that ends with
-            // the audio grows with the next frame. One that was cut short to
-            // catch up never changes, so go on after it: its words are missing
-            // until the final, but the speaker sees the ones that follow.
-            let after = boundary.preview(&range)?;
+        let (range, passed) = self.next(boundary)?;
+        if let Some(failed) = self.failed.take_if(|_| passed) {
             self.freeze();
             if self.at_start() {
-                self.prefix_range.start = range.start;
+                self.prefix_range.start = failed.start;
             }
             // Only a gap: which mark shows it is for the program to choose.
             self.gaps.push(self.prefix.len());
             self.changed = true;
-            self.prefix_range.end = range.end;
-            self.visible_end = range.end;
-            self.from = std::mem::replace(&mut range, after);
+            self.prefix_range.end = failed.end;
+            self.visible_end = failed.end;
+            self.from = failed;
         }
         let clip = inputs.preview(boundary, &range);
         let (pending, request) = Request::new(about, range, clip);
