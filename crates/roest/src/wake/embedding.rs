@@ -4,7 +4,7 @@
 
 use super::error::{Context, Result, bail, ensure};
 use crate::onnx::{Graph, Node, Value};
-use crate::wake::{BINS, DIM, Embedding, FRAMES, accumulate, file};
+use crate::wake::{BINS, DIM, Embedding, FRAMES, convolution::Convolution, file};
 
 // Input normalization and initial padding from openWakeWord. See THIRD-PARTY-NOTICES.md.
 const MEL_SCALE_DIVISOR: f32 = 10.0;
@@ -39,8 +39,8 @@ impl Encoder {
         for node in &graph.nodes {
             match node.op {
                 "Conv" => {
-                    let conv = Convolution::read(&graph, node, bins)?;
-                    channels = conv.bias.len();
+                    let conv = convolution(&graph, node, bins)?;
+                    channels = conv.outputs();
                     layers.push(Layer::Conv(conv));
                 }
                 "MaxPool" => {
@@ -63,7 +63,7 @@ impl Encoder {
         let mut stride = 1;
         for layer in layers.iter().rev() {
             match layer {
-                Layer::Conv(conv) => rows += conv.height - 1,
+                Layer::Conv(conv) => rows += conv.height() - 1,
                 Layer::Pool(pool) if pool.pair => {
                     rows *= 2;
                     stride *= 2;
@@ -86,7 +86,7 @@ impl Encoder {
         self.first_hop = true;
         for layer in &mut self.layers {
             match layer {
-                Layer::Conv(conv) => conv.history.clear(),
+                Layer::Conv(conv) => conv.reset(),
                 Layer::Pool(pool) => pool.pending = false,
             }
         }
@@ -126,86 +126,27 @@ impl Encoder {
         );
         Ok(Some(embedding))
     }
-}
 
-/// A row holds all mel positions at one time, channels innermost.
-/// Zero padding on the mel axis makes each horizontal kernel contiguous.
-#[derive(Clone)]
-struct Convolution {
-    bias: Vec<f32>,
-    weights: Vec<f32>,
-    activate: bool,
-    height: usize,
-    width: usize,
-    channels: usize,
-    history: Vec<f32>,
-    output: Vec<f32>,
-}
-
-impl Convolution {
-    fn read(graph: &Graph<'_>, node: &Node<'_>, bins: usize) -> Result<Self> {
-        let name = node.inputs[1];
-        let tensor = graph.tensor(name).context("missing convolution weights")?;
-        let &[outputs, channels, height, width] = tensor.shape.as_slice() else {
-            bail!("invalid convolution {}", crate::diagnostic::name(name));
+    /// Make the next hop fail after every layer has taken it in.
+    #[cfg(test)]
+    pub fn spoil(&mut self) {
+        let Some(Layer::Conv(last)) = self.layers.last_mut() else {
+            panic!("the network ends in a convolution");
         };
-        let raw = file::weights(graph, name, &tensor.shape)?;
-        // ONNX (out, in, time, mel) -> (time, mel, in, out).
-        let mut weights = vec![0.0; raw.len()];
-        for (index, row) in weights.chunks_exact_mut(outputs).enumerate() {
-            let offset = (index % channels) * height * width + index / channels;
-            for (out, w) in row.iter_mut().enumerate() {
-                *w = raw[out * channels * height * width + offset];
-            }
-        }
-        let bias = node.inputs.get(2);
-        Ok(Self {
-            weights,
-            activate: bias.is_some(),
-            bias: match bias {
-                Some(name) => file::weights(graph, name, &[outputs])?,
-                None => vec![0.0; outputs],
-            },
-            height,
-            width,
-            channels,
-            history: Vec::with_capacity(height * (bins + width - 1) * channels),
-            output: vec![0.0; bins * outputs],
-        })
+        last.spoil();
     }
+}
 
-    fn push(&mut self, input: &[f32]) -> Option<&[f32]> {
-        let pad = self.width / 2 * self.channels;
-        let stride = input.len() + 2 * pad;
-        let start = self.history.len();
-        self.history.resize(start + stride, 0.0);
-        self.history[start + pad..][..input.len()].copy_from_slice(input);
-        if self.history.len() < stride * self.height {
-            return None;
-        }
-        let kernel = self.width * self.channels;
-        let row_weights = kernel * self.bias.len();
-        for (bin, output) in self.output.chunks_exact_mut(self.bias.len()).enumerate() {
-            output.copy_from_slice(&self.bias);
-            for (row, weights) in self
-                .history
-                .chunks_exact(stride)
-                .zip(self.weights.chunks_exact(row_weights))
-            {
-                let x = &row[bin * self.channels..][..kernel];
-                accumulate(output, x, weights);
-            }
-        }
-        self.history.drain(..stride);
-        if self.activate {
-            for x in &mut self.output {
-                if *x < 0.0 {
-                    *x = (*x * 0.2).max(-0.4);
-                }
-            }
-        }
-        Some(&self.output)
-    }
+fn convolution(graph: &Graph<'_>, node: &Node<'_>, bins: usize) -> Result<Convolution> {
+    let name = node.inputs[1];
+    let tensor = graph.tensor(name).context("missing convolution weights")?;
+    let Ok(shape) = <[usize; 4]>::try_from(&tensor.shape[..]) else {
+        bail!("invalid convolution {}", crate::diagnostic::name(name));
+    };
+    let raw = file::weights(graph, name, &shape)?;
+    let bias = node.inputs.get(2);
+    let bias = bias.map(|name| file::weights(graph, name, &shape[..1]));
+    Convolution::new(&raw, shape, bias.transpose()?.as_deref(), bins)
 }
 
 /// Halve the mel axis. Three of the five pools also halve time.
@@ -235,24 +176,6 @@ impl Pool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_the_mel_axis_is_padded() {
-        let mut conv = Convolution {
-            bias: vec![0.0],
-            weights: vec![1.0; 9],
-            activate: false,
-            height: 3,
-            width: 3,
-            channels: 1,
-            history: Vec::new(),
-            output: vec![0.0; 3],
-        };
-        assert!(conv.push(&[1.0, 2.0, 3.0]).is_none());
-        assert!(conv.push(&[4.0, 5.0, 6.0]).is_none());
-        assert_eq!(conv.push(&[7.0, 8.0, 9.0]), Some(&[27.0, 45.0, 33.0][..]));
-        assert_eq!(conv.push(&[0.0; 3]), Some(&[24.0, 39.0, 28.0][..]));
-    }
 
     #[test]
     fn pool_pairs_do_not_overlap() {

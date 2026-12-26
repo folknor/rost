@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::Arc;
 
 use super::error::{Context, Result};
 use super::{Embedding, HISTORY, HOP, SAMPLES, embedding::Encoder, file, mel::Mel};
@@ -12,9 +13,11 @@ pub const ENCODER_FILE: &str = "embedding_model.onnx";
 /// Feed normalized 16 kHz mono audio. The first embedding needs
 /// [`Self::FIRST_EMBEDDING_SAMPLES`] samples, then one arrives every [`HOP`]
 /// samples. No synthetic audio is used to fill the first window.
+///
+/// A clone goes on by itself from the same place in the audio. It shares the models.
 #[derive(Clone)]
 pub struct FrontEnd {
-    mel: Mel,
+    mel: Arc<Mel>,
     encoder: Encoder,
     audio: Vec<f32>,
 }
@@ -42,7 +45,7 @@ impl FrontEnd {
 
     fn new(mel: Mel, encoder: Encoder) -> Self {
         Self {
-            mel,
+            mel: Arc::new(mel),
             encoder,
             audio: Vec::with_capacity(SAMPLES),
         }
@@ -124,6 +127,58 @@ fn fill<'a>(buffer: &'a mut Vec<f32>, audio: &[Sample]) -> (usize, Option<&'a [f
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wake::fixtures;
+
+    /// End offsets and bits.
+    fn hear(front_end: &mut FrontEnd, audio: &[f32]) -> Vec<(usize, Vec<u32>)> {
+        let embeddings = front_end.process(audio).expect("embeddings");
+        let bits = |x: Embedding| x.iter().map(|x| x.to_bits()).collect();
+        embeddings
+            .into_iter()
+            .map(|(end, x)| (end, bits(x)))
+            .collect()
+    }
+
+    fn sweep(samples: usize, step: f32) -> Vec<f32> {
+        (0..samples)
+            .map(|i| 0.5 * (i as f32 * step).sin())
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "requires the two openWakeWord base models"]
+    fn a_clone_goes_on_by_itself_wherever_it_was_made() {
+        let fresh = fixtures::front_end(&fixtures::model_dir());
+        let audio = sweep(FrontEnd::FIRST_EMBEDDING_SAMPLES + 3 * HOP, 0.1);
+        let expected = hear(&mut fresh.clone(), &audio);
+        assert_eq!(expected.len(), 4);
+        for hops in 0..12 {
+            let (before, after) = audio.split_at(hops * HOP + 100);
+            let mut first = fresh.clone();
+            let start = hear(&mut first, before);
+            let mut second = first.clone();
+            // What one hears is nothing to the other.
+            hear(&mut first.clone(), &sweep(3 * HOP, 0.3));
+            for front_end in [&mut first, &mut second] {
+                let rest = hear(front_end, after).into_iter();
+                let rest = rest.map(|(end, x)| (before.len() + end, x));
+                let found: Vec<_> = start.iter().cloned().chain(rest).collect();
+                assert_eq!(found, expected, "{hops}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the two openWakeWord base models"]
+    fn nothing_is_left_of_a_hop_that_failed_in_the_last_layer() {
+        let mut front_end = fixtures::front_end(&fixtures::model_dir());
+        let audio = sweep(FrontEnd::FIRST_EMBEDDING_SAMPLES + 2 * HOP, 0.1);
+        let expected = hear(&mut front_end, &audio);
+        assert_eq!(expected.len(), 3);
+        front_end.encoder.spoil();
+        assert!(front_end.process(&audio[..HOP]).is_err());
+        assert_eq!(hear(&mut front_end, &audio), expected);
+    }
 
     #[test]
     fn mel_inputs_overlap_by_the_history_for_any_chunk_size() {

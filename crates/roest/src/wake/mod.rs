@@ -5,6 +5,7 @@
 //! has its copyright notice and says which, and has to go along with every copy.
 
 mod classifier;
+mod convolution;
 mod detector;
 mod embedding;
 mod error;
