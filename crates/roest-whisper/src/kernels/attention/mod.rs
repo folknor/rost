@@ -84,6 +84,34 @@ impl Compute {
 }
 
 impl Block<'_> {
+    /// Feed the output projection in its own layout. A block spanning heads
+    /// needs the completed float rows, just as in encoder attention.
+    pub(crate) fn add(self, project: &super::Linear, rows: &mut [f32]) {
+        let compute = self.compute;
+        let state = self.queries.width();
+        assert_eq!(project.weight.cols(), state);
+        if self.runs[0]
+            .shape
+            .head_width
+            .is_multiple_of(super::Q5_0_BLOCK)
+            && let Some(product) = compute.block_product(project)
+        {
+            product.add_blocks(self.queries.count(), rows, |out| {
+                decoder::blocks(compute, product.isa(), self.queries, self.runs, out);
+            });
+        } else {
+            buffer::with_floats(rows.len(), |found| {
+                self.write(found);
+                compute.product(
+                    project,
+                    Rows::dense(found, state),
+                    rows,
+                    super::Epilogue::Add,
+                );
+            });
+        }
+    }
+
     pub(crate) fn write(self, out: &mut [f32]) {
         let Self {
             compute,

@@ -127,6 +127,33 @@ impl Pool {
         });
     }
 
+    /// Divide all rows at the same panel boundaries. Ranges differ by
+    /// at most one panel, counting a partial last panel as a whole one.
+    pub(crate) fn for_each_strip<T: Send>(
+        &self,
+        data: &mut [T],
+        width: usize,
+        panel: usize,
+        ranges: usize,
+        task: &(dyn Fn(usize, &mut Tile<'_, T>) + Sync),
+    ) {
+        assert!(!data.is_empty() && width > 0 && data.len().is_multiple_of(width));
+        let rows = data.len() / width;
+        assert!(panel > 0 && ranges > 0);
+        let panels = width.div_ceil(panel);
+        let ranges = ranges.min(panels);
+        let (size, extra) = (panels / ranges, panels % ranges);
+        let whole = Whole::new(data);
+        let start = |i: usize| (i * size + i.min(extra)).saturating_mul(panel);
+        self.lender.run(ranges, &|i| {
+            let first = start(i);
+            let cols = start(i + 1).min(width) - first;
+            // SAFETY: each i comes once, and consecutive boundaries give disjoint columns.
+            let mut tile = unsafe { whole.tile(width, (0, rows), (first, cols)) };
+            task(first, &mut tile);
+        });
+    }
+
     /// Cuts `data`, rows of `width` values, into tiles of `rows` rows and `cols` columns, the last ones
     /// possibly smaller. Calls `task` with the first row, the first column and the contents of each,
     /// spread over the threads.
@@ -156,6 +183,36 @@ impl Pool {
 mod tests {
     use super::super::tests::pool;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn strips_balance_panels_and_keep_the_partial_panel_last() {
+        let pool = pool(3);
+        for (width, ranges, sizes) in [
+            (96 * 8, 11, vec![9, 9, 9, 9, 9, 9, 9, 9, 8, 8, 8]),
+            (
+                128 * 8 - 3,
+                12,
+                vec![11, 11, 11, 11, 11, 11, 11, 11, 10, 10, 10, 10],
+            ),
+            (9, 5, vec![1, 1]),
+        ] {
+            let mut data = vec![usize::MAX; 2 * width];
+            pool.for_each_strip(&mut data, width, 8, ranges, &|first, tile| {
+                for row in 0..2 {
+                    tile.row(row).fill(first);
+                }
+            });
+            for row in data.chunks_exact(width) {
+                let mut start = 0;
+                for &panels in &sizes {
+                    let end = width.min(start + panels * 8);
+                    assert!(row[start..end].iter().all(|&x| x == start));
+                    start = end;
+                }
+                assert_eq!(start, width);
+            }
+        }
+    }
 
     #[test]
     fn chunks_cover_the_data() {

@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use super::pass::Stream;
 use crate::beams::Step;
-use crate::kernels::{BlockShape, Compute, Epilogue, LayerNorm, Rows, Run, unwritten};
+use crate::kernels::{BlockShape, Compute, Epilogue, LayerNorm, Qkv, Rows, Run, unwritten};
 use crate::layers;
 use crate::model::{CrossAttention, DecoderWeights, SelfAttention};
 use crate::{Cancel, Result};
@@ -15,8 +15,8 @@ use crate::{Cancel, Result};
 pub struct Activations {
     /// `[count][state]`
     rows: Vec<f32>,
-    /// `[count][state]`
-    queries: Vec<f32>,
+    /// Stacked self projections or just the cross queries.
+    projections: Vec<f32>,
     /// `[count][state]`
     normed: Vec<f32>,
 }
@@ -173,25 +173,23 @@ impl Activations {
         layer: usize,
         texts: impl Iterator<Item = (&'a mut Step<'b>, Range<usize>)>,
     ) {
-        let state = shape.state;
-        let queries = part(&mut self.queries, self.rows.len());
-        let runs = layers::project(
+        let products = part(&mut self.projections, shape.count * Qkv::width(shape.state));
+        let qkv = layers::project(
             compute,
             norm,
             shape,
             &weights.query_key_value,
             &self.rows,
-            queries,
-            |rows| {
-                Streams::collect(
-                    texts.map(|(text, own)| text.layer(layer, rows.slice(own.start, own.len()))),
-                )
-            },
+            products,
         );
-        let queries = Rows::dense(queries, state);
+        // A Run borrows the whole history, so finish storing the layer before
+        // any head starts reading it, including during causal prefill.
+        let runs = Streams::collect(
+            texts.map(|(text, own)| text.layer(layer, qkv.keys_values.slice(own.start, own.len()))),
+        );
         layers::add_attention(
             compute,
-            queries,
+            qkv.queries,
             runs.as_slice(),
             &weights.out,
             &mut self.rows,
@@ -210,7 +208,7 @@ impl Activations {
         let state = shape.state;
         let normed = part(&mut self.normed, self.rows.len());
         compute.layer_norm(norm, shape, &self.rows, normed);
-        let queries = part(&mut self.queries, self.rows.len());
+        let queries = part(&mut self.projections, self.rows.len());
         let input = Rows::dense(normed, state);
         compute.linear(&weights.query, input, queries, Epilogue::Store);
         let queries = Rows::dense(queries, state);
@@ -223,20 +221,11 @@ impl Activations {
         compute: &Compute,
         norm: &LayerNorm,
         shape: BlockShape,
-        want: impl ExactSizeIterator<Item = usize>,
+        want: &[usize],
     ) -> &[f32] {
         let state = shape.state;
-        let shape = BlockShape {
-            count: want.len(),
-            ..shape
-        };
-        let len = shape.count * state;
-        let wanted = part(&mut self.queries, len);
-        for (out, row) in wanted.chunks_exact_mut(state).zip(want) {
-            out.copy_from_slice(&self.rows[row * state..][..state]);
-        }
-        let normed = part(&mut self.normed, len);
-        compute.layer_norm(norm, shape, wanted, normed);
+        let normed = part(&mut self.normed, want.len() * state);
+        compute.normalize_selected(norm, Rows::dense(&self.rows, state), want, normed);
         normed
     }
 }

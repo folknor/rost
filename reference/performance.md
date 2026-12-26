@@ -24,6 +24,30 @@ One round on 21 December 2026 at commit 07d88d9: q5_0 models, 6 threads, beam 5,
 | small | 3.17 |
 | medium | 9.6 |
 
+## Preparing decoder products
+
+On plantasjen, Ryzen 5900X, 26 December 2026, a working tree based on 301ff99.
+`brokkr run rost-bench -- transcribe` on `npsc-short`, AVX2, 12 threads, q5_0 as stored,
+f32 audio cache, fitted context with margin 100, fallback on, empty prompt.
+A temporary switch in one process per case alternated the order of each successive pair.
+Both arms read self queries in place and normalized the requested rows directly.
+One used the old ceiling division of panels and packed the hidden and attention rows on
+the caller. The other balanced panels and packed each hidden strip and attention head
+on its producer. After a warmup pair, 20 pairs per case. Times are medians in ms for
+a whole transcription. Savings are the median of paired differences.
+
+| Model | Beams | Caller | Workers | Saved | Faster pairs |
+|---|---:|---:|---:|---:|---:|
+| small | 1 | 89.7 | 86.8 | 1.3 | 13 |
+| small | 5 | 130.1 | 129.6 | 3.7 | 15 |
+| medium | 1 | 323.1 | 328.3 | 1.5 | 10 |
+| medium | 5 | 413.0 | 407.5 | 15.1 | 15 |
+
+All four cases gave the same text digest throughout, also in separate runs before and
+after removing the copies. The clearest gains were at beam five. For medium with one
+beam the pairs split evenly. Separate runs varied by several times even on small, so
+these numbers say little about other clips or machines.
+
 ## How many parents a final needs
 
 On plantasjen, Ryzen 5900X, 26 December 2026, a working tree based on 1efd470, AVX2, 12 threads,

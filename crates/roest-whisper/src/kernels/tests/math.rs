@@ -16,6 +16,26 @@ fn layer_norm_centres_and_scales() {
 }
 
 #[test]
+fn selected_norm_keeps_repeated_rows_in_request_order_across_blocks() {
+    let input = noise(4 * 64, 17);
+    let want = [3, 0, 2, 3, 1, 2, 0];
+    let norm = LayerNorm {
+        gain: noise(64, 18),
+        bias: noise(64, 19),
+    };
+    for isa in Isa::all() {
+        let team = finely_cut(isa, 3);
+        let mut all = vec![0.; input.len()];
+        team.layer_norm(&norm, BlockShape::new(4, 64), &input, &mut all);
+        let mut got = vec![0.; want.len() * 64];
+        team.normalize_selected(&norm, Rows::dense(&input, 64), &want, &mut got);
+        for (&i, row) in want.iter().zip(got.as_chunks::<64>().0) {
+            assert_eq!(bits(row), bits(&all[i * 64..][..64]));
+        }
+    }
+}
+
+#[test]
 fn layer_norm_retains_one_ulp_around_a_large_offset() {
     for isa in Isa::all() {
         let compute = compute(isa, 1);

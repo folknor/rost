@@ -33,11 +33,69 @@ impl Compute {
         }
     }
 
+    /// Add the projection of a GELU layer. When contract reads blocks,
+    /// the workers that own the hidden columns also quantize them.
+    pub(crate) fn add_hidden(
+        &self,
+        expand: &Linear,
+        contract: &Linear,
+        input: Rows<'_>,
+        out: &mut [f32],
+    ) {
+        let hidden = expand.weight.rows();
+        assert_eq!(hidden, contract.weight.cols());
+        assert_eq!(input.width(), expand.weight.cols());
+        if let Some(product) = self.block_product(contract) {
+            let expand = self.vector_product(expand).expect("same layout");
+            product.add_blocks(input.count(), out, |blocks| {
+                expand.gelu_blocks(input, blocks);
+            });
+        } else {
+            buffer::with_floats(input.count() * hidden, |wide| {
+                self.product(expand, input, wide, Epilogue::Gelu);
+                self.product(contract, Rows::dense(wide, hidden), out, Epilogue::Add);
+            });
+        }
+    }
+
+    pub(in crate::kernels) fn block_product<'a>(
+        &'a self,
+        layer: &'a Linear,
+    ) -> Option<encoder::BlockWeights<'a>> {
+        match self.consumer(layer) {
+            Consumer::Blocks(w) => Some(w),
+            Consumer::Floats(_) => None,
+        }
+    }
+
     pub(crate) fn vector_product<'a>(&'a self, layer: &'a Linear) -> Option<VectorProduct<'a>> {
         match self.bind(layer) {
             Product::Scalar(_) => None,
             Product::Vector(product) => Some(product),
         }
+    }
+}
+
+impl encoder::BlockWeights<'_> {
+    pub(in crate::kernels) fn add_blocks(
+        self,
+        count: usize,
+        out: &mut [f32],
+        fill: impl FnOnce(&mut [InputBlock]),
+    ) {
+        let Self { product, weights } = self;
+        let width = product.layer.weight.cols();
+        assert_eq!(
+            Some(out.len()),
+            count.checked_mul(product.layer.weight.rows())
+        );
+        buffer::with_inputs(Blocks::covering(count * width), |blocks| {
+            fill(blocks);
+            let input = BlockRows::new(blocks, width);
+            product.spread(out, Epilogue::Add, GROUP, &|to| {
+                integers(product.schedule.decoder_blocks, weights, input, to);
+            });
+        });
     }
 }
 
@@ -52,27 +110,53 @@ impl VectorProduct<'_> {
 
     /// The products of a few input rows. The threads divide the rows of the weights.
     pub(in crate::kernels) fn linear(self, input: Rows<'_>, out: &mut [f32], epilogue: Epilogue) {
-        let Self {
-            pool, isa, layer, ..
-        } = self;
-        let rows = layer.weight.rows();
-        self.prepared(input, |panel, task| {
-            let ranges = if pool.in_region() {
-                pool.threads()
-            } else {
-                self.schedule.ranges_per_thread * pool.threads()
-            };
-            let some = rows.div_ceil(panel).div_ceil(ranges) * panel;
-            pool.for_each_tile(out, rows, (input.count(), some), &|_, first, out| {
-                let finish = Finish {
-                    isa,
-                    layer,
+        self.prepared(input, |panel, task| self.spread(out, epilogue, panel, task));
+    }
+
+    fn ranges(self) -> usize {
+        if self.pool.in_region() {
+            self.pool.threads()
+        } else {
+            self.schedule.ranges_per_thread * self.pool.threads()
+        }
+    }
+
+    fn spread(self, out: &mut [f32], epilogue: Epilogue, panel: usize, task: &Task<'_>) {
+        let rows = self.layer.weight.rows();
+        self.pool
+            .for_each_strip(out, rows, panel, self.ranges(), &|first, out| {
+                task(Finish {
+                    isa: self.isa,
+                    layer: self.layer,
                     epilogue,
                     first,
                     out,
-                };
-                task(finish);
+                });
             });
+    }
+
+    fn gelu_blocks(self, input: Rows<'_>, blocks: &mut [InputBlock]) {
+        self.prepared(input, |panel, task| {
+            assert!(BLOCK.is_multiple_of(panel));
+            let width = self.layer.weight.rows() / BLOCK;
+            self.pool
+                .for_each_strip(blocks, width, 1, self.ranges(), &|start, tile| {
+                    // Keep the usual packed product across all beams. Only this
+                    // worker sees its floats, and no block crosses a boundary.
+                    let cols = tile.cols() * BLOCK;
+                    buffer::with_floats(input.count() * cols, |wide| {
+                        task(Finish {
+                            isa: self.isa,
+                            layer: self.layer,
+                            epilogue: Epilogue::Gelu,
+                            first: start * BLOCK,
+                            out: &mut Tile::dense(wide, cols),
+                        });
+                        for (i, row) in wide.chunks_exact(cols).enumerate() {
+                            micro::quantize(self.isa, row, tile.row(i));
+                        }
+                    });
+                });
         });
     }
 

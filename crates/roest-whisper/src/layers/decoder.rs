@@ -14,11 +14,8 @@ pub(crate) fn feed_forward(
     rows: &mut [f32],
 ) {
     let FeedForward { expand, contract } = weights;
-    let BlockShape {
-        state,
-        hidden,
-        count,
-    } = shape;
+    assert_eq!(shape.hidden, expand.weight.rows());
+    let BlockShape { state, count, .. } = shape;
     assert_eq!(rows.len(), count * state);
     compute.for_blocks(rows, state, compute.product_rows(), &|_, rows| {
         let block = BlockShape {
@@ -27,10 +24,7 @@ pub(crate) fn feed_forward(
         };
         with_floats(rows.len(), |normed| {
             compute.layer_norm(norm, block, rows, normed);
-            with_floats(block.count * hidden, |wide| {
-                compute.product(expand, Rows::dense(normed, state), wide, Epilogue::Gelu);
-                compute.product(contract, Rows::dense(wide, hidden), rows, Epilogue::Add);
-            });
+            compute.add_hidden(expand, contract, Rows::dense(normed, state), rows);
         });
     });
 }
@@ -43,40 +37,23 @@ pub(crate) fn add_attention(
     project: &Linear,
     rows: &mut [f32],
 ) {
-    let state = queries.width();
-    compute.attention_blocks(queries, runs, rows, |block, rows| {
-        with_floats(rows.len(), |found| {
-            block.write(found);
-            compute.product(project, Rows::dense(found, state), rows, Epilogue::Add);
-        });
-    });
+    compute.attention_blocks(queries, runs, rows, |block, rows| block.add(project, rows));
 }
 
-/// Normalizes and projects decoder self-attention rows into queries
-/// and passes the corresponding key and value rows to the cache writers.
-pub(crate) fn project<T>(
+/// Keep queries in the stacked product. Attention already accepts strided rows.
+pub(crate) fn project<'a>(
     compute: &Compute,
     norm: &LayerNorm,
     shape: BlockShape,
     layer: &Linear,
     input: &[f32],
-    queries: &mut [f32],
-    store: impl FnOnce(Rows<'_>) -> T,
-) -> T {
+    products: &'a mut [f32],
+) -> Qkv<'a> {
     let BlockShape { state, count, .. } = shape;
-    let wide = Qkv::width(state);
-    assert_eq!(queries.len(), count * state);
-    // The product already divides long prompts into row blocks. Keep
-    // those boundaries independent of the cache's position chunks.
-    with_floats(count * wide, |products| {
-        with_floats(count * state, |normed| {
-            compute.layer_norm(norm, shape, input, normed);
-            compute.linear(layer, Rows::dense(normed, state), products, Epilogue::Store);
-        });
-        let qkv = Qkv::new(products, state);
-        for (i, to) in queries.chunks_exact_mut(state).enumerate() {
-            to.copy_from_slice(qkv.queries.row(i));
-        }
-        store(qkv.keys_values)
-    })
+    assert_eq!(products.len(), count * Qkv::width(state));
+    with_floats(count * state, |normed| {
+        compute.layer_norm(norm, shape, input, normed);
+        compute.linear(layer, Rows::dense(normed, state), products, Epilogue::Store);
+    });
+    Qkv::new(products, state)
 }

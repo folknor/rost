@@ -65,6 +65,9 @@ fn an_overflow_in_one_hidden_unit_survives_gelu_and_quantization() {
             .feed_forward(uncancelled(&compute, shape), &norm, &layer, &mut rows)
             .expect("not cancelled");
         assert!(rows.iter().all(|x| x.is_nan()));
+        rows.fill(0.0);
+        feed_forward(&compute, &norm, shape, &layer, &mut rows);
+        assert!(rows.iter().all(|x| x.is_nan()));
     }
 }
 
@@ -96,6 +99,43 @@ fn feed_forward_is_its_steps_one_by_one() {
         );
         assert_eq!(bits(&got), bits(&expected));
     });
+}
+
+#[test]
+fn split_heads_feed_a_quantized_projection_in_position_order() {
+    for isa in Isa::all() {
+        for threads in [2, 3] {
+            let team = compute(isa, threads);
+            let out = quantized(&team, STATE, STATE);
+            let count = 5;
+            let positions = WHOLE + 37;
+            let queries = noise(count * STATE, 33);
+            let queries = Rows::dense(&queries, STATE);
+            for heads in [2, 4] {
+                let mut cache = team.text_cache(CacheShape {
+                    heads,
+                    state: STATE,
+                    capacity: positions,
+                });
+                let keys = noise(positions * 2 * STATE, 34);
+                cache.store(0, Rows::dense(&keys, 2 * STATE));
+                let runs = [cache.first(positions, 3), cache.first(17, 2)];
+                let mut found = vec![0.; count * STATE];
+                team.attention(queries, &runs, &mut found);
+                let mut expected = noise(count * STATE, 35);
+                let mut got = expected.clone();
+                team.linear(
+                    &out,
+                    Rows::dense(&found, STATE),
+                    &mut expected,
+                    Epilogue::Add,
+                );
+                team.pool()
+                    .region(|| add_attention(&team, queries, &runs, &out, &mut got));
+                assert_eq!(bits(&got), bits(&expected));
+            }
+        }
+    }
 }
 
 #[test]
@@ -134,20 +174,11 @@ fn projection_and_attention_are_their_steps_one_by_one() {
         let input = Rows::dense(&found, STATE);
         compute.linear(&out, input, &mut expected, Epilogue::Add);
 
-        let mut queries = vec![0.0; count * STATE];
-        project(
-            compute,
-            &norm(),
-            block(count),
-            &wide,
-            &before,
-            &mut queries,
-            |rows| {
-                joined.store(3, rows);
-            },
-        );
+        let mut stacked = vec![0.; 3 * count * STATE];
+        let qkv = project(compute, &norm(), block(count), &wide, &before, &mut stacked);
+        joined.store(3, qkv.keys_values);
         let mut got = before;
-        let queries = Rows::dense(&queries, STATE);
+        let queries = qkv.queries;
         add_attention(compute, queries, &[joined.causal(3, count)], &out, &mut got);
         assert_eq!(bits(&got), bits(&expected));
     });
@@ -173,20 +204,18 @@ fn projections_go_to_the_right_text_and_leave_old_positions() {
                 cache.store(0, Rows::dense(&old, 2 * STATE));
                 cache
             });
-            let mut queries = vec![0.0; 5 * each * STATE];
-            project(
+            let mut stacked = vec![0.; 3 * 5 * each * STATE];
+            let qkv = project(
                 &compute,
                 &norm(),
                 block(5 * each),
                 &layer,
                 input,
-                &mut queries,
-                |rows| {
-                    for (i, cache) in caches.iter_mut().enumerate() {
-                        cache.store(17, rows.slice(i * each, each));
-                    }
-                },
+                &mut stacked,
             );
+            for (i, cache) in caches.iter_mut().enumerate() {
+                cache.store(17, qkv.keys_values.slice(i * each, each));
+            }
             let look = |cache: &TextCache| {
                 let run = cache.causal(0, 17 + each);
                 // Queries so large that each gets little but the position it likes best.
@@ -223,8 +252,10 @@ fn projections_go_to_the_right_text_and_leave_old_positions() {
                 cache.store(17, rows.columns(STATE, 2 * STATE));
                 assert_eq!(*found, look(&cache), "text {text}");
                 for i in 0..each {
-                    let at = (text * each + i) * STATE;
-                    assert_eq!(bits(&queries[at..at + STATE]), bits(&rows.row(i)[..STATE]));
+                    assert_eq!(
+                        bits(qkv.queries.row(text * each + i)),
+                        bits(&rows.row(i)[..STATE])
+                    );
                 }
             }
         }
@@ -343,25 +374,25 @@ fn single_tile_window_layers_match_the_decoder_operations_bit_for_bit() {
                     for count in [POSITIONS - 1, 1, HISTORY + 1] {
                         let before = noise(count * STATE, 33);
                         let mut expected = before.clone();
-                        let mut queries = vec![0.0; before.len()];
+                        let mut stacked = vec![0.; 3 * before.len()];
                         let mut old = serial.text_cache(CacheShape {
                             heads,
                             state: STATE,
                             capacity: count,
                         });
-                        project(
+                        let qkv = project(
                             &serial,
                             &layer.attention_norm,
                             block(count),
                             &layer.attention.query_key_value,
                             &before,
-                            &mut queries,
-                            |rows| old.store(0, rows),
+                            &mut stacked,
                         );
+                        old.store(0, qkv.keys_values);
                         let run = old.first(count, count);
                         add_attention(
                             &serial,
-                            Rows::dense(&queries, STATE),
+                            qkv.queries,
                             &[run],
                             &layer.attention.out,
                             &mut expected,
@@ -519,20 +550,22 @@ fn layers_across_threads() {
 
                 let mut text = team.text_cache(shape);
                 let mut rows = noise(31 * STATE, 25);
-                let mut queries = vec![0.; rows.len()];
-                project(
+                let mut stacked = vec![0.; 3 * rows.len()];
+                let qkv = project(
                     team,
                     &norm(),
                     block(31),
                     &attention.query_key_value,
                     &rows,
-                    &mut queries,
-                    |kv| text.store(0, kv),
+                    &mut stacked,
                 );
-                result.extend_from_slice(&queries);
+                text.store(0, qkv.keys_values);
+                for i in 0..qkv.queries.count() {
+                    result.extend_from_slice(qkv.queries.row(i));
+                }
                 add_attention(
                     team,
-                    Rows::dense(&queries, STATE),
+                    qkv.queries,
                     &[text.causal(0, 31)],
                     &attention.out,
                     &mut rows,

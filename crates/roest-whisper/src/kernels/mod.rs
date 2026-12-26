@@ -240,10 +240,33 @@ impl Compute {
         assert!(state > 0 && input.len().is_multiple_of(state));
         self.normalize_rows(input, shape, out, state, &|input, out| {
             for (input, out) in input.chunks_exact(state).zip(out.chunks_exact_mut(state)) {
-                match self.isa {
-                    Isa::Scalar => scalar::layer_norm(norm, input, out),
-                    Isa::Vector(isa) => micro::layer_norm(isa, norm, input, out),
-                }
+                self.normalize_one(norm, input, out);
+            }
+        });
+    }
+
+    fn normalize_one(&self, norm: &LayerNorm, input: &[f32], out: &mut [f32]) {
+        match self.isa {
+            Isa::Scalar => scalar::layer_norm(norm, input, out),
+            Isa::Vector(isa) => micro::layer_norm(isa, norm, input, out),
+        }
+    }
+
+    /// Normalize just the requested decoder rows directly into scoring order.
+    pub(crate) fn normalize_selected(
+        &self,
+        norm: &LayerNorm,
+        input: Rows<'_>,
+        want: &[usize],
+        out: &mut [f32],
+    ) {
+        let state = input.width();
+        assert_eq!(norm.gain.len(), state);
+        assert_eq!(norm.bias.len(), state);
+        assert_eq!(out.len(), want.len() * state);
+        self.norm_blocks(out, state, &|first, out| {
+            for (&i, row) in want[first..].iter().zip(out.chunks_exact_mut(state)) {
+                self.normalize_one(norm, input.row(i), row);
             }
         });
     }
@@ -258,18 +281,27 @@ impl Compute {
         per_row: usize,
         task: &(dyn Fn(&[f32], &mut [T]) + Sync),
     ) {
-        let rows = self.schedule.norm_rows;
-
         let BlockShape { count, state, .. } = shape;
         assert_eq!(input.len(), count * state);
         assert_eq!(out.len(), count * per_row);
-        if count <= self.schedule.norm_serial {
-            task(input, out);
+        self.norm_blocks(out, per_row, &|first, out| {
+            let count = out.len() / per_row;
+            task(&input[first * state..][..count * state], out);
+        });
+    }
+
+    fn norm_blocks<T: Send>(
+        &self,
+        out: &mut [T],
+        per_row: usize,
+        task: &(dyn Fn(usize, &mut [T]) + Sync),
+    ) {
+        let rows = self.schedule.norm_rows;
+        if out.len() / per_row <= self.schedule.norm_serial {
+            task(0, out);
         } else {
-            self.pool.for_each_chunk(out, rows * per_row, &|i, out| {
-                let count = out.len() / per_row;
-                task(&input[i * rows * state..][..count * state], out);
-            });
+            self.pool
+                .for_each_chunk(out, rows * per_row, &|i, out| task(i * rows, out));
         }
     }
 }

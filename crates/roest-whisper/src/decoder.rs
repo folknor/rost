@@ -58,10 +58,9 @@ impl Scratch {
             return Vec::new();
         }
         let weights = &network.decoder;
-        let rows = wanted.iter().copied();
         let rows = self
             .activations
-            .finish_some(compute, &weights.norm, block, rows);
+            .finish_some(compute, &weights.norm, block, wanted);
         let rows = Rows::dense(rows, block.state);
         let layer = &weights.embedding;
         self.tiles.score(compute, layer, rows, questions, raw)

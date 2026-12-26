@@ -3,8 +3,10 @@
 
 use super::*;
 use crate::beams::Branches;
+use crate::kernels::Q5_0_BLOCK;
 use crate::kernels::buffer::Lines;
-use crate::kernels::micro::float_tile;
+use crate::kernels::gemm::InputBlock;
+use crate::kernels::micro::{float_tile, quantize};
 use crate::kernels::{HISTORY, TextCache};
 use crate::pool::Tile;
 use std::ops::Range;
@@ -146,6 +148,55 @@ pub(super) fn compute(
     runs: &[Run<'_>],
     out: &mut [f32],
 ) {
+    heads(
+        compute,
+        isa,
+        queries,
+        runs,
+        out,
+        runs[0].shape.head_width,
+        |batch, head, parts, tile| {
+            batch.finish(isa, head, parts, tile);
+        },
+    );
+}
+
+/// Finish a whole head, including any wide retry, before quantizing its rows.
+pub(super) fn blocks(
+    compute: &Compute,
+    isa: VectorIsa,
+    queries: Rows<'_>,
+    runs: &[Run<'_>],
+    out: &mut [InputBlock],
+) {
+    let width = runs[0].shape.head_width;
+    heads(
+        compute,
+        isa,
+        queries,
+        runs,
+        out,
+        width / Q5_0_BLOCK,
+        |batch, head, parts, tile| {
+            buffer::with_floats(queries.count() * width, |values| {
+                batch.finish(isa, head, parts, &mut Tile::dense(values, width));
+                for (i, row) in values.chunks_exact(width).enumerate() {
+                    quantize(isa, row, tile.row(i));
+                }
+            });
+        },
+    );
+}
+
+fn heads<T: Send>(
+    compute: &Compute,
+    isa: VectorIsa,
+    queries: Rows<'_>,
+    runs: &[Run<'_>],
+    out: &mut [T],
+    columns: usize,
+    finish: impl Fn(&Batch<'_>, usize, &[[f32; LINE]], &mut Tile<'_, T>) + Sync,
+) {
     let pool = compute.pool();
     let together = compute.schedule.value_positions;
     let rows = queries.count();
@@ -183,17 +234,17 @@ pub(super) fn compute(
     } else {
         PIECES
     };
-    let tile = (rows, width);
+    let tile = (rows, columns);
     if pieces == 1 || heads.is_multiple_of(pool.threads()) {
         // When heads already divide evenly, keep the same partial sums
         // local to a worker and spare the second trip through the pool.
-        pool.for_each_tile(out, queries.width(), tile, &|_, col, out| {
+        pool.for_each_tile(out, heads * columns, tile, &|_, col, out| {
             buffer::with_floats(pieces * size * LINE, |scratch| {
                 let parts = scratch.as_chunks_mut().0;
                 for (i, part) in parts.chunks_exact_mut(size).enumerate() {
-                    batch.part(isa, col / width, i, part);
+                    batch.part(isa, col / columns, i, part);
                 }
-                batch.finish(isa, col / width, parts, out);
+                finish(&batch, col / columns, parts, out);
             });
         });
     } else {
@@ -202,9 +253,9 @@ pub(super) fn compute(
             pool.for_each_chunk(parts, size, &|i, part| {
                 batch.part(isa, i / pieces, i % pieces, part);
             });
-            pool.for_each_tile(out, queries.width(), tile, &|_, col, out| {
-                let first = col / width * pieces * size;
-                batch.finish(isa, col / width, &parts[first..][..pieces * size], out);
+            pool.for_each_tile(out, heads * columns, tile, &|_, col, out| {
+                let first = col / columns * pieces * size;
+                finish(&batch, col / columns, &parts[first..][..pieces * size], out);
             });
         });
     }

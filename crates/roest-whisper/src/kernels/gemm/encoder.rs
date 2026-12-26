@@ -28,9 +28,9 @@ pub(super) enum FloatWeights<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct BlockWeights<'a> {
-    product: VectorProduct<'a>,
-    weights: &'a [Packed],
+pub(in crate::kernels) struct BlockWeights<'a> {
+    pub(super) product: VectorProduct<'a>,
+    pub(super) weights: &'a [Packed],
 }
 
 impl Compute {
@@ -64,7 +64,7 @@ impl<'a> FloatWeights<'a> {
 }
 
 impl<'a> BlockWeights<'a> {
-    pub(super) fn isa(self) -> VectorIsa {
+    pub(in crate::kernels) fn isa(self) -> VectorIsa {
         self.product.isa
     }
 
