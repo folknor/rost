@@ -167,6 +167,14 @@ covers at most 312 frames (10 s rounded down). These are `PREFER`,
 In a pause of `KEPT_SILENCE`, a preview starts before the final only if none has heard the last sound, and
 only one. Silence alone gives no more previews.
 
+Two finals can be begun on a guess, one for a possible end and one for the cut that is near. They are kept
+apart, so that neither loses the other's work, and one that is done is kept until the piece is cut.
+In a pause the end goes first, unless more silence would fill the piece before it ends the recording. Otherwise the
+cut does, since what follows a gap of `MIN_WORD_GAP` is seldom the submit word. A guess that is running
+goes on for as long as it can come true, with one exception: the possible end interrupts the
+search for a cut if more silence ends the recording first. While someone speaks one preview goes first between two such
+finals, if there is anything new to show.
+
 `transcribe/prompt.rs` bounds the trimmed prompt (`MAX_PROMPT_BYTES`) before
 tokenization in the program and benchmarks. The engine counts the extra leading
 space with the text, refuses at once a text too long to fit in any split, and permits at most half the model's text context, rounded

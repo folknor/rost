@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use roest_whisper::transcript::{fits_speech_rate, join, letters};
 use roest_whisper::{
-    Attempt, AudioContext, Cancel, Engine, Error, PreparedOptions, Result, Segment,
-    TranscribeOptions, Transcript, TranscriptionReport, WindowReport, Work,
+    Attempt, AudioContext, Engine, Error, PreparedOptions, Result, Run, Segment, TranscribeOptions,
+    Transcript, TranscriptionReport, WindowReport, Work,
 };
 
 #[cfg(any(test, feature = "live"))]
@@ -98,40 +98,42 @@ impl Cleaner {
     /// Decode a piece from the start of a growing clip. A cut can
     /// leave samples beyond the end of the piece in the clip.
     #[cfg(feature = "live")]
-    pub(crate) fn transcribe_growing(
+    pub(crate) fn transcribe_growing<'r>(
         &self,
         engine: &Engine,
         clip: &roest_whisper::GrowingClip,
         len: usize,
-        cancel: Cancel<'_>,
+        run: impl Into<Run<'r>>,
         observe: &mut dyn FnMut(Note<'_>),
     ) -> Result<Cleaned> {
+        let run = run.into();
         // A recording can end before even one window can start. Pad only
         // the decoder input, never the range or the speech-rate allowance.
         // Samples beyond len in the growing clip may belong to a removed word.
         if len < policy::SHORTEST_CLIP {
             let mut padded = [0.0; policy::SHORTEST_CLIP];
             padded[..len].copy_from_slice(&clip.samples()[..len]);
-            let first = engine.attempt(&padded, &self.options, cancel)?;
-            return clean(&first, len, cancel, observe);
+            let first = engine.attempt(&padded, &self.options, run)?;
+            return clean(&first, len, run, observe);
         }
-        let first = engine.attempt_range(clip, 0..len, &self.options, cancel)?;
-        clean(&first, len, cancel, observe)
+        let first = engine.attempt_range(clip, 0..len, &self.options, run)?;
+        clean(&first, len, run, observe)
     }
 
-    /// The clean text of 16 kHz mono audio. Asks `cancel` before it looks at the
+    /// The clean text of 16 kHz mono audio. Asks the caller before it looks at the
     /// samples, and refuses a clip with one that is not audio before any work.
-    pub fn transcribe(
+    pub fn transcribe<'r>(
         &self,
         engine: &Engine,
         audio: &[f32],
-        cancel: Cancel<'_>,
+        run: impl Into<Run<'r>>,
         observe: &mut dyn FnMut(Note<'_>),
     ) -> Result<Cleaned, super::Error> {
-        cancel.check()?;
+        let run = run.into();
+        run.cancel.check()?;
         crate::audio::check(audio).map_err(super::Error::Audio)?;
-        let first = engine.attempt(audio, &self.options, cancel)?;
-        Ok(clean(&first, audio.len(), cancel, observe)?)
+        let first = engine.attempt(audio, &self.options, run)?;
+        Ok(clean(&first, audio.len(), run, observe)?)
     }
 }
 
@@ -142,9 +144,10 @@ impl Cleaner {
 fn clean(
     first: &Attempt<'_>,
     n_samples: usize,
-    cancel: Cancel<'_>,
+    run: Run<'_>,
     observe: &mut dyn FnMut(Note<'_>),
 ) -> Result<Cleaned> {
+    let cancel = run.cancel;
     let mut work = first.report().work();
     let mut retry_failure = None;
     let mut text = filtered(first.report(), observe);
@@ -161,7 +164,7 @@ fn clean(
         // The words of the first text are not proposed to the second search. A proposal saves a
         // pass only while the search follows a single text, and a beam usually holds several
         // from its first token on.
-        match retry.map(|retry| retry.run(cancel)) {
+        match retry.map(|retry| retry.run(run)) {
             // It would give the same text.
             None => {}
             Some(Ok(report)) => {
@@ -320,6 +323,8 @@ fn remove_repetition_loops(text: &str, observe: &mut dyn FnMut(Note<'_>)) -> Str
 mod tests {
     use std::time::Duration;
 
+    use roest_whisper::Cancel;
+
     use super::*;
 
     fn loops(text: &str) -> String {
@@ -427,7 +432,7 @@ mod tests {
             let first = engine.attempt(&samples, &options, never).expect("text");
             let mut retries = Vec::new();
             let mut windows = 0;
-            let cleaned = clean(&first, 1, never, &mut |note| match note {
+            let cleaned = clean(&first, 1, never.into(), &mut |note| match note {
                 Note::TooLong { again } => retries.push(again),
                 Note::Window(_) => windows += 1,
                 _ => {}
@@ -451,7 +456,7 @@ mod tests {
             // Whoever is told can stop it, also when there is no second decode.
             let stopped = Cell::new(false);
             let asked = || stopped.get();
-            let result = clean(&first, 1, Cancel::when(&asked), &mut |note| {
+            let result = clean(&first, 1, Cancel::when(&asked).into(), &mut |note| {
                 stopped.set(stopped.get() || matches!(note, Note::TooLong { .. }));
             });
             assert!(matches!(result, Err(Error::Cancelled)));

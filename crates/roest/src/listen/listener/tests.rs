@@ -1,6 +1,5 @@
 use super::*;
 use crate::audio::{duration, samples};
-use crate::vad::Frames;
 
 const WAKE: Heard = Heard {
     wake: true,
@@ -34,6 +33,7 @@ impl RecordingHook for Log {
         state: &mut DictationId,
         _: &Boundary,
         _: Option<Sealed>,
+        _: Option<Frames>,
     ) {
         assert_eq!(*state, id);
     }

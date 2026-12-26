@@ -9,7 +9,7 @@ use super::{
     WordObservation,
 };
 use crate::segmentation::{Boundary, Seal, Sealed};
-use crate::vad::{EndpointOptions, FRAME_SAMPLES, FrameBuffer, Score, Stream, Threshold};
+use crate::vad::{EndpointOptions, FRAME_SAMPLES, FrameBuffer, Frames, Score, Stream, Threshold};
 
 // One bit per role preserves order only if no frame can span two embeddings.
 const _: () = assert!(FRAME_SAMPLES <= crate::wake::HOP);
@@ -24,6 +24,7 @@ pub(crate) trait RecordingHook {
         state: &mut Self::State,
         boundary: &Boundary,
         cut: Option<Sealed>,
+        silence_left: Option<Frames>,
     );
     fn finished(
         &mut self,
@@ -336,6 +337,7 @@ impl<T> Listening<T> {
                     &mut active.state,
                     active.recording.boundary(),
                     cut,
+                    active.recording.silence_left(),
                 );
                 self.active = Some(active);
             }

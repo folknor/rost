@@ -106,6 +106,11 @@ them against the model once. Keep the result and use it for every clip, on the e
 An `Engine` can be shared between threads. `Cancel::when` stops a transcription early. The transcription
 waits for its check, which can use the engine itself or wait for another thread that does.
 
+Transcriptions on one engine take turns, some milliseconds each. For short work that must not wait for a
+long transcription, pass `Run::urgent(cancel)` where a `Cancel` goes. It goes first from the next turn on,
+unless urgent work has already had a second more than the rest that waits. See `Priority::Urgent`. The order
+changes no text.
+
 With options that were prepared by the same engine, a transcription can fail in these ways:
 
 | Error | What happened |

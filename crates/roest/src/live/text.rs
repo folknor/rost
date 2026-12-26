@@ -21,10 +21,21 @@ pub(super) struct TextState {
     /// The text of those, as a view without anything tentative.
     committed: Snapshot,
     preview: Preview,
-    /// Where the growing piece may turn out to end, never published on a guess.
-    candidate: Option<Piece>,
-    /// One more preview may start before the final of a pause.
-    preview_first: bool,
+    /// Finals of the growing piece begun on a guess of where it ends, never published on
+    /// that alone. One for each range, whether that is the guess for an end, for a cut or for
+    /// both. Only what is wanted now is worked on, but what is done stays until the piece is
+    /// cut: a pause that was not the end can later be where the cut falls.
+    predictions: Vec<Piece>,
+    /// The ranges wanted now, the most useful first.
+    proposed: Vec<Range<usize>>,
+    /// A final has begun on a guess since the last preview, so the next guess is a preview if
+    /// there is one to make. The screen has its turn also if speech keeps proving guesses wrong.
+    preview_owed: bool,
+    /// In a pause it is so once, whatever has begun: the speaker sees the last words, and then the
+    /// finals go first.
+    pause_owed: bool,
+    /// Whether it was silent long enough for an end at the last frame.
+    paused: bool,
     submit: bool,
     /// None disables preview jobs. Piece cuts and speculation are independent.
     preview_wait: Option<Frames>,
@@ -44,8 +55,11 @@ impl TextState {
             resolved: 0,
             committed: Snapshot::default(),
             preview: Preview::default(),
-            candidate: None,
-            preview_first: false,
+            predictions: Vec::new(),
+            proposed: Vec::new(),
+            preview_owed: false,
+            pause_owed: false,
+            paused: false,
             submit,
             preview_wait,
             shown: None,
@@ -70,22 +84,56 @@ impl TextState {
         (FinalText { pieces }, self.shown)
     }
 
-    /// Apply the cut before considering candidates in the remaining audio.
-    pub fn continued(&mut self, boundary: &Boundary, cut: Option<Sealed>) {
+    /// Apply the cut before predicting anything in the remaining audio. `silence_left` is how
+    /// much more silence ends the recording, if that is known.
+    pub fn continued(
+        &mut self,
+        boundary: &Boundary,
+        cut: Option<Sealed>,
+        silence_left: Option<Frames>,
+    ) {
         if let Some(piece) = cut {
             self.seal(piece);
         }
-        let range = boundary.candidate(self.submit);
-        if self.candidate.as_ref().map(|p| &p.range) != range.as_ref() {
-            // Dropping the old candidate revokes its request.
-            self.candidate = range.map(Piece::new);
-            // In a pause the speaker gets to see the last words first, if no preview has
-            // heard them yet. A slow worker that is several windows behind shows one of
-            // them and leaves the rest to the final, which may be what is waited for.
-            self.preview_first = boundary.paused();
-            if self.candidate.is_some() && !self.preview_first {
-                self.preview.revoke();
+        let paused = boundary.paused();
+        // In a pause the speaker gets to see the last words first, if no preview has
+        // heard them yet. A slow worker that is several windows behind shows one of
+        // them and leaves the rest to the final, which may be what is waited for.
+        self.pause_owed = paused && (self.pause_owed || !self.paused);
+        self.paused = paused;
+        // If it stays silent, does the recording end before the piece is cut?
+        let ends_first = silence_left.map(|left| left <= boundary.frames_left());
+        let end = boundary.possible_end(self.submit);
+        let cut = boundary.possible_cut();
+        // A cut that is near comes unless the recording ends, while most of what follows a
+        // short gap is not the submit word.
+        let proposed = if paused && ends_first != Some(false) {
+            [end, cut]
+        } else {
+            [cut, end]
+        };
+        self.proposed.clear();
+        self.proposed.extend(proposed.into_iter().flatten());
+        self.proposed.dedup();
+        // Dropping one that is running revokes its request.
+        let proposed = &self.proposed;
+        self.predictions
+            .retain(|piece| piece.result().is_some() || proposed.contains(&piece.range));
+        for range in proposed {
+            if !self.predictions.iter().any(|piece| piece.range == *range) {
+                self.predictions.push(Piece::new(range.clone()));
             }
+        }
+        // Otherwise a prediction that is running and can still come true goes on, since the
+        // next frame can change what is best. But a dictation that is about to end is waited
+        // for, and the cut is then never made.
+        if paused
+            && ends_first == Some(true)
+            && let Some(end) = self.proposed.first()
+            && let Some(at) = self.predictions.iter().position(|p| p.range == *end)
+            && self.predictions[at].wanted()
+        {
+            self.predictions.iter_mut().for_each(Piece::withdraw);
         }
     }
 
@@ -96,16 +144,20 @@ impl TextState {
     // One clip cannot justify changing the cut or stitching the texts.
     fn seal(&mut self, Sealed { range, kind }: Sealed) {
         self.preview = Preview::default();
+        self.preview_owed = false;
+        self.pause_owed = false;
+        self.paused = false;
         self.changed = true;
-        // Dropping a discarded candidate revokes its request.
-        let candidate = self.candidate.take();
+        self.proposed.clear();
+        // Dropping those that were wrong revokes their requests.
+        let predicted = self
+            .predictions
+            .drain(..)
+            .find(|piece| piece.range == range);
         if kind == Seal::Quiet {
             return;
         }
-        let piece = match candidate {
-            Some(piece) if piece.range == range => piece.confirm(),
-            _ => Piece::new(range),
-        };
+        let piece = predicted.map_or_else(|| Piece::new(range), Piece::confirm);
         self.pieces.push(piece);
         // A prediction can have its result already.
         self.resolve();
@@ -163,21 +215,30 @@ impl TextState {
     }
 
     /// Work that the next frame can make useless, for when there is nothing
-    /// certain to do. A possible final takes priority over a fresh preview, but for
-    /// one at the start of a pause.
+    /// certain to do. A possible final goes before a fresh preview, unless that has its turn.
+    ///
+    /// Nothing certain ever waits for a guess to finish: the cut or the end that makes a final
+    /// certain cancels every guess but the one that turned out right, which goes on as that
+    /// final. A preview cannot help while a cut piece is transcribed either, since what follows
+    /// a piece without its text is not shown. So one job at a time is enough, and there is
+    /// nothing to gain from keeping an interrupted one to go on with.
     pub fn guess(&mut self, boundary: &Boundary) -> Option<Job> {
-        let open = self.pieces.len();
-        if std::mem::take(&mut self.preview_first)
-            && boundary.paused()
-            && let Some(job) = self.preview_job(boundary)
-        {
+        let owed = if self.paused {
+            self.pause_owed
+        } else {
+            self.preview_owed
+        };
+        if owed && let Some(job) = self.preview_job(boundary) {
             return Some(job);
         }
-        let about = self.about(open, Phase::Speculative);
-        if let Some(candidate) = &mut self.candidate
-            && let Some(job) = candidate.job(about, &mut self.inputs, boundary.audio())
-        {
-            return Some(job);
+        let about = self.about(self.pieces.len(), Phase::Speculative);
+        for range in &self.proposed {
+            if let Some(piece) = self.predictions.iter_mut().find(|p| p.range == *range)
+                && let Some(job) = piece.job(about, &mut self.inputs, boundary.audio())
+            {
+                self.preview_owed = true;
+                return Some(job);
+            }
         }
         self.preview_job(boundary)
     }
@@ -187,7 +248,11 @@ impl TextState {
             return None;
         }
         let about = self.about(self.pieces.len(), Phase::Preview);
-        self.preview.job(about, &mut self.inputs, boundary)
+        let job = self.preview.job(about, &mut self.inputs, boundary)?;
+        // Whatever it was begun for, the screen has had its turn.
+        self.preview_owed = false;
+        self.pause_owed = false;
+        Some(job)
     }
 
     /// Deliver an answer only to its original request. A revoked job
@@ -209,7 +274,7 @@ impl TextState {
                     let waiting = &mut state.pieces[state.resolved..];
                     if let Some(piece) = waiting
                         .iter_mut()
-                        .chain(&mut state.candidate)
+                        .chain(&mut state.predictions)
                         .find(|piece| piece.matches(&request))
                     {
                         piece.complete(result.map(|cleaned| cleaned.text));

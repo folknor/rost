@@ -207,6 +207,7 @@ paths = [
 ]
 exclude = [
   "crates/roest-whisper/src/bench/kernel.rs",
+  "crates/roest-whisper/src/engine/turns.rs",
   "crates/roest-whisper/src/pool/loan.rs",
   "crates/roest/src/live/dictation/outbox.rs",
   "crates/roest/src/live/dictation/worker.rs",

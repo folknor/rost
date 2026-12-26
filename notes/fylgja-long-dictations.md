@@ -42,8 +42,9 @@ cannot pause them. The monitor keeps 1.6 s of sound and starts no new check whil
 check can also mean a "stopp" that is never heard.
 
 Measure it before the change and after: during a long dictation and with a final running, in quiet and
-over TV. Count the missed ones, and note the slowest. If it gets worse, tell us, and we will look at
-priority in the engine.
+over TV. Count the missed ones, and note the slowest. It did get worse (fylgja#61). After 0.1.0 the engine has
+priority: give the stop checks `roest_whisper::Run::urgent(cancel)` where they give a `Cancel` today, also to
+`Cleaner::transcribe`. Measure again with that.
 
 ## 3. Do not send what he has just stopped
 

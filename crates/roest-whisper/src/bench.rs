@@ -43,6 +43,9 @@ pub fn set_tail_policy(engine: &mut Engine, below: Frames, force: bool) -> bool 
 /// before padding, and how far it advanced. Runs on the transcribing thread, including for
 /// previews and retries by the caller. Recovery halves are internal to their parent. A window
 /// that a retry takes from the attempt before it is not decoded and not reported.
+///
+/// Unlike the question of a [`Cancel`](crate::Cancel), `observe` is called while the transcription has
+/// its turn. It must neither use the engine nor wait for a thread that does.
 pub fn observe_windows(engine: &mut Engine, observe: Option<fn(Frames, Frames, Frames)>) {
     engine.observe_window = observe;
 }

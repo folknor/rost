@@ -195,6 +195,7 @@ impl<F: FnMut(ListenerEvent)> RecordingHook for Driver<'_, F> {
         text: &mut TextState,
         boundary: &Boundary,
         cut: Option<Sealed>,
+        silence_left: Option<Frames>,
     ) {
         // Quiet cuts advance the text without producing a piece event.
         let event = cut.as_ref().and_then(|piece| {
@@ -204,7 +205,7 @@ impl<F: FnMut(ListenerEvent)> RecordingHook for Driver<'_, F> {
                 forced: piece.cut_forced()?,
             })
         });
-        text.continued(boundary, cut);
+        text.continued(boundary, cut, silence_left);
         if let Some(event) = event {
             (self.handle)(event);
         }

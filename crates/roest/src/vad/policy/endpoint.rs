@@ -115,6 +115,12 @@ impl Endpointer {
         self.qualified
     }
 
+    /// How much more silence ends the recording, if nothing else does before.
+    /// `None` until there has been enough speech.
+    pub fn silence_left(&self) -> Option<Frames> {
+        self.qualified.then(|| self.silence_limit - self.silence)
+    }
+
     /// Add the next frame. After the first end, return that same end
     /// without counting further frames or changing qualification.
     ///
@@ -231,6 +237,22 @@ mod tests {
             (QUIET, 99),
         ]);
         assert_eq!(run(audio), Some((End::Silence, 30 + 7 + 61 + 1 + 62)));
+    }
+
+    #[test]
+    fn the_silence_left_counts_down_to_the_end() {
+        let mut detector = endpointer();
+        for _ in 0..6 {
+            detector.push(SPEECH);
+        }
+        assert_eq!(detector.silence_left(), None);
+        detector.push(SPEECH);
+        assert_eq!(detector.silence_left(), Some(Frames::new(62)));
+        for left in (0..62).rev() {
+            let end = detector.push(QUIET);
+            assert_eq!(detector.silence_left(), Some(Frames::new(left)));
+            assert_eq!(end.is_some(), left == 0);
+        }
     }
 
     #[test]

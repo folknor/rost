@@ -88,7 +88,7 @@ pub mod transcript;
 mod units;
 mod vocab;
 
-pub use cancel::Cancel;
+pub use cancel::{Cancel, Priority, Run};
 pub use cpu::KernelLevel;
 pub use engine::{
     Attempt, Engine, EngineOptions, GrowingClip, PreparedOptions, PreparedPreview, Retry,

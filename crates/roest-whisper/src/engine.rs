@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::cancel::Cancel;
+use crate::cancel::{Cancel, Run};
 use crate::cpu::{Isa, KernelLevel, physical_cores};
 use crate::decoding::{Draft, Plan};
 use crate::error::{Error, OptionError, Result};
@@ -24,6 +24,7 @@ mod pause;
 mod recovery;
 #[cfg(test)]
 mod tests;
+mod turns;
 mod windows;
 
 pub use attempt::{Attempt, Retry};
@@ -31,6 +32,7 @@ pub use clip::GrowingClip;
 #[cfg(feature = "bench")]
 pub use first_window::FirstWindow;
 use pass::{Pass, Workspace};
+use turns::Turns;
 use windows::{Earlier, TailPolicy, Walk, Windows};
 
 /// How to load and run a model. The defaults suit most programs. The weight and cache formats are
@@ -58,7 +60,8 @@ pub struct EngineOptions {
 
 /// A loaded model, ready to transcribe.
 ///
-/// Threads can share the weights and the thread pool without affecting one another's text.
+/// Threads can share the weights and the thread pool without affecting one another's text. They
+/// take turns, and [`Priority`](crate::Priority) says who goes first.
 /// Each concurrent transcription needs its own workspace, which can take hundreds of megabytes.
 /// The engine keeps at most one idle workspace so that successive calls can reuse its buffers,
 /// even after cancellation.
@@ -68,6 +71,7 @@ pub struct Engine {
     compute: Compute,
     audio_cache: CacheFormat,
     spare: Mutex<Option<Box<Workspace>>>,
+    turns: Turns,
     pub(crate) tail: TailPolicy,
     #[cfg(any(test, feature = "bench"))]
     pub(crate) observe_window: Option<fn(crate::Frames, crate::Frames, crate::Frames)>,
@@ -122,6 +126,7 @@ impl Engine {
             compute,
             audio_cache: options.audio_cache,
             spare: Mutex::default(),
+            turns: Turns::default(),
             identity: Arc::new(()),
             tail: TailPolicy::DEFAULT,
             #[cfg(any(test, feature = "bench"))]
@@ -179,67 +184,83 @@ impl Engine {
     /// audio context. This does not change where the next window starts.
     ///
     /// Prepare options on this engine with [`Self::prepare_options`].
-    pub fn transcribe(
+    pub fn transcribe<'r>(
         &self,
         samples: &[f32],
         options: &PreparedOptions,
-        cancel: Cancel<'_>,
+        run: impl Into<Run<'r>>,
     ) -> Result<TranscriptionReport> {
-        self.attempt(samples, options, cancel)
+        self.attempt(samples, options, run)
             .map(Attempt::into_report)
     }
 
     /// Like [`Self::transcribe`], for a caller that may want to
     /// [try once more](Attempt::again_in) with more or less of the audio context.
-    pub fn attempt<'a>(
+    pub fn attempt<'a, 'r>(
         &'a self,
         samples: &'a [f32],
         options: &'a PreparedOptions,
-        cancel: Cancel<'_>,
+        run: impl Into<Run<'r>>,
     ) -> Result<Attempt<'a>> {
         self.checked_options(options)?;
-        let input = Input::new(&self.model.mel_filters, &self.compute, samples, cancel)?;
-        Attempt::new(self, options, input, cancel)
+        self.in_turn(run.into(), |cancel| {
+            let input = Input::new(&self.model.mel_filters, &self.compute, samples, cancel)?;
+            Attempt::new(self, options, input, cancel)
+        })
     }
 
     /// Transcribe a sample range of a growing clip as an independent clip.
     /// The same options, timestamps, recovery and scale apply as in [`Self::transcribe`]
     /// on exactly those samples. A different filter bank or start resets reuse.
-    pub fn transcribe_range(
+    pub fn transcribe_range<'r>(
         &self,
         clip: &GrowingClip,
         range: Range<usize>,
         options: &PreparedOptions,
-        cancel: Cancel<'_>,
+        run: impl Into<Run<'r>>,
     ) -> Result<TranscriptionReport> {
-        self.attempt_range(clip, range, options, cancel)
+        self.attempt_range(clip, range, options, run)
             .map(Attempt::into_report)
     }
 
     /// [`Self::attempt`] for a sample range of a growing clip.
-    pub fn attempt_range<'a>(
+    pub fn attempt_range<'a, 'r>(
         &'a self,
         clip: &'a GrowingClip,
         range: Range<usize>,
         options: &'a PreparedOptions,
-        cancel: Cancel<'_>,
+        run: impl Into<Run<'r>>,
     ) -> Result<Attempt<'a>> {
         self.checked_options(options)?;
-        let input = self.section(clip, range, cancel)?;
-        Attempt::new(self, options, input, cancel)
+        self.in_turn(run.into(), |cancel| {
+            let input = self.section(clip, range, cancel)?;
+            Attempt::new(self, options, input, cancel)
+        })
     }
 
     /// Tentative text from a sample range of a growing clip. The words that the last preview from
     /// the same start chose in its first window are checked together on the new audio, which is
     /// faster than finding them one by one. No word is forced, whether or not a reader has seen it.
-    pub fn preview(
+    pub fn preview<'r>(
         &self,
         clip: &GrowingClip,
         range: Range<usize>,
         options: &PreparedPreview,
-        cancel: Cancel<'_>,
+        run: impl Into<Run<'r>>,
     ) -> Result<TranscriptionReport> {
         let plan = self.checked_options(&options.0)?;
+        self.in_turn(run.into(), |cancel| {
+            self.preview_with(plan, clip, range, cancel)
+        })
+    }
+
+    fn preview_with(
+        &self,
+        plan: &Plan,
+        clip: &GrowingClip,
+        range: Range<usize>,
+        cancel: Cancel<'_>,
+    ) -> Result<TranscriptionReport> {
         let start = range.start;
         let input = self.section(clip, range, cancel)?;
         let mut draft = clip.draft(&self.identity, start);
@@ -253,6 +274,14 @@ impl Engine {
             clip.remember(&self.identity, start, draft);
         }
         Ok(report)
+    }
+
+    /// Calls `work` when it is the turn of `run`. The questions that `work` asks are where others
+    /// can go first. All that computes for a caller has to go through here, once: a run that held the
+    /// turn and entered again would wait for itself.
+    fn in_turn<T>(&self, run: Run<'_>, work: impl FnOnce(Cancel<'_>) -> Result<T>) -> Result<T> {
+        let turn = self.turns.enter(run)?;
+        work(Cancel::when(&|| turn.pass().is_err()))
     }
 
     fn section<'a>(

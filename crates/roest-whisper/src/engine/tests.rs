@@ -897,6 +897,53 @@ fn overlapping_calls_can_both_return_their_workspace() {
     assert_eq!(run(shorter, Cancel::never()), inner);
 }
 
+/// The normal run starts first and is far from done when the urgent one comes.
+#[test]
+fn an_urgent_run_ends_before_one_that_is_under_way() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::mpsc;
+
+    let engine = engine(2);
+    let options = engine.prepare_options(options(FIT)).expect("options");
+    let samples = sound(60);
+    let run = |run: Run<'_>| engine.transcribe(&samples, &options, run).expect("clip");
+    let expected = run(Cancel::never().into());
+    let (started, wait) = mpsc::sync_channel(1);
+    let urgent_asked = AtomicUsize::new(0);
+    let asked = Cell::new(0);
+    let seen_last = Cell::new(0);
+    std::thread::scope(|scope| {
+        let (run, urgent_asked) = (&run, &urgent_asked);
+        let urgent = scope.spawn(move || {
+            wait.recv().expect("started");
+            let question = || {
+                urgent_asked.fetch_add(1, SeqCst);
+                false
+            };
+            run(Run::urgent(Cancel::when(&question)))
+        });
+        let question = || {
+            asked.set(asked.get() + 1);
+            if asked.get() == 2 {
+                started.send(()).expect("it waits");
+                // It may even be over before this thread looks.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                while engine.turns.runs() < 2 && urgent_asked.load(SeqCst) == 0 {
+                    assert!(std::time::Instant::now() < deadline, "it never came");
+                    std::thread::yield_now();
+                }
+            }
+            seen_last.set(urgent_asked.load(SeqCst));
+            false
+        };
+        assert_eq!(run(Cancel::when(&question).into()), expected);
+        assert_eq!(urgent.join().expect("no panic"), expected);
+    });
+    assert!(asked.get() > 10);
+    // Had they taken turns, the one that was ahead would have asked its last question first.
+    assert_eq!(seen_last.get(), urgent_asked.into_inner());
+}
+
 #[test]
 fn an_engine_and_a_clip_can_be_shared_between_threads() {
     fn shared<T: Send + Sync>() {}

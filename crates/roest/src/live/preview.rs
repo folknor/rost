@@ -63,10 +63,6 @@ impl Preview {
         Some((range, text, self.gaps.clone()))
     }
 
-    pub fn revoke(&mut self) {
-        self.pending = None;
-    }
-
     pub fn matches(&self, request: &Request) -> bool {
         self.pending.as_ref().is_some_and(|p| p.matches(request))
     }

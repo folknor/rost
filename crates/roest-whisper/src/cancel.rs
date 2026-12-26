@@ -11,8 +11,8 @@ use crate::error::{Error, Result};
 ///
 /// The engine holds none of its threads and locks while it asks. The check can use the same engine and
 /// clip, or wait for another thread that does. The transcription waits for the answer, so a quick
-/// check such as reading a flag is best. Work of other callers of the engine can come before
-/// the next question.
+/// check such as reading a flag is best. Other callers of the engine can compute before it goes on,
+/// see [`Priority`]. While it waits for them the question is asked about every 10 ms.
 ///
 /// A transcription can still succeed just before the caller interrupts it, so a caller that must
 /// not act on an interrupted transcription checks once more when it returns.
@@ -45,6 +45,11 @@ impl<'a> Cancel<'a> {
         Self(None)
     }
 
+    /// Whether there is anyone to ask.
+    pub(crate) fn asks(&self) -> bool {
+        self.0.is_some()
+    }
+
     /// [`Error::Cancelled`] if the caller wants to stop.
     pub fn check(&self) -> Result<()> {
         let Some(asked) = self.0 else {
@@ -59,6 +64,53 @@ impl<'a> Cancel<'a> {
             Err(Error::Cancelled)
         } else {
             Ok(())
+        }
+    }
+}
+
+/// Whose work goes first when several calls use the same engine at once. It changes when the text is
+/// there, never what it is.
+///
+/// One call computes at a time. Between two questions of [`Cancel`] another can go on in its place,
+/// whether or not anybody is asked. Among equals that is the one that has waited longest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Priority {
+    #[default]
+    Normal,
+    /// Before all normal ones, for short work that someone waits for, such as listening for a word
+    /// that stops something.
+    ///
+    /// All urgent calls of an engine together can be one second ahead of the normal ones that
+    /// wait. From then on both get half of the time for as long as urgent work goes on, and normal
+    /// work catches up when it pauses. So a check now and then has the engine to itself, and checks
+    /// without a break cannot stop a long transcription for good.
+    Urgent,
+}
+
+/// How to run one transcription: when to stop it, and how much it matters.
+///
+/// A [`Cancel`] alone is a normal one. What is prepared for an engine does not say how much a
+/// transcription matters, so the same options serve both.
+#[derive(Clone, Copy, Default)]
+pub struct Run<'a> {
+    pub cancel: Cancel<'a>,
+    pub priority: Priority,
+}
+
+impl<'a> Run<'a> {
+    pub fn urgent(cancel: Cancel<'a>) -> Self {
+        Self {
+            cancel,
+            priority: Priority::Urgent,
+        }
+    }
+}
+
+impl<'a> From<Cancel<'a>> for Run<'a> {
+    fn from(cancel: Cancel<'a>) -> Self {
+        Self {
+            cancel,
+            priority: Priority::Normal,
         }
     }
 }

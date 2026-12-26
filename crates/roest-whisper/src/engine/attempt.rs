@@ -1,6 +1,6 @@
 use super::windows::{Earlier, Walk, Windows};
 use super::{Engine, PreparedOptions};
-use crate::cancel::Cancel;
+use crate::cancel::{Cancel, Run};
 use crate::error::Result;
 use crate::mel::Input;
 use crate::options::{AudioContext, TranscribeOptions};
@@ -83,8 +83,9 @@ impl Retry<'_> {
     /// Gives the text and times that a transcription from nothing would give. Windows that are
     /// known to come out as in the first attempt are taken from there and marked as
     /// [`reused`](crate::WindowReport::reused).
-    pub fn run(self, cancel: Cancel<'_>) -> Result<TranscriptionReport> {
-        cancel.check()?;
+    pub fn run<'r>(self, run: impl Into<Run<'r>>) -> Result<TranscriptionReport> {
+        let run = run.into();
+        run.cancel.check()?;
         let Attempt {
             engine,
             options,
@@ -97,7 +98,9 @@ impl Retry<'_> {
         })?;
         let earlier = Some(self.first.earlier());
         // The spectrogram was counted in the first attempt.
-        let windows = engine.run(input, &plan, self.walk, earlier, None, cancel)?;
+        let windows = engine.in_turn(run, |cancel| {
+            engine.run(input, &plan, self.walk, earlier, None, cancel)
+        })?;
         Ok(windows.report)
     }
 }

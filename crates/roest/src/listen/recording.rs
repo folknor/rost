@@ -55,6 +55,11 @@ impl Recording {
         self.endpointer.as_ref().is_some_and(Endpointer::qualified)
     }
 
+    /// How much more silence ends this recording, if silence can end it by now.
+    pub(super) fn silence_left(&self) -> Option<Frames> {
+        self.endpointer.as_ref()?.silence_left()
+    }
+
     /// What the submit word that ended this recording took with it.
     pub(super) fn submit_word(&self) -> Option<SubmitWord> {
         self.submit_word

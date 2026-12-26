@@ -35,8 +35,9 @@
 //! - The last piece is transcribed up to 1.2 s (37 detector frames) after its last sound, however
 //!   the dictation ends. Anything counts as sound in which the detector finds even a trace of speech. So the final
 //!   can begin in a pause that may turn out to be the end, before the listener or the caller knows
-//!   that it is, and is ready sooner. It is dropped if someone speaks on, though with a submit word
-//!   only once what is said is too long for the word. Whether it began early never changes the text.
+//!   that it is, and is ready sooner. If someone speaks on it is stopped, though with a submit word
+//!   only once what is said is too long for the word, unless its range is where a cut may fall. One
+//!   that is done by then is kept for that. Whether it began early never changes the text.
 //! - A piece is left out if every whole frame of it is clearly quiet. A frame the detector failed on
 //!   is not quiet. Less than a frame at the very end goes with the last piece, unless that ends
 //!   in 1.2 s of silence.

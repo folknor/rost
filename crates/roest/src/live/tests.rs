@@ -40,6 +40,8 @@ struct Script {
     recording: Recording,
     partial: FrameBuffer,
     text: TextState,
+    /// What a listener says that the endpoint still needs.
+    silence_left: Option<crate::vad::Frames>,
 }
 
 fn live() -> Script {
@@ -47,6 +49,7 @@ fn live() -> Script {
         recording: Recording::open_ended(Threshold::default()),
         partial: FrameBuffer::default(),
         text: TextState::new(dictation(), false, Some(PreviewPolicy::default().agreement)),
+        silence_left: None,
     }
 }
 
@@ -60,7 +63,8 @@ impl Script {
         let Progress::Continued(cut) = self.recording.push(frame, score, Heard::default()) else {
             panic!("unexpected end");
         };
-        self.text.continued(self.recording.boundary(), cut);
+        self.text
+            .continued(self.recording.boundary(), cut, self.silence_left);
     }
 
     fn push_frames(&mut self, probabilities: &[Score]) {
@@ -510,7 +514,8 @@ fn a_shorter_gap_can_end_before_a_submit_word_too() {
     // Nothing is certain to be a gap before something follows it.
     assert!(live.job().is_none());
     live.push_frames(&[SPEECH]);
-    assert!(preview.cancelled());
+    // It is short, and what it shows is no less true for a gap in the speech.
+    assert!(!preview.cancelled());
     let candidate = live.job().expect("possible submit");
     assert_eq!(frames(&candidate.range()), (0, 60));
     live.push_frames(&[SPEECH; 11]);
@@ -753,6 +758,173 @@ fn a_slow_worker_shows_one_window_and_then_begins_the_final_of_a_pause() {
 }
 
 #[test]
+fn a_gap_before_the_cut_does_not_lose_the_predicted_cut() {
+    let mut live = live().with_submit_word();
+    live.push_frames(&[SPEECH; 400]);
+    live.push_frames(&[QUIET; 20]);
+    live.push_frames(&[SPEECH; PIECE_FRAMES - 420 - 50]);
+    let cut = live.job().expect("the likely cut");
+    assert_eq!(frames(&cut.range()), (0, 410));
+    live.push_frames(&[QUIET; 10]);
+    live.push_frames(&[SPEECH; 5]);
+    // The submit word may have begun, but the search for the cut goes on.
+    assert!(!cut.cancelled());
+    live.apply(&cut, &said(&cut.range()));
+    assert!(live.job().expect("the screen has its turn").is_preview());
+    let end = live.job().expect("the possible end");
+    assert_eq!(frames(&end.range()), (0, PIECE_FRAMES - 40));
+    live.push_frames(&[SPEECH; 35]);
+    assert!(end.cancelled());
+    // The piece is cut and has its text already.
+    assert_eq!(&*live.snapshot().committed, "0-410");
+    assert_eq!(live.job().expect("the rest").request().about.piece, 1);
+}
+
+#[test]
+fn a_cut_goes_before_a_possible_submit_word() {
+    let mut live = live().with_submit_word();
+    live.push_frames(&[SPEECH; 400]);
+    live.push_frames(&[QUIET; 20]);
+    live.push_frames(&[SPEECH; PIECE_FRAMES - 420 - 50]);
+    live.push_frames(&[QUIET; 10]);
+    live.push_frames(&[SPEECH; 5]);
+    let ends = [(); 3].map(|()| {
+        let job = live.job().expect("a job");
+        (job.is_preview(), frames(&job.range()).1)
+    });
+    assert_eq!(ends[0], (false, 410));
+    assert!(ends[1].0);
+    assert_eq!(ends[2], (false, PIECE_FRAMES - 40));
+}
+
+/// The middle of a pause of 74 frames is where its silence is long enough for an end.
+#[test]
+fn the_final_of_a_pause_that_was_not_the_end_can_be_that_of_the_cut() {
+    for fails in [false, true] {
+        let mut live = live();
+        live.push_frames(&[SPEECH; 600]);
+        live.push_frames(&[QUIET; 2 * KEPT]);
+        assert!(live.job().expect("preview").is_preview());
+        let end = live.job().expect("the possible end");
+        assert_eq!(frames(&end.range()), (0, 600 + KEPT));
+        if fails {
+            live.fail(&end);
+        } else {
+            live.apply(&end, &said(&end.range()));
+        }
+        live.push_frames(&[SPEECH; PIECE_FRAMES - 600 - 2 * KEPT - 1]);
+        // Neither the text nor the failure is asked for again on a guess.
+        while let Some(job) = live.job() {
+            assert!(job.is_preview());
+            live.apply(&job, &said(&job.range()));
+        }
+        live.push_frames(&[SPEECH]);
+        let cut = live.text.pieces().next().expect("cut");
+        assert_eq!(cut, end.range());
+        let next = live.job().expect("a job");
+        // Only the cut makes a failure worth another try.
+        assert_eq!(next.is_preview(), !fails);
+        if fails {
+            assert_eq!(next.range(), cut);
+        } else {
+            assert_eq!(&*live.snapshot().committed, "0-637");
+        }
+    }
+}
+
+#[test]
+fn one_range_that_can_be_the_end_and_the_cut_is_searched_once() {
+    let mut live = live().with_submit_word();
+    live.push_frames(&[SPEECH; 740]);
+    live.push_frames(&[QUIET; 2 * KEPT]);
+    live.push_frames(&[SPEECH; 2]);
+    let finals = std::iter::from_fn(|| live.job()).filter(|job| !job.is_preview());
+    let finals: Vec<_> = finals.map(|job| frames(&job.range())).collect();
+    assert_eq!(finals, [(0, 740 + KEPT)]);
+}
+
+#[test]
+fn only_an_end_that_comes_before_the_cut_interrupts_its_search() {
+    // The silence that is left once the pause can be the end.
+    let left = 62 - KEPT;
+    // How far the piece is then, so that it fills up just after the end, with it or just before.
+    for (short, interrupts) in [(left + 1, true), (left, true), (left - 1, false)] {
+        let mut live = live();
+        live.push_frames(&[SPEECH; 400]);
+        live.push_frames(&[QUIET; 60]);
+        live.push_frames(&vec![SPEECH; PIECE_FRAMES - 460 - KEPT - short]);
+        live.silence_left = Some(crate::vad::Frames::new(left + 1));
+        live.push_frames(&[QUIET; KEPT - 1]);
+        let cut = live.job().expect("the likely cut");
+        assert_eq!(frames(&cut.range()), (0, 430));
+        assert!(live.job().expect("preview").is_preview());
+        live.silence_left = Some(crate::vad::Frames::new(left));
+        live.push_frames(&[QUIET]);
+        assert_eq!(cut.cancelled(), interrupts, "{short} frames short");
+        let next = live.job().expect("the possible end");
+        assert_eq!(frames(&next.range()), (0, PIECE_FRAMES - short));
+        // An answer to what was interrupted comes too late, and it can be asked for again.
+        live.apply(&cut, &said(&cut.range()));
+        let again = live.job().map(|job| frames(&job.range()));
+        assert_eq!(again, interrupts.then_some((0, 430)));
+    }
+}
+
+/// The piece fills up one frame before the silence would end the recording.
+#[test]
+fn one_preview_goes_before_both_finals_of_a_pause() {
+    let mut live = live();
+    live.push_frames(&[SPEECH; 400]);
+    live.push_frames(&[QUIET; 60]);
+    live.push_frames(&[SPEECH; PIECE_FRAMES - 460 - KEPT - 24]);
+    live.silence_left = Some(crate::vad::Frames::new(25));
+    live.push_frames(&[QUIET; KEPT]);
+    let jobs = [(); 4].map(|()| {
+        let job = live.job().expect("a job");
+        live.apply(&job, &said(&job.range()));
+        (!job.is_preview()).then(|| frames(&job.range()).1)
+    });
+    assert_eq!(jobs, [None, Some(430), Some(PIECE_FRAMES - 24), None]);
+}
+
+#[test]
+fn a_preview_that_ran_anyway_is_not_owed_again() {
+    let mut live = live();
+    live.push_frames(&[SPEECH; 780]);
+    live.push_frames(&[QUIET; KEPT]);
+    let phases = [(); 3].map(|()| {
+        let job = live.job().expect("a job");
+        live.apply(&job, &said(&job.range()));
+        job.request().about.phase
+    });
+    assert_eq!(phases, [Phase::Preview, Phase::Speculative, Phase::Preview]);
+    live.push_frames(&[SPEECH]);
+    let cut = live.job().expect("the likely cut");
+    assert!(!cut.is_preview());
+    assert_eq!(frames(&cut.range()), (0, 780 + KEPT / 2));
+}
+
+#[test]
+fn speech_with_many_gaps_cannot_keep_previews_from_starting() {
+    let mut live = live().with_submit_word();
+    live.push_frames(&[SPEECH; 50]);
+    let first = live.job().expect("preview");
+    live.apply(&first, &said(&first.range()));
+    let mut previews = 0;
+    for _ in 0..6 {
+        // The owner makes no guess before the chunk is over, and then another end is possible.
+        live.push_frames(&[QUIET; 10]);
+        live.push_frames(&[SPEECH; 12]);
+        let job = live.job().expect("a job");
+        if job.is_preview() {
+            previews += 1;
+            live.apply(&job, &said(&job.range()));
+        }
+    }
+    assert_eq!(previews, 3);
+}
+
+#[test]
 fn quiet_pieces_are_left_out() {
     let mut live = live();
     live.push_frames(&vec![QUIET; PIECE_FRAMES + 1]);
@@ -941,6 +1113,7 @@ fn a_second_possible_submit_word_supersedes_the_first() {
     live.push_frames(&[QUIET; 10]);
     assert!(old.cancelled());
     live.push_frames(&[SPEECH; 15]);
+    assert!(live.job().expect("the screen has its turn").is_preview());
     let new = live.job().expect("later possible submit");
     live.apply(&new, &said(&new.range()));
     live.apply(&old, &said(&old.range()));

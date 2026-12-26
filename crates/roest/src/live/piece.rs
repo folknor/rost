@@ -39,8 +39,19 @@ impl Piece {
         self
     }
 
+    pub fn wanted(&self) -> bool {
+        matches!(self.state, State::Wanted)
+    }
+
+    /// Cancels a search that is running for a prediction. It can be asked for again.
+    pub fn withdraw(&mut self) {
+        if let State::Running(_) = self.state {
+            self.state = State::Wanted;
+        }
+    }
+
     pub fn job(&mut self, about: JobInfo, inputs: &mut Inputs, audio: &[f32]) -> Option<Job> {
-        if !matches!(self.state, State::Wanted) {
+        if !self.wanted() {
             return None;
         }
         let clip = inputs.piece(audio, &self.range);
@@ -56,8 +67,9 @@ impl Piece {
         }
     }
 
-    /// A failed final of a cut piece is not tried again. Decoding is deterministic, so
-    /// the same audio would fail the same way. The text gets a gap mark.
+    /// A final that was asked for after the cut is not tried again if it fails. Decoding is
+    /// deterministic, so the same audio would fail the same way. The text gets a gap mark. One
+    /// that was asked for as a prediction gets the attempt that [`Self::confirm`] promises.
     pub fn complete(&mut self, text: Result<String, Arc<roest_whisper::Error>>) {
         let next = match &mut self.state {
             State::Confirmed(pending) => {

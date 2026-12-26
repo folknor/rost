@@ -256,37 +256,43 @@ impl Boundary {
         )
     }
 
-    /// Where the open piece may turn out to end. In a pause that is where the
-    /// dictation would end now. With a submit word that stands after the pause too,
-    /// as long as what follows can be the word, and a shorter pause can then be the
-    /// end as well. Otherwise it is the cut that is near.
+    /// How many more frames fill the open piece, so that it is cut.
+    pub(crate) fn frames_left(&self) -> Frames {
+        PIECE_FRAMES - self.frames()
+    }
+
+    /// The open piece if the dictation may turn out to end where it is now. In a pause it
+    /// does. With a submit word that stands after the pause too, as long as what follows
+    /// can be the word, and a shorter pause can then be the end as well.
     ///
     /// A piece that fills up in a pause is cut in the middle of it, so what was begun
     /// for an end there is usually dropped. The cut does not move to save that work, since
     /// where it falls also decides what the next cut can choose.
-    pub(crate) fn candidate(&self, submit: bool) -> Option<Range<usize>> {
+    pub(crate) fn possible_end(&self, submit: bool) -> Option<Range<usize>> {
         let before_word = || {
             // Until something follows, the quiet before it still grows.
             let start = submit.then(|| self.after_last_gap()).flatten();
             start.filter(|&start| start < self.frames())
         };
-        let end = self
-            .paused()
+        self.paused()
             .then(|| self.frames())
             .or_else(before_word)
             .map(|end| self.heard_until(end))
             // A noise after the wake word starts no work.
-            .filter(|&at| self.first_speech(Frames::ZERO..at).is_some());
-        let at = end.or_else(|| {
-            if self.frames() < PIECE_FRAMES - CUT_HEAD_START {
-                return None;
-            }
-            let at = self.proposed_cut().at;
-            // The midpoint of a growing pause moves every other frame.
-            // A full piece has already been cut before we get here.
-            (self.audible(at..self.frames()) && self.audible(Frames::ZERO..at)).then_some(at)
-        })?;
-        Some(self.open..self.sample_of(at))
+            .filter(|&at| self.first_speech(Frames::ZERO..at).is_some())
+            .map(|at| self.open..self.sample_of(at))
+    }
+
+    /// The piece that a cut would leave if the pauses stay as they are, once the cut is near.
+    pub(crate) fn possible_cut(&self) -> Option<Range<usize>> {
+        if self.frames_left() > CUT_HEAD_START {
+            return None;
+        }
+        let at = self.proposed_cut().at;
+        // The midpoint of a growing pause moves every other frame.
+        // A full piece has already been cut before we get here.
+        (self.audible(at..self.frames()) && self.audible(Frames::ZERO..at))
+            .then(|| self.open..self.sample_of(at))
     }
 
     /// Refresh the last preview window, rolling over at a pause after
@@ -508,7 +514,7 @@ mod tests {
             if frames != 812 {
                 boundary.push_frame(&[0.0; FRAME_SAMPLES], Score::heard(0.9));
             }
-            assert_eq!(boundary.candidate(false).is_some(), frames >= 813);
+            assert_eq!(boundary.possible_cut().is_some(), frames >= 813);
             assert_eq!(boundary.cut().is_some(), frames == 875);
         }
     }
