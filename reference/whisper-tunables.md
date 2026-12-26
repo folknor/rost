@@ -54,9 +54,9 @@ relative to `crates/`. A new constant has to be added by hand.
 | `POSITIONS` | `64` | `roest-whisper/src/kernels/attention/encoder.rs` | Positions per tile in a window. Part of how a result is rounded |
 | `PIECES` | `3` | `roest-whisper/src/kernels/attention/decoder.rs` | Pieces of a text longer than `WHOLE`. Part of how a result is rounded |
 | `WHOLE` | `256` | `roest-whisper/src/kernels/attention/decoder.rs` | Positions of text that are not divided. Part of how a result is rounded |
-| `SPIN` | `Duration::from_millis(2)` | `roest-whisper/src/pool.rs` | Idle time before a worker sleeps |
-| `SPIN_HARD` | `Duration::from_micros(50)` | `roest-whisper/src/pool.rs` | Spinning before yielding or waiting on a condition variable |
-| `YIELD_AFTER_SPINS` | `4096` | `roest-whisper/src/pool/region.rs` | Spins before yielding to a peer within a region |
+| `SPIN` | `Duration::from_millis(2)` | `roest-whisper/src/pool/loan.rs` | Idle time before a worker sleeps |
+| `SPIN_HARD` | `Duration::from_micros(50)` | `roest-whisper/src/pool/loan.rs` | Spinning before yielding or waiting on a condition variable |
+| `YIELD_AFTER_SPINS` | `4096` | `roest-whisper/src/pool/loan.rs` | Spins before yielding to a peer within a region |
 | `TAIL` | `32` | `roest-whisper/src/decoding/search.rs` | Last tokens searched for repetition |
 | `LONGEST_PHRASE` | `8` | `roest-whisper/src/decoding/search.rs` | Longest repeated phrase in tokens that stops a text |
 | `DRAFT_TOKENS` | `32` | `roest-whisper/src/decoding/draft.rs` | Candidate tokens verified per pass |
@@ -81,8 +81,8 @@ relative to `crates/`. A new constant has to be added by hand.
 Paths in the rest of this page are relative to `crates/roest-whisper/src`.
 
 The kernel schedule can change without changing a bit of any result. The
-attention constants marked as part of the rounding cannot. `pool.rs` checks the
-clock after batches of 32 spins during idle waiting.
+attention constants marked as part of the rounding cannot. `pool/loan.rs` checks
+the clock after batches of 32 spins during idle waiting.
 
 The caller's cancellation check runs only while its thread holds no pool and
 no lock of the engine, so it can use the engine or wait for a thread that does.
