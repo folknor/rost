@@ -15,7 +15,7 @@ use activations::Activations;
 /// What a decoder computes in, kept from one transcription to the next so that it is allocated,
 /// and its pages touched, only once. The encoder writes fresh audio caches into this storage
 /// before the decoder can read its first token.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Storage {
     /// The keys and values of the audio, per layer, with room for the model's whole audio context.
     cross: Audio,
@@ -26,6 +26,12 @@ pub struct Storage {
     logits: Vec<f32>,
     tiles: Tiles,
     rows: Vec<Output>,
+}
+
+impl std::fmt::Debug for Storage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Storage").finish_non_exhaustive()
+    }
 }
 
 /// The decoder over one encoded window.

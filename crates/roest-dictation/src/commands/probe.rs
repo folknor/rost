@@ -2,7 +2,7 @@ use anyhow::{Result, ensure};
 use roest::audio::duration;
 use roest::listen::{Roles, WordObservation};
 use roest::live::{Dropped, Kept, Snapshot, Source};
-use roest::transcribe::FinalText;
+use roest::transcribe::{FinalText, PieceText};
 use roest::vad::Frames;
 
 use super::Presentation;
@@ -160,7 +160,10 @@ fn finished(id: u64, text: &FinalText, show_text: bool) -> Vec<String> {
         .pieces
         .iter()
         .enumerate()
-        .map(|(i, piece)| format!("dictation {id}: piece {i}: {piece:?}"))
+        .map(|(i, piece)| match piece {
+            PieceText::Text(text) => format!("dictation {id}: piece {i}: Text({text:?})"),
+            PieceText::Failed(error) => format!("dictation {id}: piece {i}: Failed({error:?})"),
+        })
         .collect();
     lines.push(if let Some(typed) = super::to_type(text) {
         format!("dictation {id}: typed: {typed:?}")
@@ -244,7 +247,6 @@ mod tests {
     #[test]
     fn what_was_said_is_reported_only_when_asked_for() {
         use roest::roest_whisper::{Error, Frames};
-        use roest::transcribe::PieceText;
 
         const MARKER: &str = "SPEECH_MARKER";
         let failure = PieceText::Failed(std::sync::Arc::new(Error::Scores {

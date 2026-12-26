@@ -180,7 +180,7 @@ impl Transcript {
 
 /// A stretch of text between two timestamps. Its start and end can coincide,
 /// for example when an opening timestamp is clamped to the clip end.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Segment {
     /// From the start of the clip.
     pub start: Duration,
@@ -195,9 +195,22 @@ pub struct Segment {
     pub avg_logprob: f32,
 }
 
+/// The length of the text, never what was said.
+impl std::fmt::Debug for Segment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Segment")
+            .field("start", &self.start)
+            .field("end", &self.end)
+            .field("text_bytes", &self.text.len())
+            .field("no_speech_prob", &self.no_speech_prob)
+            .field("avg_logprob", &self.avg_logprob)
+            .finish()
+    }
+}
+
 /// A stretch of text on the clock of its window, in the frames the model's timestamps and the cuts
 /// of recovery give. [`Self::on_clip`] makes the [`Segment`] of it that callers see.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct WindowSegment {
     /// From the start of the window.
     pub start: Frames,
@@ -205,6 +218,19 @@ pub(crate) struct WindowSegment {
     pub text: String,
     pub no_speech_prob: f32,
     pub avg_logprob: f32,
+}
+
+/// The length of the text, never what was said.
+impl std::fmt::Debug for WindowSegment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WindowSegment")
+            .field("start", &self.start)
+            .field("end", &self.end)
+            .field("text_bytes", &self.text.len())
+            .field("no_speech_prob", &self.no_speech_prob)
+            .field("avg_logprob", &self.avg_logprob)
+            .finish()
+    }
 }
 
 impl WindowSegment {
@@ -282,5 +308,23 @@ mod tests {
             computed_frames: 7,
         };
         assert_eq!(report.work(), expected);
+    }
+
+    #[test]
+    fn debug_hides_prompt_and_transcript() {
+        let marker = "private-speech-marker";
+        let prompt = crate::Prompt::new(marker);
+        let transcript = Transcript {
+            segments: vec![Segment {
+                start: Duration::ZERO,
+                end: Duration::from_secs(1),
+                text: marker.into(),
+                no_speech_prob: 0.0,
+                avg_logprob: 0.0,
+            }],
+        };
+        let printed = format!("{prompt:?}{transcript:#?}");
+        assert!(!printed.contains(marker));
+        assert!(printed.contains("end: 1s"), "{printed}");
     }
 }

@@ -8,11 +8,16 @@ use super::wire::{Channel, Command, Reader, SAMPLE_BYTES, SampleSpec};
 use super::{Connection, Device, DeviceName, SetupError, Target};
 
 /// Only a verified, uncorked recording can deliver samples.
-#[derive(Debug)]
 pub struct Recording {
     connection: Connection,
     channel: Channel,
     partial: Vec<u8>,
+}
+
+impl std::fmt::Debug for Recording {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Recording").finish_non_exhaustive()
+    }
 }
 
 pub(super) fn capture_format() -> Result<(SampleSpec, u32)> {

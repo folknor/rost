@@ -19,7 +19,6 @@ const MAX_PENDING_MESSAGES: usize = 256;
 const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
 
 /// A connection to the sound server, used for one stream at most.
-#[derive(Debug)]
 pub struct Connection {
     // Discovery, login, enumeration and stream creation spend one budget.
     pub(super) setup_deadline: Instant,
@@ -31,6 +30,12 @@ pub struct Connection {
     buffer: Vec<u8>,
     /// Messages that came while a request waited for its answer.
     pending: VecDeque<Message>,
+}
+
+impl std::fmt::Debug for Connection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Connection").finish_non_exhaustive()
+    }
 }
 
 impl Connection {

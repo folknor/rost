@@ -8,19 +8,25 @@ use crate::kernels::{Isa, PANEL, Rows, VectorProduct};
 const WORDS: usize = 1024;
 const _: () = assert!(WORDS > 0 && WORDS.is_multiple_of(PANEL));
 
-#[derive(Default, Debug)]
+#[derive(Default)]
 pub(crate) struct Tiles(Vec<Tile>);
 
-#[derive(Default, Debug)]
+#[derive(Default)]
 struct Tile {
     scores: Vec<f32>,
     rows: Vec<Summary>,
 }
 
-#[derive(Default, Debug)]
+#[derive(Default)]
 struct Summary {
     best: Vec<(f32, u32)>,
     groups: Groups,
+}
+
+impl std::fmt::Debug for Tiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tiles").finish_non_exhaustive()
+    }
 }
 
 impl Tiles {

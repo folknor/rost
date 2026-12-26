@@ -58,7 +58,7 @@ const BATCH_FRAMES: usize = WINDOW_POSITIONS.frames().get();
 /// clip has, and decides when a transcription is done. [`Self::stored_frames`] can be a little
 /// more, since a frame's window reaches past its own 10 ms. The encoder reads as many frames as
 /// its context needs from a [`MelSection`], and that can be more than both.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Mel {
     bins: usize,
     audio_frames: Frames,
@@ -66,13 +66,25 @@ pub struct Mel {
     data: Vec<f32>,
 }
 
+impl std::fmt::Debug for Mel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Mel").finish_non_exhaustive()
+    }
+}
+
 /// A part of a clip's spectrogram, at the scale of the whole clip, followed by silence.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct MelSection<'a> {
     bins: usize,
     silence: f32,
     /// `[frames][bins]`
     rows: &'a [f32],
+}
+
+impl std::fmt::Debug for MelSection<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MelSection").finish_non_exhaustive()
+    }
 }
 
 impl Mel {

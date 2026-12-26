@@ -4,6 +4,11 @@ The three crates share one version. Before 1.0 the API can change in any release
 
 ## Unreleased
 
+- Debug formatting in roest-whisper, roest and roest-dictation hides prompts, dictated text,
+  token sequences, audio samples and intermediate speech data. Times, lengths and causes of
+  failure still show. This changes diagnostic output even for enclosing types such as live
+  updates and configuration.
+
 ### roest-whisper
 
 - A clip just longer than 30 s, or a multiple of it, often ended in made-up words. When the last window

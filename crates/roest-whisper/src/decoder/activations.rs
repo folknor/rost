@@ -9,7 +9,7 @@ use crate::{Cancel, Result};
 
 /// The rows that travel through the layers, with buffers to reuse. Every part of a layer reads them
 /// normalized and adds its result to them.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Activations {
     /// `[count][state]`
     rows: Vec<f32>,
@@ -17,6 +17,12 @@ pub struct Activations {
     queries: Vec<f32>,
     /// `[count][state]`
     normed: Vec<f32>,
+}
+
+impl std::fmt::Debug for Activations {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Activations").finish_non_exhaustive()
+    }
 }
 
 /// The first `len` values of a buffer that only grows. They hold whatever was there before.

@@ -16,6 +16,15 @@ in the code and remove it here.
   `roest`. Hey Jarvis is licensed for non-commercial use only.
 - **Nordlyd**, the National Library's newer Norwegian model. The user said no to trying it on the recordings on
   20 December. See `research/nordlyd.md`, on bygg only.
+- **bygg: accuracy and speed after the nine waves of fixes.** Score small and medium with `rost-bench score`, and run the
+  `kernel`, `encode`, `transcribe` and `live` benchmarks, against `975440f`, the commit before them. Beam endings, pauses,
+  recovery, sums of probabilities and layer normalization can all change words. New checks of broken arithmetic and rewritten
+  kernel entries can change speed. The digests of the kernel cases should be the same but for `log-sum-exp`.
+- **A real sound server, PulseAudio and PipeWire.** The code that reads its messages was rewritten and has only met the fake
+  server. Try `rost devices`, a dictation, the wake sound, a chosen speaker, unplugging the microphone, and restarting the server.
+- **A real terminal.** `brokkr run live` with a long dictation, a narrow window and a resize. Ctrl+C once and twice while typing.
+- **The next release must be 0.2.0.** The API of the libraries changed, and natle takes any 0.1. Run the workflows, which have
+  new steps that have never run on GitHub.
 - **A verified SHA-256 of `20170110-095504.wav`** from NPSC 1.1, to pin in `brokkr.d/speech/npsc.sh`. The script now
   asks for one, since nothing else shows that the source is the right recording.
 - **Two compiler bugs on bygg**, rust-lang/rust 165204 and 164295, can hit any project. Drop this when the

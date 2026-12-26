@@ -101,8 +101,14 @@ impl PreviewOptions {
 /// Text the model reads before every window, to encourage its words. It goes
 /// after `<|startofprev|>` with a leading space. Preparing the options refuses
 /// one that takes more than half the model's text context less one token.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Prompt(String);
+
+impl std::fmt::Debug for Prompt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Prompt").finish_non_exhaustive()
+    }
+}
 
 impl Prompt {
     /// `text` without the white space around it. Blank text is no prompt.

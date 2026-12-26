@@ -87,13 +87,3 @@ buffers over shrinking windows.
 Live, always-on, program, threads. The program now has one stop handle that sets the flag and wakes its main thread. The flag in the library still has many writers: the caller, the
 driver's drop, its owner and a panicking worker, and setting it wakes nobody. Sharing it between drivers lets one stop the other. Separate the reason from a stop handle that
 wakes. *Hold it with* a type whose only operation sets and wakes.
-
-# Personal data
-
-## HYG-053 - Types with dictated text can be printed by accident
-
-All scopes but tooling. `Transcript`, `Segment`, `Update`, `Snapshot`, `FinalText`, `Prompt`, `Policy`, `SttConfig`, drafts, token lists, caches, audio buffers and sound messages derive `Debug`.
-Nobody logs them today: ordinary logs have counts and lengths only, and `WindowReport` is logged field by field. Dropping memory does not erase it.
-Redact `Debug` and log allowed fields. *Hold it with* a marker text through success, failure and cancel, searched for in all output.
-
-# Tests, benchmark and shipping

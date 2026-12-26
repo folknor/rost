@@ -9,7 +9,7 @@ use crate::mel::MelSection;
 use crate::model::{CONV_PAD, DecoderWeights, EncoderWeights};
 
 /// The encoded window, and buffers to reuse for the next one.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct EncoderState {
     /// What was encoded, which can be less than the model's full audio context. `None` if there is
     /// no window, also after an error.
@@ -23,6 +23,12 @@ pub struct EncoderState {
     scratch: EncoderScratch,
     /// The keys and values of one layer at a time, with room for the model's whole audio context.
     keys_values: Option<WindowCache>,
+}
+
+impl std::fmt::Debug for EncoderState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncoderState").finish_non_exhaustive()
+    }
 }
 
 /// Reusable destinations for the encoder. The caller selects the format

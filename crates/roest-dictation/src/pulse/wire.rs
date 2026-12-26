@@ -109,7 +109,7 @@ impl SampleSpec {
 }
 
 /// What one frame holds.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub enum Message {
     Command {
         command: Command,
@@ -121,6 +121,29 @@ pub enum Message {
         channel: Channel,
         bytes: Vec<u8>,
     },
+}
+
+/// Only the size of what it carries, which can be sound or the login cookie.
+impl std::fmt::Debug for Message {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Command {
+                command,
+                sequence,
+                body,
+            } => f
+                .debug_struct("Command")
+                .field("command", command)
+                .field("sequence", sequence)
+                .field("body_bytes", &body.len())
+                .finish(),
+            Self::Audio { channel, bytes } => f
+                .debug_struct("Audio")
+                .field("channel", channel)
+                .field("bytes", &bytes.len())
+                .finish(),
+        }
+    }
 }
 
 /// Take the first frame out of `buffer`, if all of it is there.
@@ -561,6 +584,27 @@ mod tests {
             Reader(b"Ptk\0L\0\0\0\x02x\xff\xff\xff\xff")
                 .skip_properties()
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn debug_gives_the_size_of_sound_and_values_but_not_their_bytes() {
+        let audio = Message::Audio {
+            channel: Channel(1),
+            bytes: vec![231, 232],
+        };
+        assert_eq!(
+            format!("{audio:?}"),
+            "Audio { channel: Channel(1), bytes: 2 }"
+        );
+        let command = Message::Command {
+            command: Command::Auth,
+            sequence: Sequence(4),
+            body: vec![231, 232, 233],
+        };
+        assert_eq!(
+            format!("{command:?}"),
+            "Command { command: Auth, sequence: Sequence(4), body_bytes: 3 }"
         );
     }
 }

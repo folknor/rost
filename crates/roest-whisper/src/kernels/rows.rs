@@ -9,10 +9,16 @@ pub struct RowLayout {
 
 /// Rows of activations, not necessarily next to each other in memory. They can be parts of longer
 /// rows, or overlap, as the windows of a convolution do.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Rows<'a> {
     data: &'a [f32],
     layout: RowLayout,
+}
+
+impl std::fmt::Debug for Rows<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Rows").finish_non_exhaustive()
+    }
 }
 
 impl<'a> Rows<'a> {

@@ -52,12 +52,18 @@ impl<'a> BlockRows<'a> {
 }
 
 /// 32 activations, quantized.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
 pub struct InputBlock {
     pub scale: f32,
     /// Corrections for the two 16-bit pair sums, ready to broadcast together.
     pub correction: i32,
     pub values: [[i8; QUAD]; BLOCK / QUAD],
+}
+
+impl std::fmt::Debug for InputBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InputBlock").finish_non_exhaustive()
+    }
 }
 
 impl InputBlock {

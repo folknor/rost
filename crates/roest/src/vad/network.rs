@@ -80,12 +80,18 @@ pub struct Network {
 }
 
 /// What the network remembers from one frame to the next.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct State {
     pub hidden: [f32; HIDDEN],
     pub cell: [f32; HIDDEN],
     /// The end of the last frame.
     pub context: [f32; CONTEXT],
+}
+
+impl std::fmt::Debug for State {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("State").finish_non_exhaustive()
+    }
 }
 
 impl State {

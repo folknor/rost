@@ -9,12 +9,17 @@ pub use rules::InvalidScores;
 pub(crate) use rules::{Last, Progress, Rules, index};
 pub(crate) use tiles::Tiles;
 
-#[derive(Debug)]
 pub struct Ranked {
     /// Log of the total weight before the timestamp group competes with words.
     pub(crate) total: LogMass,
     /// Score and token id, ordered by decreasing score and then increasing id.
     pub best: Vec<(f32, u32)>,
+}
+
+impl std::fmt::Debug for Ranked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ranked").finish_non_exhaustive()
+    }
 }
 
 /// Raw rows live in the decoder's reusable logits buffer.

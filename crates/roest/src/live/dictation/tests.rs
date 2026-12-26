@@ -503,3 +503,47 @@ fn detector_failures_share_the_diagnostic_limit() {
         Ok(Diagnostic::VadFailed { .. })
     ));
 }
+
+#[test]
+fn debug_hides_previews_and_finals_even_when_a_piece_failed_or_we_cancel() {
+    use crate::transcribe::PieceText;
+    use roest_whisper::{Error, Frames};
+
+    let id = DictationId::first();
+    let marker = "private-dictation-marker";
+    let view = Snapshot {
+        committed: marker.into(),
+        tentative: marker.into(),
+        ..Snapshot::default()
+    };
+    let piece = PieceText::Text(marker.into());
+    let failure = PieceText::Failed(Arc::new(Error::Scores {
+        window_start: Frames::ZERO,
+        step: 7,
+        row: 2,
+    }));
+    // The cause of a failure is no speech, and a log needs it.
+    assert!(format!("{failure:?}").contains("step: 7"));
+    for pieces in [vec![piece.clone()], vec![piece, failure]] {
+        let updates = [
+            Update::Text {
+                id,
+                view: view.clone(),
+            },
+            Update::Done {
+                id,
+                text: FinalText { pieces },
+                shown: Some(view.clone()),
+            },
+        ];
+        assert!(!format!("{updates:?}{updates:#?}").contains(marker));
+    }
+    let cancelled = [
+        Update::Text { id, view },
+        Update::Abandoned {
+            id,
+            reason: Dropped::Cancelled,
+        },
+    ];
+    assert!(!format!("{cancelled:?}{cancelled:#?}").contains(marker));
+}

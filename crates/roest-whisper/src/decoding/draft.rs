@@ -5,8 +5,14 @@ const DRAFT_TOKENS: usize = 32;
 
 /// The words a preview chose, for the next preview of the same start to verify. Only text tokens,
 /// and no more than one pass checks. Empty is a preview with nothing to go by.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct Draft(Vec<u32>);
+
+impl std::fmt::Debug for Draft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Draft").finish_non_exhaustive()
+    }
+}
 
 impl Draft {
     /// What `chosen` begins with, up to the first token that is not text, such as the end token.

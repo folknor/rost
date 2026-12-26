@@ -80,7 +80,7 @@ use listener::{ListenerEvent, LiveListener};
 use text::TextState;
 
 /// The text of a dictation while it is spoken. [`Update::Done`] has the final text.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Snapshot {
     /// Text that will not change any more.
     pub committed: String,
@@ -97,6 +97,20 @@ pub struct Snapshot {
     /// Sample span from the first to the last preview window contributing text or
     /// a gap, relative to the recording. Windows may skip silence between them.
     pub tentative_range: Option<Range<usize>>,
+}
+
+/// The lengths of the texts, never what was said.
+impl std::fmt::Debug for Snapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Snapshot")
+            .field("committed_bytes", &self.committed.len())
+            .field("committed_range", &self.committed_range)
+            .field("gaps", &self.gaps)
+            .field("tentative_bytes", &self.tentative.len())
+            .field("tentative_gaps", &self.tentative_gaps)
+            .field("tentative_range", &self.tentative_range)
+            .finish()
+    }
 }
 
 impl Snapshot {

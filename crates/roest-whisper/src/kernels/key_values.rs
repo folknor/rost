@@ -333,11 +333,17 @@ impl StepTable {
 }
 
 /// Read-only layouts. Only the panel layout has a precision choice.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub(super) enum Source<'a> {
     Rows(&'a [f32]),
     Floats(&'a [Line]),
     Bf16(&'a [Bf16Line]),
+}
+
+impl std::fmt::Debug for Source<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Source").finish_non_exhaustive()
+    }
 }
 
 impl<'a> Source<'a> {

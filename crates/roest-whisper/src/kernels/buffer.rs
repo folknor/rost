@@ -19,8 +19,14 @@ pub(super) struct Lines(pub usize);
 
 /// A cache line of floats.
 #[repr(C, align(64))]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
 pub struct Line(pub [f32; LINE]);
+
+impl std::fmt::Debug for Line {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Line").finish_non_exhaustive()
+    }
+}
 
 // Lines are read and written as plain floats, so there can be nothing between them.
 const _: () = assert!(size_of::<Line>() == LINE * size_of::<f32>());
@@ -30,8 +36,14 @@ const _: () = assert!(align_of::<Line>() == size_of::<Line>());
 /// high half and value `i + LANES` in its low half, so that one mask gives the first vector and one
 /// shift the other.
 #[repr(C, align(32))]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
 pub struct Bf16Line(pub [u32; LANES]);
+
+impl std::fmt::Debug for Bf16Line {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Bf16Line").finish_non_exhaustive()
+    }
+}
 
 const _: () = assert!(align_of::<Bf16Line>() == size_of::<Bf16Line>());
 const _: () = assert!(size_of::<Bf16Line>() == LINE * size_of::<Bf16>());
@@ -89,8 +101,14 @@ impl From<Bf16> for f32 {
 }
 
 /// Floats that start on a cache line. The length is rounded up to whole lines.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Buffer(Vec<Line>);
+
+impl std::fmt::Debug for Buffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Buffer").finish_non_exhaustive()
+    }
+}
 
 /// Reserve the full destination before writing any packed weights.
 pub(super) fn packing_space<T>(count: usize) -> Result<Vec<T>, MatrixError> {

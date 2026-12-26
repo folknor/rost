@@ -27,7 +27,7 @@ pub(crate) use plan::Plan;
 pub(crate) use segments::cut;
 
 /// The text of a window.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct DecodedWindow {
     pub report: crate::WindowReport,
     /// Empty if the window was judged to be silence.
@@ -44,6 +44,18 @@ pub(crate) struct DecodedWindow {
     /// the end token long before the audio ended. The engine checks for missed speech before
     /// moving on.
     pub advance: Frames,
+}
+
+/// How many tokens there are but not which, since they spell what was said.
+impl std::fmt::Debug for DecodedWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DecodedWindow")
+            .field("report", &self.report)
+            .field("segments", &self.segments)
+            .field("token_count", &self.tokens.len())
+            .field("advance", &self.advance)
+            .finish()
+    }
 }
 
 /// Finds the text of a window, including the retries of

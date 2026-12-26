@@ -3,11 +3,21 @@ use std::sync::Arc;
 use roest_whisper::Error;
 
 /// The text of one piece of a finished recording.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum PieceText {
     Text(String),
     /// The final of the piece failed for good.
     Failed(Arc<Error>),
+}
+
+/// The length of the text, never what was said. A failure is given in full.
+impl std::fmt::Debug for PieceText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Text(text) => f.debug_struct("Text").field("bytes", &text.len()).finish(),
+            Self::Failed(error) => f.debug_tuple("Failed").field(error).finish(),
+        }
+    }
 }
 
 /// The final text of a recording, piece by piece.
