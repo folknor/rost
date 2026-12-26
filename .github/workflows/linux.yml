@@ -62,6 +62,17 @@ jobs:
             echo "::endgroup::"
           done
 
+      # The library as a program gets it, then its tests, the ones with the model too. The runner is a
+      # script for the node that is already here.
+      - name: Build and test speech detection for a browser
+        env:
+          CARGO_BUILD_TARGET: wasm32-unknown-unknown
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: node ${{ github.workspace }}/.github/wasm-tests.mjs
+        run: |
+          rustup target add "$CARGO_BUILD_TARGET"
+          cargo build --locked -p roest --no-default-features --features vad
+          cargo test --locked -p roest --lib --no-default-features --features vad
+
       - name: Build the documentation
         run: cargo doc --locked --workspace --all-features --no-deps
 

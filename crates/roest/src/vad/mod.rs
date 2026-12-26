@@ -15,6 +15,11 @@
 //! Samples are floats with a full scale of 1. The module knows nothing about audio devices, speech to
 //! text or any program's configuration.
 //!
+//! With `vad` as its only feature, this crate also builds for a browser, as `wasm32-unknown-unknown`.
+//! There are no files there, so [`Silero::load`] fails: fetch the model and give it to
+//! [`Silero::from_bytes`]. The tests are also run as such a module, in Node.js, and hold the
+//! probabilities to the same limit as on other targets.
+//!
 //! Some parts are adapted from other projects. `THIRD-PARTY-NOTICES.md` in this crate lists them with
 //! their copyright notices, and has to go along with every copy.
 

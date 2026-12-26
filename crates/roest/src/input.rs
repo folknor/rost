@@ -76,8 +76,9 @@ fn collect(mut source: impl Read, hint: usize, limit: usize) -> io::Result<Vec<u
 mod tests {
     use super::*;
 
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))] // It has no files.
     #[test]
-    fn checks_before_open_and_again_while_reading() {
+    fn checks_before_open() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         assert_eq!(
             read(dir, 100).expect_err("directory").kind(),
@@ -85,6 +86,10 @@ mod tests {
         );
         let large = read(&dir.join("Cargo.toml"), 1).expect_err("large");
         assert_eq!(large.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn checks_again_while_reading() {
         assert_eq!(collect(&b"abc"[..], 0, 3).expect("exact"), b"abc");
         let mut source = &b"abcde"[..];
         assert_eq!(

@@ -1,9 +1,19 @@
 //! For tests: where the installed models are, and where to write.
 
+#[cfg(any(
+    feature = "wav",
+    not(all(target_family = "wasm", target_os = "unknown"))
+))]
 use std::path::{Path, PathBuf};
 
+#[cfg(all(feature = "vad", target_family = "wasm", target_os = "unknown"))]
+pub(crate) mod host;
+
 /// The folder that `variable` names, or `folder` among the models of a checkout.
-#[cfg(any(feature = "wake", feature = "vad", feature = "transcribe"))]
+#[cfg(all(
+    any(feature = "wake", feature = "vad", feature = "transcribe"),
+    not(all(target_family = "wasm", target_os = "unknown"))
+))]
 #[allow(clippy::disallowed_methods)] // This crate has no settings, so only tests read any.
 pub(crate) fn model_dir(variable: &str, folder: &str) -> PathBuf {
     let dir = std::env::var_os(variable)

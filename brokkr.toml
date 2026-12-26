@@ -23,6 +23,16 @@ packages = ["roest-whisper", "roest", "roest-dictation"]
 name = "without-comparison"
 packages = ["rost-bench"]
 
+# Speech detection alone, as programs compile it for a browser. It needs the target's standard library,
+# from `rustup target add wasm32-unknown-unknown`. This runs nothing: the Linux workflow runs the tests,
+# with .github/wasm-tests.mjs.
+[[lint_sweep]]
+name = "vad-in-a-browser"
+packages = ["roest"]
+no_default_features = true
+features = ["vad"]
+target = "wasm32-unknown-unknown"
+
 # Instructions are checked for and enabled in one place each, and a helper that is not inlined there
 # is many times slower without any test failing.
 [[script_check]]
@@ -64,6 +74,7 @@ exclude = [
   "crates/roest-whisper/src/kernels/micro/floats.rs",
   "crates/roest-whisper/src/kernels/simd/mod.rs",
   "crates/roest-whisper/src/kernels/simd/x86.rs",
+  "crates/roest/src/fixtures/host.rs",
 ]
 region = "code"
 pattern = '\bunsafe\b'

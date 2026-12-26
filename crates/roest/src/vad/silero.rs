@@ -191,7 +191,16 @@ impl fmt::Debug for Stream {
 mod tests {
     use super::*;
     use crate::audio::NotAudio;
+    use crate::vad::{End, EndpointOptions, Endpointer, Threshold, Verdict};
 
+    // For a browser, the runner of the tests has the model, and wants to hear from each test that uses it.
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+    use crate::fixtures::host::{model, passed};
+
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    fn passed(_test: &str) {}
+
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
     fn model() -> Vec<u8> {
         let dir = crate::fixtures::model_dir("ROST_TEST_VAD_MODEL_DIR", "vad");
         let path = dir.join("silero_vad.onnx");
@@ -199,6 +208,7 @@ mod tests {
             .unwrap_or_else(|err| panic!("{path:?}: {err}"))
     }
 
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))] // It has no files.
     #[test]
     fn a_failed_load_names_the_file_and_leaves_the_cause_to_its_source() {
         use std::error::Error as _;
@@ -281,7 +291,10 @@ mod tests {
     /// That is far below what a probability can mean: rounding a recording to 16 bits already moves
     /// some by 0.01 and more. With version 6.3 and audio at -60 dB they were up to 0.0007 apart.
     #[test]
-    #[ignore = "requires an external Silero VAD ONNX file"]
+    #[cfg_attr(
+        not(all(target_family = "wasm", target_os = "unknown")),
+        ignore = "requires an external Silero VAD ONNX file"
+    )]
     fn silero_gives_what_onnx_runtime_gave() {
         let bytes = model();
         let silero = Silero::from_bytes(&bytes).expect("a supported Silero model");
@@ -325,6 +338,41 @@ mod tests {
         // It has to tell some of it from the rest, or this shows little.
         let spoken = probabilities.iter().filter(|&&p| p > 0.5).count();
         assert!((10..50).contains(&spoken), "{spoken}");
+        passed("silero_gives_what_onnx_runtime_gave");
+    }
+
+    /// From sound to the end of a recording, with what a program sees on the way written out. The
+    /// frames count from 0. In `golden.txt` no probability is nearer to a limit than 0.0013, so rounding
+    /// must not change any of it.
+    #[test]
+    #[cfg_attr(
+        not(all(target_family = "wasm", target_os = "unknown")),
+        ignore = "requires an external Silero VAD ONNX file"
+    )]
+    fn the_endpointer_hears_where_the_signal_ends() {
+        let silero = Silero::from_bytes(&model()).expect("the model");
+        // Ten frames. The default would outlast the signal.
+        let options = EndpointOptions {
+            silence: std::time::Duration::from_millis(320),
+            ..EndpointOptions::default()
+        };
+        let mut endpointer = Endpointer::new(&options);
+        let mut stream = silero.stream();
+        let signal = signal();
+        assert_eq!(signal.len(), 60 * FRAME_SAMPLES);
+        for (i, frame) in signal.as_chunks().0.iter().enumerate() {
+            let score = Score::Heard(stream.push(frame).expect("a probability"));
+            let verdict = match i {
+                14..=38 | 42..=44 => Verdict::Speech,
+                10 | 12 | 13 => Verdict::Unsure,
+                _ => Verdict::Quiet,
+            };
+            assert_eq!(Threshold::default().verdict(score), verdict, "frame {i}");
+            let end = (i >= 54).then_some(End::Silence);
+            assert_eq!(endpointer.push(score), end, "frame {i}");
+            assert_eq!(endpointer.qualified(), i >= 20, "frame {i}");
+        }
+        passed("the_endpointer_hears_where_the_signal_ends");
     }
 
     fn state_len() -> usize {
@@ -333,7 +381,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires an external Silero VAD ONNX file"]
+    #[cfg_attr(
+        not(all(target_family = "wasm", target_os = "unknown")),
+        ignore = "requires an external Silero VAD ONNX file"
+    )]
     fn streams_do_not_affect_each_other_and_forget_bad_audio() {
         let bytes = model();
         let silero = Silero::from_bytes(&bytes).expect("the model");
@@ -398,5 +449,6 @@ mod tests {
             silero.probabilities(&loud).expect("loud"),
             silero.probabilities(&clipped).expect("clipped")
         );
+        passed("streams_do_not_affect_each_other_and_forget_bad_audio");
     }
 }
