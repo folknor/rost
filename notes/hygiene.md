@@ -54,9 +54,23 @@ borrows the rules of the search through its `Selection`.
 
 ## HYG-073 - A value that is not a number can vanish inside the small networks
 
-Speech detection and wake words. `Convolution::run` in `R/vad/network.rs` ends with `max(0.0)`, which turns a value that is
-not a number into 0, and the checks at the end of `Network::run` look only at the state and the probability. In
-`R/wake/embedding.rs` the pooling takes the `max` of two values, which drops one that is not a number, and the activation turns
-negative infinity into -0.4, so the finiteness check on the embedding can pass. A computation that went wrong then counts as a
-feature that is absent, and nothing is reported. It takes an overflow in the arithmetic, which audio within the accepted range
+Wake words. In `R/wake/embedding.rs` the pooling takes the `max` of two values, which drops one that is not a number, and
+the activation turns negative infinity into -0.4, so the finiteness check on the embedding can pass. A computation that
+went wrong then counts as a feature that is absent, and nothing is reported. It takes an overflow in the arithmetic, which audio within the accepted range
 is not known to cause, and it has not been seen.
+
+In speech detection a value that is not a number now reaches the state and is reported. Negative infinity still becomes 0 in
+`Convolution::run` in `R/vad/network.rs`.
+
+# Measurements that do not show what they seem to
+
+## HYG-074 - No kernel benchmark times how a decoder step scores the vocabulary
+
+Decoder step, from the work on scoring in units. `logits-q5_0`, `logits-f32` and `logits-one-q5_0` in
+`W/bench/kernel.rs` time the plain product through `Compute::linear`, and `log-sum-exp` one reduction on one thread. A
+search scores through `Tiles::score` in `W/token_model/scoring/tiles.rs`, which divides the work otherwise, masks, sums
+up and ranks, and on vector kernels every decoder pass goes that way, sampling included. So a change to the ranking, or
+a loss of balance between threads, shows only in `transcribe` and `live`, where it is one or two percent of a step.
+
+*Hold it with* a kernel case over a vocabulary of 51,865 tokens, with five rows after words and with one row.
+`Vocab::scripted`, which could make one, is for tests only today.

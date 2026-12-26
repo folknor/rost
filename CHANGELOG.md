@@ -26,6 +26,13 @@ The three crates share one version. Before 1.0 the API can change in any release
   longer once per layer.
 - The encoder takes 4 to 7 percent less time on a Ryzen 5900X with 12 threads, with the same results. In windows of
   more than 12 seconds the check is also asked inside the products between two attentions.
+- The encoder takes another 4 to 6 percent less time there, and 2 to 6 percent with 6 threads, with the same results.
+  Its queries, keys and values are written once, where attention reads them.
+- Transcriptions on one engine take turns between two cancellation checks, no longer whenever one lets go of the
+  threads. `Run` and `Priority` are new: `Run::urgent(cancel)`, given in place of a `Cancel`, goes before all that is
+  not urgent, for example to listen for a word that stops something while a long clip is transcribed. A check of 1.6 s of
+  sound beside a long transcription with medium took 0.18 s in place of 0.79 s on a Ryzen 5900X. Without a break
+  urgent work gets half the time, so nothing waits for ever. A transcription that waits asks its check every 10 ms.
 - Transcriptions of one `GrowingClip` at the same time all reuse its frames. `MelWork::cache_bypassed` is gone.
 - A prompt gets the same room with and without timestamps, so previews no longer refuse one that finals take.
 - More threads than the pool can count is `Error::Threads` with `worker: 0`, no longer a panic.
@@ -106,6 +113,12 @@ The three crates share one version. Before 1.0 the API can change in any release
   `WavError` has the new variant `InvalidHeader`, which the reader also gives for a byte rate or block
   alignment that does not match the format. A file cut off after its samples is refused as `Truncated`.
 - `wav::Writer::new` refuses a file that is not empty. A failed write stays an error for every later call.
+- The final that is begun for a possible end no longer throws away the one begun for the next cut, unless that is
+  still running and more silence ends the recording before the cut. One that is done is used if the cut falls there
+  after all. With a submit word, a gap in the speech no longer stops the preview that is running, and speech with
+  many gaps no longer keeps new ones from starting.
+- `transcribe::Cleaner::transcribe` takes a `roest_whisper::Run` as well as a `Cancel`.
+- `vad::Endpointer::silence_left` is new.
 - Submit and cancel words are also heard in the last part of a frame before the audio ends.
 - Live text stays on screen across several cuts until it has been replaced. A preview that fails is not
   repeated on the same audio.
@@ -150,7 +163,10 @@ The three crates share one version. Before 1.0 the API can change in any release
   still be lost. A lone submit word stays in the recording a little more often, mostly right after the wake word.
 - `listen::Observation::SubmitWord` is new. It says what a submit word took with it, or why it stays, with the
   new `listen::SubmitWord` and `listen::WordKept`. `wake::FrontEnd` is `Clone`, and clones share the models.
-- Listening for wake words takes less than half the processor time, with the same scores.
+- Listening for wake words takes about a third of the processor time. Scores differ only by rounding.
+- Speech detection takes less than half the time per frame. Probabilities differ only by rounding.
+- Both compute the Fourier transform themselves and no longer multiply by the matrix in the model file. A file with
+  another matrix is refused, with the new `ModelError::UnknownBasis`. The supported versions are the same.
 - `vad::EndpointOptions::effective` gives the times as they are used, in whole detector frames.
 - Speech detection is tested for use in a browser. With `vad` as the only feature the crate builds for
   `wasm32-unknown-unknown`, where `vad::Silero::from_bytes` takes the model, and its tests run there too.

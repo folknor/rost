@@ -40,9 +40,9 @@ relative to `crates/`. A new constant has to be added by hand.
 | `DEFAULT.encoder_blocks` | `16` | `roest-whisper/src/kernels/schedule.rs` | q5_0 blocks at a time in the encoder |
 | `DEFAULT.decoder_blocks` | `32` | `roest-whisper/src/kernels/schedule.rs` | q5_0 blocks at a time in the decoder |
 | `DEFAULT.float_depth` | `256` | `roest-whisper/src/kernels/schedule.rs` | Columns of a float panel |
-| `DEFAULT.window_queries` | `24` | `roest-whisper/src/kernels/schedule.rs` | Queries in a tile of encoder attention |
+| `DEFAULT.window_queries` | `24` | `roest-whisper/src/kernels/schedule.rs` | Queries in a tile of encoder attention. Taking 96 of them, 24 at a time, through each tile of keys and values before the next one saved at most 0.7% of the encoder on a Ryzen 5900X |
 | `DEFAULT.decoder_queries` | `24` | `roest-whisper/src/kernels/schedule.rs` | Queries in a tile of decoder attention |
-| `DEFAULT.value_positions` | `4 * LINE` | `roest-whisper/src/kernels/schedule.rs` | Values visited for all queries before moving on, four cache lines |
+| `DEFAULT.value_positions` | `4 * LINE` | `roest-whisper/src/kernels/schedule.rs` | Values visited for all queries of the decoder before moving on, four cache lines |
 | `DEFAULT.product_rows` | `12` | `roest-whisper/src/kernels/schedule.rs` | Rows of a product with intermediate values |
 | `DEFAULT.row_step` | `4` | `roest-whisper/src/kernels/schedule.rs` | Blocks of rows that threads share are multiples of this |
 | `DEFAULT.norm_rows` | `4` | `roest-whisper/src/kernels/schedule.rs` | Rows per normalization task |
@@ -50,8 +50,8 @@ relative to `crates/`. A new constant has to be added by hand.
 | `DEFAULT.scalar_outputs` | `256` | `roest-whisper/src/kernels/schedule.rs` | Outputs at a time in the scalar kernels |
 | `DEFAULT.ranges_per_thread` | `4` | `roest-whisper/src/kernels/schedule.rs` | Ranges per thread where workers take tasks dynamically |
 | `DEFAULT.audio_columns` | `256` | `roest-whisper/src/kernels/schedule.rs` | Columns of audio keys per thread, and as many of values, projected between two cancellation checks. At least one head per thread. Sets the size of a loop, not which thread does how much |
-| `DEFAULT.band_rows` | `32` | `roest-whisper/src/kernels/schedule.rs` | Fewest encoder positions in a band, unless the loop has fewer. Each band reads and unpacks all weights of its products |
-| `DEFAULT.loop_rows` | `600` | `roest-whisper/src/kernels/schedule.rs` | Most encoder positions that go through the products between two attentions before the next cancellation check, 12 seconds |
+| `DEFAULT.band_rows` | `32` | `roest-whisper/src/kernels/schedule.rs` | Fewest encoder positions in a band, unless the loop has fewer. Bands meet at multiples of 16 positions, so that no two threads write one line of keys. Each band reads and unpacks all weights of its products |
+| `DEFAULT.loop_rows` | `592` | `roest-whisper/src/kernels/schedule.rs` | Most encoder positions that go through the products between two attentions before the next cancellation check, just under 12 seconds |
 | `DEFAULT.region_rows` | `256` | `roest-whisper/src/kernels/schedule.rs` | Decoder rows times layers between two cancellation checks. At least one layer |
 | `POSITIONS` | `64` | `roest-whisper/src/kernels/attention/encoder.rs` | Positions per tile in a window. Part of how a result is rounded |
 | `PIECES` | `3` | `roest-whisper/src/kernels/attention/decoder.rs` | Pieces of a text longer than `WHOLE`. Part of how a result is rounded |
@@ -59,6 +59,9 @@ relative to `crates/`. A new constant has to be added by hand.
 | `SPIN` | `Duration::from_millis(2)` | `roest-whisper/src/pool/loan.rs` | Idle time before a worker sleeps |
 | `SPIN_HARD` | `Duration::from_micros(50)` | `roest-whisper/src/pool/loan.rs` | Spinning before yielding or waiting on a condition variable |
 | `YIELD_AFTER_SPINS` | `4096` | `roest-whisper/src/pool/loan.rs` | Spins before yielding to a peer within a region, or while looking for a band to help with |
+| `ALLOWANCE` | `Duration::from_secs(1)` | `roest-whisper/src/engine/turns.rs` | How long urgent work can compute ahead of the normal work that waits, before they share equally |
+| `GRACE` | `Duration::from_millis(1)` | `roest-whisper/src/engine/turns.rs` | How long normal work holds back while the caller of the last urgent stretch is asked |
+| `POLL` | `Duration::from_millis(10)` | `roest-whisper/src/engine/turns.rs` | How often a transcription that waits for its turn asks its caller whether to stop |
 | `TAIL` | `32` | `roest-whisper/src/decoding/search.rs` | Last tokens searched for repetition |
 | `LONGEST_PHRASE` | `8` | `roest-whisper/src/decoding/search.rs` | Longest repeated phrase in tokens that stops a text |
 | `DRAFT_TOKENS` | `32` | `roest-whisper/src/decoding/draft.rs` | Candidate tokens verified per pass |
@@ -97,13 +100,22 @@ no lock of the engine, so it can use the engine or wait for a thread that does.
 `cancel.rs` panics rather than ask while a pool is held. It cannot see the locks,
 so whoever takes one has to let go before the next check. A loop of the pool or a
 decoder region that has begun therefore always runs to its end. The encoder checks
-before each convolution, before it stores the keys and values of a layer, before each
-attention, and before each loop of at most `loop_rows` positions through the products
-that lead to the first attention or follow one. Between two attentions those have at most a
+before each convolution, before each attention, and before each loop of at most
+`loop_rows` positions through the products that lead to the first attention or follow one. Between two attentions those have at most a
 fifth more multiplications than the expansion of a full window.
 In the projection for the decoder it checks between groups of heads. A decoder pass checks before each group
-of layers and before it scores. None of this bounds the time, since another
-caller of the same pool can come in between.
+of layers and before it scores.
+
+The checks are also where the callers of one engine take turns (`engine/turns.rs`). One
+of them computes at a time, from one check to the next. Urgent runs go first, then who has
+waited longest. Whoever waits for a turn asks its caller every `POLL`, so others
+on the engine hardly delay a stop. Urgent work can be ahead by `ALLOWANCE`, counted in
+time that it had the engine while a normal run waited, and normal work pays that back
+by computing. After that each gets half. So single checks have the engine to themselves,
+and a transcription still ends under checks that never pause. A turn is given up before
+the caller is asked, whose answer may wait for another run. That is why a
+normal run holds back for `GRACE` after an urgent stretch and no longer.
+Order changes no result.
 
 Omission recovery is enabled by default (`Timing::Recover` in `options.rs`).
 The rationale of its constants is in [Omissions](whisper-omissions.md). With

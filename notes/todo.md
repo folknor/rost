@@ -12,7 +12,16 @@ in the code and remove it here.
   that røst types what it heard and hears the wake word. Also suspend the machine during a dictation: the recording
   should end there. That has only been tried on a clock that a test moves.
 - **kdbrain, when it is back:** run the `roest-whisper` tests. Then time bf16 against f32 audio caches, medium
-  against whisper.cpp, and live text with small and medium. The commands are in `brokkr.d/bench.toml`.
+  against whisper.cpp, and live text with small and medium. The commands are in `brokkr.d/bench.toml`. Also time
+  `transcribe` with small and medium at 6 threads across `ceecb10`, and for `5600f26`: how long a final takes against
+  the 0.8 s head start, how much work goes into finals of pauses that were not the end, and how much those delay the
+  previews when speech resumes.
+- **Speed still to measure here:** live text with previews across `5600f26`, previews with a draft and `transcribe` with
+  small and medium across `ceecb10`, and three rounds of `brokkr bench wake` from `4baa233` to `30e3341`, on bygg too.
+- **bygg: `rustup target add wasm32-unknown-unknown`**, which `brokkr check` needs since `f8ff4d2`. Not checked there.
+- **The answer keys** in `recordings`, `recordings/second` and `recordings/dialect` have an older form than
+  `rost-bench score` reads: the language code `nb`, fields it refuses and no digests. So scoring those folders as
+  documented fails, and each run needs converted copies.
 - **The customer's delivery** must include `THIRD-PARTY-NOTICES.md` of `roest-whisper` and, if it is used, of
   `roest`. Hey Jarvis is licensed for non-commercial use only.
 - **Nordlyd**, the National Library's newer Norwegian model. The user said no to trying it on the recordings on

@@ -68,6 +68,30 @@ Loops of at most 600 positions, which let a cancel in between, cost about 2% of 
 against one loop for the window, over three rounds. Buffers owned by each thread instead of by the encoder made no
 difference beyond the spread between rounds.
 
+## Encoder attention by head
+
+On plantasjen, a Ryzen 5900X, on 26 December 2026, release build, AVX2 kernels, q5_0 weights. Before, bands
+wrote queries, keys and values as rows over all heads, and a loop of its own copied the keys and values for attention, in
+chunks of 16 positions with all heads. Now a band writes each head's queries, keys and values where attention reads them,
+in tiles of 64 positions, and attention keeps the scores of a tile in registers until they are scaled. Milliseconds for the
+encoder alone, without spectrogram and projection for the decoder: the median of 48 to 120 passes for small and 32 for
+medium, in four or six rounds that alternated between a build of eac3566 and the same with the change.
+Every bit of the rows was the same.
+
+| Model and threads | Positions | Before | After |
+|---|---|---|---|
+| small, 12 | 319 | 33.4 | 32.1 |
+| small, 12 | 1372 | 194.4 | 183.8 |
+| small, 6 | 319 | 52.4 | 51.4 |
+| small, 6 | 1372 | 326.8 | 307.9 |
+| medium, 12 | 319 | 106.6 | 102.7 |
+| medium, 12 | 1372 | 601.4 | 569.9 |
+
+Separate trials with the small model at 1372 positions and 6 threads, milliseconds with the spectrogram and the
+projection: 361 before, 350 with tiles that the loop still filled, 347 with products that wrote straight into
+chunks of 16 positions for each head, and 343 with products that wrote straight into tiles. Vector instructions for turning
+the keys around in the loop saved nothing: its time was moving lines between cores. Not measured on the Xeon.
+
 ## Waiting for the wake word
 
 On plantasjen, a Ryzen 5900X, on 26 December 2026, one thread, native code, `brokkr bench wake`: 400 passes over
@@ -80,7 +104,15 @@ that became 30e3341. One round.
 | Spectrogram and embedding | 6.1 | 2.5 |
 | One classifier, `hey_jarvis` | 0.14 | 0.13 |
 
-Every embedding and score had the same bits. Of the 0.20 ms that an embedding takes after the change, 0.05 is the
+With a fast Fourier transform in place of the matrix in the model file, the spectrogram and embedding take 1.8, the
+median of 400 passes, on the same machine and day. One hop took 200 us before and 150 after, timed in one process.
+
+Between the first two versions every embedding and score had the same bits. The transform rounds otherwise. Over 155
+recordings and test signals, 104 classifiers and 5.9 million scores, all 261 rises across the threshold were the same,
+and no score moved by more than 0.0001. The ends of recordings after digital silence, which is how a submit word is
+heard again, gave no other answer at half the threshold either.
+
+Before the transform, of the 0.20 ms that an embedding takes after the change, 0.05 is the
 spectrogram. With the caches emptied before each stage the two take 0.27 ms. The convolutions alone, over made-up rows:
 
 | Build | Before | After |
@@ -88,6 +120,35 @@ spectrogram. With the caches emptied before each stage the two take 0.27 ms. The
 | native | 0.41 ms | 0.13 ms |
 | sandybridge, AVX without FMA | 0.56 ms | 0.16 ms |
 | any x86-64, SSE2 | 0.47 ms | 0.23 ms |
+
+## A frame of speech detection
+
+On plantasjen, a Ryzen 5900X, on 26 December 2026, one thread. Microseconds for one frame of 32 ms, the median of 101
+batches of 100 frames, before and after Silero got a fast Fourier transform and weights packed for several outputs. Both
+in one process, except where marked.
+
+| Build | Before | After |
+|---|---|---|
+| native | 40 | 17 |
+| sandybridge, AVX without FMA | 53 | 20, a draft |
+| any x86-64, SSE2 | 60 | 22, a draft |
+
+The drafts had the same transform and layout, and one long sum where there are now blocks of 16 inputs. In the
+native draft, of 17 us, about 1.3 were the transform, 5 the first convolution, 5 the products of the recurrent cell
+and 2.4 its exp and tanh.
+
+How far the probabilities are from those of the same network in `f64`, with the matrix in the file, over 161188 frames of
+recordings and test signals at each level. Version 6.2.1, mean and largest:
+
+| Level | Before | After |
+|---|---|---|
+| as recorded | 3.2e-8, 4.9e-6 | 3.3e-8, 4.4e-6 |
+| 3% | 6.7e-8, 1.3e-5 | 7.8e-8, 6.5e-6 |
+| 0.1% | 3.3e-7, 1.2e-5 | 4.8e-7, 1.5e-5 |
+| 20 times as loud | 1.1e-7, 5.3e-5 | 9.7e-8, 8.9e-5 |
+
+No frame fell on the other side of 0.5 or 0.35, and no range of speech changed. In versions 5.0, 5.1, 6.0 and 6.3 one
+frame of 6.0 and three of 6.3 did, all at 0.1%, and no range.
 
 ## Waiting for the final text
 
@@ -100,6 +161,24 @@ Two passes each.
 |---|---|---|
 | 6 s, small | 0.17 and 0.17 s | 0.00 and 0.00 s |
 | 27 s, medium | 2.93 and 2.82 s | 2.07 and 2.02 s |
+
+## Two callers of one engine
+
+On plantasjen, on 26 December 2026, 12 threads, stored weights, beam 5. One thread transcribes `npsc-window`, 25 s. Another
+checks the first 1.6 s of `npsc-short` and waits 0.4 s before the next check, or not at all. Medians of the checks that ended
+while the long one still ran, in five rounds with pauses and two without, and of the long transcriptions
+with the pauses. Before, both took the thread pool whenever the other let go of it. Every text was the same.
+These runs preceded the change that excludes time a waiting caller spends answering a cancellation
+check from the urgent allowance.
+
+| Model | Check alone | Check before | Urgent check | Urgent check, no pauses | Long alone | Long beside checks before | Long beside urgent checks |
+|---|---|---|---|---|---|---|---|
+| small | 0.05 s | 0.22 s | 0.06 s | 0.12 s | 0.83 s | 0.93 s | 1.08 s |
+| medium | 0.17 s | 0.79 s | 0.18 s | 0.36 s | 2.64 s | 3.14 s | 3.94 s |
+
+The long one takes longer beside urgent checks also because more checks fit in. Checks that are not urgent take 0.26 and
+0.96 s, longer than before, since the two now alternate strictly. A transcription that has the engine to itself takes as long as before: 0.839 against 0.844 s
+with small and 2.67 against 2.69 with medium, interleaved.
 
 ## Against whisper.cpp
 

@@ -38,3 +38,15 @@ text, and its time is then in the sum but not in the span it is divided by. It t
 slow to stop, close to the end, on a machine that is busy nearly all the time. Found by reading in review, not seen. Only the
 line printed without `--json` has the share; the JSON record gives `busy_us` alone, which is right. Proposed: measure the
 span until the last job has ended.
+
+## BUG-036 - A piece with only very soft speech is dropped without being transcribed
+
+Reported by the work on starting the final in the pause.
+
+`Boundary::finish` and `Boundary::cut` in `crates/roest/src/segmentation.rs` give a piece no transcription if every
+frame of it is clearly quiet (`Verdict::Quiet`, below 0.35 at the default threshold). Whisper sometimes hears words that
+the detector scores between 0.1 and 0.35, as measured with last words turned down by 25 dB. At the end of a piece that
+has other sound such a trace is now kept (`TRACE`), but a piece that has nothing else is still dropped whole. It takes a
+recording that is cut in a pause and followed only by very softly spoken words, or a dictation that is whispered from
+start to end. Whether transcribing such pieces brings more words than made-up text is not measured. Whisper invents
+text for room sound, so it needs a trial.

@@ -29,7 +29,7 @@ Reported by encoder and threads. What is left of it: the products between two at
 positions, and threads without a band help with the loops of those that have one.
 
 **Measured** on plantasjen, a Ryzen 5900X, at 3d4025b, small q5_0, 12 threads, 1372 positions: about 106 of 212 ms are
-the bands, 75 the attentions, 4 storing keys and values, and some 25 everything outside the layers. The bands
+the bands, 75 the attentions, 4 storing keys and values, a step that is gone since, and some 25 everything outside the layers. The bands
 took 4 to 7% off the whole encoder. In a trial of the products alone, before that, attention scaled almost ideally
 with threads, reading the same input again for every strip cost nothing measurable on one thread, and unpacking the
 weights again cost about as much as 1.4 positions per band. So there is less to win here than the counts below suggest.
@@ -48,9 +48,13 @@ weights again cost about as much as 1.4 positions per band. So there is less to 
   the last deliver them.
 - *Hidden slabs.* A band keeps all its hidden channels between expansion and contraction. A slab of them at a time
   would bound that to L2, at the price of a wait per slab.
+- *Uneven bands.* Bands meet at multiples of 16 positions, so in one loop some have 32 and others 48. At 1372 positions
+  and 12 threads that holds for all three loops, and helpers make up for it only in part. Loops of 24, 26 and 36 panels in
+  place of 28, 29 and 29 would leave one uneven. Not tried.
 - *Placement.* Nothing keeps a band and its helpers in one L3 group. That belongs to PERF-024.
 - *The Xeon.* Every band unpacks all the weights of its products. Its 12 MB L3 and six cores have not been measured. If
-  bands lose there, a larger `band_rows` or weight panels owned across bands are the first things to try.
+  bands lose there, a larger `band_rows` or weight panels owned across bands are the first things to try. The longest time
+  between two cancellation checks has not been measured there either.
 
 **Risks.** Trading activation traffic for repeated weight traffic. Small's two q5 matrices are 3.09 MiB per layer.
 
@@ -90,41 +94,6 @@ activation quantization changes the network numerically, so text must be verifie
 window shape only, never on worker count, cache warmth or preview history. Settle arithmetic before new lossy
 weight formats.
 
-## PERF-003 - Self-attention moves Q, K and V twice before using them
-
-Reported by encoder (high conviction) and threads (part of its encoder ownership rewrite).
-
-**Bottleneck.** `EncoderScratch::self_attention` writes N x 3D f32 QKV, takes strided views with `stacked::Qkv`, and
-`WindowCache::store` rereads K/V and scatters it by 16-position chunks. Small at full length writes 13.18 MiB of
-QKV, then reads and writes another 8.79 MiB each per layer. Direct output saves about 211 MiB of logical copying
-over 12 layers. The scatter gives only ten tasks at N=150, and ownership changes at every phase. With norm, store,
-attention and the bands of products after it that is three to five ordinary pool dispatches per layer.
-
-The cache `Shape` puts every head in a chunk before the next chunk, so a worker following one 64-wide head takes
-8 KiB and jumps 96 KiB on small, 128 KiB on medium. `heads` in `kernels/attention/encoder.rs` builds a transposed
-table of mutable slices on the caller: 18,144 fat references at 12 heads and 1500 positions, about 284 KiB. It
-hands out 24 queries of one head per task, 63 walks over that head, and both cache groups can stream the same head.
-There is no quadratic score matrix to remove: the online softmax is already bounded at 24 x 64 scores.
-
-**Redesign.** Give each head contiguous Q, K and V destinations. Keep Q dense in the head, write K as 16-position
-panels transposed in registers from complete projection tiles, and V as contiguous position runs per 16-channel
-strip, for example four position panels together for the 64-position loop. Align so a writer finishes whole lines.
-Pack or index QKV weights by head. Threads would schedule the six 32-wide strips of a head's Q, K and V together
-in one cache group. A head's query blocks run as soon as its K/V and their Q are ready, independent of other
-heads. Write results straight into the packed input of the output projection. This removes the reference table and
-the scatter, and places the exchange from head to position ownership once, where three states have become one.
-
-For long windows specialize the width-64 loop: accumulate QK into strided score slots with scale and running
-maximum on store, without `dots`, its copy and the separate scale pass. Compute powers and denominator together as
-now, feed values as contiguous strips, and keep numerator, maximum and denominator local. Block neighboring query
-tiles against a common K/V range if that improves reuse: a full head's K/V at 1500 is 750 KiB. Keep encoder K/V f32
-at first, since they are reused many times and widening per tile costs.
-
-**Risks.** Extra scratch while heads overlap, visibility of a partial cache, starving the last head, and more score
-and register pressure with larger groups. Bound outstanding slabs, prioritize the last producers, and never block a
-worker that holds the last runnable producer. Keep the 64-position update order fixed, mask inactive lanes before
-maximum, powers and loads, and keep a correct path for odd widths, incomplete panels and mixed matrices.
-
 ## PERF-004 - The audio cache is scattered across heads when written and when read
 
 Reported by decoder step (first priority, high-conviction rewrite), encoder and threads.
@@ -150,7 +119,8 @@ Decoder step would start with 64 positions, four K panels of [64 channels][16 po
 [64 positions][16 channels] strips. Encoder would use contiguous head ranges with independent K and V planes. Both:
 complete line stores, writers that initialize their own output and padding, generations published only once
 complete, and no transpose at decode time. For mixed stacks, prepare float and quantized inputs in parallel by rows
-once. Today `Shared::product` quantizes the whole buffer on the caller. Keep `WindowCache` independent.
+once. Today `Shared::product` quantizes the whole buffer on the caller. Self-attention has storage of its own already, `WindowHeads` in
+`kernels/window.rs`, written by the products in the same way.
 
 Deliver bf16. At 1504 padded positions small's stack goes from 105.75 to 52.88 MiB, medium's from 282 to 141.
 Halving saves about 141 MiB per medium step at 1500, about 13.7 GiB over 100 steps, and about 33 MiB per step at
@@ -536,38 +506,22 @@ guesses. Judge by time to a correct stable word, churn and omissions.
 
 *Related:* `notes/todo.md` wants a sweep of preview margin and wait on kdbrain before shortening the window.
 
+## PERF-033 - A finished final of a pause is not shown until the dictation ends
+
+Reported by the work on starting the final in the pause. Helps the program with live text only.
+
+**Bottleneck.** In a pause the driver runs the final search over everything said so far, and it can finish well
+before the dictation is known to have ended. `TextState::view` in `crates/roest/src/live/text.rs` builds what is shown
+from the committed pieces and the preview alone, so the screen keeps the greedy preview until `Done`, with the better
+text already at hand.
+
+**Redesign.** Show the finished guess (`TextState::guess` and `Piece` in `crates/roest/src/live`) as tentative text in
+the pause. What follows when someone speaks on has to be designed together with the preview windows, so take it with
+PERF-017.
+
+**Risks.** A dropped guess would make shown words change back.
+
 # From audio to jobs
-
-## PERF-019 - One job at a time, and the right to run is the right to publish
-
-Reported by live: high confidence for contention, little for an isolated final. Threads describes what the pool can
-offer.
-
-**Bottleneck.** `Owner::busy` serializes jobs. Finished dictations go first, then sealed pieces, the candidate, then
-preview. A new candidate revokes a preview at once, except in a pause. A pause of 1.2 s predicts an end, and with submit
-enabled so does almost any speech after ten quiet frames, which can occupy the worker until the word passes 62 frames.
-Either displaces a possible cut. A candidate that disappears can throw away a completed result even if the same cut
-returns.
-
-**Redesign.** One scheduler with several continuations and one CPU budget. The owner alone decides events, validity
-and publication. Oldest ended dictation first, sealed work during speech, reserved service for a stale screen, then
-predictions by expected lead. Prefer a stable cut to a weak submit guess, and keep both keys. Promote on
-confirmation without a restart, revoke invalid work, suspend displaced work at safe boundaries. Separate identities
-for publication and reuse, with a small cache of exact predictions within a recording. Never revive a cancelled
-request, nor cache a speculative failure as a gap.
-
-*Engine interfaces.* Separate encoded rows and projected audio from the search (PERF-006). Let `encode` yield after
-whole layers with a cursor. Turn `Session` into an owned continuation that yields with no open beam change, carrying
-window progress, recovery halves and the cleaner's retry. Batch independent ready searches, but never wait to form a
-batch, and use fixed final kernels if arithmetic depends on neighbors.
-
-**Already on our list.** From `notes/todo.md`: give urgent work priority in the engine's thread pool, if fylgja
-measures that "stopp" is heard later while dictation is transcribed. All callers take turns today. See
-`notes/fylgja-long-dictations.md` and PERF-024.
-
-**Risks.** Two full pools can thrash cache and bandwidth. Prefer time slicing on six cores. Scheduling cannot reduce
-the arithmetic of one final. Preserve ordered handover, consecutive commits, `Done.shown` and one terminal event.
-Drop superseded guesses first, never admitted audio or a final.
 
 ## PERF-020 - Long speech waits for 28 seconds before earlier parts are settled
 
@@ -669,11 +623,11 @@ explicit end or exclusion, keep a bounded warm wait between tokens, and wake onl
 separate condition variable so callers' park tokens survive. The defect hunt adds that a yield does not guarantee that a
 lower-priority thread runs: a caller raised to real-time priority on the same CPU as its worker can wait forever for it.
 
-**Admission.** `turn` serializes one loop, or one region of the decoder: a group of layers or the scoring. A caller
-waiting for it cannot be cancelled, and nothing is fair, so a cancelled waiter can still see others go first many
-times. Offer priority, fair service, a maximum width, and withdrawal while waiting. For live: prompt
-revocation, finals before replaceable previews, and fewer cores for background work. The engine keeps one spare
-workspace, so overlapping calls repeatedly allocate large buffers. Keep a bounded set if that becomes common.
+**Admission.** Callers of one engine take turns between two cancellation checks, urgent ones first
+(`engine/turns.rs`), so `turn` is only contended by whoever goes past that. What is left: a maximum width, so that background
+work uses fewer cores, and what the workers could do for a second caller while the first works alone.
+The engine keeps one spare workspace, so an urgent run beside another allocates large buffers after each long run. Keep a
+bounded set if that becomes common.
 
 **Failure protocol.** Keep the rule that all readers leave before a borrowed job goes away. Catch unwinds at the plan
 boundary, save the first payload, abort and wake every waiter, count queued and in-flight tasks separately, and wait
@@ -682,30 +636,6 @@ for quiescence. A caller panic wins. A plain barrier waiting for a failed partic
 **Risks.** A faster median with an occasional hung generation or delayed stop is a loss.
 
 # Always on
-
-## PERF-027 - Wake word and speech detection multiply by full Fourier matrices
-
-Reported by always-on, second priority.
-
-**Bottleneck.** `wake/mel.rs` prunes unused frequencies but multiplies every sample by both components of each active
-one: 102,400 x A multiply-adds a second for A frequencies, at most 26.32 million. `vad/network.rs` does 264,192 per
-frame for the basis alone, nearly 39% of Silero's nominal work, while recording.
-
-On plantasjen, a Ryzen 5900X, with native code, the wake word's spectrogram takes 51 us of the front end's 200 us a hop,
-0.64 ms of one core per second of audio. That is all this can save while røst waits. `brokkr bench wake` measures
-the front end whole. The embedding's `Convolution` in `wake/convolution.rs` takes its weights in panels of 24 outputs for
-two positions at a time, which keeps the sums in registers in safe Rust. The same for the direct projection, over
-two windows, is a smaller change than a transform and keeps the bits.
-
-**Redesign.** Fixed 512- and 256-point real transforms, packing even and odd samples as in Whisper's `mel/fft.rs`,
-folding conjugate pairs directly into power for wake and magnitude for Silero. Vectorizing across the eight or four
-windows is attractive. Share the transform code, never the spectrograms: the three signals differ in scaling, window,
-step, reflection and normalization, and Silero's last window reflects even when more audio exists.
-
-**Risks.** The graph recognition excludes the relevant weights in `wake/file.rs::fixed` and `vad/file.rs::blank`, so a
-shape match does not prove a Fourier basis. Verify the coefficients at load or recognize known payloads, and keep a
-packed direct projection for others and for very sparse banks. A tiny residual in a nearly empty frequency can move
-far in dB.
 
 ## PERF-028 - Three threads wake for every 32 ms of sound
 
@@ -741,17 +671,6 @@ differently phased delivery. An early announcement needs handling of a gap, canc
 the frame. Keeping those milliseconds as lead-in for speech is a separate, riskier change, only if clipped onsets are
 shown.
 
-## PERF-030 - Silero runs as a generic sequence of padded vectors
-
-Reported by always-on. Matters only while recording and for whole files, never idle.
-
-679,552 multiply-adds a frame, about 21.24 million a second. Each stage allocates a fresh vector. Skipping time
-padding alone removes 61,696, and in the last convolution only the center tap matters. Use two fixed scratch areas,
-unpadded lengths 4, 4, 2, 1, 1, output-panel products over valid taps, and bias and ReLU fused at store. Pack the LSTM
-matrices by gate block, compute several outputs at once and write a separate next state. Keep validation of the
-source tensors, context, cell and reset rules, and check state over long streams. Do not use it as a gate for the
-wake word: a quiet word can fail a speech threshold, and gating a recurrent detector changes later scores.
-
 ## PERF-031 - Every configured word is scored in every state
 
 Reported by always-on. Conditional: no gain with a wake word only. Scoring one word, `hey_jarvis`, takes 0.14 ms of
@@ -780,14 +699,14 @@ fallback must stay as they are.
 
 # What the hunters would do first
 
-- *Encoder:* PERF-003 and PERF-004, and PERF-002 on the Xeon, then what is left of PERF-001. The
+- *Encoder:* PERF-004, and PERF-002 on the Xeon, then what is left of PERF-001. The
   preview encoder of PERF-005 is separate research.
 - *Decoder step:* PERF-004 for long windows, then the dense products of PERF-008 and PERF-009, PERF-010,
   then PERF-011.
 - *Search:* PERF-013, PERF-014, PERF-015, in that order.
-- *Live:* PERF-017, PERF-019, PERF-020, PERF-021.
-- *Threads:* PERF-008 and PERF-003, on the runtime of PERF-024.
-- *Always-on:* PERF-027, PERF-028, PERF-029, then PERF-030 and PERF-031.
+- *Live:* PERF-017, PERF-020, PERF-021.
+- *Threads:* PERF-008, on the runtime of PERF-024.
+- *Always-on:* PERF-028, PERF-029, then PERF-031.
 
 # How the hunters would judge a result
 
