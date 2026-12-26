@@ -49,7 +49,10 @@ hand. `Frames` of `roest` are detector frames of 32 ms, and those of
 | `LIMIT` | `Frames::floor(Duration::from_secs(10))` | `roest/src/segmentation.rs` | Most audio in one preview when catching up |
 | `LEAD_IN` | `Frames::floor(Duration::from_millis(320))` | `roest/src/segmentation.rs` | Audio kept before speech |
 | `MIN_WORD_GAP` | `Frames::floor(Duration::from_millis(320))` | `roest/src/segmentation.rs` | Quiet that sets the submit word apart |
-| `MAX_WORD_FRAMES` | `Frames::floor(Duration::from_secs(2))` | `roest/src/segmentation.rs` | Most audio discarded as a submit word |
+| `MAX_WORD_FRAMES` | `Frames::floor(Duration::from_secs(2))` | `roest/src/segmentation.rs` | Most audio discarded as a submit word, in whole frames |
+| `WORD_LEAD_IN` | `Frames::new(6)` | `roest/src/listen/recording.rs` | Quiet before a possible submit word that is checked with it |
+| `MASKED_FRAMES` | `Frames::new(9)` | `roest/src/listen/masked.rs` | How much of it is silenced at first in that check |
+| `HEARD_AGAIN` | `0.5` | `roest/src/listen/masked.rs` | The part of the word's threshold that counts as heard in that check |
 | `DEFAULT_BEAM` | `BeamWidth::new(5).expect("supported default width")` | `roest/src/transcribe/policy.rs` | Beam width of a final unless the config sets one |
 | `CONTEXT_MARGIN` | `Positions::new(100)` | `roest/src/transcribe/policy.rs` | Silence after a final, in positions of 20 ms |
 | `PREVIEW_MARGIN` | `Positions::new(100)` | `roest/src/transcribe/policy.rs` | The same for a preview |
@@ -109,6 +112,23 @@ Cancel wins over submit, and submit wins over the cap. The cap requires enough s
 attempt through the last complete frame. Submit does not: it asks for whatever was said, however
 short. A submitted recording in which every frame is clearly quiet gets no text.
 
+Submitting and leaving out the word are separate decisions. The pauses propose a part to leave out:
+from the first sound after the last gap of `MIN_WORD_GAP`, at most `MAX_WORD_FRAMES` long, with
+clear speech in it. If ten quiet frames have followed the last sound, nothing is proposed.
+`listen/masked.rs` then scores that part again with the submit classifier, on a front end of its own
+with silence before it. It can only refuse. With the whole part there, and up to `WORD_LEAD_IN` of
+the quiet before it, the score has to reach `HEARD_AGAIN` of the threshold. With `MASKED_FRAMES` or
+more of the part silenced, one frame more each time, no score may reach it. The word stays also if
+the check fails or there is nothing left to check.
+
+The values were chosen and then tried on the same seven recordings of "Hey Jarvis" by one person. The
+trial ran the whole listener at three levels, with three pieces of dictated speech joined to them. After a pause all 21 lone
+words were left out, and right after the wake word 31 of the 41 that ended a recording. The check
+removed speech joined to the word in 17 of 162 cases with 128 ms of it and in 1 of 168 with 224 ms,
+and never with 320, 480 or 800 ms. The trial did not look at what else can lose speech, or at the
+text. Other words and voices have not been tried. Nothing bounds the loss below `MAX_WORD_FRAMES`
+and the unfinished frame at the end of the audio.
+
 The loader warns when two roles resolve to the same classifier path. It refuses the same
 classifier for submit and cancel, since cancel would win every time and throw the dictation away.
 
@@ -119,7 +139,7 @@ Each detector frame lasts 32 ms. Tune these decisions independently.
 | Decision | Owner and boundary |
 |---|---|
 | Count speech across a pause | VAD policy `attempt.rs`, `MAX_ATTEMPT_GAP`. Clip grouping and live qualification both retain speech through 10 frames (320 ms) and forget it on frame 11. |
-| Set the submit word apart | `segmentation.rs`, `MIN_WORD_GAP`. A gap before the word counts from 10 quiet frames on. |
+| Set the submit word apart | `segmentation.rs`, `MIN_WORD_GAP`. A gap before the word counts from 10 quiet frames on, and so does the start of the recording. |
 | Include audio before speech | `segmentation.rs`, `LEAD_IN` keeps 10 frames of context. |
 | End after speech | VAD policy `endpoint.rs`, default `silence` ends at 62 quiet or unsure frames (2 seconds rounded down). |
 | Stop on detector failure | VAD policy `endpoint.rs`, `VAD_FAILURE_LIMIT` counts 62 failed frames since the last speech, even with quiet frames between failures. Changing silence leaves this limit fixed. |
@@ -164,7 +184,7 @@ down, minus one token for the previous-text marker.
 - What `onnx/mod.rs` of the library reads from one model file may take 32 MiB,
   not counting name indexes and decoded weights.
 - The file feeder in `live/dictation.rs` of the library tries one second at a
-  time and waits up to 100 ms per receive during backpressure.
+  time.
 - `cli/live_test.rs` falls back to 80 columns by 24 rows and polls updates every
   50 ms. `cli/sink.rs` queues 256 log lines.
 - In `vad/policy/threshold.rs` of the library speech starts at the threshold

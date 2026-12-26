@@ -244,19 +244,27 @@ What to know when you build on it:
 - `Done` also has the text last shown before the end. The final text can differ from it, since it
   comes from a more thorough search.
 - `Dictation::cancel` drops a dictation by its `id`, until its `Done` is sent, also when audio is
-  waiting or the text is ready. It is never refused. An `id` of another driver does nothing.
+  waiting or the text is ready. It is never refused, and the dictation then ends as `Cancelled`. An
+  `id` of another driver does nothing.
 - After `PushError::Overflow`, keep pushing new audio. After `PushError::Stopped`, stop.
 - Call `Dictation::lost` when the microphone was interrupted. The dictation going on ends there and
   keeps its text if there was enough speech in it. Consecutive losses, including overflow,
   count as one gap with the first cause.
-- To stop at once, drop the `Dictation`. What is not done is abandoned.
+- `Dictation::join` ends the input itself and waits until every dictation has ended.
+- To stop at once, drop the `Dictation`. What is not done is abandoned. Dropping waits for the
+  driver's threads. To stop without waiting, or from another thread, take a `StopHandle` with
+  `Settings::stop_handle` before you give the settings to the driver. Once `StopHandle::stop`
+  returns, no `Done` is sent any more, nor anything else but `Abandoned` for the dictations that had
+  started. Updates sent before can still be read. Each driver has settings and a stop of its own.
 - If one of its threads panics, the open dictations are abandoned, the updates end, and `join` or
-  dropping the `Dictation` passes the panic on. `Settings::shutdown` is then set too: check it if
+  dropping the `Dictation` passes the panic on. `StopHandle::stopped` is then true too: check it if
   your microphone can go quiet, since `push` cannot tell you while you are not calling it.
 - A listener observer and `Settings::notes` run on the driver's own threads. Never wait for
-  updates or feed a file from either callback. Dropping or joining there requests shutdown
-  without waiting, so it cannot pass on a later panic. Join from another thread to wait.
-- `Settings::diagnostics` gets one `Diagnostic::Job` for every transcription, previews among them. It
+  updates or feed a file from either callback. Dropping or joining there stops the driver
+  without waiting, so it cannot pass on a later panic. Join from another thread to wait. After a
+  stop, callbacks can still come from the audio or the transcription being handled.
+- `Settings::diagnostics` gets one `Diagnostic::Job` for every transcription, previews among them,
+  though after a stop those of the last one or two can be missing. The `Diagnostic::Job`
   says which dictation and piece it was for, whether it was a preview, a guess at a coming cut or a
   final, and how it went, with the cause if it failed. `Settings::notes` gets the same `JobInfo` with
   what the cleaner did. A preview that fails shows only here and as a gap in the text. The channel is
@@ -265,13 +273,17 @@ What to know when you build on it:
   an observer on `Listener::open_ended` instead if you cannot afford to miss any.
 - Nothing is logged. `Listener::with_observer` gives you every wake word score and speech
   probability, for finding out why a word is not heard. Do not follow dictations by it. It is called
-  before the updates for the same audio are sent, and a dictation that ends by `Dictation::cancel` or
-  because its updates were not read has a `RecordingStarted` without a `RecordingEnded`.
+  before the updates for the same audio are sent, and a dictation that ends by `Dictation::cancel`, by a
+  stop or because its updates were not read can have a `RecordingStarted` without a `RecordingEnded`.
   `Update::Done` and `Update::Abandoned` are the endings to follow.
 - A submit word keeps the dictation however short the speech in it is. The word itself is left out
   if it can be told apart: what follows the last pause of a third of a second counts as the word if
-  it is at most two seconds long, also when something was said right before the word. A dictation
-  that ends at its longest length or because audio was lost needs `EndpointOptions::min_speech`.
+  it is at most about two seconds long, and if the word is heard in that alone but no longer when
+  the beginning is silenced. In doubt the word stays. That keeps most of what is said right before
+  the word, but it is no proof: very short words can go with it, and at worst about two seconds of
+  speech. `Observation::SubmitWord` tells an observer what was left out, or why the word stays. A
+  dictation that ends at its longest length or because audio was lost needs
+  `EndpointOptions::min_speech`.
 
 `Cleaner`, and thus `live`, leaves out segments that are only a phrase Whisper is known to make up
 from silence, such as "Thank you." and "Takk for at du så på.", also when someone really said it.

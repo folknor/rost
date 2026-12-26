@@ -1,6 +1,6 @@
 # To do
 
-Findings from the hunts are in `performance.md`, `hygiene.md`, `bugs.md` and the `bugs-` files, each problem in one place. Everything
+Findings from the hunts are in `performance.md`, `hygiene.md` and `bugs.md`, each problem in one place. Everything
 else is here. Remove an item when it is done. If something is left alone on purpose, say why in a comment
 in the code and remove it here.
 

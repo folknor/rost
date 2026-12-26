@@ -15,7 +15,7 @@
 
 From nine readings of the source: encoder, decoder step, search, live, threads, always-on, program, files and tooling.
 Nothing was run. The entries gather one value, policy, channel or assumption each, with the scopes that reported it, and
-are not ranked. Defects found on the way are in `notes/bugs.md` and the `bugs-` files.
+are not ranked. Defects found on the way are in `notes/bugs.md`.
 
 Paths: W is `crates/roest-whisper/src`, K is `W/kernels`, R is `crates/roest/src`, A is `crates/roest-dictation/src`, B is
 `crates/rost-bench/src`. *Hold it with* says what could enforce the fix.
@@ -47,12 +47,6 @@ wait policy. *Hold it with* a text rule on `Instant::now` and `sleep` outside na
 
 # Shared state and order of calls
 
-## HYG-042 - A caller's code runs while the pool is held
-
-Decoder step, search, threads, live, files, encoder. `Cancel::check` runs inside the region between layers while workers spin, and inside the spectrogram cache's lock. A callback that waits for another
-thread using the same engine deadlocks. (Two engines calling each other no longer do.) The advice to be quick is only advice. The contended cache
-computes everything again. Read a flag inside, and call the caller's code outside. *Hold it with* a type for the inner token, and a test with two callers.
-
 ## HYG-043 - The pool's safety argument spans three files
 
 Threads. A borrowed job is safe only because `pool.rs`, `region.rs` and `task.rs` agree on opening, claiming, closing and acknowledging. Two wake protocols use
@@ -74,16 +68,10 @@ Submit one record per row, with named score positions and one entry point. *Hold
 
 ## HYG-045 - Caches rely on being reset
 
-Encoder, decoder step, search. After a cancel, storage is half written and safe only because encode, project, reset and prefill always follow. `EncoderState` can be read with another
+Encoder, decoder step, search. After a cancel, storage is half written and safe only because encode, project, reset and prefill always follow. Only the projected audio refuses to be read before it is whole. `EncoderState` can be read with another
 model's decoder of equal width. Commit does not check that every row and column was written, and the two projection paths publish at different points.
 `BeamCache` uses one flag for open, abandoned and empty. Prefix length has two owners. Scratch readers and writers compute offsets separately. Returned views
 include old data past the visible end. No fault was seen today.
 
 Return a finished window or a ready stream as a type, and let the destination drive what must be written. *Hold it with* compile-fail tests and poisoned
 buffers over shrinking windows.
-
-## HYG-047 - The shutdown flag has many writers
-
-Live, always-on, program, threads. The program now has one stop handle that sets the flag and wakes its main thread. The flag in the library still has many writers: the caller, the
-driver's drop, its owner and a panicking worker, and setting it wakes nobody. Sharing it between drivers lets one stop the other. Separate the reason from a stop handle that
-wakes. *Hold it with* a type whose only operation sets and wakes.

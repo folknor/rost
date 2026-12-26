@@ -17,7 +17,12 @@ The three crates share one version. Before 1.0 the API can change in any release
 - Beam search keeps its full number of live texts when some of the likeliest tokens end a text. A pause to cut
   at is also found when a quieter place does not qualify. Both can change words.
 - Attention over finite values no longer overflows to infinity.
-- Two engines whose cancellation checks use each other no longer wait for each other forever.
+- Two engines whose cancellation checks use each other no longer wait for each other forever. Nor does a check that
+  waits for another thread using the same engine. The engine now asks only while it holds no threads or locks.
+- A cancelled transcription stops sooner: the check is also asked during the projection of the audio for the decoder,
+  between the convolutions, inside the encoder's layers and before scoring. An ordinary decoder step asks twice, no
+  longer once per layer.
+- Transcriptions of one `GrowingClip` at the same time all reuse its frames. `MelWork::cache_bypassed` is gone.
 - A prompt gets the same room with and without timestamps, so previews no longer refuse one that finals take.
 - More threads than the pool can count is `Error::Threads` with `worker: 0`, no longer a panic.
 - Probabilities are summed more precisely, and no longer depend on how large the model's scores are. In rare
@@ -60,11 +65,21 @@ The three crates share one version. Before 1.0 the API can change in any release
 - `live::Dictation::start` returns a `Result`. It waits until both threads run, and says which one could not start.
 - `live::Dictation::run` is new. It runs audio that is all there, such as a file, and feeds and reads at the same time.
 - `live::Dictation::cancel` always works until `Done` is sent, also when the text is ready or audio is waiting.
+  The dictation then always ends as `Dropped::Cancelled`.
+- `live::StopHandle` replaces the flag `live::Settings::shutdown`. `Settings::stop_handle` gives it. It stops one
+  driver at once from any thread, also one that waits for audio or has not started. Setting the flag woke nobody.
+  `stopped` says whether the driver was stopped, also by a panic. `Settings` is now made with `default` and then
+  changed, no longer written out, and two drivers cannot share a stop.
+- Once a stop has returned, no `Done` is sent any more, nor any other update but `Abandoned`. The same goes for
+  dropping the driver and for a panic of its threads once it has stopped the driver. A text that was ready could
+  still come, and a long chunk could start new dictations.
+- `live::Dictation::join` ends the input itself. Without `end_of_input` before it, it waited forever.
+- If the closure of `live::Dictation::run` panics, the rest of the audio is no longer handled first.
 - `DictationId` differs between listeners, so the id of one driver no longer cancels in another. `get` and the
   printed number are as before.
 - `push` counts each chunk as at least 20 ms of the 30 s that can wait. Losses with no audio between them count as one,
   with the first reason.
-- Dropping or joining the driver from one of its own callbacks no longer hangs. It asks the driver to stop.
+- Dropping or joining the driver from one of its own callbacks no longer hangs. It stops the driver.
 - `Listener::new` and `Listener::open_ended` clear what the detectors have heard before.
 - `transcribe::join` is public: the rule for the space between two pieces of text.
 - `wav::pcm16_header` returns a `Result`, and refuses rates, channels and counts that no header can hold.
@@ -92,6 +107,11 @@ The three crates share one version. Before 1.0 the API can change in any release
 - When live text goes on to a new window, it keeps what was shown rather than a correction nobody confirmed.
 - A recording that reaches its longest length without enough speech is dropped as `Dropped::NoSpeech`. A submit
   word still keeps speech of any length.
+- A submit word no longer takes along most of what was said right before it without a pause. What follows the last
+  pause is listened to again without its beginning, and stays if the word is still heard. Very short words can
+  still be lost. A lone submit word stays in the recording a little more often, mostly right after the wake word.
+- `listen::Observation::SubmitWord` is new. It says what a submit word took with it, or why it stays, with the
+  new `listen::SubmitWord` and `listen::WordKept`. `wake::FrontEnd` is `Clone`.
 - `vad::EndpointOptions::effective` gives the times as they are used, in whole detector frames.
 - `listen::Words` takes any type, and `Words::try_map` loads each word with its role.
 - Files are read up to a limit, and only regular ones: 16 MiB for ONNX models, also from memory, and 1 MiB for the
@@ -123,6 +143,8 @@ The three crates share one version. Before 1.0 the API can change in any release
 - røst opens the microphone after the models are loaded, and says that it is waiting for the wake word only when
   the detector has given its first score, also after the microphone has been gone. It no longer says so after
   each dictation.
+- If a thread of røst crashes, or live text cannot be shown, while the microphone is being opened or opened again,
+  røst no longer waits for the microphone before it stops.
 - `ROST_DUMP_WAV` never replaces a file. røst does not start if the name is taken.
 - `probe-dictation` prints what was said only with `--show-text`.
 - Ctrl+C in a terminal no longer stops `ydotool` in the middle of a text. A second one exits at once.
@@ -137,6 +159,8 @@ The three crates share one version. Before 1.0 the API can change in any release
   finished texts wait to be typed.
 - A command whose output cannot be written, such as into a closed pipe, says so and fails. It used to panic.
 - Times in `[vad]` can be at most 300000 ms. The log shows the times that are used, in whole frames.
+- The log says which part of the recording was left out as the submit word, or why the word stays. It used to
+  give a missing pause as the reason for everything.
 - røst warns if two words use the same model, and does not start if submit and cancel do.
 - The config file must be a regular file of at most 1 MiB, no longer a pipe.
 - `transcribe` and the `probe-` commands take recordings of any length that fits in a WAV file.
