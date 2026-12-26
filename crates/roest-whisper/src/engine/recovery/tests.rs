@@ -180,18 +180,13 @@ fn a_full_span_from_the_cut_does_not_prove_the_search_finished() {
     let close = open + 300;
     let mut repeated = vec![open];
     repeated.extend([1; 32]);
-    let reject = Recovery::UncredibleHalf;
     for (stop, mut tokens, expected) in [
-        (StopReason::Repetition, repeated, reject),
-        (StopReason::ContextLimit, vec![open, 0], reject),
-        (StopReason::ContextLimit, vec![open, 0, close], reject),
-        (StopReason::TokenLimit, vec![open, 0], reject),
-        (StopReason::EndToken, vec![open, 0], Recovery::Accepted),
-        (
-            StopReason::ClipEnd,
-            vec![open, 0, close],
-            Recovery::Accepted,
-        ),
+        (StopReason::Repetition, repeated, false),
+        (StopReason::ContextLimit, vec![open, 0], false),
+        (StopReason::ContextLimit, vec![open, 0, close], false),
+        (StopReason::TokenLimit, vec![open, 0], false),
+        (StopReason::EndToken, vec![open, 0], true),
+        (StopReason::ClipEnd, vec![open, 0, close], true),
     ] {
         let (segments, advance) =
             crate::decoding::cut(&tokens, &vocab, window, |start, end, text| WindowSegment {
@@ -215,7 +210,7 @@ fn a_full_span_from_the_cut_does_not_prove_the_search_finished() {
             tokens,
             advance,
         };
-        let mut decoded = original(300, " a b");
+        let decoded = original(300, " a b");
         // The repeated token has no leading space. Keep it a fifth word so the
         // word count alone would accept this replacement.
         let left = piece(600, " a b c d ");
@@ -224,23 +219,13 @@ fn a_full_span_from_the_cut_does_not_prove_the_search_finished() {
             recovers(&decoded.segments, &replacement),
             Recovery::Accepted
         );
-        HALVES
-            .settle(&mut decoded, Ok([left, right]))
-            .expect("pair");
-        assert_eq!(decoded.report.recovery, expected, "{stop:?}");
-        if expected == Recovery::UncredibleHalf {
-            assert_eq!(text(&decoded.segments), "a b");
-        }
+        assert_eq!(credible(&right, HALVES.right), expected, "{stop:?}");
     }
 }
 
 #[test]
 fn rejects_a_partial_uncertain_or_runaway_piece() {
-    let before = original(300, " one two");
     for bad in 0..5 {
-        let mut decoded = before.clone();
-        let mut left = piece(600, " one two three");
-        left.report.fallbacks = 3;
         let mut part = piece(600, " four five six");
         match bad {
             0 => part.segments.clear(),
@@ -249,13 +234,29 @@ fn rejects_a_partial_uncertain_or_runaway_piece() {
             3 => part.segments[0].end = Frames::from_secs(1),
             _ => part.segments[0].text = " other".repeat(32),
         }
-        HALVES
-            .settle(&mut decoded, Ok([left, part]))
-            .expect("original");
-        assert_eq!(decoded.segments, before.segments);
-        assert_eq!(decoded.report.recovery, Recovery::UncredibleHalf);
-        assert_eq!(decoded.report.fallbacks, 3);
+        assert!(!credible(&part, HALVES.right));
     }
+}
+
+#[test]
+fn a_rejected_pair_counts_both_prompts_and_only_the_fallbacks_started() {
+    let mut decoded = original(300, " one two");
+    decoded.report.fallbacks = 1;
+    let mut expected = decoded.clone();
+    HALVES
+        .settle(&mut decoded, Err(PairStop::Rejected { fallbacks: 3 }))
+        .expect("original");
+    expected.report.recovery = Recovery::UncredibleHalf;
+    expected.report.fallbacks = 4;
+    assert_eq!(decoded, expected);
+    let work = crate::TranscriptionReport {
+        windows: vec![decoded.report],
+        ..Default::default()
+    }
+    .work();
+    assert_eq!(work.recovery_halves, 2);
+    assert_eq!(work.recovery_failures, 0);
+    assert_eq!(work.fallbacks, 4);
 }
 
 #[test]
@@ -295,9 +296,9 @@ fn extra_words_cannot_pay_for_a_lost_phrase() {
 fn cancellation_during_recovery_reaches_the_caller() {
     let mut decoded = original(300, " one two");
     for error in [
-        PairError::Left(Error::Cancelled),
-        PairError::Right(Error::Cancelled),
-        PairError::Shared(Error::Cancelled),
+        PairStop::Left(Error::Cancelled),
+        PairStop::Right(Error::Cancelled),
+        PairStop::Shared(Error::Cancelled),
     ] {
         let result = HALVES.settle(&mut decoded, Err(error));
         assert!(matches!(result, Err(Error::Cancelled)));
@@ -309,10 +310,10 @@ fn cancellation_during_recovery_reaches_the_caller() {
 fn an_unexpected_error_keeps_the_original_too() {
     let options = || Error::Options(crate::error::OptionError::WrongEngine);
     for (error, cause) in [
-        (PairError::Left(options()), "options"),
-        (PairError::Right(options()), "options"),
-        (PairError::Shared(options()), "options"),
-        (PairError::Shared(Error::NonFiniteAudio), "scores"),
+        (PairStop::Left(options()), "options"),
+        (PairStop::Right(options()), "options"),
+        (PairStop::Shared(options()), "options"),
+        (PairStop::Shared(Error::NonFiniteAudio), "scores"),
     ] {
         let mut decoded = original(300, " one two");
         let mut expected = decoded.clone();
@@ -332,7 +333,7 @@ fn a_left_projection_failure_keeps_the_original() {
     HALVES
         .settle(
             &mut decoded,
-            Err(PairError::Left(Error::NonFiniteProjection)),
+            Err(PairStop::Left(Error::NonFiniteProjection)),
         )
         .expect("original survives");
     assert_eq!(decoded, expected);
@@ -350,7 +351,7 @@ fn failed_recovery_keeps_the_original_and_reports_the_failure() {
         temperature: 0.5,
     };
     HALVES
-        .settle(&mut decoded, Err(PairError::Right(error)))
+        .settle(&mut decoded, Err(PairStop::Right(error)))
         .expect("original survives");
     before.report.recovery = Recovery::SamplingFailed {
         right_half: true,

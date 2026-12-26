@@ -17,7 +17,8 @@ pub struct Work {
     /// Fallback searches started, including speculative draws and recovery. Those of a recovery
     /// pair that failed are not known.
     pub fallbacks: usize,
-    /// Two halves per recovery pair that decoded successfully, even if its text was discarded.
+    /// Both halves of each recovery pair judged without error. Both prompts run even when
+    /// one winner rules out the pair before the other search finishes.
     /// A failed pair contributes zero, even if one half finished before the other failed.
     pub recovery_halves: usize,
     /// Recovery pairs abandoned after a decode error.
@@ -141,6 +142,7 @@ pub enum Recovery {
     Unexpected {
         cause: &'static str,
     },
+    /// One winner ruled out the pair. The other search may have stopped early.
     UncredibleHalf,
     InsufficientNewWords,
     RepeatedPassage,
@@ -163,7 +165,7 @@ pub struct WindowReport {
     pub stop: StopReason,
     /// Zero for the initial greedy or beam search.
     pub winning_temperature: f32,
-    /// Fallback searches started, including both halves if the recovery pair decoded successfully.
+    /// Fallback searches started, including both halves unless the recovery pair failed.
     pub fallbacks: usize,
     pub recovery: Recovery,
 }

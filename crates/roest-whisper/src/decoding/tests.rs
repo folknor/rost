@@ -259,6 +259,76 @@ fn pieces(decoded: &DecodedWindow) -> Vec<(usize, usize, &str)> {
 }
 
 #[test]
+fn a_pair_checks_each_winner_once_before_running_another_pass() {
+    let vocab = vocab();
+    let cancel = Cancel::never();
+    let mut options = beam(1);
+    options.fallback = ladder(vec![0.2]);
+    options.thresholds.avg_logprob = AverageLogProb::ALWAYS_SUSPECT;
+    let plan = Plan::new(&vocab, options, 448).expect("plan");
+    let short = [t(0), A, t(300)];
+    let long = [t(0), A, B, C, t(300)];
+    let longer = [t(0), A, B, C, D, t(300)];
+    for reverse in [false, true] {
+        // When the short retry ends, the long one has just started its retry.
+        // With one more word it is still in its initial search.
+        for (other, reject_after) in [
+            (long.as_slice(), None),
+            (long.as_slice(), Some(2)),
+            (longer.as_slice(), Some(1)),
+        ] {
+            let mut scripts = [short.as_slice(), other];
+            if reverse {
+                scripts.reverse();
+            }
+            let mut models = scripts.map(|tokens| Scripted::new(says(tokens)));
+            let [left, right] = models.each_mut().map(|model| {
+                let search = Search::new(model.reductions(), &vocab, whole(), &plan);
+                model
+                    .run(Opening::new(&search, &[]).feed(), cancel)
+                    .expect("prompt");
+                Session::new(model, search, &[]).expect("session")
+            });
+            let checked = Cell::new(0);
+            let result = batch::together(
+                left,
+                right,
+                |winner, frames| {
+                    assert_eq!(frames, Frames::new(300));
+                    assert_eq!(winner.report.winning_temperature, 0.2);
+                    checked.set(checked.get() + 1);
+                    reject_after.is_none()
+                },
+                cancel,
+                |steps| {
+                    for step in steps {
+                        if !step.is_idle() {
+                            step.run(cancel)?;
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            let mut counts = models.map(|model| model.steps);
+            if reverse {
+                counts.reverse();
+            }
+            if let Some(expected) = reject_after {
+                assert!(
+                    matches!(result, Err(PairStop::Rejected { fallbacks }) if fallbacks == expected)
+                );
+                assert_eq!(checked.get(), 1);
+                assert_eq!(counts, [4, 4]);
+            } else {
+                assert!(result.is_ok());
+                assert_eq!(checked.get(), 2);
+                assert_eq!(counts, [4, 8]);
+            }
+        }
+    }
+}
+
+#[test]
 fn finished_segments_and_where_the_next_window_starts() {
     let wide = window(100, 240);
     // Frames, tokens, the segments, and the advance.

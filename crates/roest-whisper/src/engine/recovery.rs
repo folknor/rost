@@ -5,7 +5,7 @@
 use std::ops::Range;
 
 use super::pause::Power;
-use crate::decoding::{DecodedWindow, PairError, Window};
+use crate::decoding::{DecodedWindow, PairStop, Window};
 use crate::error::{Error, Result};
 use crate::report::WindowSegment;
 use crate::transcript::{fits_speech_rate, join, letters};
@@ -71,16 +71,20 @@ impl Split {
     pub fn settle(
         self,
         decoded: &mut DecodedWindow,
-        halves: Result<[DecodedWindow; 2], PairError>,
+        halves: Result<[DecodedWindow; 2], PairStop>,
     ) -> Result<()> {
         decoded.report.recovery = match halves {
             Ok([left, right]) => {
                 decoded.report.fallbacks += left.report.fallbacks + right.report.fallbacks;
                 self.replace(&mut decoded.segments, left, right)
             }
-            Err(PairError::Shared(error)) => unexpected(&error)?,
-            Err(PairError::Left(error)) => failure(false, &error)?,
-            Err(PairError::Right(error)) => failure(true, &error)?,
+            Err(PairStop::Rejected { fallbacks }) => {
+                decoded.report.fallbacks += fallbacks;
+                Recovery::UncredibleHalf
+            }
+            Err(PairStop::Shared(error)) => unexpected(&error)?,
+            Err(PairStop::Left(error)) => failure(false, &error)?,
+            Err(PairStop::Right(error)) => failure(true, &error)?,
         };
         Ok(())
     }
@@ -91,9 +95,6 @@ impl Split {
         left: DecodedWindow,
         right: DecodedWindow,
     ) -> Recovery {
-        if !credible(&left, self.left) || !credible(&right, self.right) {
-            return Recovery::UncredibleHalf;
-        }
         let mut replacement = left.segments;
         replacement.extend(right.segments.into_iter().map(|s| s.delayed(self.left)));
         let outcome = recovers(original, &replacement);
@@ -174,7 +175,7 @@ fn complete(stop: StopReason) -> bool {
 
 /// A speculative replacement needs two complete, confident pieces. Even a confident loop
 /// can run far beyond plausible speech speed.
-fn credible(piece: &DecodedWindow, frames: Frames) -> bool {
+pub(super) fn credible(piece: &DecodedWindow, frames: Frames) -> bool {
     if !complete(piece.report.stop) {
         return false;
     }

@@ -6,7 +6,7 @@ use super::Engine;
 use super::recovery::Split;
 use crate::cancel::Cancel;
 use crate::decoder::{self, Decoder};
-use crate::decoding::{DecodedWindow, Draft, PairError, Plan, Window, decode_one, decode_pair};
+use crate::decoding::{DecodedWindow, Draft, PairStop, Plan, Window, decode_one, decode_pair};
 use crate::encoder::{self, encode};
 use crate::error::Result;
 use crate::mel::{Input, MelSection};
@@ -82,7 +82,12 @@ impl Pass<'_> {
         if self.plan.recover
             && let Some(split) = Split::find(&decoded, window, self.input.samples)
         {
-            let halves = self.pair([decoder, right], audio, split.parts(window.start));
+            let halves = self.pair(
+                [decoder, right],
+                audio,
+                split.parts(window.start),
+                super::recovery::credible,
+            );
             split.settle(&mut decoded, halves)?;
         }
         Ok(decoded)
@@ -113,7 +118,8 @@ impl Pass<'_> {
         storage: [&mut decoder::Storage; 2],
         audio: &mut encoder::Storage,
         parts: [Range<Frames>; 2],
-    ) -> Result<[DecodedWindow; 2], PairError> {
+        credible: impl Fn(&DecodedWindow, Frames) -> bool,
+    ) -> Result<[DecodedWindow; 2], PairStop> {
         let windows = parts
             .each_ref()
             .map(|p| Window::new(p.start, self.plan.audio_context, p.end - p.start));
@@ -121,12 +127,12 @@ impl Pass<'_> {
         let [left, right] = storage;
         let left = self
             .stream(left, audio, first, windows[0].length)
-            .map_err(PairError::Left)?;
+            .map_err(PairStop::Left)?;
         let right = self
             .stream(right, audio, second, windows[1].length)
-            .map_err(PairError::Right)?;
+            .map_err(PairStop::Right)?;
         let mut halves = [(left, windows[0]), (right, windows[1])];
         let vocab = &self.engine.model.vocab;
-        decode_pair(&mut halves, vocab, self.plan, self.cancel)
+        decode_pair(&mut halves, vocab, self.plan, credible, self.cancel)
     }
 }

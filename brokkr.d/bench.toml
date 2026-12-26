@@ -90,7 +90,8 @@ vad = { from = "data.vad", default_only = true, help = "the speech detector" }
 # whisper.cpp does not expose the actual count.
 # The harness verifies the counts repeat. `windows` excludes recovery, `overlap_frames`
 # counts real 10 ms frames encoded again in later windows. `recovery_halves` counts
-# both halves of each decoded pair, even if its text was discarded. `fallbacks`
+# both halves even when one winner rules out the pair before the other search
+# finishes. Both halves have already run through their prompts. `fallbacks`
 # counts searches started at fallback temperatures, including speculative ones.
 # A pair abandoned after a decode error adds one to `recovery_failures` and
 # contributes nothing to `recovery_halves` or `fallbacks`. `computed_frames`

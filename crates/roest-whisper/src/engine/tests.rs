@@ -439,10 +439,15 @@ fn a_failed_encode_identifies_the_longer_half_on_either_side() {
             right,
             audio,
         } = &mut workspace;
-        let result = pass.pair([decoder, right], audio, [Frames::ZERO..cut, cut..end]);
+        let result = pass.pair(
+            [decoder, right],
+            audio,
+            [Frames::ZERO..cut, cut..end],
+            |_, _| true,
+        );
         match result.expect_err("nonfinite encoder output") {
-            decoding::PairError::Left(Error::NonFiniteAudio) => assert_eq!(cut, long),
-            decoding::PairError::Right(Error::NonFiniteAudio) => assert_eq!(cut, short),
+            decoding::PairStop::Left(Error::NonFiniteAudio) => assert_eq!(cut, long),
+            decoding::PairStop::Right(Error::NonFiniteAudio) => assert_eq!(cut, short),
             other => panic!("unexpected failure: {other:?}"),
         }
     }
@@ -487,7 +492,7 @@ fn paired_windows_match_standalone_with_and_without_retries() {
                     audio,
                 } = &mut workspace;
                 let pair = pass
-                    .pair([decoder, right], audio, parts.clone())
+                    .pair([decoder, right], audio, parts.clone(), |_, _| true)
                     .expect("batch");
                 for (text, part) in pair.into_iter().zip(&parts) {
                     let window = Window::new(part.start, FIT, part.end - part.start);

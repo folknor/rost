@@ -18,7 +18,7 @@ use crate::vocab::Vocab;
 #[cfg(test)]
 use crate::{Error, TranscribeOptions};
 use batch::Session;
-pub(crate) use batch::{PairError, decode_pair};
+pub(crate) use batch::{PairStop, decode_pair};
 pub(crate) use draft::Draft;
 use draft::Opening;
 pub(crate) use plan::Plan;
@@ -104,13 +104,5 @@ pub(crate) fn decode_one<M: TokenModel + ?Sized>(
     let search = Search::new(model.reductions(), vocab, window, plan);
     let draft = draft.fit(plan);
     model.run(Opening::new(&search, draft).feed(), cancel)?;
-    let mut session = Session::new(model, search, draft)?;
-    loop {
-        let step = session.next(cancel)?;
-        if step.is_idle() {
-            break;
-        }
-        step.run(cancel)?;
-    }
-    session.finish()
+    Session::new(model, search, draft)?.run(cancel)
 }

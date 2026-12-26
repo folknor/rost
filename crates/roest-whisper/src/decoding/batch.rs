@@ -10,9 +10,10 @@ use crate::report::WindowSegment;
 use crate::token_model::{Answer, Feed, Row, Submission, TokenModel};
 use crate::{Cancel, Frames, Result, vocab::Vocab};
 
-/// A shared model pass can be cancelled before either half has scores.
+/// Why a pair did not give two usable texts. A rejection is a decision, not a model error.
 #[derive(Debug)]
-pub(crate) enum PairError {
+pub(crate) enum PairStop {
+    Rejected { fallbacks: usize },
     Left(crate::Error),
     Right(crate::Error),
     Shared(crate::Error),
@@ -24,8 +25,9 @@ pub(crate) fn decode_pair(
     [(left, first), (right, second)]: &mut [(Decoder<'_>, Window); 2],
     vocab: &Vocab,
     plan: &Plan,
+    credible: impl Fn(&DecodedWindow, Frames) -> bool,
     cancel: Cancel<'_>,
-) -> Result<[DecodedWindow; 2], PairError> {
+) -> Result<[DecodedWindow; 2], PairStop> {
     let [one, other] =
         [*first, *second].map(|window| Search::new(left.reductions(), vocab, window, plan));
     {
@@ -34,25 +36,49 @@ pub(crate) fn decode_pair(
             Submission::new(&mut *left, openings[0].feed()),
             Submission::new(&mut *right, openings[1].feed()),
         ];
-        Decoder::run_batch(prompts, cancel).map_err(PairError::Shared)?;
+        Decoder::run_batch(prompts, cancel).map_err(PairStop::Shared)?;
     }
-    let mut left = Session::new(left, one, &[]).map_err(PairError::Left)?;
-    let mut right = Session::new(right, other, &[]).map_err(PairError::Right)?;
+    let left = Session::new(left, one, &[]).map_err(PairStop::Left)?;
+    let right = Session::new(right, other, &[]).map_err(PairStop::Right)?;
+    together(left, right, credible, cancel, |steps| {
+        Decoder::run_batch(steps, cancel)
+    })
+}
+
+/// Only an idle search has a definitive winner. An earlier temperature can still displace
+/// a provisional one. Read both sets of scores before deciding whether to run another pass.
+pub(super) fn together<M: TokenModel>(
+    mut left: Session<'_, M>,
+    mut right: Session<'_, M>,
+    credible: impl Fn(&DecodedWindow, Frames) -> bool,
+    cancel: Cancel<'_>,
+    mut batch: impl FnMut([Submission<'_, M>; 2]) -> Result<()>,
+) -> Result<[DecodedWindow; 2], PairStop> {
+    let mut winners = [None, None];
     loop {
-        let steps = [
-            left.next(cancel).map_err(PairError::Left)?,
-            right.next(cancel).map_err(PairError::Right)?,
-        ];
-        if steps.iter().all(Submission::is_idle) {
-            break;
+        let a = left.next(cancel).map_err(PairStop::Left)?;
+        let b = right.next(cancel).map_err(PairStop::Right)?;
+        let fallbacks = a.started + b.started;
+        for (slot, winner) in winners.iter_mut().zip([a.winner, b.winner]) {
+            if let Some((text, frames)) = winner {
+                if !credible(&text, frames) {
+                    return Err(PairStop::Rejected { fallbacks });
+                }
+                *slot = Some(text);
+            }
         }
-        Decoder::run_batch(steps, cancel).map_err(PairError::Shared)?;
+        if a.step.is_idle() && b.step.is_idle() {
+            return Ok(winners.map(|winner| winner.expect("both searches finished")));
+        }
+        batch([a.step, b.step]).map_err(PairStop::Shared)?;
     }
-    // A search that failed keeps its error until both are over.
-    Ok([
-        left.finish().map_err(PairError::Left)?,
-        right.finish().map_err(PairError::Right)?,
-    ])
+}
+
+struct Progress<'a, M: ?Sized> {
+    step: Submission<'a, M>,
+    started: usize,
+    /// Given once, on the first idle step.
+    winner: Option<(DecodedWindow, Frames)>,
 }
 
 /// The search for the text of one window, with the model that holds its audio.
@@ -93,7 +119,7 @@ impl<'a, M: TokenModel + ?Sized> Session<'a, M> {
 
     /// Reads the answers of the last pass and goes on as far as it can without another. What it returns
     /// is what it needs next, and it is idle once the search is over.
-    pub fn next(&mut self, cancel: Cancel<'_>) -> Result<Submission<'_, M>> {
+    fn next(&mut self, cancel: Cancel<'_>) -> Result<Progress<'_, M>> {
         let Self {
             model,
             search,
@@ -110,11 +136,26 @@ impl<'a, M: TokenModel + ?Sized> Session<'a, M> {
             }
         };
         speculation.end(*model);
-        Ok(Submission::new(*model, Feed::Rows(rows)))
+        let winner = if rows.is_empty() && attempts.winner.is_some() {
+            Some((attempts.finish(search)?, search.rules.window.remaining))
+        } else {
+            None
+        };
+        Ok(Progress {
+            step: Submission::new(*model, Feed::Rows(rows)),
+            started: attempts.started,
+            winner,
+        })
     }
 
-    pub fn finish(self) -> Result<DecodedWindow> {
-        self.attempts.finish(&self.search)
+    pub fn run(mut self, cancel: Cancel<'_>) -> Result<DecodedWindow> {
+        loop {
+            let progress = self.next(cancel)?;
+            if let Some((winner, _)) = progress.winner {
+                return Ok(winner);
+            }
+            progress.step.run(cancel)?;
+        }
     }
 }
 
@@ -195,7 +236,7 @@ impl Attempts {
         Ok(rows)
     }
 
-    fn finish(mut self, search: &Search<'_>) -> Result<DecodedWindow> {
+    fn finish(&mut self, search: &Search<'_>) -> Result<DecodedWindow> {
         let text = self.winner.take().expect("a finished search")?;
         let vocab = search.rules.vocab;
         let window = search.rules.window;
