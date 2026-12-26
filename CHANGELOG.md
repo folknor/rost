@@ -11,6 +11,10 @@ The three crates share one version. Before 1.0 the API can change in any release
 
 ### roest-whisper
 
+- The decoder reads each head of the audio cache contiguously. Both f32 and bf16 keep the same results
+  as before for the selected precision.
+- Workers sleep when a decoder phase or an encoder band keeps them waiting. Between loops they
+  poll for up to 0.25 ms in place of 2 ms. A caller waiting for a phase can now sleep too.
 - A clip just longer than 30 s, or a multiple of it, often ended in made-up words. When the last window
   would hold less than a second, the one before now ends earlier, at a pause. This can change other words in
   that window. `Timing::Timed`, `Timing::Untimed`, fixed contexts and previews are as before.
@@ -40,6 +44,9 @@ The three crates share one version. Before 1.0 the API can change in any release
   close cases this changes words, or whether a window counts as silence.
 - The decoder's choice of the next token is divided better between the threads and no longer reads all scores twice.
   Probabilities are added up in parts for that, which in very rare close cases can change words.
+- When retrying a window in two halves, the decoder stops as soon as one winning text rules out
+  the replacement. `Work::recovery_halves` counts both halves even then. Only fallback searches
+  that started count towards `fallbacks`.
 - A window is no longer replaced by two halves of it if either half was stopped by repetition or a limit.
 - The default number of threads follows the CPUs that the thread loading the engine may use, not the main thread.
 - `Frames` and `Positions` panic if a sum, difference or conversion does not fit, also in release builds, where

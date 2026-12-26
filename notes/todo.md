@@ -18,6 +18,15 @@ in the code and remove it here.
   previews when speech resumes.
 - **Speed still to measure here:** live text with previews across `5600f26`, previews with a draft and `transcribe` with
   small and medium across `ceecb10`, and three rounds of `brokkr bench wake` from `4baa233` to `30e3341`, on bygg too.
+- **When comparing versions at the end of the round**, fill these gaps in the measurements:
+  - From `eac3566` to `cf65693`, time `encode` on npsc-window and check `transcribe` times and digests on
+    npsc-short and npsc-window with 12 threads. Compare `attention-encoder-v2` with AVX and AVX2 at 6 threads.
+    The encoder change still needs a run on kdbrain.
+  - From `15a57ac` to `2e660d9`, store a `brokkr bench vad` comparison. The detector changes have not been
+    tried on bygg or kdbrain. Include the new Fourier test in the browser run and check both x86-64 and
+    sandybridge builds in the release workflows.
+  - From `2e660d9` to `45cb46e`, compare preview ages, gaps and `final_after_end_us` in `brokkr bench live`
+    here and on kdbrain. The timing of urgent calls on one engine did not exercise the driver.
 - **bygg: `rustup target add wasm32-unknown-unknown`**, which `brokkr check` needs since `f8ff4d2`. Not checked there.
 - **The answer keys** in `recordings`, `recordings/second` and `recordings/dialect` have an older form than
   `rost-bench score` reads: the language code `nb`, fields it refuses and no digests. So scoring those folders as

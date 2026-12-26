@@ -94,57 +94,20 @@ activation quantization changes the network numerically, so text must be verifie
 window shape only, never on worker count, cache warmth or preview history. Settle arithmetic before new lossy
 weight formats.
 
-## PERF-004 - The audio cache is scattered across heads when written and when read
+## PERF-004 - Precision of the audio cache and cost of the projection
 
-Reported by decoder step (first priority, high-conviction rewrite), encoder and threads.
-
-**Bottleneck, reading.** In `kernels/key_values/shape.rs` the outer index is a chunk of 16 positions, then head,
-then K and V. A medium worker reads 4 KiB of f32 keys and advances 128 KiB to its next, then returns for values
-strip by strip. bf16 halves both numbers. Nearby addresses often belong to other workers, which is poor for address
-translation, prefetch and cache sets. The four-chunk limit in `sum_values` bounds one symptom.
-`Batch::part` in `kernels/attention/decoder.rs` builds all scores for a piece, scales, takes powers, then walks V.
-Audio K and V per step at 1500 positions are 105.5 MiB on small and 281.3 MiB on medium. At 350 positions, five
-seconds of speech with the default margin, 24.6 and 65.6.
-
-**Bottleneck, writing.** `VectorGemm::audio` already avoids a giant dense stack for 64-wide heads, which should
-stay. But `AudioLayers::fill` reserves every layer serially, grows and zeroes chunks, builds a vector per head
-of borrowed chunk parts, and hands one head of one layer to a worker, which runs four 32-channel strips, finishes a
-temporary row and calls `Head::put`. Keys use strided scalar stores, and bf16 does a read-modify-write per element
-in `Bf16Line::set`. Full medium has 384 head vectors and 36,096 chunk descriptors per projection. Widths not
-divisible by 32 fall back to `audio_rows`, which rewalks the stack every 16 positions. First growth zeroes about
-106 MiB on the caller for small in f32.
-
-**Redesign.** The encoder writes directly to [layer][head][position tile], contiguous in time within a head.
-Decoder step would start with 64 positions, four K panels of [64 channels][16 positions], then V as four
-[64 positions][16 channels] strips. Encoder would use contiguous head ranges with independent K and V planes. Both:
-complete line stores, writers that initialize their own output and padding, generations published only once
-complete, and no transpose at decode time. For mixed stacks, prepare float and quantized inputs in parallel by rows
-once. Today `Shared::product` quantizes the whole buffer on the caller. Self-attention has storage of its own already, `WindowHeads` in
-`kernels/window.rs`, written by the products in the same way.
-
-Deliver bf16. At 1504 padded positions small's stack goes from 105.75 to 52.88 MiB, medium's from 282 to 141.
-Halving saves about 141 MiB per medium step at 1500, about 13.7 GiB over 100 steps, and about 33 MiB per step at
-350. Decoder step calls switching to the existing format a local change available today, and the contiguous
-producer and reader the rewrite. On AVX compare the split shifts and joins with 128-bit loads unpacked with zero
-into high words. Keep f32 accumulation, and if needed keep sensitive layers f32, fixed per model.
-
-Each head or fixed range takes all queries of its stream: score a small tile, update maximum, denominator and
-weighted V sum per query, retire the tile, adapting `flash_body` and `heads`. At prefill put position tiles outside
-the query tiles. Normalize once, then emit two InputBlocks per 64-wide head when the output is q5_0. Schedule
-independent (stream, head, fixed range) tasks, separating the two recovery windows, with a fixed merge tree by
-position. If online rescaling costs too much at five rows, keep the piece-local two-pass softmax over contiguous
-planes. Just adding an online softmax to five rows is a weak bet.
-
-**Higher ceiling, less certain (decoder step).** Quantize K with a scale per position and head and Q once, pack for
-integer dots, V bf16 at first. The q5 pair-dot proof does not cover signed 8-bit keys and queries. Extra conversion
-could eat the saving on AVX. Skipping audio blocks by a proven bound on their attention mass should come only after
-dense streaming: loose bounds, five-beam unions and metadata may erase it, and no local bound guarantees unchanged
-choices. The main rewrite keeps full visibility.
-
-**Risks.** Precision needs accuracy and read-speed checks on both CPUs, one and five beams on the Xeon, including
-timestamp and silence decisions. Halving storage does not halve the projection arithmetic.
-
-*Related:* `notes/todo.md` already has timing bf16 against f32 on kdbrain.
+- On the Xeon measure the contiguous audio planes with one and five beams, f32 and bf16. Compare
+  the AVX split shifts and joins with storing adjacent halves and unpacking 128-bit loads with zero.
+  Forcing AVX on a Ryzen does not test Sandy Bridge.
+- Rounding all layers added invented words on dialect clips (see `reference/performance.md`). Before
+  changing the default, test whether keeping sensitive layers in f32, fixed per model, avoids that loss.
+  Include timestamps, silence and recovery decisions.
+- Measure cold and warm projection separately. A worker reserves and initializes its own planes for
+  ordinary heads. Widths that share a 32-column strip still use `audio_rows` in `kernels/gemm/encoder.rs`,
+  revisiting the stack every 16 positions. Measure before adding a second packing path.
+- For long prompts and paired recovery windows measure scheduling by stream as well as head and piece,
+  and emitting q5_0 input blocks directly after merging a head. Keep the reduction order independent
+  of the neighbours and the worker count.
 
 ## PERF-005 - A preview encodes nearly the same audio from nothing
 
@@ -220,6 +183,14 @@ Reported by encoder, threads and live. Local changes.
   compiled code still spills the temporary 32 floats. Reuse descriptor storage if the layout work is deferred.
 - For ordinary encoder loops claim local batches of adjacent indices, and put hot claim and membership state on
   separate lines if they contend. Most relevant for four-row normalize tasks and 16-position stores.
+
+## PERF-034 - One thread quantizes the whole attention output for unusual head widths
+
+Encoder. When a head's width is not a multiple of 32 and the next product consumes blocks,
+`Inputs::attend` in `kernels/gemm/inputs.rs` calls `window_attention` and then quantizes all N x D
+values on the caller. A block can span heads, so each head cannot write its own blocks. Once the
+attention finishes, whole rows could be quantized in parallel. Check the bits across thread counts
+and measure the cost of another dispatch first. Heads of width 64 already write blocks in parallel.
 
 # Decoder step
 
@@ -454,27 +425,24 @@ Nothing after they diverge.
 **Risks.** Do not shorten the 32-token repetition test to fail faster: real short repeated speech looks the same. A
 narrower wave can add a serial decode if it fails. Pinning every layer's K/V costs far more than saved states.
 
-## PERF-016 - Windows of a long clip wait for each other, and recovery repeats work
+## PERF-016 - Batch independent windows and the audio passes of recovery
 
-Reported by search. Windows: conditional opportunity, ranked below reducing depth. Recovery: cheaper and exact.
-Encoder reported batching the pair, medium value.
+**Long clips.** `Walk::finish` waits for the decoded advance before planning the next window. The
+long and npsc-long benchmark clips took two windows with zero overlap on both models. Try batching
+their searches at the longest advance, committing the second only when its exact start and plan
+are confirmed. Count wasted encodes and extra cache space. During recovery the next start is
+certain, but the two halves already occupy both decoder stores. Check for reuse from an earlier
+attempt before doing more work.
 
-**Windows.** The next start comes from `segments::cut`, so windows run one after another. An unfinished segment after
-a finished one can discard its text, advance only to the earlier close and cause another nearly complete encode and
-decode. Plan the next start at the longest advance, encode ahead when little overlap is expected, feed independent
-streams to `Decoder::run_batch`, and commit in order once the start is confirmed. The safest case is
-while recovery is outstanding, since recovery cannot change the next start. To cut real overlap, extend pause
-planning to choose confident ends before problem cuts over the whole clip. Today only a tail of 11 to 99 frames
-looks for a quiet 200 ms centered at 20 to 26 s. This adds memory and can add encodes. Never jump unconditionally
-to the end, and a hard minimum advance is unsafe. Dictation pieces are cut near or before 28 s, so a rewrite only
-for crossing 30 s misses that workload.
+An unfinished segment after a finished one can still move the next start back to the earlier close.
+Measure how often that costs a nearly full encode before widening pause planning beyond tails of
+11 to 99 frames. A shorter context can lose words well before the cut (see
+`reference/whisper-omissions.md`). Never force a minimum advance. Dictation pieces end by 28 s.
 
-**Recovery.** `Pass::pair` encodes and projects both halves in sequence and decodes them together. With the original
-that is three audio passes and three prompt evaluations. Move the `credible` check into the pair driver: when one
-half has a definitive winner that fails, stop the other, which cannot rescue the pair. This saves only the unmatched
-tail. Keep the combined gain, repeated-passage and word retention checks. Encoder and search both want paired
-sections with separate lengths, halos, positions and attention domains sharing weight reads. Reuse parent tokens as
-proposals only. Slicing the parent's encoder rows is not valid.
+**Recovery.** `Pass::pair` still encodes and projects both parts in sequence. With the original
+that is three audio passes and three prompt evaluations. Try sharing weight reads across the two
+parts while keeping lengths, convolution halos, positions and attention domains separate. The
+parent's encoder rows cannot be sliced. Its tokens could serve as proposals only.
 
 ## PERF-017 - Live text transcribes old speech again and stalls at a cut
 
@@ -598,42 +566,25 @@ search that takes its audio context apart from `Plan` would also spare making th
 
 # Threads
 
-## PERF-024 - The pool has interchangeable workers, one turn and long polling
+## PERF-024 - Placement and width of the pool
 
-Reported by threads as the runtime under the encoder's products and PERF-008. Its biggest value alone is predictable latency under
-load. Encoder asks for the same kind of phases and explicit tiles.
+**Placement.** Phase ranges already belong to stable worker numbers. Linux counts sibling sets within
+the loading thread's affinity mask and caps the default by available parallelism, but `cpu::physical_cores`
+keeps no L3 identities. Measure the benefit of keeping workers and the bands they help in one L3 group.
+Keep the caller unbound, respect quotas and partial masks, and fall back to unbound workers. Rigid
+per-core pinning can strand work on a loaded desktop. Setting affinity needs a platform interface
+within the engine's dependency and unsafe code rules.
 
-**Placement.** `cpu::physical_cores` finds the sibling sets and then discards every identity. `Pool::new` makes N-1
-interchangeable workers and counts the caller. Nothing keeps two workers off one core or gives a range the same L3
-on the next token. Derive allowed CPUs from the creating thread's mask, group by shared L3, respect quotas, use
-stable identities, and place the engine's own workers in their group where permitted, never the caller's thread.
-Fall back to unbound. Rigid per-core pinning can strand work on a loaded desktop. The hunter would use N compute
-workers for a large step with the submitter mostly asleep, and keep the same mapping of panels, heads and weights
-across tokens.
+**Coordination.** Measure a fixed active subset across several phases of PERF-008, especially for narrow
+steps. Can one group handle them? Every worker now acknowledges even an empty range. Changing that
+needs a proof in `pool/loan.rs` that every possible reader still leaves before the borrowed job goes
+away, including after a panic. Compare a flat join with representatives on machines with several L3
+groups. Measure wake latency and tail times with the shorter idle wait between tokens under load.
 
-**Coordination.** Work descriptors and generation signals per group. For dense joins, complete locally, exchange
-between representatives, release locally, with a flat join on one L3. Keep a fixed active subset for a run of work,
-so a small merge need not summon everyone. Measure whether one group is enough for narrow steps. A fixed smaller team
-for all decoding would be a poor bet.
-
-**Waiting.** Outside regions, workers spin, yield after 50 us and sleep only after 2 ms, about 30 worker-ms of
-possible polling per burst at 16 threads. Inside a region they yield every 4096 spins and never park, even while the
-owner allocates or is descheduled. Spin briefly only when dependent work is imminent, park on an
-explicit end or exclusion, keep a bounded warm wait between tokens, and wake only the assigned workers. Use a
-separate condition variable so callers' park tokens survive. The defect hunt adds that a yield does not guarantee that a
-lower-priority thread runs: a caller raised to real-time priority on the same CPU as its worker can wait forever for it.
-
-**Admission.** Callers of one engine take turns between two cancellation checks, urgent ones first
-(`engine/turns.rs`), so `turn` is only contended by whoever goes past that. What is left: a maximum width, so that background
-work uses fewer cores, and what the workers could do for a second caller while the first works alone.
-The engine keeps one spare workspace, so an urgent run beside another allocates large buffers after each long run. Keep a
-bounded set if that becomes common.
-
-**Failure protocol.** Keep the rule that all readers leave before a borrowed job goes away. Catch unwinds at the plan
-boundary, save the first payload, abort and wake every waiter, count queued and in-flight tasks separately, and wait
-for quiescence. A caller panic wins. A plain barrier waiting for a failed participant hangs.
-
-**Risks.** A faster median with an occasional hung generation or delayed stop is a loss.
+**Admission.** Measure a maximum width for background work, and the value of lending idle workers
+to another caller while the first works alone. Callers of one engine already take turns between
+cancellation checks in `engine/turns.rs`. Measure workspace allocations when urgent calls frequently
+interrupt long ones before keeping more than one spare.
 
 # Always on
 
@@ -659,29 +610,12 @@ report the first refused sample, and arming sleep must recheck the write index.
 time and visible server overruns before the preferred version. Keep the 32 ms request at first: 80 ms can delay
 scores, and a smaller one adds wakeups.
 
-## PERF-029 - The wake decision waits for samples it does not use
+## PERF-031 - Dense layers of the word classifiers
 
-Reported by always-on. Saves milliseconds.
-
-The last wake window ends at sample 1632, `FrontEnd` waits for 1760, and the listener for a complete 512-sample
-frame, so decisions come 10 or 26 ms after the last sample used. Drive the front end by absolute window starts,
-compute when the last needed sample is present, and map the result to its original decision frame. Both earlier ends
-fall in the same frame, so with ideal 32 ms packets this alone saves no wall time. It helps with partial or
-differently phased delivery. An early announcement needs handling of a gap, cancel or invalid sample in the rest of
-the frame. Keeping those milliseconds as lead-in for speech is a separate, riskier change, only if clipped onsets are
-shown.
-
-## PERF-031 - Every configured word is scored in every state
-
-Reported by always-on. Conditional: no gain with a wake word only. Scoring one word, `hey_jarvis`, takes 0.14 ms of
-one core per second of audio on plantasjen, so three words cost 0.28 ms more than one.
-
-All roles run dense classifiers whether idle or recording, and `Detector::push` stores and shifts a copy of the
-embeddings per word. Keep one mirrored ring for all words. Idle, score the wake word, and on the wake hop also the
-newest full submit and cancel windows to set their levels. While recording, score only the ending words, and seed the
-wake word on return. A held high must not fire. Skipping an inactive classifier can hide a failure that would have
-cleared its window, so score lazily only where finite results are assured, and eagerly for callers wanting every
-score. Packing the dense layers with the embedding kernel is the simpler local win.
+Try keeping a panel of outputs in registers in `wake/classifier.rs`, preserving addition order and supporting
+arbitrary layer widths. Compare `word_us` and the digest in `brokkr bench wake`. The whole classifier for
+`hey_jarvis` costs about 0.13 ms of one core per second of audio on plantasjen. Keep all roles observable on
+every hop, including failures and the refill after each failure.
 
 **Exact digital silence.** When a whole receptive field and classifier history are proven constant after PCM
 conversion, advance without running the networks until the input changes. Never by an energy threshold, and never for
@@ -699,14 +633,14 @@ fallback must stay as they are.
 
 # What the hunters would do first
 
-- *Encoder:* PERF-004, and PERF-002 on the Xeon, then what is left of PERF-001. The
+- *Encoder:* PERF-002 on the Xeon, then what is left of PERF-001. The
   preview encoder of PERF-005 is separate research.
-- *Decoder step:* PERF-004 for long windows, then the dense products of PERF-008 and PERF-009, PERF-010,
+- *Decoder step:* The dense products of PERF-008 and PERF-009, PERF-010,
   then PERF-011.
 - *Search:* PERF-013, PERF-014, PERF-015, in that order.
 - *Live:* PERF-017, PERF-020, PERF-021.
 - *Threads:* PERF-008, on the runtime of PERF-024.
-- *Always-on:* PERF-028, PERF-029, then PERF-031.
+- *Always-on:* PERF-028, then PERF-031.
 
 # How the hunters would judge a result
 

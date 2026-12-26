@@ -42,7 +42,7 @@ relative to `crates/`. A new constant has to be added by hand.
 | `DEFAULT.float_depth` | `256` | `roest-whisper/src/kernels/schedule.rs` | Columns of a float panel |
 | `DEFAULT.window_queries` | `24` | `roest-whisper/src/kernels/schedule.rs` | Queries in a tile of encoder attention. Taking 96 of them, 24 at a time, through each tile of keys and values before the next one saved at most 0.7% of the encoder on a Ryzen 5900X |
 | `DEFAULT.decoder_queries` | `24` | `roest-whisper/src/kernels/schedule.rs` | Queries in a tile of decoder attention |
-| `DEFAULT.value_positions` | `4 * LINE` | `roest-whisper/src/kernels/schedule.rs` | Values visited for all queries of the decoder before moving on, four cache lines |
+| `DEFAULT.value_positions` | `4 * LINE` | `roest-whisper/src/kernels/schedule.rs` | Text positions visited for all queries before moving on. Audio reads each value strip through the whole piece |
 | `DEFAULT.product_rows` | `12` | `roest-whisper/src/kernels/schedule.rs` | Rows of a product with intermediate values |
 | `DEFAULT.row_step` | `4` | `roest-whisper/src/kernels/schedule.rs` | Blocks of rows that threads share are multiples of this |
 | `DEFAULT.norm_rows` | `4` | `roest-whisper/src/kernels/schedule.rs` | Rows per normalization task |
@@ -54,11 +54,11 @@ relative to `crates/`. A new constant has to be added by hand.
 | `DEFAULT.loop_rows` | `592` | `roest-whisper/src/kernels/schedule.rs` | Most encoder positions that go through the products between two attentions before the next cancellation check, just under 12 seconds |
 | `DEFAULT.region_rows` | `256` | `roest-whisper/src/kernels/schedule.rs` | Decoder rows times layers between two cancellation checks. At least one layer |
 | `POSITIONS` | `64` | `roest-whisper/src/kernels/attention/encoder.rs` | Positions per tile in a window. Part of how a result is rounded |
-| `PIECES` | `3` | `roest-whisper/src/kernels/attention/decoder.rs` | Pieces of a text longer than `WHOLE`. Part of how a result is rounded |
-| `WHOLE` | `256` | `roest-whisper/src/kernels/attention/decoder.rs` | Positions of text that are not divided. Part of how a result is rounded |
-| `SPIN` | `Duration::from_millis(2)` | `roest-whisper/src/pool/loan.rs` | Idle time before a worker sleeps |
+| `PIECES` | `3` | `roest-whisper/src/kernels/attention/decoder.rs` | Pieces of a text or audio window longer than `WHOLE`. Part of how a result is rounded |
+| `WHOLE` | `256` | `roest-whisper/src/kernels/attention/decoder.rs` | Positions of text or audio that are not divided. Part of how a result is rounded |
+| `SPIN` | `Duration::from_micros(250)` | `roest-whisper/src/pool/loan.rs` | Idle time before a worker sleeps between loops or regions |
 | `SPIN_HARD` | `Duration::from_micros(50)` | `roest-whisper/src/pool/loan.rs` | Spinning before yielding or waiting on a condition variable |
-| `YIELD_AFTER_SPINS` | `4096` | `roest-whisper/src/pool/loan.rs` | Spins before yielding to a peer within a region, or while looking for a band to help with |
+| `PARK_AFTER_SPINS` | `4096` | `roest-whisper/src/pool/loan.rs` | Spins before sleeping on a phase start, a worker's acknowledgment or a search for a band to help |
 | `ALLOWANCE` | `Duration::from_secs(1)` | `roest-whisper/src/engine/turns.rs` | How long urgent work can compute ahead of the normal work that waits, before they share equally |
 | `GRACE` | `Duration::from_millis(1)` | `roest-whisper/src/engine/turns.rs` | How long normal work holds back while the caller of the last urgent stretch is asked |
 | `POLL` | `Duration::from_millis(10)` | `roest-whisper/src/engine/turns.rs` | How often a transcription that waits for its turn asks its caller whether to stop |
@@ -153,4 +153,4 @@ retry's stream.
 | Kernel level | Highest supported of scalar, AVX (also SSSE3 and SSE4.1) and AVX2 (also FMA). An unsupported explicit level fails at load. See `cpu.rs`. |
 | Threads | One per physical core when known, otherwise one per logical CPU, including the caller. Linux respects affinity and available parallelism. |
 | Encoder and decoder weights | Choose independently in `loader.rs`. Stored format widens f16. Expanding to f32 also bypasses q5_0 activation quantization and can change the result. |
-| Cross-attention cache | `kernels/key_values/audio.rs` defaults to f32. Bf16 rounds keys and values even on scalar kernels, where they still occupy f32 storage. |
+| Cross-attention cache | `kernels/key_values/audio.rs` defaults to f32. Vector kernels keep each head's keys and each value strip contiguous in time. Bf16 halves their storage but added invented words on dialect clips. Scalar kernels round too and still store f32. |

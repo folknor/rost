@@ -204,6 +204,34 @@ With both rules, and against the whole silence, the 46 recordings and the five N
 The three words more that medium missed are all in one dialect recording of 37 s, where each length gives another
 mix of missing and invented words. The scorer counts repeated words as invented.
 
+### When the only sound is a trace
+
+Keep traces when trimming a piece that already qualifies. Skip a piece whose whole frames are all clearly
+quiet, even with traces. This can lose soft words, but on their own these pieces produced more wrong words
+than they recovered. Both models also wrote text on every room sound control that passed the proposed rule.
+
+On 26 December 2026 on the Ryzen 5900X, working tree based on a2438a4, a local trial in the scorer used 41
+recordings from the two standard sets shorter than 28 s with at least eight frames of room sound. Turn down
+the whole recording by 15 to 55 dB in steps of two. Mix back its longest quiet stretch from `Quiet::find`,
+repeated forwards and backwards, with gain `sqrt(1 - g*g)` for speech gain `g`. Take the first mix per
+recording whose peak Silero score reaches 0.1 but stays below 0.35. This gave 37 clips. For controls,
+play the room sound alone for the same duration and apply the same score limits. Seven passed.
+
+The keys gave 567 missing words for empty text. Below are **wrong / missing / invented** with beam 5
+and cleaning. For the end, use the whole-file driver with speech threshold 0.2 so quiet ends at 0.1,
+keeping the usual 37 frames after the last trace. For a cut, decode the full clip to test leaving the
+silence intact. These are simulations with attenuated speech and a fresh detector per clip. They do
+not measure natural whispers or the detector state carried across a real cut.
+
+| Model | Trimmed end | Full clip |
+|---|---:|---:|
+| Small | 113 / 425 / 2 | 114 / 404 / 1 |
+| Medium | 106 / 401 / 0 | 152 / 339 / 10 |
+
+Even requiring seven trace frames, one more than any control had, left 30 clips with 411 missing words
+for empty text. Trimming the end gave 91 / 295 / 2 with small and 84 / 272 / 0 with medium. A substitution
+costs as little as an omission in this score, but puts a wrong word into the focused window.
+
 ### Cost on a short dictation
 
 On the same engine and host, use `brokkr bench --iterations 1 encode` and
@@ -330,8 +358,13 @@ segment gets the whole span regardless of why the search stopped.
 The last segment must leave less than three seconds. Require a score of
 at least -0.5 and at most 20 letters and digits per second.
 
-Count two `Work::recovery_halves` when both parts decode, even if the
-replacement is rejected. If the paired decode fails for any reason, keep the
+Judge each part as soon as its winning search is final. If it fails these
+tests, keep the original and stop the other part before the next model pass.
+Count two `Work::recovery_halves` even then, since both parts were encoded,
+projected and given their prompts. Count fallback searches started on either
+side up to that decision, even if unfinished.
+
+If the paired decode encounters an error, keep the
 original and increment `Work::recovery_failures`. `WindowReport::recovery`
 says which half and why, or only the kind of an unexpected error. Neither half nor its fallback
 searches count in that case, even if one finished. Cancellation still

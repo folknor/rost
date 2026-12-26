@@ -74,3 +74,13 @@ a loss of balance between threads, shows only in `transcribe` and `live`, where 
 
 *Hold it with* a kernel case over a vocabulary of 51,865 tokens, with five rows after words and with one row.
 `Vocab::scripted`, which could make one, is for tests only today.
+
+## HYG-076 - No kernel case times the encoder's projection into heads together with attention
+
+Encoder. In `W/bench/kernel.rs`, `attention-encoder-v2` fills `WindowHeads` before timing starts.
+The encoder's product writes directly into those tiles. A layout that makes attention faster can
+cost more to write, and the first cost shows in this case while the second shows only in larger
+runs such as `encode`, alongside the other products, spectrogram and audio cache.
+
+*Hold it with* a separate case from the input of the query, key and value projection through
+attention, using the encoder's band writers. Keep the existing case to time the read side alone.

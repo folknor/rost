@@ -46,6 +46,34 @@ On bygg on 21 December 2026, `attention-audio-small-beam5-f32` with avx2 on one 
 and 64.5 s at fdfbecc, 62.2 and 62.6 s at 3814a50, with the same output. Brokkr invocation
 `3bf6a66d511c480ab431f6d647d8f57f`.
 
+On plantasjen, Ryzen 5900X, 26 December 2026. The vector audio cache now keeps a head's key panels
+together and each of its value strips contiguous across time. At 1500 positions, padded to 1504,
+small has 105.75 MiB of f32 data and medium 282 MiB. Bf16 halves those sizes. One medium projection
+now hands out 384 heads, where it used to build 36,096 borrowed parts every window.
+
+Mean milliseconds per step for cross-attention alone. Native dev builds of `rost-bench kernel` under
+`brokkr lock run`, `attention-audio-medium-beam{1,5}-{f32,bf16}`, 12 threads, count 35 per thread,
+420 steps per cell, new layout first. Both builds were from the working tree based on a2438a4.
+Worker waiting also
+changed between builds, so the difference cannot all be attributed to layout. The AVX rows select
+the AVX kernels on the Ryzen. They say nothing about Xeon timings.
+
+| Kernels and beams | f32 before | f32 after | bf16 before | bf16 after |
+|---|---|---|---|---|
+| AVX2, 5 | 7.09 | 6.27 | 3.51 | 2.96 |
+| AVX2, 1 | 6.80 | 5.92 | 3.18 | 2.63 |
+| AVX, 5 | 7.05 | 6.05 | 3.48 | 2.72 |
+| AVX, 1 | 6.94 | 5.90 | 3.09 | 2.69 |
+
+All eight output digests matched across layouts within the same precision and instruction set.
+The sums still visit every position in order within each of the same three pieces.
+
+On an earlier build with the new layout, `rost-bench score --clean --live` with both q5_0 models,
+beam 5, margin 100 and fallback on, gave the same counts in both precisions on two sets of 22 clips
+and the five benchmark clips. On four dialect clips the counts of wrong, missing and invented words
+were 28, 5, 3 with f32 and 28, 5, 6 with bf16 for small. For medium they were 25, 7, 4 and 26, 4, 6.
+The extra invented words in both models are why f32 stays the default.
+
 ## Encoder products in bands
 
 On plantasjen, a Ryzen 5900X, on 26 December 2026, 12 threads, native code, q5_0 weights, `brokkr bench encode`. Before
@@ -179,6 +207,22 @@ check from the urgent allowance.
 The long one takes longer beside urgent checks also because more checks fit in. Checks that are not urgent take 0.26 and
 0.96 s, longer than before, since the two now alternate strictly. A transcription that has the engine to itself takes as long as before: 0.839 against 0.844 s
 with small and 2.67 against 2.69 with medium, interleaved.
+
+## Waiting in the thread pool
+
+On plantasjen, a Ryzen 5900X, 26 December 2026. An isolated optimized build of the pool from
+a2438a4, then with bounded waits, 12 threads. Three repetitions in one process per build.
+CPU time sums all threads, in ticks of 10 ms from `/proc/self/stat`.
+
+| Work | Before | Bounded waits |
+|---|---|---|
+| Owner sleeps 200 ms between two phases, CPU seconds | 2.20 to 2.21 | 0 to 0.01 |
+| 100 regions of one phase, 3 ms asleep after each, CPU seconds | 2.21 | 0.28 to 0.30 |
+| 100000 consecutive phases in one region, elapsed ms | 68 to 69 | 62 to 63 |
+
+Each phase gave each thread its index to pass to `black_box`. This measures polling and
+coordination alone. The short phases give no estimate of transcription speed or the cost
+of waking workers between real decoder steps.
 
 ## Against whisper.cpp
 
