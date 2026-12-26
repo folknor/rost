@@ -22,6 +22,7 @@ mod output;
 mod playback;
 mod pulse;
 mod signals;
+mod sink;
 mod stt;
 mod vad;
 mod wakeword;
@@ -45,7 +46,27 @@ mod report {
         write(format_args!("{message}\n"));
     }
 
+    #[cfg(test)]
+    thread_local! {
+        static CAPTURE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capture(draw: impl FnOnce()) -> String {
+        CAPTURE.set(Some(String::new()));
+        draw();
+        CAPTURE.take().expect("captured stdout")
+    }
+
     pub(super) fn write(message: std::fmt::Arguments<'_>) {
+        #[cfg(test)]
+        if CAPTURE.with_borrow_mut(|out| {
+            use std::fmt::Write;
+            out.as_mut()
+                .is_some_and(|text| text.write_fmt(message).is_ok())
+        }) {
+            return;
+        }
         if !failed()
             && let Err(error) = send(&mut io::stdout().lock(), message)
         {
@@ -141,7 +162,7 @@ enum Command {
     /// Print the text of a WAV file, all of it as one dictation without a wake word
     Transcribe {
         /// A 16 kHz mono WAV file with 16 bits per sample. `ROST_DUMP_WAV=dump.wav rost`
-        /// records all microphone audio, including cancelled speech, to a new file
+        /// records even cancelled speech. Gaps are unmarked and replay can differ.
         path: PathBuf,
     },
     /// Print how sure the wake word detection is through a WAV file
@@ -171,7 +192,7 @@ enum Command {
     },
 }
 
-fn init_tracing(default: &str) -> Result<()> {
+fn init_tracing(default: &str, microphone: bool) -> Result<Option<sink::Sink<Vec<u8>>>> {
     use std::io::Write;
     use tracing_subscriber::EnvFilter;
     let filter = match env::var("RUST_LOG") {
@@ -187,12 +208,17 @@ fn init_tracing(default: &str) -> Result<()> {
         },
         None => EnvFilter::new(default),
     };
-    tracing_subscriber::fmt()
+    let subscriber = tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .log_internal_errors(false)
-        .init();
-    Ok(())
+        .log_internal_errors(false);
+    if microphone {
+        let log = sink::log().context("Failed to start the log thread")?;
+        subscriber.with_writer(log.writer()).init();
+        Ok(Some(log))
+    } else {
+        subscriber.with_writer(std::io::stderr).init();
+        Ok(None)
+    }
 }
 
 /// Exit status for the binary. Clap uses 0 for help and version, 2 for
@@ -231,7 +257,8 @@ fn execute(cli: Cli) -> Result<()> {
     let stop = Stop::new(Arc::default());
     signals::install(&stop)?;
     let quiet = matches!(cli.command, Some(Command::LiveTest { quiet: true }));
-    init_tracing(if quiet { "warn" } else { "info" })?;
+    let microphone = matches!(cli.command, None | Some(Command::LiveTest { .. }));
+    let _log = init_tracing(if quiet { "warn" } else { "info" }, microphone)?;
 
     if matches!(cli.command, Some(Command::Devices)) {
         for device in devices::list_devices()? {
@@ -263,7 +290,7 @@ fn execute(cli: Cli) -> Result<()> {
 /// The listener says when the wake word can be heard, not this.
 fn capture(
     input: config::DeviceChoice,
-    mut dictation: roest::live::Dictation,
+    mut dictation: microphone::Driver,
     shutdown: &AtomicBool,
     dump: Option<PathBuf>,
 ) -> Result<()> {

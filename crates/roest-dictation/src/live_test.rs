@@ -11,8 +11,9 @@ use std::ops::Range;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use roest::live::{DictationId, Dropped, Kept, Snapshot, Update};
+use roest::live::{Dropped, Kept, Snapshot};
 
+use crate::commands::Presentation;
 use crate::config::Config;
 use crate::report::line as say;
 use crate::stt::GAP_MARK;
@@ -38,7 +39,14 @@ struct Display {
     rows: usize,
 }
 
+/// Tests must not depend on the terminal they run in.
+#[cfg(test)]
+fn terminal_size() -> (usize, usize) {
+    (80, 24)
+}
+
 /// Columns and rows of the terminal on stdout, 80 and 24 if it is not a terminal.
+#[cfg(not(test))]
 fn terminal_size() -> (usize, usize) {
     let mut size = libc::winsize {
         ws_row: 0,
@@ -198,7 +206,7 @@ impl Display {
 #[derive(Default)]
 struct Screen {
     display: Option<(u64, Display)>,
-    ended: HashMap<DictationId, Instant>,
+    ended: HashMap<u64, Instant>,
 }
 
 impl Screen {
@@ -213,80 +221,83 @@ impl Screen {
         self.active(id)?;
         self.display.take().map(|(_, d)| d)
     }
+}
 
-    fn handle(&mut self, update: Update) {
-        match update {
-            Update::Started { id } => {
-                say(format_args!(
-                    "{GREEN}{ON} REC{RESET}  dictation {id}, speak now"
-                ));
-                self.display = Some((id.get(), Display::new()));
-            }
-            Update::Text { id, view } => {
-                if let Some(d) = self.active(id.get()) {
-                    d.show(&view);
-                }
-            }
-            Update::Cut { id, forced, .. } => {
-                let Some(d) = self.active(id.get()) else {
-                    return;
-                };
-                let how = crate::commands::cut(forced);
+impl Presentation for Screen {
+    fn started(&mut self, id: u64) {
+        say(format_args!(
+            "{GREEN}{ON} REC{RESET}  dictation {id}, speak now"
+        ));
+        self.display = Some((id, Display::new()));
+    }
+
+    fn text(&mut self, id: u64, view: &Snapshot) {
+        if let Some(d) = self.active(id) {
+            d.show(view);
+        }
+    }
+
+    fn cut(&mut self, id: u64, _end: usize, forced: bool) {
+        let Some(d) = self.active(id) else {
+            return;
+        };
+        let how = crate::commands::cut(forced);
+        d.release();
+        say(format_args!("{DIM}  (listener cut {how}){RESET}"));
+    }
+
+    fn ended(&mut self, id: u64, reason: Kept) {
+        self.ended.insert(id, Instant::now());
+        if let Some(d) = self.take_active(id) {
+            end(d, Ok((id, reason)));
+        }
+    }
+
+    fn abandoned(&mut self, id: u64, reason: Dropped) {
+        self.ended.remove(&id);
+        if let Some(d) = self.take_active(id) {
+            end(d, Err(reason));
+        } else {
+            if let Some((_, d)) = &mut self.display {
                 d.release();
-                say(format_args!("{DIM}  (listener cut {how}){RESET}"));
             }
-            Update::Ended { id, reason } => {
-                self.ended.insert(id, Instant::now());
-                if let Some(d) = self.take_active(id.get()) {
-                    end(d, Ok((id, reason)));
-                }
+            say(format_args!(
+                "{RED}{CROSS} dictation {id} abandoned: {reason}{RESET}"
+            ));
+            if let Some((_, d)) = &mut self.display {
+                d.redraw();
             }
-            Update::Abandoned { id, reason } => {
-                self.ended.remove(&id);
-                if let Some(d) = self.take_active(id.get()) {
-                    end(d, Err(reason));
-                } else {
-                    if let Some((_, d)) = &mut self.display {
-                        d.release();
-                    }
-                    say(format_args!(
-                        "{RED}{CROSS} dictation {id} abandoned: {reason}{RESET}"
-                    ));
-                    if let Some((_, d)) = &mut self.display {
-                        d.redraw();
-                    }
-                }
+        }
+    }
+
+    fn done(&mut self, id: u64, text: &roest::transcribe::FinalText, shown: Option<&Snapshot>) {
+        let typed = crate::commands::to_type(text)
+            .map_or_else(|| "(nothing to type)".to_owned(), |line| printable(&line));
+        let wait = self
+            .ended
+            .remove(&id)
+            .map_or(0.0, |when| when.elapsed().as_secs_f32());
+        if let Some((_, d)) = &mut self.display {
+            d.release();
+        }
+        crate::stt::log_failures(id, text);
+        say(format_args!(
+            "{YELLOW}{BELL}ding{RESET} {DIM}(final in {wait:.2}s){RESET} dictation {id}\n{ENTER}  {typed}"
+        ));
+        // The live text the final replaced, where they differ.
+        if let Some(shown) = shown {
+            let live = printable(&joined(
+                &shown.committed_with(GAP_MARK),
+                &shown.tentative_with(GAP_MARK),
+            ));
+            if live != typed {
+                say(format_args!("{DIM}   live: {live}{RESET}"));
             }
-            Update::Done { id, text, shown } => {
-                let typed = crate::commands::to_type(&text)
-                    .map_or_else(|| "(nothing to type)".to_owned(), |line| printable(&line));
-                let wait = self
-                    .ended
-                    .remove(&id)
-                    .map_or(0.0, |when| when.elapsed().as_secs_f32());
-                if let Some((_, d)) = &mut self.display {
-                    d.release();
-                }
-                crate::stt::log_failures(id.get(), &text);
-                say(format_args!(
-                    "{YELLOW}{BELL}ding{RESET} {DIM}(final in {wait:.2}s){RESET} dictation {id}\n{ENTER}  {typed}"
-                ));
-                // The live text the final replaced, where they differ.
-                if let Some(shown) = shown {
-                    let live = printable(&joined(
-                        &shown.committed_with(GAP_MARK),
-                        &shown.tentative_with(GAP_MARK),
-                    ));
-                    if live != typed {
-                        say(format_args!("{DIM}   live: {live}{RESET}"));
-                    }
-                }
-                say(format_args!(""));
-                // The dictation going on, if any, below the final of the earlier one.
-                if let Some((_, d)) = &mut self.display {
-                    d.redraw();
-                }
-            }
+        }
+        say(format_args!(""));
+        // The dictation going on, if any, below the final of the earlier one.
+        if let Some((_, d)) = &mut self.display {
+            d.redraw();
         }
     }
 }
@@ -303,12 +314,12 @@ pub fn run(config: &Config, stop: &crate::Stop) -> Result<()> {
     let word = listen.words.wake.model.clone();
     let stt = config.stt()?;
     let input = config.audio()?.input_device.clone();
-    // From the driver's thread, straight to the screen. The first score comes about two
-    // seconds after a start or a loss, and a loss has ended the dictation being drawn.
+    // Readiness is a state. The display can miss repeated announcements
+    // while it is blocked, but the driver must never wait for stdout.
+    let ready = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let announced = std::sync::Arc::clone(&ready);
     let listener = crate::listener::new(&listen, move || {
-        say(format_args!(
-            "{DIM}{OFF} waiting for the wake word ({word}){RESET}"
-        ));
+        announced.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     })?;
     crate::report::stop_on_failure(stop);
     let shutdown = &stop.shutdown;
@@ -324,8 +335,27 @@ pub fn run(config: &Config, stop: &crate::Stop) -> Result<()> {
         .spawn(move || {
             let _stop_on_panic = stop;
             let mut screen = Screen::default();
-            for update in &updates {
-                screen.handle(update);
+            loop {
+                use std::sync::mpsc::RecvTimeoutError;
+                let update = updates.recv_timeout(std::time::Duration::from_millis(50));
+                // A blocked screen may still have to process the ending
+                // that preceded this announcement. Leave it pending.
+                if screen.display.is_none() {
+                    let count = ready.swap(0, std::sync::atomic::Ordering::Relaxed);
+                    if count > 1 {
+                        tracing::warn!(skipped = count - 1, "Repeated wake readiness notices");
+                    }
+                    if count > 0 {
+                        say(format_args!(
+                            "{DIM}{OFF} waiting for the wake word ({word}){RESET}"
+                        ));
+                    }
+                }
+                match update {
+                    Ok(update) => screen.handle(&update),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
             }
             if let Some((_, mut d)) = screen.display {
                 d.release();
@@ -342,7 +372,7 @@ pub fn run(config: &Config, stop: &crate::Stop) -> Result<()> {
 /// Ring, or say why nothing is typed. The final text and its "enter" come
 /// later, when the text is all there. Even a submit word can come from
 /// the last partial frame of a lost microphone.
-fn end(mut d: Display, ended: Result<(DictationId, Kept), Dropped>) {
+fn end(mut d: Display, ended: Result<(u64, Kept), Dropped>) {
     d.release();
     match ended {
         Ok((dictation_id, reason)) => {
@@ -362,16 +392,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn older_abandonment_preserves_newer_preview() {
-        let mut screen = Screen {
-            display: Some((1, Display::new())),
-            ..Screen::default()
-        };
-        assert!(screen.take_active(1).is_some());
-        screen.display = Some((2, Display::new()));
-        assert!(screen.take_active(1).is_none());
-        assert!(screen.active(1).is_none());
-        assert!(screen.active(2).is_some());
+    fn earlier_results_redraw_the_newest_preview_in_order() {
+        let mut screen = Screen::default();
+        let output = crate::report::capture(|| crate::commands::overlap(&mut screen));
+        let mut rest = output.as_str();
+        for marker in [
+            "dictation 1, speak now",
+            "draft",
+            "listener cut in a pause",
+            "dictation 1 stopped",
+            "dictation 2, speak now",
+            "dictation 2 stopped",
+            "dictation 3, speak now",
+            "latest",
+            "dictation 1\n",
+            "first",
+            "live: draft",
+            "latest",
+            "dictation 2 abandoned: cancelled",
+            "latest",
+            "dictation 3 stopped",
+            "dictation 3\n",
+            "latest",
+        ] {
+            rest = rest
+                .split_once(marker)
+                .unwrap_or_else(|| panic!("{marker}: {output:?}"))
+                .1;
+        }
+        assert_eq!(output.matches(ENTER).count(), 2);
+        assert_eq!(output.matches("live: ").count(), 1);
+        assert!(screen.ended.is_empty());
+        assert!(screen.display.is_none());
     }
 
     #[test]

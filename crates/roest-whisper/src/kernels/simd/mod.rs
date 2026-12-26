@@ -79,24 +79,31 @@ mod x86;
 /// is compiled for the instructions of any CPU and calls every single operation. The result is right
 /// but takes many times as long, and a build with `target-cpu=native` does not show it.
 macro_rules! entry {
+    (@dispatch $isa:ident $signature:tt
+        $($(#[$doc:meta])* $level:ident $name:ident [$($feature:tt),+],)+
+    ) => {
+        match $isa {
+            $(
+                $crate::cpu::VectorIsa::$level(proof) =>
+                    entry!(@call proof $level $name [$($feature),+] $signature),
+            )+
+        }
+    };
+    (@call $proof:ident $level:ident $kernel:ident [$($feature:tt),+]
+        [$body:ident($($arg:ident: $type:ty),*) $(-> $out:ty)?]
+    ) => {{
+        $(#[target_feature(enable = $feature)])+
+        fn $kernel(s: $crate::cpu::$level, $($arg: $type),*) $(-> $out)? {
+            $body(s, $($arg),*)
+        }
+        // SAFETY: the proof requires every feature enabled on this entry.
+        unsafe { $kernel($proof, $($arg),*) }
+    }};
     ($(#[$doc:meta])* $name:ident => $body:ident($($arg:ident: $type:ty),*) $(-> $out:ty)?) => {
         $(#[$doc])*
         #[cfg(target_arch = "x86_64")]
         pub fn $name(isa: $crate::kernels::isa::VectorIsa, $($arg: $type),*) $(-> $out)? {
-            #[target_feature(enable = "avx,ssse3,sse4.1")]
-            fn avx(s: $crate::kernels::isa::Avx, $($arg: $type),*) $(-> $out)? {
-                $body(s, $($arg),*)
-            }
-            #[target_feature(enable = "avx2,fma")]
-            fn avx2(s: $crate::kernels::isa::Avx2, $($arg: $type),*) $(-> $out)? {
-                $body(s, $($arg),*)
-            }
-            match isa {
-                // SAFETY: each token proves the target features of its entry.
-                $crate::kernels::isa::VectorIsa::Avx(s) => unsafe { avx(s, $($arg),*) },
-                // SAFETY: this token proves AVX2 and FMA.
-                $crate::kernels::isa::VectorIsa::Avx2(s) => unsafe { avx2(s, $($arg),*) },
-            }
+            $crate::cpu::vector_levels!(entry @dispatch isa [$body($($arg: $type),*) $(-> $out)?])
         }
 
         $(#[$doc])*

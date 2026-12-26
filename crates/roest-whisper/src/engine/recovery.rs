@@ -5,7 +5,7 @@
 use std::ops::Range;
 
 use super::pause::Power;
-use crate::decoding::{DecodedWindow, Window};
+use crate::decoding::{DecodedWindow, PairError, Window};
 use crate::error::{Error, Result};
 use crate::report::WindowSegment;
 use crate::transcript::{fits_speech_rate, join, letters};
@@ -71,15 +71,16 @@ impl Split {
     pub fn settle(
         self,
         decoded: &mut DecodedWindow,
-        halves: Result<[DecodedWindow; 2]>,
+        halves: Result<[DecodedWindow; 2], PairError>,
     ) -> Result<()> {
         decoded.report.recovery = match halves {
             Ok([left, right]) => {
                 decoded.report.fallbacks += left.report.fallbacks + right.report.fallbacks;
                 self.replace(&mut decoded.segments, left, right)
             }
-            Err(Error::Cancelled) => return Err(Error::Cancelled),
-            Err(_) => Recovery::DecodeFailed,
+            Err(PairError::Shared(error)) => unexpected(&error)?,
+            Err(PairError::Left(error)) => failure(false, &error)?,
+            Err(PairError::Right(error)) => failure(true, &error)?,
         };
         Ok(())
     }
@@ -101,6 +102,65 @@ impl Split {
         }
         outcome
     }
+}
+
+/// The original text is already there, so an extra attempt that goes wrong must
+/// never cost it. Only a caller who asked to stop gets an error.
+fn failure(right_half: bool, error: &Error) -> Result<Recovery> {
+    Ok(match *error {
+        Error::NonFiniteAudio => Recovery::EncodingFailed { right_half },
+        Error::NonFiniteProjection => Recovery::ProjectionFailed { right_half },
+        Error::NoSpeechScores { window_start } => Recovery::NoSpeechFailed {
+            right_half,
+            window_start,
+        },
+        Error::Scores {
+            window_start,
+            step,
+            row,
+        } => Recovery::RankingFailed {
+            right_half,
+            window_start,
+            step,
+            row,
+        },
+        Error::SamplingScores {
+            window_start,
+            step,
+            row,
+            attempt,
+            temperature,
+        } => Recovery::SamplingFailed {
+            right_half,
+            window_start,
+            step,
+            row,
+            attempt,
+            temperature,
+        },
+        Error::Cancelled
+        | Error::Io { .. }
+        | Error::ModelFile { .. }
+        | Error::UnknownLanguage(_)
+        | Error::Options(_)
+        | Error::Threads { .. } => return unexpected(error),
+    })
+}
+
+/// What should not happen this late. The report is `Copy`, so it can only name the kind.
+fn unexpected(error: &Error) -> Result<Recovery> {
+    let cause = match error {
+        Error::Cancelled => return Err(Error::Cancelled),
+        Error::NonFiniteAudio
+        | Error::NonFiniteProjection
+        | Error::NoSpeechScores { .. }
+        | Error::Scores { .. }
+        | Error::SamplingScores { .. } => "scores",
+        Error::Io { .. } | Error::ModelFile { .. } => "model file",
+        Error::UnknownLanguage(_) | Error::Options(_) => "options",
+        Error::Threads { .. } => "threads",
+    };
+    Ok(Recovery::Unexpected { cause })
 }
 
 /// A full advance alone is insufficient. An unclosed first segment gets the

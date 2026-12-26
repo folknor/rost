@@ -41,42 +41,21 @@ Keep independent wire and format fixtures literal. Format messages and incidenta
 cannot show a wrong rate or stereo, so offer a checked input at the boundary.
 *Hold it with* const assertions, a text rule for literals in production, and a cross-crate test with the real detector frame.
 
-## HYG-002 - Piece length, margins and preview limits
-
-Search, live, program, files. `CONTEXT_MARGIN` in `R/transcribe/policy.rs` sets `LONGEST_CLIP`, `PIECE_FRAMES` and also the default preview
-margin in `R/live/dictation.rs`, which calls itself independent: changing the final default moves previews and cuts. In
-`R/segmentation.rs` 10 s is 312 frames both as the shortest piece and the longest preview, 2 s is 62 both as head start and longest
-command, 6 s rounds up and 8 s down. Only two of the orderings are asserted. A bad retune of the others can panic or stop previews. Pause
-length 3 is spelled there and in `R/vad/policy/cut.rs`. 28 s is repeated in readmes and references.
-
-Give a resolved policy with units, rounding and separate defaults for previews. *Hold it with* const assertions on the orderings,
-tests one frame each side, and a fallible constructor for overrides.
-
 ## HYG-004 - Nobody can list the tunables
 
 All scopes. `reference/tunables.md` and `reference/whisper-tunables.md` are the index, but leave out:
 
-- Engine: kernel tile and block sizes, weight, cache and instruction choices, prompt budget, retry stream, search order, most recovery
+- Engine: kernel tile and block sizes, weight, cache and instruction choices, retry stream, search order, most recovery
   settings, loader limits, the spin batch of 32.
-- Live: the preview constants in `R/segmentation.rs`, preview defaults, feed chunk and polling, capture queue.
+- Live: feed chunk and waiting, capture queue.
 - Listening: server discovery and version, every sound server limit and buffer, first-audio and idle limits, reopen wait, sample headroom,
   attempt and fault limits, quiet margin, clip grouping, warm-up.
 - Program: diagnostic window, probe cutoffs, synthetic probe, playback limits, fallback screen width.
 - Bench: anything beyond `bench.toml`. Experiments in `B/cli.rs`, `B/score/run.rs` and `B/windows.rs` have no list.
 
-The kernel schedule, the loader's budget and the microphone retry have since been added. Separate format facts, resource limits and quality choices.
+The kernel schedule, the loader's budget, the microphone retry, the preview constants and the log and dump queues have since been added. Separate format facts, resource limits and quality choices.
 *Hold it with* a test that compares names and values in the tables to the code, or generates them. No check can tell whether a new literal is a
 policy or a rationale still holds.
-
-## HYG-008 - Instruction sets are listed by hand in several places
-
-Encoder, threads, files, tooling. `W/cpu.rs` and `entry!` in `K/simd/mod.rs` spell the same features, since attributes need literals. `KernelLevel::ALL`,
-`Isa::all` and the macro list the levels separately, and `B/transcribe.rs` spells Avx and Avx2 and checks nothing on scalar. A missing level could
-leave detection and tests blind. Helpers in `K/simd/x86.rs` take no proof value and are safe to call in that module, and a missed inline loses speed silently.
-
-Level names are lowercase in `W/cpu.rs`, historical capitals in `B/report.rs`, and matched as log text by `.github/transcribe.sh`. Each workflow sets
-`ROST_TEST_KERNEL_LEVEL`, and three repeat the value as a script argument. Without the variable the check is off. *Hold it with* one macro that
-generates checks and attributes, one workflow value for both uses, and a rule keeping both mechanisms in their files.
 
 ## HYG-010 - Model geometry spelled where it is used
 
@@ -89,48 +68,7 @@ would hide a mismatch.
 Derive from one description each, and give each destination its layer and head. *Hold it with* const assertions, sentinels per role, and
 independent expected values in tests.
 
-## HYG-011 - Dictation settings are rebuilt in the program, the bench and the documents
-
-Search, live, program, files, tooling. `R/transcribe/policy.rs` owns the defaults and the program follows it. `bench.toml` must repeat them, since Brokkr
-reads it before building, and tests compare beam, margin, fallback and preview values. Not compared: score's literal fallback and cache, engine
-weight and cache defaults, language, numeric limits (u16 margins against usize) and readme examples. The policy inherits timing, thresholds and repetition
-stop from the engine, so an engine change changes dictation silently. The bench never uses configured vocabulary, language or VAD threshold.
-
-Offer one resolved dictation profile that every consumer builds from. *Hold it with* a snapshot of every effective field and default-equality tests
-for each entry point.
-
-## HYG-012 - The word list becomes different prompts
-
-Search, program, files, tooling. `A/config.rs` trims and checks entries, and `A/stt.rs` joins them with commas and always adds a period, so an entry with its
-own ending gets two. `Prompt::new` trims a raw text, and `prompt` in `W/decoding/plan.rs` adds a space. The bench passes raw text, and its `words` prompt
-has no final period. The readme's account of a list that does not fit is not what the refusal does. The limit is checked only after the whole text
-is tokenized. Expose one tested conversion, and bound the bytes first. *Hold it with* a test on the resulting tokens for each entry point.
-
-## HYG-023 - The same line is written in several places
-
-Always-on, program, live. The shared lines now have one owner. What remains is a test: no test runs a whole sequence of events with overlapping dictations through the
-commands and checks what is shown.
-
 # Output, logging and errors
-
-## HYG-025 - Log levels and missing context
-
-Live, always-on, program, search, tooling. Speech detection reports every three seconds at info, wake words at debug. A dead worker and a slow consumer are logged as info,
-like an ordinary cancel. A lost chunk warns once per chunk, although the driver joins the gap. Each connection logs at info, also for each chime. Typing
-failures carry the dictation number only in an info span, so it can vanish at warn. Notes from the cleaner have no dictation, piece, phase or
-warm-up mark. Failed previews and diagnostics are off by default. The load line lacks effective frames and why a thread count was
-chosen. Whole `WindowReport`s are dumped in one line.
-
-Define levels by effect, log allowed fields, and summarize repeats with a count and recovery. *Hold it with* captured-log tests for sequences.
-Whether a line is useful needs a person.
-
-## HYG-028 - The reason for a failure is lost on the way
-
-Decoder step, encoder, search, live, threads, files, tooling. `Split::settle` turns every error but cancel into `DecodeFailed`. Score errors say window, depth and row, but not
-operation, temperature or that rows were renumbered. A preview error becomes `None`, a job `Failed`. A failed retry exists only as a callback, which the bench
-discards. Bench errors leave out the pass. In `Owner::schedule` and the typing handoff, a failed send is ignored.
-
-Carry a small typed cause with stage, half and attempt, without text. *Hold it with* an exhaustive match on error kinds and tests of a failure in each half.
 
 ## HYG-030 - Panics on input a caller controls
 
@@ -148,18 +86,13 @@ clips for wake, is a fault for VAD and reaches Whisper, and a replay hears ordin
 Check once at capture and at the public entrance, with a stated headroom. *Hold it with* a type for checked audio and one table of values through every
 consumer.
 
-## HYG-038 - What reading a file through the driver does not say
-
-Live, search, tooling, program, files. `Dictation::run` is now the one runner, and `B/live/clock.rs` keeps its own loop because it keeps time. What remains: faults in speech
-detection are dropped without a word in whole-file mode, and `feed` polls each millisecond and does not say how much it took.
-
 # What the code should have been handed
 
 ## HYG-040 - Clocks and waits read directly
 
 Always-on, program, threads, live, tooling. The watchdog, sound phases, typing limit, live-test, the driver's worker and the bench read `Instant` or sleep themselves. Capture
 needs `CLOCK_BOOTTIME`, and finds out only after opening. The pool's waits cannot be set, so tests wait on the scheduler. Live-test times events when
-it reads them. The bench replay can block its own observer in `feed`, waits forever at the end, and accepts a slowdown that overflows. Pass a clock and
+it reads them. The bench replay can block its own observer in `feed`, and accepts a slowdown that overflows. Pass a clock and
 wait policy. *Hold it with* a text rule on `Instant::now` and `sleep` outside named files.
 
 # Shared state and order of calls
@@ -210,14 +143,12 @@ Live, always-on, program, threads. The program now has one stop handle that sets
 driver's drop, its owner and a panicking worker, and setting it wakes nobody. Sharing it between drivers lets one stop the other. Separate the reason from a stop handle that
 wakes. *Hold it with* a type whose only operation sets and wakes.
 
-# Growth and memory
-
 # Personal data
 
 ## HYG-053 - Types with dictated text can be printed by accident
 
 All scopes but tooling. `Transcript`, `Segment`, `Update`, `Snapshot`, `FinalText`, `Prompt`, `Policy`, `SttConfig`, drafts, token lists, caches, audio buffers and sound messages derive `Debug`.
-Nobody logs them today: ordinary logs have counts and lengths only. One new field in `WindowReport` would change that. Dropping memory does not erase it.
+Nobody logs them today: ordinary logs have counts and lengths only, and `WindowReport` is logged field by field. Dropping memory does not erase it.
 Redact `Debug` and log allowed fields. *Hold it with* a marker text through success, failure and cancel, searched for in all output.
 
 # Code nobody needs
@@ -257,8 +188,8 @@ sources.
 
 ## HYG-062 - Tests that pass without testing
 
-Always-on, tooling, files, decoder step, program. Wake and Silero tests succeed when models are missing, with a hidden message, even when asked for by name. The Whisper loader tests fail instead, and no workflow runs them. The
-counting test checks nothing on scalar. Golden comparisons accept short, long or repeated rows. Two helpers resolve the model folder by themselves, and STT has no
+Always-on, tooling, files, decoder step, program. Wake and Silero tests succeed when models are missing, with a hidden message, even when asked for by name. The Whisper loader tests fail instead, and no workflow runs them.
+Golden comparisons accept short, long or repeated rows. Two helpers resolve the model folder by themselves, and STT has no
 override. Text rules cover four files. Make selected fixtures required, with one resolver per crate. *Hold it with* a count of cases that ran and a wider text rule.
 
 ## HYG-063 - Tests that depend on time, luck or the desk
@@ -274,7 +205,3 @@ Encoder, decoder step, threads, live, files, tooling. The same random stream is 
 uses the real dequantizer and spectrogram, though it says it shares nothing. `assert_close` fails on all-zero results and lets large values hide small errors. Tests of
 kernels run mostly on the best level found. `Box::leak` keeps each test decoder. Six of 25 bench kernels are run by the test named "every kernel". Share the
 stream, keep oracles independent, and run each level. *Hold it with* golden bits and tests over all variants.
-
-## HYG-068 - Rules that miss part of what they protect
-
-Tooling, files, live. What remains: the published program leaves out the test sounds, so its unpacked tests compile, but the test of sound formats would fail if run.

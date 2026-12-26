@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use roest::live::{Decoders, PreviewPolicy};
 use roest::transcribe::FinalText;
 use roest::vad::{Frames, Silero};
@@ -153,8 +153,9 @@ pub fn run(args: &Args) -> Result<()> {
     )?;
     for path in &args.recording {
         let samples = wav::read(path)?;
-        for _ in 0..args.passes.get() {
-            let replay = replay(args.slowdown, args.show_text, &decoders, &silero, &samples)?;
+        for pass in 1..=args.passes.get() {
+            let replay = replay(args.slowdown, args.show_text, &decoders, &silero, &samples)
+                .with_context(|| format!("pass {pass} of {}", path.display()))?;
             report(path, &replay)?;
             if args.show_text {
                 say!("  final: {:?}", replay.text)?;
@@ -175,13 +176,14 @@ fn json_report(args: &Args, decoders: &Arc<Decoders>, silero: &Silero) -> Result
     let on_clock = |time: ClockTime| micros(time.seconds());
     let mut passes = Vec::new();
     let mut text: Option<String> = None;
-    for _ in 0..args.passes.get() {
-        let replay = replay(args.slowdown, false, decoders, silero, &samples)?;
+    for pass in 1..=args.passes.get() {
+        let replay = replay(args.slowdown, false, decoders, silero, &samples)
+            .with_context(|| format!("pass {pass}"))?;
         // The pieces are cut by the detector alone, so the final text does not depend on timing.
         if let Some(text) = &text {
             ensure!(
                 *text == replay.text,
-                "the replays gave different final texts"
+                "pass {pass} gave a different final text than pass 1"
             );
         }
         let (mut gaps, mut ages) = (replay.gaps(), replay.ages());

@@ -75,6 +75,7 @@ pub use dictation::{
     Update, Updates,
 };
 use job::Job;
+pub use job::{JobInfo, Phase};
 use listener::{ListenerEvent, LiveListener};
 use text::TextState;
 

@@ -98,8 +98,15 @@ speaker is done.
 Requires `live` and `wav`.
 
 `Source::Whole` makes everything you feed it one dictation, with no wake word. It can be longer than
-the 30 seconds Whisper hears at a time: it is cut into pieces of 10 to 28 seconds. A cut goes in a
-pause of at least three quiet frames (96 ms) in that range. Without one it may go through a word.
+the 30 seconds Whisper hears at a time. At 28 seconds the driver looks for a cut from frame 312
+(9.984 seconds) on, leaving at least four frames for the next piece. It prefers a pause of at
+least three quiet frames (96 ms). Without one it may cut through a word. The last piece can be
+shorter. Changing the final search options leaves those boundaries in place.
+
+For a list like the program's `vocabulary`, set `Policy::prompt` with
+`roest::transcribe::vocabulary(&["Varhaug", "Vigrestad"])?`. This gives the model the same
+prompt as `roest::transcribe::raw_prompt("Varhaug, Vigrestad.")?`. Both check the 4096-byte
+limit before the engine checks how many tokens fit.
 
 ```rust,no_run
 use std::ops::ControlFlow;
@@ -249,6 +256,13 @@ What to know when you build on it:
 - A listener observer and `Settings::notes` run on the driver's own threads. Never wait for
   updates or feed a file from either callback. Dropping or joining there requests shutdown
   without waiting, so it cannot pass on a later panic. Join from another thread to wait.
+- `Settings::diagnostics` gets one `Diagnostic::Job` for every transcription, previews among them. It
+  says which dictation and piece it was for, whether it was a preview, a guess at a coming cut or a
+  final, and how it went, with the cause if it failed. `Settings::notes` gets the same `JobInfo` with
+  what the cleaner did. A preview that fails shows only here and as a gap in the text. The channel is
+  yours: what finds it full is left out and counted by `Dictation::diagnostics_dropped`.
+- With `Source::Whole`, `Diagnostic::VadFailed` tells of frames that speech detection failed on. Set
+  an observer on `Listener::open_ended` instead if you cannot afford to miss any.
 - Nothing is logged. `Listener::with_observer` gives you every wake word score and speech
   probability, for finding out why a word is not heard. Do not follow dictations by it. It is called
   before the updates for the same audio are sent, and a dictation that ends by `Dictation::cancel` or

@@ -13,6 +13,10 @@ const PIECE_FRAMES: usize = crate::segmentation::PIECE_FRAMES.get();
 const SPEECH: Score = Score::heard(0.9);
 const QUIET: Score = Score::heard(0.1);
 
+fn dictation() -> DictationId {
+    DictationId::first()
+}
+
 /// Feed the listener's open-ended recording with scripted scores.
 struct Script {
     recording: Recording,
@@ -26,7 +30,7 @@ fn live() -> Script {
         recording: Recording::open_ended(Threshold::default()),
         partial: FrameBuffer::default(),
         shown: None,
-        text: TextState::new(false, Some(PreviewPolicy::default().agreement)),
+        text: TextState::new(dictation(), false, Some(PreviewPolicy::default().agreement)),
     }
 }
 
@@ -106,7 +110,7 @@ impl Script {
     fn text(&mut self) -> Option<String> {
         let done = self.recording.boundary().ended() && self.text.has_all_results();
         done.then(|| {
-            std::mem::replace(&mut self.text, TextState::new(false, None))
+            std::mem::replace(&mut self.text, TextState::new(dictation(), false, None))
                 .into_final_text()
                 .render("[?]")
         })
@@ -250,6 +254,39 @@ fn a_full_piece_is_cut_at_its_longest_late_pause_and_committed() {
         [(410, PIECE_FRAMES)]
     );
     assert_eq!(live.text(), Some(format!("0-410 410-{PIECE_FRAMES}")));
+}
+
+#[test]
+fn a_job_says_what_it_is_for() {
+    let mut live = live();
+    live.push_frames(&vec![SPEECH; PIECE_FRAMES - 1]);
+    let mut told = Vec::new();
+    let mut take = |live: &mut Script| {
+        let job = live.job().expect("a job");
+        let about = job.request().about;
+        told.push((about.piece, about.phase));
+        job
+    };
+    let guess = take(&mut live);
+    live.fail(&guess);
+    take(&mut live);
+    live.push_frames(&[SPEECH]);
+    // Asked again, now that the cut is known.
+    let cut = take(&mut live);
+    assert_eq!(cut.range(), guess.range());
+    take(&mut live);
+    live.end();
+    take(&mut live);
+    assert_eq!(
+        told,
+        [
+            (0, Phase::Speculative),
+            (0, Phase::Preview),
+            (0, Phase::Final),
+            (1, Phase::Preview),
+            (1, Phase::Final),
+        ]
+    );
 }
 
 #[test]
@@ -472,7 +509,7 @@ fn a_cut_before_speech_is_kept_for_the_final_and_shown_only_after_speech() {
         for previews in [None, Some(PreviewPolicy::default().agreement)] {
             for speech in [false, true] {
                 let mut live = live();
-                live.text = TextState::new(false, previews);
+                live.text = TextState::new(dictation(), false, previews);
                 live.push_frames(&[score; PIECE_FRAMES]);
                 let cut = live.job().expect("audible cut");
                 assert!(!cut.is_preview());
@@ -610,7 +647,7 @@ fn short_audible_finals_start_a_whisper_window() {
             panic!("unexpected preview");
         };
         assert_eq!(request.range.len(), frames.min(4) * FRAME_SAMPLES);
-        let (_, work) = cleaner
+        let cleaned = cleaner
             .transcribe_growing(
                 &engine,
                 &request.clip,
@@ -619,7 +656,7 @@ fn short_audible_finals_start_a_whisper_window() {
                 &mut |_| {},
             )
             .expect("decode");
-        assert!(work.windows > 0);
+        assert!(cleaned.work.windows > 0);
     }
 }
 
@@ -677,7 +714,7 @@ fn agreement_changes_only_when_corrections_appear() {
         (Some(Frames::new(usize::MAX)), ["0-4", "0-4", "0-4"]),
     ] {
         let mut live = live();
-        live.text = TextState::new(false, wait);
+        live.text = TextState::new(dictation(), false, wait);
         for (count, expected) in [4, 1, 1].into_iter().zip(shown) {
             live.push_frames(&vec![SPEECH; count]);
             assert_eq!(run_all(&mut live).len(), usize::from(wait.is_some()));

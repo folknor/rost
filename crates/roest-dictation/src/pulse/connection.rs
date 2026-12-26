@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use roest::diagnostic;
-use tracing::info;
+use tracing::debug;
 
 use super::discover::Server;
 use super::dispatch::{Event, Phase};
@@ -54,7 +54,7 @@ impl Connection {
                 Ok(socket) => {
                     on_connect(&socket)?;
                     let connection = Self::login(socket, path, &server, deadline)?;
-                    info!(socket = %diagnostic::path(path), "Connected to the sound server");
+                    debug!(socket = %diagnostic::path(path), "Connected to the sound server");
                     return Ok(connection);
                 }
                 Err(e) => failures.push(format!("{}: {e}", diagnostic::path(path))),

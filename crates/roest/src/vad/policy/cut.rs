@@ -2,7 +2,8 @@ use crate::vad::{Frames, Score, Threshold, Verdict};
 
 /// The fewest quiet frames that count as a pause. Shorter ones also
 /// occur inside words, so keep this floor fixed when choosing cut points.
-const MIN_PAUSE: Frames = Frames::new(3);
+/// Live text starts its next preview at such a pause too.
+pub(crate) const MIN_PAUSE: Frames = Frames::new(3);
 
 /// Where to divide a recording that is too long.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

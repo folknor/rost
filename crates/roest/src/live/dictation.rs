@@ -36,11 +36,11 @@ use roest_whisper::{
     Work,
 };
 
-use super::job::Reply;
+use super::job::{JobInfo, Reply};
 use crate::audio::SAMPLE_RATE;
 use crate::listen::{DictationId, Dropped, Kept, Listener, Lost};
 use crate::live::{Job, ListenerEvent, LiveListener, Snapshot};
-use crate::transcribe::{Cleaner, FinalText, Note, policy, preview_text};
+use crate::transcribe::{Cleaned, Cleaner, FinalText, Note, policy, preview_text};
 use crate::vad::{Frames, Stream, Threshold};
 
 /// Audio waiting in the mailbox before [`Dictation::push`] refuses more: 30 s.
@@ -74,7 +74,7 @@ pub struct PreviewPolicy {
 impl Default for PreviewPolicy {
     fn default() -> Self {
         Self {
-            margin: policy::CONTEXT_MARGIN,
+            margin: policy::PREVIEW_MARGIN,
             agreement: Frames::new(8),
         }
     }
@@ -174,20 +174,30 @@ pub enum Update {
 }
 
 /// How a job went, for [`Diagnostic::Job`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum JobOutcome {
-    Done(Work),
+    Done {
+        work: Work,
+        /// See [`Cleaned::retry_failure`]. A preview is never tried again.
+        retry_failure: Option<Arc<Error>>,
+    },
     Cancelled,
-    Failed,
+    Failed(Arc<Error>),
 }
 
 /// What a benchmark or a log wants to know beside the text.
 #[derive(Clone, Debug)]
 pub enum Diagnostic {
+    /// A frame failed in [`Source::Whole`]. Its audio still goes to transcription.
+    VadFailed {
+        at: crate::audio::StreamPosition,
+        error: crate::vad::FrameError,
+    },
     /// A job came back.
     Job {
+        job: JobInfo,
+        /// In samples, from the start of the recording.
         range: Range<usize>,
-        preview: bool,
         took: Duration,
         outcome: JobOutcome,
     },
@@ -203,9 +213,9 @@ pub struct Settings {
     /// Gets diagnostics while there is room. Those that find none are
     /// counted by [`Dictation::diagnostics_dropped`].
     pub diagnostics: Option<SyncSender<Diagnostic>>,
-    /// Gets what the cleaner did, on the worker thread. Like a listener
+    /// Gets what the cleaner did and in which job, on the worker thread. Like a listener
     /// observer, it may drop the driver but must never wait for the driver.
-    pub notes: fn(Note<'_>),
+    pub notes: fn(JobInfo, Note<'_>),
 }
 
 impl Default for Settings {
@@ -213,7 +223,7 @@ impl Default for Settings {
         Self {
             shutdown: Arc::default(),
             diagnostics: None,
-            notes: |_| {},
+            notes: |_, _| {},
         }
     }
 }
@@ -268,6 +278,14 @@ impl Cancels {
     }
 }
 
+fn report(channel: &Option<SyncSender<Diagnostic>>, dropped: &AtomicUsize, event: Diagnostic) {
+    if let Some(sender) = channel
+        && sender.try_send(event).is_err()
+    {
+        dropped.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 struct Completion {
     reply: Reply,
     took: Duration,
@@ -275,18 +293,18 @@ struct Completion {
 
 impl Completion {
     fn diagnostic(&self) -> Diagnostic {
-        let (request, preview, result) = match &self.reply {
-            Reply::Preview(request, result) => (request, true, result),
-            Reply::Final(request, result) => (request, false, result),
-        };
-        let outcome = match result {
-            Ok((_, work)) => JobOutcome::Done(*work),
-            Err(Error::Cancelled) => JobOutcome::Cancelled,
-            Err(_) => JobOutcome::Failed,
+        let (Reply::Preview(request, answer) | Reply::Final(request, answer)) = &self.reply;
+        let outcome = match answer {
+            Ok(cleaned) => JobOutcome::Done {
+                work: cleaned.work,
+                retry_failure: cleaned.retry_failure.clone(),
+            },
+            Err(error) if matches!(**error, Error::Cancelled) => JobOutcome::Cancelled,
+            Err(error) => JobOutcome::Failed(Arc::clone(error)),
         };
         Diagnostic::Job {
+            job: request.about,
             range: request.range.clone(),
-            preview,
             took: self.took,
             outcome,
         }
@@ -297,6 +315,8 @@ impl Completion {
 pub struct Dictation {
     mailbox: SyncSender<Message>,
     queued: Arc<AtomicUsize>,
+    // Only feed receives, through &mut self. Keep the handle Sync.
+    room: Mutex<Receiver<()>>,
     cancels: Arc<Cancels>,
     /// A loss was sent and no audio got in since.
     gap_sent: bool,
@@ -378,21 +398,34 @@ impl Dictation {
         decoders: Arc<Decoders>,
         settings: Settings,
     ) -> io::Result<(Self, Updates)> {
+        let dropped = Arc::new(AtomicUsize::new(0));
         let listener = match source {
             Source::Listener(listener) => listener,
-            Source::Whole { vad, threshold } => Listener::open_ended(vad, threshold),
+            Source::Whole { vad, threshold } => {
+                let diagnostics = settings.diagnostics.clone();
+                let lost = Arc::clone(&dropped);
+                Listener::open_ended(vad, threshold).with_observer(move |at, observation| {
+                    if let crate::listen::Observation::Vad {
+                        result: Err(error), ..
+                    } = observation
+                    {
+                        report(&diagnostics, &lost, Diagnostic::VadFailed { at, error });
+                    }
+                })
+            }
         };
         let live = LiveListener::new(listener, decoders.previews().map(|p| p.agreement));
-        let mut notes = settings.notes;
+        let notes = settings.notes;
         let shutdown = Arc::clone(&settings.shutdown);
-        Self::start_with(live, settings, thread, move |job| {
-            run(&decoders, job, &shutdown, &mut notes)
+        Self::start_with(live, settings, dropped, thread, move |job| {
+            run(&decoders, job, &shutdown, notes)
         })
     }
 
     fn start_with(
         live: LiveListener,
         settings: Settings,
+        dropped: Arc<AtomicUsize>,
         builder: fn(&str) -> io::Result<Builder>,
         decode: impl FnMut(Job) -> Reply + Send + 'static,
     ) -> io::Result<(Self, Updates)> {
@@ -402,7 +435,7 @@ impl Dictation {
         let queued = Arc::new(AtomicUsize::new(0));
         let cancels = Arc::new(Cancels::default());
         let queued_updates = Arc::new(AtomicUsize::new(0));
-        let dropped = Arc::new(AtomicUsize::new(0));
+        let (notify, room) = mpsc::sync_channel(1);
         let shutdown = Arc::clone(&settings.shutdown);
         let owner = Owner {
             live,
@@ -410,6 +443,7 @@ impl Dictation {
             updates: send_updates,
             queued_updates: Arc::clone(&queued_updates),
             queued_audio: Arc::clone(&queued),
+            notify,
             cancels: Arc::clone(&cancels),
             dropped: Arc::clone(&dropped),
             settings,
@@ -433,6 +467,7 @@ impl Dictation {
             Self {
                 mailbox,
                 queued,
+                room: Mutex::new(room),
                 cancels,
                 worker,
                 gap_sent: false,
@@ -464,7 +499,14 @@ impl Dictation {
         each: impl FnMut(Update) -> ControlFlow<()>,
     ) -> io::Result<()> {
         let (driver, updates) = Self::start(source, decoders, settings)?;
-        driver.run_with(&updates, thread, |driver| driver.feed(samples), each)
+        driver.run_with(
+            &updates,
+            thread,
+            |driver| {
+                driver.feed(samples);
+            },
+            each,
+        )
     }
 
     fn run_with(
@@ -530,24 +572,31 @@ impl Dictation {
         self.audio(audio)
     }
 
-    /// Audio from a file: waits for room rather than refusing it. Returns at
-    /// once if the driver has stopped. Read the updates at the same time, or
-    /// use [`Self::run`], which does.
-    pub fn feed(&mut self, mut audio: &[f32]) {
-        const CHUNK: usize = SAMPLE_RATE;
-        while !audio.is_empty() {
-            let (now, rest) = audio.split_at(audio.len().min(CHUNK));
-            while !self.fits(now) {
-                if self.stopped() {
-                    return;
+    /// Wait for room and return the number of samples accepted into the
+    /// mailbox, a shorter prefix if the driver stopped. Read the updates
+    /// concurrently or use [`Self::run`], which does.
+    pub fn feed(&mut self, audio: &[f32]) -> usize {
+        let mut accepted = 0;
+        for chunk in audio.chunks(SAMPLE_RATE) {
+            while !self.fits(chunk) {
+                // An external shutdown flag can change without a message.
+                if self.stopped()
+                    || self
+                        .room
+                        .get_mut()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .recv_timeout(Duration::from_millis(100))
+                        == Err(RecvTimeoutError::Disconnected)
+                {
+                    return accepted;
                 }
-                std::thread::sleep(Duration::from_millis(1));
             }
-            if self.stopped() || self.audio(now).is_err() {
-                return;
+            if self.stopped() || self.audio(chunk).is_err() {
+                break;
             }
-            audio = rest;
+            accepted += chunk.len();
         }
+        accepted
     }
 
     fn fits(&self, audio: &[f32]) -> bool {
@@ -677,6 +726,7 @@ struct Owner {
     updates: Sender<Update>,
     queued_updates: Arc<AtomicUsize>,
     queued_audio: Arc<AtomicUsize>,
+    notify: SyncSender<()>,
     dropped: Arc<AtomicUsize>,
     settings: Settings,
     /// A job is on the worker.
@@ -753,6 +803,8 @@ impl Owner {
                 Message::Audio(audio) => {
                     self.queued_audio
                         .fetch_sub(audio_charge(&audio), Ordering::SeqCst);
+                    // One wake suffices: the sole producer rechecks capacity.
+                    self.notify.try_send(()).ok();
                     if !self.input_ended {
                         self.live.process(&audio, |event| {
                             events.push(event);
@@ -777,7 +829,10 @@ impl Owner {
             }
             self.publish();
             self.finish();
-            self.schedule(jobs);
+            // The worker is gone. Its end says why, so go and join it.
+            if !self.schedule(jobs) {
+                break;
+            }
             if self.input_ended && self.live.is_empty() && !self.busy {
                 break;
             }
@@ -865,23 +920,26 @@ impl Owner {
         }
     }
 
-    fn schedule(&mut self, jobs: &SyncSender<Job>) {
-        if self.busy {
-            return;
+    /// Give the worker its next job. False if there is no worker to take it.
+    fn schedule(&mut self, jobs: &SyncSender<Job>) -> bool {
+        if !self.busy
+            && let Some(job) = self.live.job()
+        {
+            // A worker that panics after this wakes us with its shutdown message.
+            self.busy = jobs.send(job).is_ok();
+            return self.busy;
         }
-        if let Some(job) = self.live.job() {
-            // If the worker panicked, its shutdown message will wake us.
-            jobs.send(job).ok();
-            self.busy = true;
-        }
+        true
     }
 
     fn complete(&mut self, completion: Completion) {
         self.busy = false;
-        if let Some(diagnostics) = &self.settings.diagnostics
-            && diagnostics.try_send(completion.diagnostic()).is_err()
-        {
-            self.dropped.fetch_add(1, Ordering::SeqCst);
+        if self.settings.diagnostics.is_some() {
+            report(
+                &self.settings.diagnostics,
+                &self.dropped,
+                completion.diagnostic(),
+            );
         }
         self.live.complete(completion.reply);
     }
@@ -905,7 +963,12 @@ fn worker(
     }
 }
 
-fn run(decoders: &Decoders, job: Job, shutdown: &AtomicBool, notes: &mut fn(Note<'_>)) -> Reply {
+fn run(
+    decoders: &Decoders,
+    job: Job,
+    shutdown: &AtomicBool,
+    notes: fn(JobInfo, Note<'_>),
+) -> Reply {
     match job {
         Job::Preview(request) => {
             // Dictation::start enables previews only with these same decoders.
@@ -919,18 +982,26 @@ fn run(decoders: &Decoders, job: Job, shutdown: &AtomicBool, notes: &mut fn(Note
                     options,
                     Cancel::when(&stop),
                 )
-                .map(|report| (preview_text(&report.transcript, notes), report.work()));
+                .map(|report| Cleaned {
+                    text: preview_text(&report.transcript, &mut |note| notes(request.about, note)),
+                    work: report.work(),
+                    retry_failure: None,
+                })
+                .map_err(Arc::new);
             Reply::Preview(request, result)
         }
         Job::Final(request) => {
             let stop = || request.cancelled() || shutdown.load(Ordering::SeqCst);
-            let result = decoders.cleaner.transcribe_growing(
-                &decoders.engine,
-                &request.clip,
-                request.range.len(),
-                Cancel::when(&stop),
-                notes,
-            );
+            let result = decoders
+                .cleaner
+                .transcribe_growing(
+                    &decoders.engine,
+                    &request.clip,
+                    request.range.len(),
+                    Cancel::when(&stop),
+                    &mut |note| notes(request.about, note),
+                )
+                .map_err(Arc::new);
             Reply::Final(request, result)
         }
     }

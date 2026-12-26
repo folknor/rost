@@ -31,9 +31,22 @@ pub enum Error {
         worker: usize,
         source: std::io::Error,
     },
-    /// An encoder output or a projected audio key or value was not finite.
+    /// An encoder output was not finite.
     NonFiniteAudio,
-    /// A score row could not yield a token or probability.
+    /// The final audio norm or projection produced nonfinite values.
+    NonFiniteProjection,
+    /// The start-of-transcript scores (prefill row one) gave no probability of silence.
+    NoSpeechScores { window_start: Frames },
+    /// Sampling failed. Attempts are numbered from one in ladder order, even across batches.
+    /// The row is local to this step of the window and can change as earlier attempts finish.
+    SamplingScores {
+        window_start: Frames,
+        step: usize,
+        row: usize,
+        attempt: usize,
+        temperature: f32,
+    },
+    /// Greedy or beam ranking failed at temperature zero. Rows are local to this step.
     Scores {
         window_start: Frames,
         step: usize,
@@ -88,13 +101,28 @@ impl fmt::Display for Error {
                 "cannot start worker {worker} for a pool of {requested} threads"
             ),
             Self::NonFiniteAudio => f.write_str("nonfinite encoded audio"),
+            Self::NonFiniteProjection => f.write_str("nonfinite projected audio"),
+            Self::NoSpeechScores { window_start } => write!(
+                f,
+                "invalid decoder scores for no-speech probability at mel frame {window_start}, step 0, row 1 (prefill)"
+            ),
+            Self::SamplingScores {
+                window_start,
+                step,
+                row,
+                attempt,
+                temperature,
+            } => write!(
+                f,
+                "invalid decoder scores for sampling at mel frame {window_start}, step {step}, row {row} (renumbered as attempts finish), fallback {attempt}, temperature {temperature}"
+            ),
             Self::Scores {
                 window_start,
                 step,
                 row,
             } => write!(
                 f,
-                "invalid decoder scores for window starting at mel frame {window_start}, step {step}, row {row}"
+                "invalid decoder scores for ranking at mel frame {window_start}, step {step}, row {row} (local to step), temperature 0"
             ),
             Self::Cancelled => f.write_str("cancelled"),
         }
@@ -110,6 +138,9 @@ impl std::error::Error for Error {
             Self::Options(_)
             | Self::UnknownLanguage(_)
             | Self::NonFiniteAudio
+            | Self::NonFiniteProjection
+            | Self::NoSpeechScores { .. }
+            | Self::SamplingScores { .. }
             | Self::Scores { .. }
             | Self::Cancelled => None,
         }
@@ -138,6 +169,7 @@ pub enum OptionError {
         samples: usize,
     },
     PromptLength {
+        /// Fewer than there are if the text was refused by its length alone, before it was split.
         tokens: usize,
         maximum: usize,
     },
@@ -185,7 +217,7 @@ impl fmt::Display for OptionError {
             }
             Self::PromptLength { tokens, maximum } => write!(
                 f,
-                "a prompt of {tokens} tokens, where the model takes at most {maximum}"
+                "a prompt of at least {tokens} tokens, where the model takes at most {maximum}"
             ),
             Self::TextContext {
                 required,

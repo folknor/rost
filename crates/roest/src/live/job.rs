@@ -2,7 +2,42 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use roest_whisper::{GrowingClip, Result, Work};
+use roest_whisper::{Error, GrowingClip};
+
+use crate::listen::DictationId;
+use crate::transcribe::Cleaned;
+
+/// Why a piece of audio is transcribed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// Text to show while someone speaks.
+    Preview,
+    /// A final begun before the end of its piece was certain. It is thrown away
+    /// if the piece ends elsewhere, and asked for again if it failed.
+    Speculative,
+    /// The final of a piece whose end is known.
+    Final,
+}
+
+impl Phase {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Preview => "preview",
+            Self::Speculative => "speculative",
+            Self::Final => "final",
+        }
+    }
+}
+
+/// What a job is for, as known when it was given to the worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JobInfo {
+    pub dictation: DictationId,
+    /// Counts from zero, like the pieces of the final text. For a preview it is
+    /// the piece that is still growing.
+    pub piece: usize,
+    pub phase: Phase,
+}
 
 /// The owner keeps this until the answer arrives or the request is revoked.
 /// Identity is the allocation, even for two requests for identical audio.
@@ -32,18 +67,20 @@ impl Drop for Pending {
 
 #[cfg_attr(test, derive(Clone))]
 pub(super) struct Request {
+    pub about: JobInfo,
     pub range: Range<usize>,
     pub clip: Arc<GrowingClip>,
     cancelled: Arc<AtomicBool>,
 }
 
 impl Request {
-    pub fn new(range: Range<usize>, clip: Arc<GrowingClip>) -> (Pending, Self) {
+    pub fn new(about: JobInfo, range: Range<usize>, clip: Arc<GrowingClip>) -> (Pending, Self) {
         let cancelled = Arc::new(AtomicBool::new(false));
         let pending = Pending(Some(Arc::clone(&cancelled)));
         (
             pending,
             Self {
+                about,
                 range,
                 clip,
                 cancelled,
@@ -61,15 +98,18 @@ pub(super) enum Job {
     Preview(Request),
 }
 
+/// The cause is shared by the text it is missing from and the diagnostics.
+pub(super) type Answer = Result<Cleaned, Arc<Error>>;
+
 /// Even a failure goes back to the kind of search that produced it.
 pub(super) enum Reply {
-    Final(Request, Result<(String, Work)>),
-    Preview(Request, Result<(String, Work)>),
+    Final(Request, Answer),
+    Preview(Request, Answer),
 }
 
 #[cfg(test)]
 impl Job {
-    fn request(&self) -> &Request {
+    pub fn request(&self) -> &Request {
         match self {
             Self::Final(request) | Self::Preview(request) => request,
         }
@@ -92,7 +132,10 @@ impl Job {
     }
 
     pub fn answer(&self, text: String) -> Reply {
-        let result = Ok((text, Work::default()));
+        let result = Ok(Cleaned {
+            text,
+            ..Cleaned::default()
+        });
         match self {
             Self::Final(request) => Reply::Final(request.clone(), result),
             Self::Preview(request) => Reply::Preview(request.clone(), result),
@@ -100,11 +143,11 @@ impl Job {
     }
 
     pub fn failed(&self) -> Reply {
-        let error = roest_whisper::Error::Scores {
+        let error = Arc::new(Error::Scores {
             window_start: roest_whisper::Frames::ZERO,
             step: 0,
             row: 0,
-        };
+        });
         match self {
             Self::Final(request) => Reply::Final(request.clone(), Err(error)),
             Self::Preview(request) => Reply::Preview(request.clone(), Err(error)),

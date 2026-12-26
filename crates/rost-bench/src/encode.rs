@@ -15,7 +15,7 @@ use anyhow::{Context, Result};
 use roest_whisper::bench::FirstWindow;
 use roest_whisper::{BeamWidth, Engine, EngineOptions, Positions, WeightFormat};
 
-use crate::cli::{Cache, Weights, Window};
+use crate::cli::{self, Cache, Weights, Window};
 use crate::report::micros;
 use crate::wav;
 
@@ -44,7 +44,7 @@ pub struct Args {
     #[arg(long)]
     context: Window,
     /// Positions of silence after the audio with `--context fit`
-    #[arg(long)]
+    #[arg(long, value_parser = cli::margin)]
     margin: Positions,
     /// Only encoder matrices. The audio projection uses decoder weights
     #[arg(long)]

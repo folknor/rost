@@ -750,6 +750,10 @@ fn budget_is_checked_after_just_the_header() {
         super::file::reserved::<f32>(usize::MAX),
         Err(ModelError::Allocation)
     ));
+    assert!(matches!(
+        super::packing_error(crate::kernels::MatrixError::Allocation),
+        ModelError::Allocation
+    ));
 }
 
 #[test]

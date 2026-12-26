@@ -3,9 +3,10 @@ use std::ops::Range;
 
 use super::Snapshot;
 use super::inputs::Inputs;
-use super::job::{Job, Reply};
+use super::job::{Job, JobInfo, Phase, Reply};
 use super::piece::Piece;
 use super::preview::Preview;
+use crate::listen::DictationId;
 use crate::segmentation::{Boundary, Seal, Sealed};
 use crate::transcribe::{FinalText, PieceText, join};
 use crate::vad::Frames;
@@ -13,6 +14,7 @@ use crate::vad::Frames;
 /// The text of one recording, read from a [`Boundary`] that the listener
 /// feeds and cuts.
 pub(super) struct TextState {
+    id: DictationId,
     inputs: Inputs,
     pieces: Vec<Piece>,
     preview: Preview,
@@ -24,8 +26,9 @@ pub(super) struct TextState {
 }
 
 impl TextState {
-    pub fn new(submit: bool, preview_wait: Option<Frames>) -> Self {
+    pub fn new(id: DictationId, submit: bool, preview_wait: Option<Frames>) -> Self {
         Self {
+            id,
             inputs: Inputs::default(),
             pieces: Vec::new(),
             preview: Preview::default(),
@@ -93,18 +96,27 @@ impl TextState {
 
     /// Cut pieces and possible finals take priority over a fresh preview.
     pub fn job(&mut self, boundary: &Boundary) -> Option<Job> {
-        if let Some(job) = self
-            .pieces
-            .iter_mut()
-            .chain(&mut self.candidate)
-            .find_map(|piece| piece.job(&mut self.inputs, boundary.audio()))
-        {
-            return Some(job);
+        // A quiet cut leaves no piece, so this is the index in the final text.
+        let open = self.pieces.len();
+        let about = |piece, phase| JobInfo {
+            dictation: self.id,
+            piece,
+            phase,
+        };
+        let sealed = self.pieces.iter_mut().map(|piece| (piece, Phase::Final));
+        let candidate = self.candidate.iter_mut();
+        let wanted = sealed.chain(candidate.map(|piece| (piece, Phase::Speculative)));
+        for (index, (piece, phase)) in wanted.enumerate() {
+            let job = piece.job(about(index, phase), &mut self.inputs, boundary.audio());
+            if job.is_some() {
+                return job;
+            }
         }
         if boundary.ended() || self.preview_wait.is_none() {
             return None;
         }
-        self.preview.job(&mut self.inputs, boundary)
+        self.preview
+            .job(about(open, Phase::Preview), &mut self.inputs, boundary)
     }
 
     /// Deliver an answer only to its original request. A revoked job
@@ -113,9 +125,10 @@ impl TextState {
         match reply {
             Reply::Preview(request, result) => {
                 if let Some(state) = states.find(|state| state.preview.matches(&request)) {
+                    // The driver has reported the cause of a failure.
                     state.preview.complete(
                         request.range,
-                        result.ok().map(|(text, _)| text),
+                        result.ok().map(|cleaned| cleaned.text),
                         state.preview_wait.expect("previews enabled"),
                     );
                 }
@@ -125,7 +138,7 @@ impl TextState {
                     .flat_map(|state| state.pieces.iter_mut().chain(&mut state.candidate))
                     .find(|piece| piece.matches(&request))
                 {
-                    piece.complete(result.map(|(text, _)| text));
+                    piece.complete(result.map(|cleaned| cleaned.text));
                 }
             }
         }

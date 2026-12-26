@@ -1,7 +1,7 @@
 use std::num::NonZeroUsize;
 use std::time::Instant;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use roest_whisper::{Cancel, EngineOptions, TranscribeOptions};
 
 use super::{Outcome, Run};
@@ -47,11 +47,15 @@ pub fn transcribe(
     };
     for pass in 1..=args.passes.get() {
         let start = Instant::now();
-        let report = engine.transcribe(samples, &first, Cancel::never())?;
+        let report = engine
+            .transcribe(samples, &first, Cancel::never())
+            .with_context(|| format!("pass {pass} failed"))?;
         let mut text = report.transcript.text();
         let mut work = report.work();
         if let Some(second) = &second {
-            let report = engine.transcribe(samples, second, Cancel::never())?;
+            let report = engine
+                .transcribe(samples, second, Cancel::never())
+                .with_context(|| format!("the full-context call of pass {pass} failed"))?;
             text.push('\n');
             text.push_str(&report.transcript.text());
             work += report.work();
@@ -59,7 +63,7 @@ pub fn transcribe(
         outcome.passes.push(start.elapsed());
         ensure!(
             *outcome.work.get_or_insert(work) == work,
-            "work changed between passes"
+            "pass {pass} took different work than pass 1"
         );
         ensure!(
             outcome.text.get_or_insert_with(|| text.clone()) == &text,

@@ -50,9 +50,7 @@ pub(crate) mod tests;
 pub(crate) use attention::{POSITIONS, WHOLE};
 pub use isa::{Isa, VectorIsa};
 pub use key_values::{AudioCache, CacheFormat, CacheShape, Run, TextCache, WindowCache};
-pub use matrix::Matrix;
-#[cfg(feature = "bench")]
-pub use matrix::MatrixError;
+pub use matrix::{Matrix, MatrixError};
 pub(crate) use q5_0::nonfinite_scale;
 pub use q5_0::{BLOCK as Q5_0_BLOCK, BLOCK_BYTES as Q5_0_BLOCK_BYTES, dequantize, f16_to_f32};
 pub use rows::{RowLayout, Rows};

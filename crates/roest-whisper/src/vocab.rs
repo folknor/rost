@@ -210,6 +210,8 @@ pub struct Vocab {
     placeholder: Option<u32>,
     /// The id of each text piece that is not empty, with one for every single byte.
     ids: HashMap<Vec<u8>, u32>,
+    /// The bytes of the longest text piece.
+    longest: usize,
 }
 
 impl Vocab {
@@ -234,7 +236,9 @@ impl Vocab {
         let mut blank = None;
         let mut suppressed = Vec::new();
         let mut placeholder = None;
+        let mut longest = 1;
         for (id, piece) in special.text_ids().zip(&pieces) {
+            longest = longest.max(piece.len());
             if piece == b" " {
                 blank = Some(id);
             } else if special.placeholder(id, piece) {
@@ -251,7 +255,13 @@ impl Vocab {
             suppressed,
             special,
             ids,
+            longest,
         }
+    }
+
+    /// No encoding of `text` has fewer tokens. Costs nothing, however long the text is.
+    pub(crate) fn fewest_tokens(&self, text: &str) -> usize {
+        text.len().div_ceil(self.longest)
     }
 
     /// Approximate OpenAI's tokenizer. Rust Alphabetic includes marks such as U+05B0 that GPT-2's
@@ -514,6 +524,10 @@ mod tests {
         };
         let vocab = Vocab::new(pieces, special).expect("it can encode");
         assert_eq!(vocab.encode("baaaaaaa"), [258, 256, 97]);
+        for (text, fewest) in [("", 0), ("baaaa", 1), ("baaaab", 2), ("baaaaaaa", 2)] {
+            assert_eq!(vocab.fewest_tokens(text), fewest);
+            assert!(vocab.encode(text).len() >= fewest);
+        }
         assert_eq!(vocab.encode(&"a".repeat(65_536)), vec![257; 16_384]);
     }
 

@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 use roest::live::{Decoders, Dictation, Settings, Source, Update};
 use roest::transcribe::{Cleaner, policy};
-use roest::vad::Silero;
+use roest::vad::{Silero, Threshold};
 use roest_whisper::{
     BeamWidth, Cancel, Engine, EngineOptions, Language, Positions, Prompt, SAMPLE_RATE,
     TranscribeOptions,
@@ -31,9 +31,15 @@ pub struct Args {
     #[arg(long, required = true)]
     model: Vec<PathBuf>,
     /// Text the model reads before the speech. Repeat to compare prompts on one loaded model; an
-    /// empty one is the run without. None given means only the run without
+    /// empty one is the run without. Omit both --prompt and --word for no prompt
     #[arg(long)]
     prompt: Vec<String>,
+    /// One vocabulary entry as in the `[stt]` configuration. Repeat for more entries in the same prompt
+    #[arg(long, conflicts_with = "prompt")]
+    word: Vec<String>,
+    /// Speech threshold for --live, above zero and at most one
+    #[arg(long, requires = "live", value_parser = speech_threshold)]
+    speech_threshold: Option<Threshold>,
     /// A Silero VAD model. With it each clip is one dictation through `roest::live::Dictation`,
     /// the driver røst runs: in its pieces, without the parts it leaves out, cleaned as røst types
     /// it. Needs --clean, since røst types nothing else
@@ -47,7 +53,7 @@ pub struct Args {
     #[arg(long, default_value_t = policy::DEFAULT_BEAM)]
     beam: BeamWidth,
     /// Extra 20 ms positions after the remaining audio, capped by the 30 s window
-    #[arg(long, default_value_t = policy::CONTEXT_MARGIN)]
+    #[arg(long, default_value_t = policy::CONTEXT_MARGIN, value_parser = cli::margin)]
     margin: Positions,
     /// Whether to decode a bad window again at higher temperatures, as røst does
     #[arg(long, default_value = "on")]
@@ -64,6 +70,24 @@ pub struct Args {
     /// loaded model. None given means the engine's default
     #[arg(long)]
     tail: Vec<Tail>,
+}
+
+fn speech_threshold(text: &str) -> Result<Threshold> {
+    // As in the program, check the range before rounding to detector precision.
+    let value: f64 = text.parse()?;
+    ensure!(value <= 1.0, "speech threshold must be at most one");
+    #[allow(clippy::cast_possible_truncation)]
+    Ok(Threshold::new(value as f32)?)
+}
+
+fn prompts(args: &Args) -> Result<Vec<Option<Prompt>>> {
+    if args.prompt.is_empty() {
+        return Ok(vec![roest::transcribe::vocabulary(&args.word)?]);
+    }
+    args.prompt
+        .iter()
+        .map(|text| Ok(roest::transcribe::raw_prompt(text)?))
+        .collect()
 }
 
 /// Something to transcribe, and what is right for it.
@@ -198,6 +222,8 @@ fn print_comparison(show: bool, prompt: &str, answer: &str, transcript: &str) ->
 }
 
 pub fn run(args: &Args) -> Result<()> {
+    // Check the byte budget before reading the corpus or loading a model.
+    let prompts = prompts(args)?;
     let key = corpus::load(&args.folder)?;
     say!("Language: {}", key.language)?;
     say!(
@@ -216,12 +242,6 @@ pub fn run(args: &Args) -> Result<()> {
     };
 
     let silero = args.live.as_deref().map(Silero::load).transpose()?;
-    // An empty prompt is a run of its own, without one.
-    let prompts = if args.prompt.is_empty() {
-        vec![None]
-    } else {
-        args.prompt.iter().map(|text| Prompt::new(text)).collect()
-    };
     for model in &args.model {
         say!("\nModel: {}", model.display())?;
         let options = EngineOptions {
@@ -247,6 +267,7 @@ pub fn run(args: &Args) -> Result<()> {
             let how = match &silero {
                 Some(silero) => How::Live(
                     silero,
+                    args.speech_threshold.unwrap_or_default(),
                     Arc::new(Decoders::new(Arc::clone(engine), raw, None)?),
                 ),
                 None if args.clean => How::Clean(Cleaner::new(engine, raw)?),
@@ -278,7 +299,7 @@ enum How<'a> {
     /// One whole decode, cleaned as røst cleans a piece.
     Clean(Cleaner),
     /// One dictation through the driver røst runs: its pieces, cleaned.
-    Live(&'a Silero, Arc<Decoders>),
+    Live(&'a Silero, Threshold, Arc<Decoders>),
 }
 
 /// One clip, whole or as røst types a dictation of it.
@@ -290,15 +311,17 @@ fn transcribe(engine: &Engine, how: &How<'_>, samples: &[f32]) -> Result<String>
             .transcript
             .text(),
         How::Clean(cleaner) => {
-            cleaner.transcribe(engine, samples, never, &mut cli::report_retry)?
+            cleaner
+                .transcribe(engine, samples, never, &mut cli::report_retry)?
+                .text
         }
-        How::Live(silero, decoders) => {
+        How::Live(silero, threshold, decoders) => {
             let source = Source::Whole {
                 vad: silero.stream(),
-                threshold: roest::vad::Threshold::default(),
+                threshold: *threshold,
             };
             let settings = Settings {
-                notes: cli::report_retry,
+                notes: cli::report_job_retry,
                 ..Settings::default()
             };
             let mut text = None;
@@ -360,6 +383,43 @@ mod tests {
     }
 
     #[test]
+    fn score_accepts_a_list_or_separate_raw_prompts() {
+        let base = ["rost-bench", "score", "--folder", ".", "--model", "model"];
+        let parse = |extra: &[&str]| crate::Cli::try_parse_from(base.iter().chain(extra));
+        let read = |extra: &[&str]| {
+            let crate::Command::Score(args) = parse(extra).expect("arguments").command else {
+                panic!("expected score");
+            };
+            prompts(&args).expect("prompts")
+        };
+        assert_eq!(read(&[]), [None]);
+        assert_eq!(
+            read(&["--word", "Horpestad", "--word", " Undheim. "]),
+            read(&["--prompt", "Horpestad, Undheim."])
+        );
+        assert_eq!(
+            read(&["--prompt", "", "--prompt", "A"]),
+            [None, Prompt::new("A")]
+        );
+        assert!(parse(&["--prompt", "", "--word", "A"]).is_err());
+        assert!(parse(&["--speech-threshold", "0.3"]).is_err());
+        assert!(parse(&["--clean", "--live", "vad", "--speech-threshold", "0.3"]).is_ok());
+        assert!(parse(&["--clean", "--live", "vad", "--speech-threshold", "0"]).is_err());
+        assert!(
+            parse(&[
+                "--clean",
+                "--live",
+                "vad",
+                "--speech-threshold",
+                "1.00000001"
+            ])
+            .is_err()
+        );
+        assert!(parse(&["--margin", "65535"]).is_ok());
+        assert!(parse(&["--margin", "65536"]).is_err());
+    }
+
+    #[test]
     fn score_fits_each_window_with_the_requested_margin() {
         let parse = |extra: &[&str]| {
             let args = ["rost-bench", "score", "--folder", ".", "--model", "model"];
@@ -367,6 +427,10 @@ mod tests {
             let crate::Command::Score(args) = cli.command else {
                 panic!("expected score");
             };
+            assert_eq!(
+                roest_whisper::CacheFormat::from(args.audio_cache),
+                EngineOptions::default().audio_cache
+            );
             run_options(&args, None, policy::LANGUAGE)
         };
         let defaults = parse(&[]);

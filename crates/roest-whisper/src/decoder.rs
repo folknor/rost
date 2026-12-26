@@ -92,13 +92,18 @@ impl<'a> Decoder<'a> {
     pub fn next_window(mut self, audio: &EncoderState, cancel: Cancel<'_>) -> Result<Self> {
         self.storage.rows.clear();
         self.text().reset();
-        audio.finish(
-            self.compute,
-            self.weights,
-            self.audio_cache,
-            &mut self.storage.cross,
-            cancel,
-        )?;
+        audio
+            .finish(
+                self.compute,
+                self.weights,
+                self.audio_cache,
+                &mut self.storage.cross,
+                cancel,
+            )
+            .map_err(|error| match error {
+                crate::Error::NonFiniteAudio => crate::Error::NonFiniteProjection,
+                other => other,
+            })?;
         Ok(self)
     }
 

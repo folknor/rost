@@ -19,13 +19,16 @@ pub fn micros(time: Duration) -> u64 {
 }
 
 pub fn build(engine: &Engine) -> String {
-    // Keep the spellings used by historical records independent of Debug and of the level's name.
-    let name = match engine.level() {
-        KernelLevel::Scalar => "Scalar",
-        KernelLevel::Avx => "Avx",
-        KernelLevel::Avx2 => "Avx2",
-    };
-    format!("rost-whisper, {name}")
+    build_name(engine.level())
+}
+
+fn build_name(level: KernelLevel) -> String {
+    // Historical records capitalize the first letter of the ASCII level name.
+    let mut build = String::from("rost-whisper, ");
+    let start = build.len();
+    build.push_str(level.name());
+    build[start..=start].make_ascii_uppercase();
+    build
 }
 
 /// What an engine computes with, for people.
@@ -227,6 +230,16 @@ pub fn schema() -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::Verdict;
+
+    #[test]
+    fn historical_build_names_stay_comparable() {
+        let names = super::KernelLevel::ALL.map(super::build_name);
+        assert!(names.starts_with(&[
+            "rost-whisper, Scalar".to_owned(),
+            "rost-whisper, Avx".to_owned(),
+            "rost-whisper, Avx2".to_owned(),
+        ]));
+    }
 
     #[test]
     fn a_verdict_tells_no_text_from_a_digest() {

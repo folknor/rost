@@ -6,7 +6,7 @@ use super::Engine;
 use super::recovery::Split;
 use crate::cancel::Cancel;
 use crate::decoder::{self, Decoder};
-use crate::decoding::{DecodedWindow, Draft, Plan, Window, decode_one, decode_pair};
+use crate::decoding::{DecodedWindow, Draft, PairError, Plan, Window, decode_one, decode_pair};
 use crate::encoder::{EncoderState, encode};
 use crate::error::Result;
 use crate::mel::{Input, MelSection};
@@ -122,15 +122,17 @@ impl Pass<'_> {
         storage: [&mut decoder::Storage; 2],
         audio: &mut EncoderState,
         parts: [Range<Frames>; 2],
-    ) -> Result<[DecodedWindow; 2]> {
+    ) -> Result<[DecodedWindow; 2], PairError> {
         let windows = parts
             .each_ref()
             .map(|p| Window::new(p.start, self.plan.audio_context, p.end - p.start));
         let [first, second] = parts.map(|part| self.input.mel.section(part));
         let [left, right] = storage;
         let mut streams = [
-            self.stream(left, audio, first, windows[0].length)?,
-            self.stream(right, audio, second, windows[1].length)?,
+            self.stream(left, audio, first, windows[0].length)
+                .map_err(PairError::Left)?,
+            self.stream(right, audio, second, windows[1].length)
+                .map_err(PairError::Right)?,
         ];
         decode_pair(
             &mut streams,

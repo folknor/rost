@@ -4,80 +4,107 @@ use std::num::NonZeroUsize;
 
 use crate::error::{Error, OptionError, Result};
 
-/// The instructions the kernels are written for, from least to most.
-///
-/// Only x86_64 has vector kernels. Choosing a lower level does not lower the
-/// CPU requirements of the compiled binary, even inside the selected kernel.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum KernelLevel {
-    /// Plain Rust, the reference for the others.
-    Scalar,
-    /// AVX, SSSE3 and SSE4.1 (Sandy Bridge). Products round before addition.
-    /// Neither FMA nor F16C is required.
-    Avx,
-    /// AVX2 and FMA.
-    Avx2,
+// One row per vector level, in increasing order. The same feature tokens
+// guard proof construction here and enable instructions in simd::entry.
+macro_rules! vector_levels {
+    (@base [$($base:tt),+] $emit:ident $($context:tt)*) => {
+        $emit! {
+            $($context)*
+            /// AVX, SSSE3 and SSE4.1 (Sandy Bridge). Products round before addition.
+            /// Neither FMA nor F16C is required.
+            Avx avx [$($base),+],
+            /// AVX2 and FMA in addition to the AVX level.
+            Avx2 avx2 [$($base,)+ "avx2", "fma"],
+        }
+    };
+    ($emit:ident $($context:tt)*) => {
+        $crate::cpu::vector_levels! { @base ["avx", "ssse3", "sse4.1"] $emit $($context)* }
+    };
 }
+pub(crate) use vector_levels;
+
+macro_rules! define_levels {
+    ($($(#[$doc:meta])* $level:ident $name:ident [$($feature:tt),+],)+) => {
+        /// The instructions the kernels are written for, from least to most.
+        ///
+        /// Only x86_64 has vector kernels. Choosing a lower level does not lower the
+        /// CPU requirements of the compiled binary, even inside the selected kernel.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+        pub enum KernelLevel {
+            /// Plain Rust, the reference for the others.
+            Scalar,
+            $($(#[$doc])* $level,)+
+        }
+
+        impl KernelLevel {
+            /// From least to most, whether or not this CPU has them.
+            pub const ALL: [Self; 1 + [$(stringify!($name)),+].len()] =
+                [Self::Scalar, $(Self::$level),+];
+
+            /// The name to choose a level by, on a command line or in a config file.
+            pub fn name(self) -> &'static str {
+                match self {
+                    Self::Scalar => "scalar",
+                    $(Self::$level => stringify!($name),)+
+                }
+            }
+        }
+
+        /// Every vector entry requires a proof issued by the feature check below.
+        #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum VectorIsa {
+            $($level($level),)+
+        }
+
+        $(
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            pub struct $level(());
+        )+
+
+        impl Isa {
+            /// `level`, if this CPU has it. Tests and benchmarks can request older kernels.
+            pub fn new(level: KernelLevel) -> Result<Self> {
+                match level {
+                    KernelLevel::Scalar => Ok(Self::Scalar),
+                    $(
+                        #[cfg(target_arch = "x86_64")]
+                        KernelLevel::$level if $(is_x86_feature_detected!($feature))&&+ =>
+                            Ok(Self::Vector(VectorIsa::$level($level(())))),
+                    )+
+                    _ => Err(Error::Options(OptionError::UnsupportedLevel(level))),
+                }
+            }
+
+            pub fn level(self) -> KernelLevel {
+                match self {
+                    Self::Scalar => KernelLevel::Scalar,
+                    $(Self::Vector(VectorIsa::$level(_)) => KernelLevel::$level,)+
+                }
+            }
+        }
+    };
+}
+vector_levels!(define_levels);
 
 impl KernelLevel {
-    /// From least to most, whether or not this CPU has them.
-    pub const ALL: [Self; 3] = [Self::Scalar, Self::Avx, Self::Avx2];
-
     /// The highest this CPU supports, which is what an engine uses if not told otherwise.
     pub fn detect() -> Self {
         Isa::detect().level()
     }
-
-    /// The name to choose a level by, on a command line or in a config file.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Scalar => "scalar",
-            Self::Avx => "avx",
-            Self::Avx2 => "avx2",
-        }
-    }
 }
 
 /// Proof that this CPU has the instructions of a [`KernelLevel`].
-///
-/// Scalar needs no special instructions. Vector proofs can only be obtained
-/// by asking this CPU which instructions it supports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Isa {
     Scalar,
     Vector(VectorIsa),
 }
 
-/// Only the feature check below can construct the proof inside each variant.
-/// Every vector entry requires one, including fused decoder reductions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VectorIsa {
-    Avx(Avx),
-    Avx2(Avx2),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Avx(());
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Avx2(());
-
 impl Isa {
     /// The best this CPU has.
     pub fn detect() -> Self {
         Self::all().next_back().expect("scalar is always supported")
-    }
-
-    /// `level`, if this CPU has it. Lets tests and benchmarks run the kernels of older CPUs.
-    pub fn new(level: KernelLevel) -> Result<Self> {
-        if !supported(level) {
-            return Err(Error::Options(OptionError::UnsupportedLevel(level)));
-        }
-        Ok(match level {
-            KernelLevel::Scalar => Self::Scalar,
-            KernelLevel::Avx => Self::Vector(VectorIsa::Avx(Avx(()))),
-            KernelLevel::Avx2 => Self::Vector(VectorIsa::Avx2(Avx2(()))),
-        })
     }
 
     /// All levels this CPU supports, from least to most.
@@ -86,35 +113,6 @@ impl Isa {
             .into_iter()
             .filter_map(|level| Self::new(level).ok())
     }
-
-    pub fn level(self) -> KernelLevel {
-        match self {
-            Self::Scalar => KernelLevel::Scalar,
-            Self::Vector(VectorIsa::Avx(_)) => KernelLevel::Avx,
-            Self::Vector(VectorIsa::Avx2(_)) => KernelLevel::Avx2,
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-fn supported(level: KernelLevel) -> bool {
-    let avx = || {
-        is_x86_feature_detected!("avx")
-            && is_x86_feature_detected!("ssse3")
-            && is_x86_feature_detected!("sse4.1")
-    };
-    match level {
-        KernelLevel::Scalar => true,
-        KernelLevel::Avx => avx(),
-        KernelLevel::Avx2 => {
-            avx() && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
-        }
-    }
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn supported(level: KernelLevel) -> bool {
-    level == KernelLevel::Scalar
 }
 
 /// One thread per physical core where the topology is available, otherwise
@@ -176,10 +174,18 @@ mod tests {
         assert!(KernelLevel::ALL.is_sorted_by(|a, b| a < b));
         let best = Isa::detect().level();
         for level in KernelLevel::ALL {
-            assert_eq!(Isa::new(level).is_ok(), level <= best);
+            assert_eq!(
+                Isa::new(level).map(Isa::level).ok(),
+                (level <= best).then_some(level)
+            );
         }
         if let Some(expected) = std::env::var_os("ROST_TEST_KERNEL_LEVEL") {
             assert_eq!(best.name(), expected);
+        } else {
+            assert!(
+                std::env::var_os("GITHUB_ACTIONS").is_none(),
+                "set ROST_TEST_KERNEL_LEVEL for this runner"
+            );
         }
     }
 

@@ -7,6 +7,7 @@ use std::ops::Range;
 use std::time::Duration;
 
 use crate::transcribe::policy::{LONGEST_CLIP, SHORTEST_CLIP};
+use crate::vad::policy::MIN_PAUSE;
 use crate::vad::{Cut, FRAME_SAMPLES, Frames, Score, Threshold, Verdict, cut_point};
 
 /// The whole detector frames that leave the default margin of silence in
@@ -15,11 +16,33 @@ pub(crate) const PIECE_FRAMES: Frames = Frames::whole_in(LONGEST_CLIP);
 
 /// Leave enough whole frames for a window even if input stops at the cut.
 const MIN_WINDOW: Frames = Frames::new(SHORTEST_CLIP.div_ceil(FRAME_SAMPLES));
-const _: () = assert!(MIN_PIECE_FRAMES.get() + MIN_WINDOW.get() <= PIECE_FRAMES.get());
 
 /// No cut comes earlier than this in a piece, since whisper does better
 /// with more to go on.
 const MIN_PIECE_FRAMES: Frames = Frames::floor(Duration::from_secs(10));
+
+// Speculate only once the cut search has a full candidate piece.
+const CUT_HEAD_START: Frames = Frames::floor(Duration::from_secs(2));
+
+// Round up before accepting a pause, down for the two upper bounds.
+// A preview can roll well before a piece is sealed.
+const PREFER: Frames = Frames::ceil(Duration::from_secs(6));
+const ROLL: Frames = Frames::floor(Duration::from_secs(8));
+const LIMIT: Frames = Frames::floor(Duration::from_secs(10));
+const LEAD_IN: Frames = Frames::floor(Duration::from_millis(320));
+
+// The search starts at MIN_PIECE_FRAMES and leaves at least MIN_WINDOW.
+// Preview subtraction needs a whole pause, and a catch-up cut at ROLL
+// must advance past any previous window that did not already roll.
+const _: () = {
+    assert!(MIN_WINDOW.get() > 0 && MIN_WINDOW.get() <= MIN_PIECE_FRAMES.get());
+    assert!(MIN_PIECE_FRAMES.get() + MIN_WINDOW.get() <= PIECE_FRAMES.get());
+    assert!(CUT_HEAD_START.get() + MIN_PIECE_FRAMES.get() < PIECE_FRAMES.get());
+    assert!(MIN_PAUSE.get() > 0 && MIN_PAUSE.get() <= PREFER.get());
+    assert!(MIN_WINDOW.get() <= PREFER.get() && PREFER.get() <= ROLL.get());
+    assert!(LEAD_IN.get() <= ROLL.get() && ROLL.get() <= LIMIT.get());
+    assert!(LIMIT.get() <= PIECE_FRAMES.get());
+};
 
 /// The shortest quiet that sets the submit word apart from what was
 /// said before it. A phrase like "Hey Jarvis" can have a pause of 260ms inside.
@@ -194,7 +217,6 @@ impl Boundary {
     /// Only speculate on an end already in the audio. Ordinary trailing
     /// silence is part of the final, so predicting its length is unsafe.
     pub(crate) fn candidate(&self, submit: bool) -> Option<Range<usize>> {
-        const CUT_HEAD_START: Frames = Frames::floor(Duration::from_secs(2));
         let word = if submit { self.last_word_start() } else { None };
         let at = word.or_else(|| {
             if self.frames() < PIECE_FRAMES - CUT_HEAD_START {
@@ -214,23 +236,17 @@ impl Boundary {
     /// when the worker is catching up. Convert the previous sample range
     /// to whole frames in the open piece and return an absolute sample range.
     pub(crate) fn preview(&self, previous: &Range<usize>) -> Option<Range<usize>> {
-        const PREFER: Frames = Frames::ceil(Duration::from_secs(6));
-        const ROLL: Frames = Frames::floor(Duration::from_secs(8));
-        const LIMIT: Frames = Frames::floor(Duration::from_secs(10));
-        const PAUSE: Frames = Frames::new(3);
-        const LEAD_IN: Frames = Frames::floor(Duration::from_millis(320));
-
         let through = self.frame_of(previous.end.max(self.open));
         if through == self.frames() {
             return None;
         }
         let from = self.frame_of(previous.start.max(self.open));
         let length = through - from;
-        let roll = length >= ROLL || (length >= PREFER && !self.audible(through - PAUSE..through));
+        let roll =
+            length >= ROLL || (length >= PREFER && !self.audible(through - MIN_PAUSE..through));
         let mut start = if roll { through } else { from };
         // Skip long silence but leave a little lead-in for soft beginnings.
         let first = self.first_speech(start..self.frames())?;
-        const { assert!(LEAD_IN.get() <= ROLL.get()) };
         if first - start >= ROLL {
             start = first - LEAD_IN;
         }
@@ -340,6 +356,76 @@ impl Boundary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn spoken(frames: usize) -> Boundary {
+        let mut boundary = Boundary::new(Threshold::default());
+        for _ in 0..frames {
+            boundary.push_frame(&[0.0; FRAME_SAMPLES], Score::heard(0.9));
+        }
+        boundary
+    }
+
+    #[test]
+    fn preview_rolls_at_a_pause_or_at_the_hard_limit() {
+        for (through, quiet, rolls) in [
+            (187, 3, false),
+            (188, 2, false),
+            (188, 3, true),
+            (189, 4, true),
+            (249, 0, false),
+            (250, 0, true),
+            (251, 0, true),
+        ] {
+            let mut boundary = spoken(through + 4);
+            boundary.scores[through - quiet..through].fill(Score::heard(0.1));
+            let end = through * FRAME_SAMPLES;
+            let preview = boundary.preview(&(0..end)).expect("speech");
+            assert_eq!(preview.start, if rolls { end } else { 0 });
+        }
+    }
+
+    #[test]
+    fn preview_needs_a_window_and_cuts_only_past_its_limit() {
+        for (frames, end) in [
+            (3, None),
+            (4, Some(4)),
+            (5, Some(5)),
+            (311, Some(311)),
+            (312, Some(312)),
+            (313, Some(251)),
+        ] {
+            let preview = spoken(frames).preview(&(0..0));
+            assert_eq!(preview.map(|range| range.end / FRAME_SAMPLES), end);
+        }
+    }
+
+    #[test]
+    fn only_pause_midpoints_between_the_piece_limits_count() {
+        for middle in [311, 312, 313, 870, 871, 872] {
+            let mut boundary = spoken(875);
+            boundary.scores[middle - 1..=middle + 1].fill(Score::heard(0.1));
+            let cut = boundary.proposed_cut();
+            assert!((312..=871).contains(&cut.at.get()));
+            if (312..=871).contains(&middle) {
+                assert!(cut.in_pause);
+                assert_eq!(cut.at.get(), middle);
+            } else {
+                assert!(!cut.in_pause);
+            }
+        }
+    }
+
+    #[test]
+    fn speculation_and_sealing_have_separate_boundaries() {
+        let mut boundary = spoken(812);
+        for frames in 812..=875 {
+            if frames != 812 {
+                boundary.push_frame(&[0.0; FRAME_SAMPLES], Score::heard(0.9));
+            }
+            assert_eq!(boundary.candidate(false).is_some(), frames >= 813);
+            assert_eq!(boundary.cut().is_some(), frames == 875);
+        }
+    }
 
     fn trimmed() -> Boundary {
         let mut boundary = Boundary::new(Threshold::default());

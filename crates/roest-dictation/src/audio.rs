@@ -11,11 +11,11 @@ use tracing::{error, info};
 use crate::config::DeviceChoice;
 use crate::devices::{self, OpenError};
 use crate::pulse::{self, Connection, Device, Direction, Recording, Target};
+use crate::sink::Sink;
 
 mod dump;
 mod open;
 mod recovery;
-use dump::WavDump;
 pub(crate) use dump::check_dump_name;
 pub(crate) use recovery::Recovery;
 
@@ -100,9 +100,9 @@ pub struct AudioStream {
     capture: Result<Capture, AudioError>,
     /// Internal name of the last microphone, to find the same one again.
     device: Target,
-    /// Holds what `recv` has returned. Audio from before and after a gap ends
-    /// up back to back in the file.
-    dump: Option<WavDump>,
+    /// Best-effort copy of received audio, including chunks the driver
+    /// refuses. Gaps in capture or in the dump leave no marker.
+    dump: Option<Sink<Vec<f32>>>,
 }
 
 impl AudioStream {
@@ -125,7 +125,7 @@ impl AudioStream {
     }
 
     pub fn enable_dump(&mut self, path: &Path) {
-        self.dump = WavDump::open(path);
+        self.dump = dump::start(path);
     }
 
     /// Wait on the opening thread for audio or a stop request.
@@ -136,8 +136,8 @@ impl AudioStream {
             Ok(capture) => capture.recv(shutdown)?,
             Err(e) => return Err(e.clone()),
         };
-        if let Some(dump) = &mut self.dump {
-            dump.write_samples(&chunk);
+        if let Some(dump) = &self.dump {
+            dump.offer(chunk.clone());
         }
         Ok(chunk)
     }

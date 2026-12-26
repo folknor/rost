@@ -289,8 +289,9 @@ The last segment must leave less than three seconds. Require a score of
 at least -0.5 and at most 20 letters and digits per second.
 
 Count two `Work::recovery_halves` when both parts decode, even if the
-replacement is rejected. If the paired decode errors, keep the original
-and increment `Work::recovery_failures`. Neither half nor its fallback
+replacement is rejected. If the paired decode fails for any reason, keep the
+original and increment `Work::recovery_failures`. `WindowReport::recovery`
+says which half and why, or only the kind of an unexpected error. Neither half nor its fallback
 searches count in that case, even if one finished. Cancellation still
 stops the transcription.
 

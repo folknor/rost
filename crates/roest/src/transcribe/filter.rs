@@ -3,6 +3,8 @@
 //! text than fits in the audio. [`preview_text`] applies the same filters to
 //! a preview, so a hallucination does not show while someone speaks either.
 
+use std::sync::Arc;
+
 use roest_whisper::transcript::{fits_speech_rate, join, letters};
 use roest_whisper::{
     Cancel, Engine, Error, PreparedOptions, Result, Segment, TranscribeOptions, Transcript,
@@ -57,6 +59,16 @@ pub enum Note<'a> {
     Loop { words: usize, repetitions: usize },
 }
 
+/// The text of a clip, and what it took.
+#[derive(Clone, Default)]
+pub struct Cleaned {
+    pub text: String,
+    pub work: Work,
+    /// The text seemed too long for the audio, and the second transcription of
+    /// it failed with this. `text` is then from the first.
+    pub retry_failure: Option<Arc<Error>>,
+}
+
 /// Transcribes a clip and cleans its text.
 ///
 /// Segments that are only a phrase Whisper is known to make up from silence,
@@ -95,7 +107,7 @@ impl Cleaner {
         len: usize,
         cancel: Cancel<'_>,
         observe: &mut dyn FnMut(Note<'_>),
-    ) -> Result<(String, Work)> {
+    ) -> Result<Cleaned> {
         // A recording can end before even one window can start. Pad only
         // the decoder input, never the range or the speech-rate allowance.
         // Samples beyond len in the growing clip may belong to a removed word.
@@ -122,13 +134,12 @@ impl Cleaner {
         audio: &[f32],
         cancel: Cancel<'_>,
         observe: &mut dyn FnMut(Note<'_>),
-    ) -> Result<String> {
+    ) -> Result<Cleaned> {
         self.clean(
             |options| engine.transcribe(audio, options, cancel),
             audio.len(),
             observe,
         )
-        .map(|(text, _)| text)
     }
 
     /// In a short clip whisper can repeat what was said until there is more
@@ -140,9 +151,10 @@ impl Cleaner {
         decode: impl Fn(&PreparedOptions) -> Result<TranscriptionReport>,
         n_samples: usize,
         observe: &mut dyn FnMut(Note<'_>),
-    ) -> Result<(String, Work)> {
+    ) -> Result<Cleaned> {
         let first = decode(&self.first)?;
         let mut work = first.work();
+        let mut retry_failure = None;
         let mut text = filtered(&first, observe);
         // Judged without the hallucinations, but before any loop is removed.
         if !fits_speech_rate(&text, n_samples) {
@@ -155,10 +167,17 @@ impl Cleaner {
                     text = better_of(text, filtered(&report, observe));
                 }
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
-                Err(e) => observe(Note::RetryFailed(&e)),
+                Err(e) => {
+                    observe(Note::RetryFailed(&e));
+                    retry_failure = Some(Arc::new(e));
+                }
             }
         }
-        Ok((remove_repetition_loops(&text, observe), work))
+        Ok(Cleaned {
+            text: remove_repetition_loops(&text, observe),
+            work,
+            retry_failure,
+        })
     }
 }
 

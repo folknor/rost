@@ -40,6 +40,12 @@ The three crates share one version. Before 1.0 the API can change in any release
   anything but a regular file, and a model that could need more than 8 GiB for its weights, or just under 2 GiB on
   32-bit systems, counted as if all were `f32`. `ModelError::WeightBudget` and `ModelError::Allocation` are new.
 - Paths and foreign tensor names in errors fit on one line.
+- `Error::NonFiniteProjection`, `Error::NoSpeechScores` and `Error::SamplingScores` are new. `Error::Scores` is now
+  only for greedy and beam search, and `SamplingScores` says at which retry and temperature it went wrong.
+- `Recovery::DecodeFailed` is replaced by variants that say which half of a window failed, and how. `Recovery` is no
+  longer `Eq`. The text from before the attempt is kept whatever goes wrong with it, unless the caller cancels.
+- Memory that runs out while the weights are packed is `ModelError::Allocation`, and no longer ends the program.
+- `OptionError::PromptLength` gives the fewest tokens the text can have if it is too long however it is split.
 
 ### roest
 
@@ -87,6 +93,15 @@ The three crates share one version. Before 1.0 the API can change in any release
   new `diagnostic::chain`. `diagnostic::name` and `diagnostic::path` fit foreign names on one line. ONNX errors
   say which tensor and where in the file.
 - `wav::WriteFailure` has both errors when a failed recording could not be repaired either.
+- `transcribe::vocabulary` makes a prompt of a list of words, as the program does, and `transcribe::raw_prompt` one of
+  free text. Both refuse more than `MAX_PROMPT_BYTES`, 4096 bytes, with a `PromptError`.
+- `live::Diagnostic::Job` has a `JobInfo` instead of `preview`: the dictation, the piece and the `Phase`. `JobOutcome`
+  has the cause of a failure and of a failed second decode, and is no longer `Copy`. `Settings::notes` gets the
+  `JobInfo` too.
+- `live::Diagnostic::VadFailed` is new, for frames of a `Source::Whole` that speech detection failed on.
+- `transcribe::Cleaner::transcribe` returns a `Cleaned`: the text, the work and why a second decode failed, if it did.
+- `live::Dictation::feed` returns how many samples it took, and sleeps until there is room.
+- `transcribe::policy::PREVIEW_MARGIN` is the margin of previews, apart from that of finals. The value is as before.
 
 ### roest-dictation
 
@@ -132,6 +147,16 @@ The three crates share one version. Before 1.0 the API can change in any release
 - The log says which config file was read.
 - `probe-vad` prints the results of its synthetic signals like the rest, no longer in the log, and also every frame
   judged as speech. The probes say what each time refers to. `probe-vad` fails if the recording is too short.
+- `vocabulary` can give at most 4096 bytes of prompt. No second period is added if the last entry ends in a period,
+  a question mark or an exclamation mark.
+- While røst listens, the log and `ROST_DUMP_WAV` are written on threads of their own, so that a stuck terminal or
+  disk no longer holds up the microphone. What does not fit in their queues is left out, and counted in the log.
+  A panic and a forced exit wait up to a fifth of a second for the last log lines.
+- Failures of speech detection are logged also by `transcribe`, with their time and number.
+- Log lines about a transcription have the dictation, the piece and whether it was a preview, a final or the warm-up.
+  A preview that fails is logged with its cause, and those that follow are counted. The log says how the engine computes.
+- A dictation lost to a crashed thread or to unread updates is logged as an error. Statistics of speech detection and
+  each connection to the sound server are at debug level.
 - The README downloads fixed versions of the models, checks them, and never overwrites a `models` folder.
 
 ## 0.1.0 - 2026-12-22

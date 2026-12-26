@@ -4,7 +4,8 @@
 //! text being typed and closes the WAV dump. Any other ends the process at once,
 //! by that same signal. So a shell sees 130 or 143 as usual, and a service
 //! manager that stopped røst while it was starting counts that as a clean stop,
-//! which an exit code of 143 would not be.
+//! which an exit code of 143 would not be. It first gives log lines that wait to
+//! be written a fifth of a second, since they may say why someone lost patience.
 
 use std::io::Read;
 use std::os::fd::IntoRawFd;
@@ -37,6 +38,8 @@ extern "C" fn interrupt(signal: libc::c_int) {
             }
         }
     }
+    // Atomics and poll only, so signal-safe and over soon even if stderr is stuck.
+    crate::sink::settle();
     // SAFETY: All of these are signal-safe, and the set is initialized before
     // it is read. Termination needs no cleanup or working stderr.
     unsafe {

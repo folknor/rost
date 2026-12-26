@@ -4,7 +4,9 @@
 
 mod filter;
 pub mod policy;
+mod prompt;
 mod text;
 
-pub use filter::{Cleaner, Note, preview_text};
+pub use filter::{Cleaned, Cleaner, Note, preview_text};
+pub use prompt::{MAX_PROMPT_BYTES, PromptError, raw_prompt, vocabulary};
 pub use text::{FinalText, PieceText, join};

@@ -345,7 +345,14 @@ vocabulary = ["Varhaug", "Vigrestad"]   # names to expect, spelled as they shoul
 ```
 
 Only `model_path` is required. Keep `vocabulary` short and to the point. In tests on a few recordings it fixed
-some names and missed others, and a list that did not fit added mistakes.
+some names and missed others, and a list that did not suit what was said added
+mistakes. An empty list gives no prompt. røst trims each entry, rejects blank
+entries and commas at either end, then joins the entries with a comma and a space. It adds a period
+unless the last entry already ends in a period, question mark or exclamation mark.
+
+The result must fit in 4096 UTF-8 bytes. Whisper adds a leading space before counting tokens.
+If the list exceeds either the byte limit or the model's token limit, røst refuses to start.
+Shorten the list and try again.
 
 A larger model takes longer. In a small test, medium made about half as many mistakes as small in standard
 Bokmål, but no fewer in dialect.
@@ -383,6 +390,11 @@ The file must not exist. røst never replaces one, and does not start if the nam
 or choose a new name each time. The dump has everything the microphone picked up while røst ran, also what you
 said outside dictations and in cancelled ones. Delete it when you are done.
 
+If the microphone was gone for a while, the sound from before and after is back to back, with no mark in the
+file. If the disk falls more than a minute behind, chunks are left out in the same way, and the log says how
+many. The dump also has sound that røst itself had to skip because the computer was too slow. So what the
+commands below find can differ from what røst did when it listened.
+
 Play `dump.wav`. If your voice is not in it, or sounds wrong, choose another `input_device`. If it sounds
 fine, see what each step makes of it:
 
@@ -402,7 +414,8 @@ for the text of each piece and what would be typed.
 
 These also take recordings of your own, as 16 kHz mono WAV files with 16 bits per sample. The whole recording is
 held in memory, about 230 MB for each hour.
-`RUST_LOG=debug rost` logs more.
+`RUST_LOG=debug rost` logs more. While røst listens, at most 256 log lines wait for a slow terminal. If more
+come, they are left out and counted.
 
 ## Thanks to
 

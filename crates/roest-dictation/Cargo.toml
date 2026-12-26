@@ -14,10 +14,16 @@ readme = "README.md"
 keywords = ["dictation", "speech-to-text", "whisper", "norwegian", "wake-word"]
 categories = ["command-line-utilities", "multimedia::audio", "accessibility"]
 # An allowlist, so a new file stays out of the published crate unless it is named here. The test
-# replies from sound servers ship with the tests. Models and the repository config stay
+# tones and replies from sound servers ship with the tests. Models and the repository config stay
 # outside the package.
 include = [
     "/src/**/*.rs",
+    "/src/playback/clip/tone.aac",
+    "/src/playback/clip/tone.flac",
+    "/src/playback/clip/tone.m4a",
+    "/src/playback/clip/tone.mp3",
+    "/src/playback/clip/tone.ogg",
+    "/src/playback/clip/tone.wav",
     "/src/pulse/sources-pipewire.bin",
     "/src/pulse/sources-pulseaudio.bin",
     "/Cargo.toml",

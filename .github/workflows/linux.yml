@@ -25,6 +25,8 @@ jobs:
       - uses: ./.github/actions/rust
       - name: Check model references
         run: bash .github/check-models.sh
+      - name: Check kernel feature gates and inlining
+        run: bash .github/check-kernels.sh
       - uses: ./.github/actions/download
 
       # For whisper.cpp in rost-bench. .cargo/config.toml names the folder of the pthread variant.
@@ -84,7 +86,7 @@ jobs:
           done
 
       - name: Transcribe with the program
-        run: bash .github/parallel.sh avx2
+        run: bash .github/parallel.sh
 
       # Resolve dependencies as an ordinary install does, after the locked checks.
       - name: Install from a clean dependency resolution

@@ -27,6 +27,9 @@ pub const DEFAULT_BEAM: BeamWidth = BeamWidth::new(5).expect("supported default 
 // The measurements are in reference/whisper-omissions.md.
 pub const CONTEXT_MARGIN: Positions = Positions::new(100);
 
+/// Silence after a preview, in 20 ms positions. Tuning this must not move cuts.
+pub const PREVIEW_MARGIN: Positions = Positions::new(100);
+
 /// Samples in the audio positions left after reserving the margin.
 /// Longer clips can lose some silence or require multiple windows, where
 /// Whisper sometimes misses speech it gets right in an independent clip.
@@ -76,7 +79,10 @@ impl Policy {
             audio_context: self.audio_context,
             fallback: self.fallback,
             suppress_non_speech: true,
-            ..TranscribeOptions::new(self.language)
+            language: self.language,
+            timing: roest_whisper::Timing::Recover,
+            stop_on_repetition: true,
+            thresholds: roest_whisper::Thresholds::default(),
         }
     }
 }
@@ -104,6 +110,64 @@ pub fn full_context_retry(first: &TranscribeOptions) -> TranscribeOptions {
 mod tests {
     use super::*;
     use roest_whisper::{ContextLength, Frames, SAMPLE_RATE};
+
+    // Pin even the defaults we deliberately share with the engine. Review
+    // their effect on dictation before accepting a change in either crate.
+    #[test]
+    fn effective_dictation_settings() {
+        use roest_whisper::{
+            AverageLogProb, CacheFormat, EngineOptions, Entropy, NoSpeechProb, Thresholds, Timing,
+            WeightFormat,
+        };
+
+        let thresholds = Thresholds {
+            avg_logprob: AverageLogProb::new(-1.0).expect("log probability"),
+            no_speech_prob: NoSpeechProb::new(0.6).expect("probability"),
+            entropy: Entropy::new(2.4).expect("entropy"),
+        };
+        let context = AudioContext::Fit {
+            margin: Positions::new(100),
+            minimum: None,
+        };
+        let options = Policy::default().options();
+        assert_eq!(
+            options,
+            TranscribeOptions {
+                language: Language::NORWEGIAN,
+                prompt: None,
+                beam: BeamWidth::new(5).expect("beam"),
+                audio_context: context,
+                timing: Timing::Recover,
+                suppress_non_speech: true,
+                stop_on_repetition: true,
+                fallback: TemperatureLadder::new(vec![0.2, 0.4, 0.6, 0.8, 1.0]).expect("ladder"),
+                thresholds,
+            }
+        );
+        assert_eq!(
+            preview_options(&options, PREVIEW_MARGIN),
+            PreviewOptions {
+                language: Language::NORWEGIAN,
+                prompt: None,
+                audio_context: context,
+                suppress_non_speech: true,
+                stop_on_repetition: true,
+                max_tokens: None,
+                thresholds,
+            }
+        );
+        let EngineOptions {
+            level,
+            threads,
+            encoder_weights,
+            decoder_weights,
+            audio_cache,
+        } = EngineOptions::default();
+        assert!(level.is_none() && threads.is_none());
+        assert_eq!(encoder_weights, WeightFormat::AsStored);
+        assert_eq!(decoder_weights, WeightFormat::AsStored);
+        assert_eq!(audio_cache, CacheFormat::F32);
+    }
 
     #[test]
     fn the_longest_clip_keeps_its_margin() {

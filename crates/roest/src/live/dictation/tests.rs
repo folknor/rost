@@ -9,6 +9,7 @@ fn driver(
     Dictation::start_with(
         LiveListener::new(listener, None),
         Settings::default(),
+        Arc::default(),
         thread,
         decode,
     )
@@ -67,8 +68,50 @@ fn failed_final_keeps_the_error() {
     ));
 }
 
+#[test]
+fn a_failed_job_reports_its_cause_and_what_it_was_for() {
+    let (send, events) = mpsc::sync_channel(8);
+    let settings = Settings {
+        diagnostics: Some(send),
+        ..Settings::default()
+    };
+    let (mut driver, updates) = Dictation::start_with(
+        LiveListener::new(speech(), None),
+        settings,
+        Arc::default(),
+        thread,
+        |job| job.failed(),
+    )
+    .expect("start");
+    driver.push(&[0.0; 20 * FRAME_SAMPLES]).expect("audio");
+    driver.lost();
+    driver.end_of_input();
+    let all = drain(&updates);
+    driver.join();
+    let Some(Update::Started { id }) = all.first() else {
+        panic!("{all:?}")
+    };
+    let event = events.try_recv().expect("a job");
+    let Diagnostic::Job {
+        job,
+        outcome: JobOutcome::Failed(error),
+        ..
+    } = &event
+    else {
+        panic!("{event:?}")
+    };
+    let expected = JobInfo {
+        dictation: *id,
+        piece: 0,
+        phase: crate::live::Phase::Final,
+    };
+    assert_eq!(*job, expected);
+    assert!(matches!(**error, Error::Scores { .. }));
+}
+
 fn assert_stopped(mut driver: Dictation, message: &str, stop: impl FnOnce(Dictation)) {
     assert!(driver.stopped());
+    assert_eq!(driver.feed(&[0.0]), 0);
     assert!(driver.shutdown.load(Ordering::SeqCst));
     assert_eq!(driver.push(&[0.0]), Err(PushError::Stopped));
     assert_eq!(driver.push(&[]), Err(PushError::Stopped));
@@ -144,6 +187,7 @@ fn two_cuts_while_the_worker_is_blocked_keep_the_last_text_through_done() {
     let (mut driver, updates) = Dictation::start_with(
         LiveListener::new(speech(), Some(Frames::ZERO)),
         Settings::default(),
+        Arc::default(),
         thread,
         move |job| {
             if !job.is_preview() && std::mem::take(&mut first_final) {
@@ -202,7 +246,9 @@ fn a_run_gives_every_update_until_it_is_told_to_stop() {
             .run_with(
                 &updates,
                 thread,
-                |driver| driver.feed(&[0.0; 20 * FRAME_SAMPLES]),
+                |driver| {
+                    driver.feed(&[0.0; 20 * FRAME_SAMPLES]);
+                },
                 |update| {
                     all.push(update);
                     if stop {
@@ -319,6 +365,7 @@ fn startup_reports_either_thread_and_releases_the_decoder() {
         let result = Dictation::start_with(
             LiveListener::new(speech(), None),
             Settings::default(),
+            Arc::default(),
             build,
             move |job| {
                 let _held = &held;
@@ -423,4 +470,33 @@ fn stalled_owner_has_room_for_every_gap_and_the_end() {
     driver.join();
     // One leading loss, one per accepted chunk and the end of input.
     assert_eq!(resets.load(Ordering::SeqCst), chunks + 2);
+}
+
+#[test]
+fn file_feed_counts_the_short_last_chunk() {
+    let (mut driver, updates) = driver(speech(), |job| job.failed());
+    let samples = vec![0.0; AUDIO_BUDGET + 1];
+    assert_eq!(driver.feed(&samples), samples.len());
+    driver.end_of_input();
+    assert_eq!(driver.feed(&samples), 0);
+    drain(&updates);
+    driver.join();
+}
+
+#[test]
+fn detector_failures_share_the_diagnostic_limit() {
+    let (sender, events) = mpsc::sync_channel(1);
+    let channel = Some(sender);
+    let dropped = AtomicUsize::new(0);
+    let event = Diagnostic::VadFailed {
+        at: crate::audio::StreamPosition::START + FRAME_SAMPLES,
+        error: crate::vad::FrameError::Audio,
+    };
+    report(&channel, &dropped, event.clone());
+    report(&channel, &dropped, event);
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        events.try_recv(),
+        Ok(Diagnostic::VadFailed { .. })
+    ));
 }

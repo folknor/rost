@@ -80,17 +80,16 @@ impl Schedule {
         assert!(self.encoder_rows > 0 && self.encoder_rows.is_multiple_of(FLOAT_INPUTS));
         #[cfg(target_arch = "x86_64")]
         {
-            use super::isa::{Avx, Avx2};
             use super::simd::Simd;
 
-            assert!(
-                self.encoder_rows
-                    .is_multiple_of(<Avx as Simd>::INTEGER_INPUTS)
-            );
-            assert!(
-                self.encoder_rows
-                    .is_multiple_of(<Avx2 as Simd>::INTEGER_INPUTS)
-            );
+            macro_rules! check_tiles {
+                ($($(#[$doc:meta])* $level:ident $name:ident $features:tt,)+) => {
+                    $(assert!(self.encoder_rows.is_multiple_of(
+                        <crate::cpu::$level as Simd>::INTEGER_INPUTS
+                    ));)+
+                };
+            }
+            crate::cpu::vector_levels!(check_tiles);
         }
         self
     }

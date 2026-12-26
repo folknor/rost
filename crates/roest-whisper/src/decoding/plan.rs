@@ -116,14 +116,20 @@ pub(super) fn prompt(
     let special = vocab.special();
     let mut prompt = Vec::new();
     if let Some(text) = &options.prompt {
-        let tokens = vocab.encode(&format!(" {}", text.as_str()));
         let most = (limit / 2).saturating_sub(1);
-        if tokens.len() > most {
-            return Err(Error::Options(OptionError::PromptLength {
-                tokens: tokens.len(),
-                maximum: most,
-            }));
-        }
+        let fits = |tokens| {
+            if tokens > most {
+                return Err(Error::Options(OptionError::PromptLength {
+                    tokens,
+                    maximum: most,
+                }));
+            }
+            Ok(())
+        };
+        // Neither copy nor split a text that cannot fit however it is split.
+        fits(vocab.fewest_tokens(text.as_str()))?;
+        let tokens = vocab.encode(&format!(" {}", text.as_str()));
+        fits(tokens.len())?;
         prompt.push(special.previous_text);
         prompt.extend(tokens);
     }
@@ -146,6 +152,34 @@ pub(super) fn prompt(
         tokens: prompt,
         start,
     })
+}
+
+#[test]
+fn a_prompt_over_the_limit_is_refused_with_a_count() {
+    use crate::vocab::SpecialTokens;
+    use crate::{Language, Prompt};
+
+    let special = SpecialTokens::for_vocab_size(51_865).expect("a Whisper size");
+    let bytes = (0..=u8::MAX).map(|b| vec![b]).collect();
+    let vocab = Vocab::new(bytes, special).expect("a piece for every byte");
+    let mut options = TranscribeOptions::new(Language::ENGLISH);
+    // Of 20 positions a prompt gets 9, and the space in front takes one.
+    for (letters, expected) in [
+        (8, None),
+        (9, Some(10)),
+        (10, Some(10)),
+        (1 << 20, Some(1 << 20)),
+    ] {
+        options.prompt = Prompt::new(&"a".repeat(letters));
+        match (prompt(&vocab, &options, 20), expected) {
+            (Ok(_), None) => {}
+            (
+                Err(Error::Options(OptionError::PromptLength { tokens, maximum: 9 })),
+                Some(expected),
+            ) => assert_eq!(tokens, expected),
+            _ => panic!("{letters} letters"),
+        }
+    }
 }
 
 #[test]

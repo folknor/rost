@@ -62,7 +62,12 @@ impl TranscriptionReport {
             work.fallbacks += window.fallbacks;
             match window.recovery {
                 Recovery::NotAttempted => {}
-                Recovery::DecodeFailed => work.recovery_failures += 1,
+                Recovery::EncodingFailed { .. }
+                | Recovery::ProjectionFailed { .. }
+                | Recovery::NoSpeechFailed { .. }
+                | Recovery::RankingFailed { .. }
+                | Recovery::SamplingFailed { .. }
+                | Recovery::Unexpected { .. } => work.recovery_failures += 1,
                 Recovery::UncredibleHalf
                 | Recovery::InsufficientNewWords
                 | Recovery::RepeatedPassage
@@ -97,12 +102,45 @@ pub enum StopReason {
 }
 
 /// What happened when the engine considered splitting a window to recover speech.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+///
+/// On failure the original survives. A false `right_half` means the left half failed.
+/// Score rows are local to a step within that half. No fallback totals are available
+/// for a failed pair.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Recovery {
     #[default]
     NotAttempted,
-    /// The pair returned an error. No individual results or fallback counts are available.
-    DecodeFailed,
+    EncodingFailed {
+        right_half: bool,
+    },
+    ProjectionFailed {
+        right_half: bool,
+    },
+    /// Prefill row one, before any search.
+    NoSpeechFailed {
+        right_half: bool,
+        window_start: Frames,
+    },
+    /// Greedy or beam search at temperature zero.
+    RankingFailed {
+        right_half: bool,
+        window_start: Frames,
+        step: usize,
+        row: usize,
+    },
+    /// The one-based ladder attempt stays fixed as rows are renumbered.
+    SamplingFailed {
+        right_half: bool,
+        window_start: Frames,
+        step: usize,
+        row: usize,
+        attempt: usize,
+        temperature: f32,
+    },
+    /// An error that no half should give, by its kind.
+    Unexpected {
+        cause: &'static str,
+    },
     UncredibleHalf,
     InsufficientNewWords,
     RepeatedPassage,
@@ -224,7 +262,7 @@ mod tests {
                 window(0, 5, Recovery::NotAttempted),
                 window(40, 2, Recovery::Accepted),
                 window(3, 0, Recovery::UncredibleHalf),
-                window(0, 1, Recovery::DecodeFailed),
+                window(0, 1, Recovery::EncodingFailed { right_half: true }),
             ],
             mel: MelWork {
                 computed_frames: 7,

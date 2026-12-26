@@ -1,7 +1,8 @@
 use std::ops::Range;
+use std::sync::Arc;
 
 use super::inputs::Inputs;
-use super::job::{Job, Pending, Request};
+use super::job::{Job, JobInfo, Pending, Request};
 use crate::transcribe::PieceText;
 
 /// A final search can start on a predicted boundary. Its result only
@@ -38,12 +39,12 @@ impl Piece {
         self
     }
 
-    pub fn job(&mut self, inputs: &mut Inputs, audio: &[f32]) -> Option<Job> {
+    pub fn job(&mut self, about: JobInfo, inputs: &mut Inputs, audio: &[f32]) -> Option<Job> {
         if !matches!(self.state, State::Wanted) {
             return None;
         }
         let clip = inputs.piece(audio, &self.range);
-        let (pending, request) = Request::new(self.range.clone(), clip);
+        let (pending, request) = Request::new(about, self.range.clone(), clip);
         self.state = State::Running(pending);
         Some(Job::Final(request))
     }
@@ -57,7 +58,7 @@ impl Piece {
 
     /// A failed final of a cut piece is not tried again. Decoding is deterministic, so
     /// the same audio would fail the same way. The text gets a gap mark.
-    pub fn complete(&mut self, text: roest_whisper::Result<String>) {
+    pub fn complete(&mut self, text: Result<String, Arc<roest_whisper::Error>>) {
         let next = match &mut self.state {
             State::Confirmed(pending) => {
                 pending.complete();
@@ -67,7 +68,7 @@ impl Piece {
                 pending.complete();
                 State::Done(match text {
                     Ok(text) => PieceText::Text(text),
-                    Err(error) => PieceText::Failed(error.into()),
+                    Err(error) => PieceText::Failed(error),
                 })
             }
             _ => unreachable!("only a pending request matches"),

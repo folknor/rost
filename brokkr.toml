@@ -23,6 +23,15 @@ packages = ["roest-whisper", "roest", "roest-dictation"]
 name = "without-comparison"
 packages = ["rost-bench"]
 
+# Instructions are checked for and enabled in one place each, and a helper that is not inlined there
+# is many times slower without any test failing.
+[[script_check]]
+name = "kernel-instructions"
+command = "bash .github/check-kernels.sh"
+expect = "kernels ok"
+match = "last-line"
+stage = "pre-clippy"
+
 # Most modules are private, and a link to one from public documentation is found by nothing else.
 [rustdoc]
 
@@ -126,8 +135,9 @@ multiline = true
 pattern = '^\s*#\s*\[\s*path\s*=\s*(?:r#*)?"(?:\.\./)+(?:crates/|roest|rost-bench)'
 message = "Depend on the crate instead of compiling its source as an app module"
 
-# signals.rs is not among the paths: a signal handler is given only the number of the signal, so
-# what it reads has to be static. It holds nothing else.
+# signals.rs and sink.rs are not among the paths: a signal handler is given only the number of the
+# signal, so what it reads has to be static, the count of unwritten log lines too. They hold no
+# other statics.
 [[textlint]]
 name = "no-global-pipeline-atomics"
 paths = ["crates/roest-dictation/src/lib.rs", "crates/roest-dictation/src/output.rs"]

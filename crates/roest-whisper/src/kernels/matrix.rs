@@ -1,4 +1,4 @@
-use super::buffer::{Buffer, LINE};
+use super::buffer::{Buffer, LINE, packing_space};
 use super::isa::Layout;
 use super::q5_0::{BLOCK, BLOCK_BYTES, F16, FileBlock, OFFSET, QUAD};
 use super::simd::LANES;
@@ -6,10 +6,11 @@ use super::{Compute, Isa, Linear, VectorIsa};
 use crate::pool::Pool;
 use std::fmt;
 
-/// Invalid data passed to a matrix constructor. The file loader checks
+/// Failure to pack a matrix. The file loader checks
 /// tensor records separately, while it still has their names and offsets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MatrixError {
+    Allocation,
     /// Length in input elements, floats for f32 or bytes for q5_0.
     Shape {
         rows: usize,
@@ -28,6 +29,7 @@ pub enum MatrixError {
 impl fmt::Display for MatrixError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Allocation => f.write_str("cannot reserve memory for packed weights"),
             Self::Shape { rows, cols, len } => write!(
                 f,
                 "a {rows} by {cols} matrix cannot have data of length {len}"
@@ -145,9 +147,12 @@ impl Compute {
     ) -> Result<Matrix, MatrixError> {
         check(rows, cols, weights.len(), rows.checked_mul(cols))?;
         let weights = if self.isa().layout() == Layout::Rows {
-            Weights::Rows(Plain::F32(weights.to_vec()))
+            let mut rows = packing_space(weights.len())?;
+            rows.extend_from_slice(weights);
+            Weights::Rows(Plain::F32(rows))
         } else {
-            let mut panels = Buffer::zeros(rows.next_multiple_of(LINE) * cols);
+            // Count whole lines so padding cannot overflow the float count.
+            let mut panels = Buffer::zeroed_lines(rows.div_ceil(LINE) * cols)?;
             for (row, weights) in weights.chunks_exact(cols).enumerate() {
                 let panel = &mut panels[row / LINE * LINE * cols..];
                 for (to, &weight) in panel[row % LINE..].iter_mut().step_by(LINE).zip(weights) {
@@ -184,18 +189,17 @@ impl Compute {
             return Err(MatrixError::NonFiniteScale { block });
         }
         let weights = if self.isa().layout() == Layout::Rows {
-            Weights::Rows(Plain::Q5_0(
-                blocks
-                    .iter()
-                    .map(|block| {
-                        let (scale, weights) = FileBlock::new(block).unpack();
-                        Block { scale, weights }
-                    })
-                    .collect(),
-            ))
+            let mut rows = packing_space(blocks.len())?;
+            for block in blocks {
+                let (scale, weights) = FileBlock::new(block).unpack();
+                rows.push(Block { scale, weights });
+            }
+            Weights::Rows(Plain::Q5_0(rows))
         } else {
             let per_row = cols / BLOCK;
-            let mut groups = vec![Packed::default(); rows.div_ceil(GROUP) * per_row];
+            let count = rows.div_ceil(GROUP) * per_row;
+            let mut groups = packing_space(count)?;
+            groups.resize(count, Packed::default());
             for (row, blocks) in blocks.chunks_exact(per_row).enumerate() {
                 let panel = &mut groups[row / GROUP * per_row..][..per_row];
                 for (group, block) in panel.iter_mut().zip(blocks) {

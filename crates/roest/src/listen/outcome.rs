@@ -11,7 +11,7 @@ pub struct DictationId {
 
 impl DictationId {
     #[cfg(feature = "live")]
-    pub(super) fn first() -> Self {
+    pub(crate) fn first() -> Self {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         // Global since it only hands out identities, to drivers that know

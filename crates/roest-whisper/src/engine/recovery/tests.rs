@@ -294,25 +294,73 @@ fn extra_words_cannot_pay_for_a_lost_phrase() {
 #[test]
 fn cancellation_during_recovery_reaches_the_caller() {
     let mut decoded = original(300, " one two");
-    let result = HALVES.settle(&mut decoded, Err(Error::Cancelled));
-    assert!(matches!(result, Err(Error::Cancelled)));
-    assert_eq!(decoded, original(300, " one two"));
+    for error in [
+        PairError::Left(Error::Cancelled),
+        PairError::Right(Error::Cancelled),
+        PairError::Shared(Error::Cancelled),
+    ] {
+        let result = HALVES.settle(&mut decoded, Err(error));
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert_eq!(decoded, original(300, " one two"));
+    }
+}
+
+#[test]
+fn an_unexpected_error_keeps_the_original_too() {
+    let options = || Error::Options(crate::error::OptionError::WrongEngine);
+    for (error, cause) in [
+        (PairError::Left(options()), "options"),
+        (PairError::Right(options()), "options"),
+        (PairError::Shared(options()), "options"),
+        (PairError::Shared(Error::NonFiniteAudio), "scores"),
+    ] {
+        let mut decoded = original(300, " one two");
+        let mut expected = decoded.clone();
+        expected.report.recovery = Recovery::Unexpected { cause };
+        HALVES
+            .settle(&mut decoded, Err(error))
+            .expect("original survives");
+        assert_eq!(decoded, expected);
+    }
+}
+
+#[test]
+fn a_left_projection_failure_keeps_the_original() {
+    let mut decoded = original(300, " one two");
+    let mut expected = decoded.clone();
+    expected.report.recovery = Recovery::ProjectionFailed { right_half: false };
+    HALVES
+        .settle(
+            &mut decoded,
+            Err(PairError::Left(Error::NonFiniteProjection)),
+        )
+        .expect("original survives");
+    assert_eq!(decoded, expected);
 }
 
 #[test]
 fn failed_recovery_keeps_the_original_and_reports_the_failure() {
-    let before = original(300, " one two");
+    let mut before = original(300, " one two");
     let mut decoded = before.clone();
-    let error = Error::Scores {
-        window_start: Frames::ZERO,
-        step: 0,
+    let error = Error::SamplingScores {
+        window_start: HALVES.left,
+        step: 3,
         row: 0,
+        attempt: 4,
+        temperature: 0.5,
     };
     HALVES
-        .settle(&mut decoded, Err(error))
+        .settle(&mut decoded, Err(PairError::Right(error)))
         .expect("original survives");
-    assert_eq!(decoded.segments, before.segments);
-    assert_eq!(decoded.report.recovery, Recovery::DecodeFailed);
+    before.report.recovery = Recovery::SamplingFailed {
+        right_half: true,
+        window_start: HALVES.left,
+        step: 3,
+        row: 0,
+        attempt: 4,
+        temperature: 0.5,
+    };
+    assert_eq!(decoded, before);
     let report = crate::TranscriptionReport {
         windows: vec![decoded.report],
         transcript: Default::default(),

@@ -22,7 +22,7 @@ use std::path::Path;
 
 use crate::error::{Error, ModelError, Result};
 use crate::kernels::{
-    Compute, LayerNorm, Linear, Matrix, Q5_0_BLOCK, Q5_0_BLOCK_BYTES, dequantize,
+    Compute, LayerNorm, Linear, Matrix, MatrixError, Q5_0_BLOCK, Q5_0_BLOCK_BYTES, dequantize,
 };
 use crate::model::{
     AudioProjection, CONV_KERNEL, CrossAttention, DecoderLayer, DecoderWeights, Dims, EncoderLayer,
@@ -295,7 +295,6 @@ impl<R: Read + Seek> Weights<'_, '_, R> {
     }
 
     /// The tensors `names`, each `[rows][cols]`, stacked in that order.
-    #[allow(clippy::unwrap_in_result)] // A bad file is an error, a broken contract panics.
     fn matrix(&mut self, names: &[&str], rows: usize, cols: usize) -> Result<Matrix> {
         let quantized = self.file.quantized(names[0]);
         let shape = [cols, rows];
@@ -309,7 +308,7 @@ impl<R: Read + Seek> Weights<'_, '_, R> {
                 let (_, bytes) = self.file.take(name, &shape)?;
                 blocks.extend_from_slice(&bytes);
             }
-            return Ok(match self.format {
+            return match self.format {
                 WeightFormat::AsStored => self.compute.matrix_q5_0(rows, cols, &blocks),
                 WeightFormat::F32 => {
                     let mut weights =
@@ -319,21 +318,19 @@ impl<R: Read + Seek> Weights<'_, '_, R> {
                     self.compute.matrix_f32(rows, cols, &weights)
                 }
             }
-            .expect("validated quantized matrix records"));
+            .map_err(|error| self.file.invalid(packing_error(error)));
         }
         let mut weights = reserved(count).map_err(|source| self.file.invalid(source))?;
         for name in names {
             let (kind, bytes) = self.file.take(name, &shape)?;
             floats(name, kind, &bytes, &mut weights).map_err(|source| self.file.invalid(source))?;
         }
-        Ok(self
-            .compute
+        self.compute
             .matrix_f32(rows, cols, &weights)
-            .expect("validated float matrix records"))
+            .map_err(|error| self.file.invalid(packing_error(error)))
     }
 
     /// A convolution from `inputs` to `outputs` channels, as [`EncoderWeights::conv2`] describes.
-    #[allow(clippy::unwrap_in_result)] // A bad file is an error, a broken contract panics.
     fn convolution(&mut self, name: &str, outputs: usize, inputs: usize) -> Result<Linear> {
         let weights = self.floats(&format!("{name}.weight"), &[CONV_KERNEL, inputs, outputs])?;
         let weights = frames_first(&weights, inputs).map_err(|source| self.file.invalid(source))?;
@@ -341,7 +338,7 @@ impl<R: Read + Seek> Weights<'_, '_, R> {
             weight: self
                 .compute
                 .matrix_f32(outputs, CONV_KERNEL * inputs, &weights)
-                .expect("validated convolution tensor"),
+                .map_err(|error| self.file.invalid(packing_error(error)))?,
             bias: Some(self.floats(&format!("{name}.bias"), &[1, outputs])?),
         })
     }
@@ -352,6 +349,15 @@ impl<R: Read + Seek> Weights<'_, '_, R> {
             reserved(extents.iter().product()).map_err(|source| self.file.invalid(source))?;
         floats(name, kind, &bytes, &mut values).map_err(|source| self.file.invalid(source))?;
         Ok(values)
+    }
+}
+
+fn packing_error(error: MatrixError) -> ModelError {
+    match error {
+        MatrixError::Allocation => ModelError::Allocation,
+        MatrixError::Shape { .. }
+        | MatrixError::PartialBlock { .. }
+        | MatrixError::NonFiniteScale { .. } => unreachable!("validated tensor records: {error}"),
     }
 }
 

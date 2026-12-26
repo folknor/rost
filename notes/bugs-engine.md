@@ -18,11 +18,6 @@ the released models produce the extreme values. Each entry names the scopes that
 are relative to `crates/roest-whisper/src`. T40 is the timestamp at 40 frames of 10 ms, EOT the end token. More engine
 findings are in `notes/bugs.md`.
 
-## ENG-026 - Packing the weights cannot fail politely
-
-The loader plans a model's memory from its header and reserves fallibly, but the constructors in `kernels/matrix.rs` and
-`kernels/buffer.rs` still allocate infallibly. If memory runs out there, the program aborts.
-
 ## ENG-023 - Comments and documents that do not match the engine
 
 Reported by the scopes in parentheses.

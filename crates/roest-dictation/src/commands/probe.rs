@@ -1,10 +1,11 @@
 use anyhow::{Result, ensure};
 use roest::audio::duration;
 use roest::listen::{Roles, WordObservation};
-use roest::live::{Source, Update};
+use roest::live::{Dropped, Kept, Snapshot, Source};
 use roest::transcribe::FinalText;
 use roest::vad::Frames;
 
+use super::Presentation;
 use crate::{CHUNK_SAMPLES, config, listener, report, stt, vad, wakeword};
 
 // Keep weak signals visible even below the configured decision thresholds.
@@ -179,33 +180,42 @@ pub(crate) fn run_probe_dictation(
     // Nobody waits here to be told that the wake word can be heard.
     let listener = listener::new(&config.listen()?, || {})?;
     let decoders = stt::decoders(config.stt()?, false)?;
-    stt::run_file(
-        Source::Listener(listener),
-        decoders,
-        &samples,
-        |update| match update {
-            Update::Started { id } => report::line(format_args!("dictation {id}: wake word")),
-            Update::Cut { id, range, forced } => {
-                let how = super::cut(forced);
-                report::line(format_args!(
-                    "dictation {id}: cut {how} at dictation offset {:.3}s",
-                    duration(range.end).as_secs_f32()
-                ));
-            }
-            Update::Text { .. } => {}
-            Update::Ended { id, reason } => {
-                report::line(format_args!("dictation {id}: finished: {reason}"));
-            }
-            Update::Abandoned { id, reason } => {
-                report::line(format_args!("dictation {id}: abandoned: {reason}"));
-            }
-            Update::Done { id, text, .. } => {
-                for line in finished(id.get(), &text, show_text) {
-                    report::line(format_args!("{line}"));
-                }
-            }
-        },
-    )
+    let mut probe = Probe { show_text };
+    stt::run_file(Source::Listener(listener), decoders, &samples, |update| {
+        probe.handle(&update);
+    })
+}
+
+pub(super) struct Probe {
+    pub(super) show_text: bool,
+}
+
+impl Presentation for Probe {
+    fn started(&mut self, id: u64) {
+        report::line(format_args!("dictation {id}: wake word"));
+    }
+
+    fn cut(&mut self, id: u64, end: usize, forced: bool) {
+        let how = super::cut(forced);
+        report::line(format_args!(
+            "dictation {id}: cut {how} at dictation offset {:.3}s",
+            duration(end).as_secs_f32()
+        ));
+    }
+
+    fn ended(&mut self, id: u64, reason: Kept) {
+        report::line(format_args!("dictation {id}: finished: {reason}"));
+    }
+
+    fn abandoned(&mut self, id: u64, reason: Dropped) {
+        report::line(format_args!("dictation {id}: abandoned: {reason}"));
+    }
+
+    fn done(&mut self, id: u64, text: &FinalText, _shown: Option<&Snapshot>) {
+        for line in finished(id, text, self.show_text) {
+            report::line(format_args!("{line}"));
+        }
+    }
 }
 
 #[cfg(test)]

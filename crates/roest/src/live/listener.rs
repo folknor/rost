@@ -176,6 +176,7 @@ impl<F: FnMut(ListenerEvent) -> bool> RecordingHook for Driver<'_, F> {
             return None;
         }
         Some(TextState::new(
+            id,
             self.sessions.submit,
             self.sessions.preview_wait,
         ))

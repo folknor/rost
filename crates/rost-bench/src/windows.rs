@@ -178,13 +178,14 @@ fn whole(engine: &Engine, cleaner: &Cleaner, samples: &[f32]) -> Result<()> {
 fn cleaned(engine: &Engine, cleaner: &Cleaner, samples: &[f32]) -> Result<()> {
     let started = Instant::now();
     let mut retried = false;
-    let text = cleaner.transcribe(engine, samples, Cancel::never(), &mut |note| {
+    let cleaned = cleaner.transcribe(engine, samples, Cancel::never(), &mut |note| {
         retried |= matches!(note, Note::TooLong);
         cli::report_retry(note);
     })?;
     say!(
-        "whole, cleaned: {:.2} s, second try at the full context {retried}\n  {text:?}",
-        started.elapsed().as_secs_f64()
+        "whole, cleaned: {:.2} s, second try at the full context {retried}\n  {:?}",
+        started.elapsed().as_secs_f64(),
+        cleaned.text
     )?;
     Ok(())
 }
@@ -196,7 +197,7 @@ fn pieces(decoders: &Arc<Decoders>, silero: &Silero, samples: &[f32]) -> Result<
         threshold: Threshold::default(),
     };
     let settings = Settings {
-        notes: cli::report_retry,
+        notes: cli::report_job_retry,
         ..Settings::default()
     };
     let mut done = false;

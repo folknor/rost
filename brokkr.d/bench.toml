@@ -138,6 +138,9 @@ vad = { from = "data.vad", default_only = true, help = "the speech detector" }
 #
 # scores the `npsc-` clips against their human transcripts in speech/fasit.json. It takes `--beam`
 # and `--fallback` as this bench does, and the same `--audio-cache f32|bf16` as transcribe with rost.
+# Score uses the language in fasit.json. Repeat --word for entries in one dictation vocabulary,
+# or --prompt for separate runs with raw text. With --clean --live VAD, --speech-threshold
+# takes the same range as the program. No benchmark reads the program's private config.
 # It fits each window's context to the audio left, where this bench gives every window
 # the same, so on a clip it decodes in more than one window its text may differ from the verdict's.
 # With `--clean` it scores the text rost types instead of Whisper's own: without known
@@ -160,7 +163,7 @@ features = ["comparison"]
 uses = ["speech", "window"]
 script_file = "transcribe.lua"
 description = "Load a speech-to-text model and transcribe a recording many times"
-version = 7
+version = 8
 changelog = [
   { version = 2, note = "Committed made-up speech instead of dump.wav, passes per recording, and the context, margin, prompt and encoder weights as params" },
   { version = 3, note = "More passes for recordings that ran below 30 seconds on bygg" },
@@ -168,6 +171,7 @@ changelog = [
   { version = 5, note = "Prepare rost options and tokenize prompts once outside pass timing" },
   { version = 6, note = "Separate the audio cache format from the engine and explicitly configure whisper.cpp decoding" },
   { version = 7, note = "Since 2569791, WAV samples are divided by 32768. Earlier builds use 32767 for the same file, even under --commit, which can change the text digest." },
+  { version = 8, note = "The words prompt now ends with a period as in dictation. Other prompts are unchanged." },
 ]
 target = "rost-bench"
 profile = "release"
@@ -338,7 +342,7 @@ passes = { transcribe = 36, encode = 155, live = 1 }
 # close to the longest prompt the model takes.
 [data.prompts]
 none = { text = "" }
-words = { text = "Anna, Bjørn, Kari, Ola, Ingrid, Lars, Sigrid, Magnus, Astrid, Torbjørn, Solveig, Halvard, Ragnhild, Eirik, Gunnhild, Stavanger, Sandnes, Bryne, Klepp, Time, Hå, Gjesdal, Sola, Randaberg, Jæren, Ålgård, Nærbø, Varhaug, Vigrestad, Orre, Hålandsvatnet, Sandnesfjorden, Gandsfjorden, kontoret, møterommet, nøkkelkort, flyplassen, togstasjonen, fiskebåten, havnelageret, båtbyggerskolen, værmeldingen, torskeprisen, fiskeplassene, kafeen, regnskapet, budsjettet, prosjektplanen, leveransen" }
+words = { text = "Anna, Bjørn, Kari, Ola, Ingrid, Lars, Sigrid, Magnus, Astrid, Torbjørn, Solveig, Halvard, Ragnhild, Eirik, Gunnhild, Stavanger, Sandnes, Bryne, Klepp, Time, Hå, Gjesdal, Sola, Randaberg, Jæren, Ålgård, Nærbø, Varhaug, Vigrestad, Orre, Hålandsvatnet, Sandnesfjorden, Gandsfjorden, kontoret, møterommet, nøkkelkort, flyplassen, togstasjonen, fiskebåten, havnelageret, båtbyggerskolen, værmeldingen, torskeprisen, fiskeplassene, kafeen, regnskapet, budsjettet, prosjektplanen, leveransen." }
 
 # `count` is how many times a process runs the kernel, per thread where it shares its work: a minute
 # or so on bygg with avx2, and several minutes with the scalar kernels or on kdbrain. It is set here

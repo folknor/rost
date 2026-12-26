@@ -2,7 +2,7 @@
 
 use crate::token_model::Window;
 use crate::vocab::{Token, Vocab};
-use crate::{Error, Frames, Positions};
+use crate::{Frames, Positions};
 
 /// The latest timestamp a text can begin with: one second.
 const LATEST_FIRST: Positions = Positions::covering(Frames::from_secs(1));
@@ -167,16 +167,6 @@ impl<'a> Rules<'a> {
 
 #[derive(Clone, Copy, Debug)]
 pub struct InvalidScores;
-
-impl InvalidScores {
-    pub fn at(self, window_start: Frames, step: usize, row: usize) -> Error {
-        Error::Scores {
-            window_start,
-            step,
-            row,
-        }
-    }
-}
 
 /// Token ids index the scores.
 pub(crate) fn index(token: u32) -> usize {

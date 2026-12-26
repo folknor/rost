@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use super::inputs::Inputs;
-use super::job::{Job, Pending, Request};
+use super::job::{Job, JobInfo, Pending, Request};
 use crate::segmentation::Boundary;
 use crate::transcribe::join;
 use crate::vad::Frames;
@@ -113,7 +113,7 @@ impl Preview {
         self.range = range;
     }
 
-    pub fn job(&mut self, inputs: &mut Inputs, boundary: &Boundary) -> Option<Job> {
+    pub fn job(&mut self, about: JobInfo, inputs: &mut Inputs, boundary: &Boundary) -> Option<Job> {
         if self.pending.is_some() {
             return None;
         }
@@ -135,7 +135,7 @@ impl Preview {
             self.from = std::mem::replace(&mut range, after);
         }
         let clip = inputs.preview(boundary, &range);
-        let (pending, request) = Request::new(range, clip);
+        let (pending, request) = Request::new(about, range, clip);
         self.pending = Some(pending);
         Some(Job::Preview(request))
     }

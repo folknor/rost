@@ -854,12 +854,40 @@ fn broken_scores_are_an_error() {
     let result = decode_window(&mut model, &vocab(), &options(), window, cancel);
     assert!(matches!(
         result,
-        Err(Error::Scores {
-            window_start,
-            step: 0,
-            row: 1
-        }) if window_start == window.start
+        Err(Error::NoSpeechScores { window_start }) if window_start == window.start
     ));
+}
+
+#[test]
+fn a_sampling_error_keeps_its_attempt_when_the_row_changes() {
+    let mut opts = options();
+    opts.fallback = ladder(vec![0.5, 0.5]);
+    opts.thresholds.avg_logprob = AverageLogProb::ALWAYS_SUSPECT;
+    // The initial search and first draw end after A. The second draw continues
+    // from row one, then encounters bad scores in the only row left.
+    let calls = Cell::new(0);
+    let mut model = Scripted::new(|text| {
+        calls.set(calls.get() + 1);
+        match text {
+            [] => vec![(A, 1.0)],
+            [A] if calls.get() == 4 => vec![(B, 1.0)],
+            [A] => vec![(END, 1.0)],
+            _ => vec![(C, f32::NAN)],
+        }
+    });
+    let error = decode_window(&mut model, &vocab(), &opts, whole(), Cancel::never())
+        .expect_err("second fallback failed");
+    assert!(matches!(
+        error,
+        Error::SamplingScores {
+            step: 2,
+            row: 0,
+            attempt: 2,
+            temperature,
+            ..
+        } if temperature.to_bits() == 0.5_f32.to_bits()
+    ));
+    assert!(error.to_string().contains("renumbered"));
 }
 
 #[test]

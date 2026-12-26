@@ -9,6 +9,14 @@ use crate::report::WindowSegment;
 use crate::token_model::{Scored, Selection, Step, TokenModel};
 use crate::{BeamWidth, Cancel, Frames, Result, vocab::Vocab};
 
+/// A shared model pass can be cancelled before either half has scores.
+#[derive(Debug)]
+pub(crate) enum PairError {
+    Left(crate::Error),
+    Right(crate::Error),
+    Shared(crate::Error),
+}
+
 /// Two windows of independent audio with a common model and options. A short search
 /// can start sampling while the other is still doing beam search.
 pub(crate) fn decode_pair(
@@ -17,25 +25,31 @@ pub(crate) fn decode_pair(
     plan: &Plan,
     windows: [Window; 2],
     cancel: Cancel<'_>,
-) -> Result<[DecodedWindow; 2]> {
+) -> Result<[DecodedWindow; 2], PairError> {
     let prompt = &plan.prompt;
     let len = prompt.tokens.len();
-    Decoder::prefill_batch(models, &prompt.tokens, &[len - 1, prompt.start], cancel)?;
-    let mut left = Session::new(&models[0], vocab, plan, windows[0])?;
-    let mut right = Session::new(&models[1], vocab, plan, windows[1])?;
+    Decoder::prefill_batch(models, &prompt.tokens, &[len - 1, prompt.start], cancel)
+        .map_err(PairError::Shared)?;
+    let mut left = Session::new(&models[0], vocab, plan, windows[0]).map_err(PairError::Left)?;
+    let mut right = Session::new(&models[1], vocab, plan, windows[1]).map_err(PairError::Right)?;
     loop {
         let steps = [
-            left.next(&mut models[0], cancel)?,
-            right.next(&mut models[1], cancel)?,
+            left.next(&mut models[0], cancel).map_err(PairError::Left)?,
+            right
+                .next(&mut models[1], cancel)
+                .map_err(PairError::Right)?,
         ];
         if steps.iter().all(|s| s.tokens.is_empty()) {
             break;
         }
         let requests: Vec<_> = left.selections().chain(right.selections()).collect();
-        Decoder::step_batch(models, &steps, &requests, cancel)?;
+        Decoder::step_batch(models, &steps, &requests, cancel).map_err(PairError::Shared)?;
     }
     // A search that failed keeps its error until both are over.
-    Ok([left.finish()?, right.finish()?])
+    Ok([
+        left.finish().map_err(PairError::Left)?,
+        right.finish().map_err(PairError::Right)?,
+    ])
 }
 
 pub(super) struct Session<'a> {
@@ -78,7 +92,9 @@ impl<'a> Session<'a> {
                 model.scores(1).raw(),
                 vocab.special().no_speech,
             )
-            .map_err(|error| error.at(window.start, 0, 1))?,
+            .map_err(|_| crate::Error::NoSpeechScores {
+                window_start: window.start,
+            })?,
             first,
             scores: Vec::new(),
             active: vec![Attempt::new(Choice::Likeliest(plan.beam))],
@@ -195,6 +211,7 @@ impl<'a> Session<'a> {
             let end = (self.started + self.search.plan.retry_batch).min(temperatures.len());
             for (i, &temperature) in temperatures.iter().enumerate().take(end).skip(self.started) {
                 self.active.push(Attempt::new(Choice::Draw {
+                    attempt: i + 1,
                     temperature,
                     random: Random::for_attempt(i, self.search.plan.context),
                 }));

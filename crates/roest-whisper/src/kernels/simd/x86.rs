@@ -11,7 +11,7 @@ const _: () = assert!(size_of::<__m256>() == LANES * size_of::<f32>());
 const _: () = assert!(align_of::<Line>() >= align_of::<__m256>());
 const _: () = assert!(align_of::<Bf16Line>() >= align_of::<__m256i>());
 
-/// Calls an intrinsic. Only for the methods of [`Avx`] and [`Avx2`], and the functions they call.
+/// Calls an intrinsic. Only for the methods of [`Avx`] and [`Avx2`].
 macro_rules! cpu {
     ($call:expr) => {
         // SAFETY: a value of the type proves that the CPU has the instructions, and those that
@@ -53,10 +53,10 @@ macro_rules! floats {
             let lo = cpu!(_mm_unpacklo_epi16(zero, h));
             let hi = cpu!(_mm_unpackhi_epi16(zero, h));
             let signs = cpu!(_mm256_and_ps(
-                _mm256_castsi256_ps(join(lo, hi)),
+                _mm256_castsi256_ps(self.join(lo, hi)),
                 _mm256_set1_ps(-0.0)
             ));
-            let mag = join(cpu!(_mm_srli_epi32::<3>(lo)), cpu!(_mm_srli_epi32::<3>(hi)));
+            let mag = self.join(cpu!(_mm_srli_epi32::<3>(lo)), cpu!(_mm_srli_epi32::<3>(hi)));
             let mag = cpu!(_mm256_and_ps(
                 _mm256_castsi256_ps(mag),
                 _mm256_set1_ps(f32::from_bits(0x0fff_ffff))
@@ -122,7 +122,7 @@ macro_rules! floats {
         fn to_bytes(self, x: [__m256; 4]) -> ([i8; BLOCK], i32) {
             // The rounding mode is always to nearest: Rust code may not change it.
             let words = x.map(|x| {
-                let (low, high) = halves(cpu!(_mm256_cvtps_epi32(x)));
+                let (low, high) = self.halves(cpu!(_mm256_cvtps_epi32(x)));
                 cpu!(_mm_packs_epi32(low, high))
             });
             let a = cpu!(_mm_packs_epi16(words[0], words[1]));
@@ -151,29 +151,38 @@ macro_rules! floats {
     };
 }
 
-/// The words of a [`Bf16Line`], and the first eight values of it as floats.
-#[inline(always)]
-fn bf16_words(x: &Bf16Line) -> (__m256i, __m256) {
-    // A `Bf16Line` is aligned to 32 bytes, as this load needs.
-    let words = cpu!(_mm256_load_si256(x.0.as_ptr().cast()));
-    let mask = cpu!(_mm256_castsi256_ps(_mm256_set1_epi32(
-        Bf16Line::HIGH.cast_signed()
-    )));
-    (words, cpu!(_mm256_and_ps(_mm256_castsi256_ps(words), mask)))
-}
+// Inherent methods so even the shared helpers require a checked token.
+macro_rules! avx_helpers {
+    ($level:ty) => {
+        impl $level {
+            /// The words of a [`Bf16Line`], and the first eight values of it as floats.
+            #[inline(always)]
+            fn bf16_words(self, x: &Bf16Line) -> (__m256i, __m256) {
+                // A `Bf16Line` is aligned to 32 bytes, as this load needs.
+                let words = cpu!(_mm256_load_si256(x.0.as_ptr().cast()));
+                let mask = cpu!(_mm256_castsi256_ps(_mm256_set1_epi32(
+                    Bf16Line::HIGH.cast_signed()
+                )));
+                (words, cpu!(_mm256_and_ps(_mm256_castsi256_ps(words), mask)))
+            }
 
-#[inline(always)]
-fn halves(x: __m256i) -> (__m128i, __m128i) {
-    cpu!((_mm256_castsi256_si128(x), _mm256_extractf128_si256::<1>(x)))
-}
+            #[inline(always)]
+            fn halves(self, x: __m256i) -> (__m128i, __m128i) {
+                cpu!((_mm256_castsi256_si128(x), _mm256_extractf128_si256::<1>(x)))
+            }
 
-#[inline(always)]
-fn join(low: __m128i, high: __m128i) -> __m256i {
-    cpu!(_mm256_insertf128_si256::<1>(
-        _mm256_castsi128_si256(low),
-        high
-    ))
+            #[inline(always)]
+            fn join(self, low: __m128i, high: __m128i) -> __m256i {
+                cpu!(_mm256_insertf128_si256::<1>(
+                    _mm256_castsi128_si256(low),
+                    high
+                ))
+            }
+        }
+    };
 }
+avx_helpers!(Avx);
+avx_helpers!(Avx2);
 
 impl Simd for Avx {
     const INTEGER_INPUTS: usize = 2;
@@ -186,12 +195,12 @@ impl Simd for Avx {
 
     #[inline(always)]
     fn load_bf16(self, x: &Bf16Line) -> [__m256; 2] {
-        let (words, first) = bf16_words(x);
-        let (low, high) = halves(words);
+        let (words, first) = self.bf16_words(x);
+        let (low, high) = self.halves(words);
         let shift = |x| cpu!(_mm_slli_epi32::<{ Bf16Line::SHIFT }>(x));
         [
             first,
-            cpu!(_mm256_castsi256_ps(join(shift(low), shift(high)))),
+            cpu!(_mm256_castsi256_ps(self.join(shift(low), shift(high)))),
         ]
     }
 
@@ -207,9 +216,9 @@ impl Simd for Avx {
 
     #[inline(always)]
     fn power_of_two(self, n: __m256) -> __m256 {
-        let (low, high) = halves(cpu!(_mm256_cvtps_epi32(n)));
+        let (low, high) = self.halves(cpu!(_mm256_cvtps_epi32(n)));
         let half = |n| cpu!(_mm_slli_epi32::<23>(_mm_add_epi32(n, _mm_set1_epi32(127))));
-        let bits = join(half(low), half(high));
+        let bits = self.join(half(low), half(high));
         cpu!(_mm256_castsi256_ps(bits))
     }
 
@@ -241,14 +250,14 @@ impl Simd for Avx {
 
     #[inline(always)]
     fn double_bytes(self, x: Self::I) -> Self::I {
-        let (a, b) = halves(x);
-        cpu!(join(_mm_add_epi8(a, a), _mm_add_epi8(b, b)))
+        let (a, b) = self.halves(x);
+        cpu!(self.join(_mm_add_epi8(a, a), _mm_add_epi8(b, b)))
     }
 
     #[inline(always)]
     fn shift_right_16<const N: i32>(self, x: Self::I) -> Self::I {
-        let (a, b) = halves(x);
-        cpu!(join(_mm_srli_epi16::<N>(a), _mm_srli_epi16::<N>(b)))
+        let (a, b) = self.halves(x);
+        cpu!(self.join(_mm_srli_epi16::<N>(a), _mm_srli_epi16::<N>(b)))
     }
 
     #[inline(always)]
@@ -263,25 +272,25 @@ impl Simd for Avx {
 
     #[inline(always)]
     fn dot_pairs(self, unsigned: Self::I, signed: Self::I) -> Self::I {
-        let (a, b) = halves(unsigned);
-        let (x, y) = halves(signed);
-        cpu!(join(_mm_maddubs_epi16(a, x), _mm_maddubs_epi16(b, y)))
+        let (a, b) = self.halves(unsigned);
+        let (x, y) = self.halves(signed);
+        cpu!(self.join(_mm_maddubs_epi16(a, x), _mm_maddubs_epi16(b, y)))
     }
 
     #[inline(always)]
     fn add_16(self, a: Self::I, b: Self::I) -> Self::I {
-        let (lo, hi) = halves(a);
-        let (x, y) = halves(b);
+        let (lo, hi) = self.halves(a);
+        let (x, y) = self.halves(b);
         // Every prefix fits (see quantize_body). On AVX, saturating
         // adds keep LLVM from building a tree of partials that spill.
-        cpu!(join(_mm_adds_epi16(lo, x), _mm_adds_epi16(hi, y)))
+        cpu!(self.join(_mm_adds_epi16(lo, x), _mm_adds_epi16(hi, y)))
     }
 
     #[inline(always)]
     fn widen(self, x: Self::I) -> Self::I {
         let ones = cpu!(_mm_set1_epi16(1));
-        let (a, b) = halves(x);
-        cpu!(join(_mm_madd_epi16(a, ones), _mm_madd_epi16(b, ones)))
+        let (a, b) = self.halves(x);
+        cpu!(self.join(_mm_madd_epi16(a, ones), _mm_madd_epi16(b, ones)))
     }
 
     #[inline(always)]
@@ -299,7 +308,7 @@ impl Simd for Avx2 {
 
     #[inline(always)]
     fn load_bf16(self, x: &Bf16Line) -> [__m256; 2] {
-        let (words, first) = bf16_words(x);
+        let (words, first) = self.bf16_words(x);
         [
             first,
             cpu!(_mm256_castsi256_ps(

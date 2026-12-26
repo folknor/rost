@@ -79,10 +79,35 @@ pub(super) enum Choice {
     /// The likeliest, for this many texts side by side.
     Likeliest(BeamWidth),
     /// At random, for a single text.
-    Draw { temperature: f32, random: Random },
+    Draw {
+        attempt: usize,
+        temperature: f32,
+        random: Random,
+    },
 }
 
 impl Choice {
+    fn failure(&self, window_start: crate::Frames, step: usize, row: usize) -> crate::Error {
+        match *self {
+            Self::Likeliest(_) => crate::Error::Scores {
+                window_start,
+                step,
+                row,
+            },
+            Self::Draw {
+                attempt,
+                temperature,
+                ..
+            } => crate::Error::SamplingScores {
+                window_start,
+                step,
+                row,
+                attempt,
+                temperature,
+            },
+        }
+    }
+
     fn pick_raw(
         &mut self,
         search: &Search<'_>,
@@ -101,6 +126,7 @@ impl Choice {
             Self::Draw {
                 temperature,
                 random,
+                ..
             } => {
                 let distribution = rules.restrict(isa, scores, &progress)?;
                 let token = draw(isa, scores, *temperature, random)?;
@@ -215,22 +241,20 @@ impl Attempt {
         };
         let mut candidates = Vec::new();
         for (parent, text) in self.live.iter().enumerate() {
-            let locate = |error: InvalidScores| {
-                error.at(search.rules.window.start, self.depth, first_row + parent)
-            };
             let raw;
             let ranked = match row(parent) {
-                Scored::Ranked(answer) => answer.as_ref().map_err(|&error| locate(error))?,
+                Scored::Ranked(answer) => answer.as_ref(),
                 Scored::Raw(logits) => {
                     scores.clear();
                     scores.extend_from_slice(logits);
-                    raw = self
-                        .choice
-                        .pick_raw(search, text.progress, scores)
-                        .map_err(locate)?;
-                    &raw
+                    raw = self.choice.pick_raw(search, text.progress, scores);
+                    raw.as_ref()
                 }
-            };
+            }
+            .map_err(|_| {
+                self.choice
+                    .failure(search.rules.window.start, self.depth, first_row + parent)
+            })?;
             let skip = search.duplicate(text, self.depth, &self.arena, ranked);
             for &(score, token) in &ranked.best {
                 if Some(token) != skip {

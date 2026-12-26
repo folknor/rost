@@ -7,10 +7,12 @@ use std::thread::JoinHandle;
 
 use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender, TrySendError};
-use roest::live::{Update, Updates};
+use roest::live::{Dropped, Kept, Snapshot, Updates};
+use roest::transcribe::FinalText;
 use tracing::{debug, error, info};
 
 use crate::Stop;
+use crate::commands::Presentation;
 use crate::playback::AudioPlayer;
 use crate::ydotool::{TypeError, Typist};
 
@@ -33,7 +35,7 @@ struct Pending {
 /// ignores and types nothing. Both stop the microphone if they panic.
 pub fn spawn(
     updates: Updates,
-    mut wake_sound: Option<AudioPlayer>,
+    wake_sound: Option<AudioPlayer>,
     stop: Stop,
 ) -> Result<JoinHandle<Result<()>>> {
     let typing_stop = stop.clone();
@@ -45,78 +47,88 @@ pub fn spawn(
             typist(&texts, &stop.shutdown);
         },
         move |typing, typist| {
+            let mut output = Output {
+                typing,
+                wake_sound,
+                stop,
+                disconnected: false,
+            };
             for update in &updates {
-                match update {
-                    Update::Started { id } => {
-                        info!(dictation_id = id.get(), "Wake word detected! Listening...");
-                        if let Some(sound) = &mut wake_sound {
-                            sound.play();
-                        }
-                    }
-                    Update::Cut { id, forced, .. } => {
-                        debug!(
-                            dictation_id = id.get(),
-                            forced, "Cut a piece off the dictation"
-                        );
-                    }
-                    Update::Text { .. } => {}
-                    // An ending can come from a lost microphone and a late
-                    // abandonment can belong to a previous dictation. Neither
-                    // says that the wake detector is ready.
-                    Update::Ended { id, reason } => {
-                        info!(dictation_id = id.get(), %reason, "Dictation finished");
-                    }
-                    Update::Abandoned { id, reason } => {
-                        info!(dictation_id = id.get(), %reason, "Dictation abandoned");
-                    }
-                    Update::Done { id, text, .. } => {
-                        let failed = crate::stt::log_failures(id.get(), &text);
-                        if let Some(text) = crate::commands::to_type(&text) {
-                            let pending = Pending {
-                                id: id.get(),
-                                text: text.into_boxed_str(),
-                            };
-                            if pending.text.len() > MAX_BYTES {
-                                error!(
-                                    dictation_id = id.get(),
-                                    bytes = pending.text.len(),
-                                    "Dictation too large, not typed"
-                                );
-                                continue;
-                            }
-                            match typing.try_send(pending) {
-                                Ok(()) => {
-                                    info!(dictation_id = id.get(), "Dictation queued for typing");
-                                }
-                                Err(TrySendError::Full(_)) => {
-                                    error!(
-                                        dictation_id = id.get(),
-                                        "Typing queue full, dictation not typed"
-                                    );
-                                }
-                                Err(TrySendError::Disconnected(_)) => {
-                                    stop.request();
-                                    error!(
-                                        dictation_id = id.get(),
-                                        "Typist disconnected, dictation not typed"
-                                    );
-                                    break;
-                                }
-                            }
-                        } else if !failed {
-                            info!(dictation_id = id.get(), "Transcription was empty, ignoring");
-                        }
-                    }
+                output.handle(&update);
+                if output.disconnected {
+                    break;
                 }
             }
-            drop(typing);
+            drop(output.typing);
             typist
                 .join()
                 .map_err(|_| anyhow::anyhow!("The typing thread panicked"))?;
-            drop(wake_sound);
+            drop(output.wake_sound);
             Ok(())
         },
     )
+}
+
+struct Output {
+    typing: Sender<Pending>,
+    wake_sound: Option<AudioPlayer>,
+    stop: Stop,
+    disconnected: bool,
+}
+
+impl Presentation for Output {
+    fn started(&mut self, id: u64) {
+        info!(dictation_id = id, "Wake word detected! Listening...");
+        if let Some(sound) = &mut self.wake_sound {
+            sound.play();
+        }
+    }
+
+    fn cut(&mut self, id: u64, _end: usize, forced: bool) {
+        debug!(dictation_id = id, forced, "Cut a piece off the dictation");
+    }
+
+    fn ended(&mut self, id: u64, reason: Kept) {
+        info!(dictation_id = id, %reason, "Dictation finished");
+    }
+
+    fn abandoned(&mut self, _id: u64, _reason: Dropped) {}
+
+    fn done(&mut self, id: u64, text: &FinalText, _shown: Option<&Snapshot>) {
+        let failed = crate::stt::log_failures(id, text);
+        let Some(text) = crate::commands::to_type(text) else {
+            if !failed {
+                info!(dictation_id = id, "Transcription was empty, ignoring");
+            }
+            return;
+        };
+        if text.len() > MAX_BYTES {
+            error!(
+                dictation_id = id,
+                bytes = text.len(),
+                "Dictation too large, not typed"
+            );
+            return;
+        }
+        let pending = Pending {
+            id,
+            text: text.into_boxed_str(),
+        };
+        match self.typing.try_send(pending) {
+            Ok(()) => info!(dictation_id = id, "Dictation queued for typing"),
+            Err(TrySendError::Full(_)) => {
+                error!(dictation_id = id, "Typing queue full, dictation not typed");
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                self.disconnected = true;
+                self.stop.request();
+                error!(
+                    dictation_id = id,
+                    "Typist disconnected, dictation not typed"
+                );
+            }
+        }
+    }
 }
 
 fn spawn_pair(
@@ -155,26 +167,68 @@ fn typing_queue() -> (Sender<Pending>, Receiver<Pending>) {
 fn typist(texts: &Receiver<Pending>, shutdown: &AtomicBool) {
     let mut typist = Typist::default();
     for Pending { id, text } in texts {
-        let span = tracing::info_span!("dictation", dictation_id = id);
-        let _entered = span.enter();
         // Keep reading after shutdown. A closed channel means that this thread died.
         if shutdown.load(Ordering::SeqCst) {
-            info!("Interrupted before typing");
+            info!(dictation_id = id, "Interrupted before typing");
             continue;
         }
-        if let Err(e) = typist.type_text(&text, shutdown) {
+        if let Err(e) = typist.type_text(id, &text, shutdown) {
             if shutdown.load(Ordering::SeqCst) && matches!(e, TypeError::NotTyped(_)) {
-                info!("Interrupted before typing");
+                info!(dictation_id = id, "Interrupted before typing");
                 continue;
             }
-            error!(error = %e, may_have_typed = !matches!(e, TypeError::NotTyped(_)), "Failed to type the dictation");
+            typing_failed(id, &e);
         }
     }
+}
+
+fn typing_failed(dictation_id: u64, error: &TypeError) {
+    error!(
+        dictation_id,
+        %error,
+        may_have_typed = !matches!(error, TypeError::NotTyped(_)),
+        "Failed to type the dictation"
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_completed_dictations_enter_the_typing_queue_in_order() {
+        let (typing, texts) = typing_queue();
+        let mut output = Output {
+            typing,
+            wake_sound: None,
+            stop: Stop::new(Default::default()),
+            disconnected: false,
+        };
+        let log = crate::sink::capture(tracing::Level::INFO, || {
+            crate::commands::overlap(&mut output);
+        });
+        assert!(!log.contains("draft") && !log.contains("latest"));
+        let queued: Vec<_> = texts.try_iter().map(|item| (item.id, item.text)).collect();
+        assert_eq!(
+            queued,
+            [
+                (1, Box::<str>::from("first")),
+                (3, Box::<str>::from("latest"))
+            ]
+        );
+    }
+
+    #[test]
+    fn warnings_keep_the_number_even_without_info_spans() {
+        let log = crate::sink::capture(tracing::Level::WARN, || {
+            typing_failed(17, &TypeError::NotTyped(anyhow::anyhow!("offline")));
+            typing_failed(18, &TypeError::Partial { read: 1, total: 2 });
+        });
+        let lines: Vec<_> = log.lines().collect();
+        assert_eq!(lines.len(), 2, "{log}");
+        assert!(lines[0].contains("dictation_id=17") && lines[0].contains("may_have_typed=false"));
+        assert!(lines[1].contains("dictation_id=18") && lines[1].contains("may_have_typed=true"));
+    }
 
     #[test]
     fn a_failed_start_joins_any_typist_before_returning() {

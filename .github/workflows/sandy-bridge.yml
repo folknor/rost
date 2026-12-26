@@ -78,4 +78,4 @@ jobs:
         run: cargo test --locked --release -p roest-whisper -p roest --all-features --lib
 
       - name: Transcribe with the program
-        run: bash .github/transcribe.sh avx
+        run: bash .github/transcribe.sh

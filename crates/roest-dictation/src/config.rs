@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use roest::diagnostic;
-use roest::roest_whisper::{BeamWidth, Language};
+use roest::roest_whisper::{BeamWidth, Language, Prompt};
 use roest::transcribe::policy;
 use roest::vad::{EndpointOptions, Threshold};
 use serde::de::Error;
@@ -306,9 +306,9 @@ pub struct SttConfig {
     #[serde(default = "default_beam_size", deserialize_with = "beam_size")]
     pub beam_size: BeamWidth,
     /// Names and words whisper should expect, spelled as they should be typed.
-    /// Trimmed, and none is blank or has a comma at either end.
+    /// A list in the file, joined into one prompt here. None if it is empty.
     #[serde(default, deserialize_with = "vocabulary")]
-    pub vocabulary: Vec<String>,
+    pub vocabulary: Option<Prompt>,
 }
 
 fn default_volume() -> f32 {
@@ -382,18 +382,9 @@ fn positive_ms<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D
     Ok(duration)
 }
 
-fn vocabulary<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
-    let mut words = Vec::<String>::deserialize(deserializer)?;
-    for (index, word) in words.iter_mut().enumerate() {
-        *word = word.trim().to_owned();
-        if word.is_empty() || word.starts_with(',') || word.ends_with(',') {
-            return Err(D::Error::custom(format!(
-                "vocabulary entry {} must contain text and have no leading or trailing comma",
-                index + 1
-            )));
-        }
-    }
-    Ok(words)
+fn vocabulary<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Prompt>, D::Error> {
+    let words = Vec::<String>::deserialize(deserializer)?;
+    roest::transcribe::vocabulary(&words).map_err(D::Error::custom)
 }
 
 #[cfg(test)]
@@ -461,6 +452,7 @@ mod tests {
         let documented = config.stt()?;
         assert_eq!(documented.beam_size, policy::DEFAULT_BEAM);
         assert_eq!(documented.language, policy::LANGUAGE);
+        assert_eq!(documented.vocabulary, Prompt::new("Varhaug, Vigrestad."));
         Ok(())
     }
 
@@ -635,7 +627,7 @@ mod tests {
     fn stt_settings_are_stored_as_whisper_takes_them() -> Result<()> {
         let config = stt("language = 'nn'\nvocabulary = ['Horpestad', ' Undheim ']")?;
         assert_eq!(config.language, Language::NYNORSK);
-        assert_eq!(config.vocabulary, ["Horpestad", "Undheim"]);
+        assert_eq!(config.vocabulary, Prompt::new("Horpestad, Undheim."));
         assert_eq!(stt("beam_size = 1")?.beam_size, BeamWidth::GREEDY);
         assert_eq!(stt("beam_size = 8")?.beam_size.get(), 8);
         Ok(())

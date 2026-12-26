@@ -1,6 +1,6 @@
 use anyhow::Result;
 use roest::vad::{FRAME_SAMPLES, Silero};
-use tracing::info;
+use tracing::{debug, info};
 
 use crate::config::VadConfig;
 
@@ -45,7 +45,7 @@ impl VadDiag {
         if attempts == 0 {
             return;
         }
-        info!(
+        debug!(
             max_prob = (self.frames > 0).then_some(self.max_prob),
             min_prob = (self.frames > 0).then_some(self.min_prob),
             frames = self.frames,
@@ -124,6 +124,21 @@ mod tests {
         assert!(synthetic_line("silence", &[], 2).is_err());
         assert!(synthetic_line("silence", &[0.5], 2).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn frame_statistics_are_debug_only() {
+        let report = || {
+            let mut diag = VadDiag::default();
+            diag.frame(None);
+            diag.frame(Some(0.5));
+        };
+        assert!(crate::sink::capture(tracing::Level::INFO, report).is_empty());
+        let log = crate::sink::capture(tracing::Level::DEBUG, report);
+        assert!(
+            log.contains("VAD diag") && log.contains("failed_frames=1"),
+            "{log}"
+        );
     }
 
     #[test]

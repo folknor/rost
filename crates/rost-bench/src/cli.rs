@@ -110,6 +110,12 @@ pub fn live_options() -> TranscribeOptions {
     policy::Policy::default().options()
 }
 
+/// Match Brokkr and live replay. The engine caps the effective silence
+/// at the window even when the requested margin is larger.
+pub fn margin(text: &str) -> Result<Positions, std::num::ParseIntError> {
+    Ok(Positions::new(usize::from(text.parse::<u16>()?)))
+}
+
 /// Round a CLI time to the nearest sample, with ties rounded up.
 pub fn sample_count(seconds: f64) -> anyhow::Result<usize> {
     let time = std::time::Duration::try_from_secs_f64(seconds)?;
@@ -121,6 +127,18 @@ pub fn sample_count(seconds: f64) -> anyhow::Result<usize> {
 pub fn report_retry(note: roest::transcribe::Note<'_>) {
     if let roest::transcribe::Note::RetryFailed(error) = note {
         crate::out::warn(format_args!("Full-context retry failed: {error}"));
+    }
+}
+
+/// The same for the driver, which cuts a recording into pieces.
+#[allow(clippy::needless_pass_by_value)] // As above.
+pub fn report_job_retry(job: roest::live::JobInfo, note: roest::transcribe::Note<'_>) {
+    if let roest::transcribe::Note::RetryFailed(error) = note {
+        crate::out::warn(format_args!(
+            "Full-context retry of piece {} ({}) failed: {error}",
+            job.piece,
+            job.phase.name()
+        ));
     }
 }
 
@@ -224,6 +242,12 @@ mod tests {
         let config = bench_config();
         let replay = &config["bench_params"]["replay"];
         let default = roest::live::PreviewPolicy::default();
+        assert_eq!(default.margin, policy::PREVIEW_MARGIN);
+        assert_eq!(default.agreement.get(), 8);
+        assert_eq!(
+            roest::vad::Threshold::default(),
+            roest::vad::Threshold::new(0.5).expect("threshold")
+        );
         for (name, value) in [
             ("preview-margin", default.margin.get()),
             ("preview-wait", default.agreement.get()),
@@ -236,6 +260,67 @@ mod tests {
     }
 
     #[test]
+    fn stored_prompts_match_the_programs_word_list_format() {
+        let config = bench_config();
+        let prompts = &config["data"]["prompts"];
+        let default = &config["bench"]["transcribe"]["params"]["prompt"]["default"];
+        let text = prompts[default.as_str().expect("default")]["text"]
+            .as_str()
+            .expect("text");
+        assert_eq!(roest_whisper::Prompt::new(text), live_options().prompt);
+        let words = prompts["words"]["text"].as_str().expect("words");
+        let entries: Vec<_> = words
+            .strip_suffix('.')
+            .expect("terminator")
+            .split(',')
+            .collect();
+        assert_eq!(
+            roest::transcribe::vocabulary(&entries).expect("word list"),
+            roest_whisper::Prompt::new(words)
+        );
+    }
+
+    #[test]
+    #[ignore = "needs models/stt/nb-whisper-small-q5_0.bin"]
+    fn the_stored_word_list_fits_the_model_after_tokenization() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let model = root.join("models/stt/nb-whisper-small-q5_0.bin");
+        let engine = Engine::load(&model, &roest_whisper::EngineOptions::default()).expect("model");
+        let config = bench_config();
+        let words = config["data"]["prompts"]["words"]["text"]
+            .as_str()
+            .expect("words");
+        let mut options = live_options();
+        options.prompt = roest::transcribe::raw_prompt(words).expect("byte limit");
+        engine.prepare_options(options).expect("token limit");
+    }
+
+    #[test]
+    fn benchmark_storage_and_units_match_dictation() {
+        let config = bench_config();
+        let params = &config["bench_params"];
+        let window = &params["window"];
+        let engine = roest_whisper::EngineOptions::default();
+        let cache = window["audio-cache"]["default"].as_str().expect("cache");
+        let weights = window["encoder-weights"]["default"]
+            .as_str()
+            .expect("weights");
+        assert_eq!(
+            CacheFormat::from(Cache::from_str(cache, false).expect("format")),
+            engine.audio_cache
+        );
+        assert_eq!(
+            WeightFormat::from(Weights::from_str(weights, false).expect("format")),
+            engine.encoder_weights
+        );
+        for field in [&window["margin"], &params["replay"]["preview-margin"]] {
+            assert_eq!(field["integer"].as_str(), Some("u16"));
+        }
+        assert_eq!(margin("65535").expect("largest"), Positions::new(65535));
+        assert!(margin("65536").is_err());
+    }
+
+    #[test]
     fn benchmark_defaults_follow_the_transcription_policy() {
         let config = bench_config();
         let window = &config["bench_params"]["window"];
@@ -245,11 +330,7 @@ mod tests {
         let max = i64::from(roest_whisper::BeamWidth::MAX.get());
         assert_eq!(beam["min"].as_integer(), Some(1));
         assert_eq!(beam["max"].as_integer(), Some(max));
-        let margin = window["margin"]["default"]
-            .as_str()
-            .expect("margin")
-            .parse()
-            .expect("number");
+        let margin = margin(window["margin"]["default"].as_str().expect("margin")).expect("number");
         let fallback = &config["bench"]["transcribe"]["params"]["fallback"]["default"];
         let policy = policy::Policy {
             beam: beam["default"]
@@ -271,6 +352,11 @@ mod tests {
     #[test]
     fn the_engine_readme_shows_the_dictation_beam() {
         let readme = include_str!("../../roest-whisper/README.md");
+        assert!(readme.contains("TranscribeOptions::new(Language::NORWEGIAN)"));
+        assert!(readme.contains(&format!(
+            "margin: Positions::new({})",
+            policy::CONTEXT_MARGIN
+        )));
         let width = readme
             .split_once("BeamWidth::try_from(")
             .and_then(|(_, rest)| rest.split_once(')'))

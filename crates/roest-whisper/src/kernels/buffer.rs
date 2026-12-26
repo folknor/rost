@@ -6,7 +6,7 @@ use std::ops::{Deref, DerefMut};
 use std::thread::LocalKey;
 
 use super::gemm::{Blocks, InputBlock};
-use super::matrix::Group;
+use super::matrix::{Group, MatrixError};
 use super::simd::LANES;
 
 /// Values side by side in a panel, of weights or of positions. Two vectors of floats, which are a
@@ -92,10 +92,20 @@ impl From<Bf16> for f32 {
 #[derive(Debug, Default)]
 pub struct Buffer(Vec<Line>);
 
+/// Reserve the full destination before writing any packed weights.
+pub(super) fn packing_space<T>(count: usize) -> Result<Vec<T>, MatrixError> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(count)
+        .map_err(|_| MatrixError::Allocation)?;
+    Ok(values)
+}
+
 impl Buffer {
-    /// At least `len` zeros.
-    pub fn zeros(len: usize) -> Self {
-        Self(vec![Line([0.0; LINE]); len.div_ceil(LINE)])
+    pub(super) fn zeroed_lines(count: usize) -> Result<Self, MatrixError> {
+        let mut lines = packing_space(count)?;
+        lines.resize(count, Line::default());
+        Ok(Self(lines))
     }
 
     /// Nothing yet, with room for at least `len` floats reserved. Reserving touches no memory, so
@@ -183,6 +193,14 @@ pub fn with_groups<R>(len: usize, task: impl FnOnce(&mut [Group]) -> R) -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_panels_fail_before_initialization() {
+        assert_eq!(
+            Buffer::zeroed_lines(usize::MAX).expect_err("too many lines"),
+            MatrixError::Allocation
+        );
+    }
 
     #[test]
     fn nested_scratch_is_separate_and_aligned() {

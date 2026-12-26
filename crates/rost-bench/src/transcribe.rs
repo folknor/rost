@@ -6,7 +6,7 @@ use clap::ValueEnum;
 use roest::transcribe::policy;
 use roest_whisper::{AudioContext, BeamWidth, ContextLength, Positions, Prompt, TranscribeOptions};
 
-use crate::cli::{Cache, Switch, Weights, Window};
+use crate::cli::{self, Cache, Switch, Weights, Window};
 use crate::engine::{self, Run};
 use crate::out::say;
 use crate::report::{self, micros};
@@ -37,7 +37,7 @@ pub struct Args {
     #[arg(long)]
     context: ContextMode,
     /// Positions of silence after the audio with `--context fit`
-    #[arg(long)]
+    #[arg(long, value_parser = cli::margin)]
     margin: Positions,
     /// Text the model reads before the speech, empty for none. Only for this crate's engine
     #[arg(long, required_if_eq("engine", "rost"))]
@@ -150,7 +150,8 @@ pub fn run(args: &Args) -> Result<()> {
                     .context("rost requires --encoder-weights")?,
             };
             let prompt = args.prompt.as_deref().context("rost requires --prompt")?;
-            let calls = args.calls(Prompt::new(prompt), samples.len());
+            let prompt = roest::transcribe::raw_prompt(prompt)?;
+            let calls = args.calls(prompt, samples.len());
             let outcome =
                 engine::rost::transcribe(&run, &samples, settings, calls.first, calls.second)?;
             (calls.length, outcome)
@@ -239,9 +240,8 @@ mod tests {
         strict.thresholds.entropy = Entropy::new(entropy).expect("a threshold");
         strict.thresholds.avg_logprob = AverageLogProb::NEVER_SUSPECT;
 
-        // Vector levels only: on a CPU without AVX this checks nothing.
-        let levels = [KernelLevel::Avx, KernelLevel::Avx2];
-        for level in levels.into_iter().filter(|&l| l <= KernelLevel::detect()) {
+        let best = KernelLevel::detect();
+        for level in KernelLevel::ALL.into_iter().take_while(|&l| l <= best) {
             let engine = Engine::load(
                 &root.join("models/stt/nb-whisper-small-q5_0.bin"),
                 &EngineOptions {

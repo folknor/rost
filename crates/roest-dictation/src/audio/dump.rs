@@ -20,15 +20,47 @@ pub(crate) fn check_dump_name(path: &Path) -> anyhow::Result<()> {
     }
 }
 
+/// A minute of audio, at most 4 MB. The dump is how one finds out what røst
+/// heard, so it gets far more room than audio on its way to the driver: a busy
+/// disk can hold back a write for many seconds.
+const WAITING: usize = (60 * crate::SAMPLE_RATE).div_ceil(crate::CHUNK_SAMPLES);
+
+pub(super) fn start(path: &Path) -> Option<crate::sink::Sink<Vec<f32>>> {
+    let path = path.to_owned();
+    let mut dump = None;
+    let result = crate::sink::Sink::start(
+        "wav-dump",
+        WAITING,
+        move |chunk: Vec<f32>| {
+            if let Some(file) = dump.get_or_insert_with(|| WavDump::open(&path)) {
+                file.write_samples(&chunk);
+            }
+        },
+        |lost| {
+            warn!(
+                lost_chunks = lost,
+                "WAV dump fell behind, audio missing from the file"
+            );
+        },
+    );
+    match result {
+        Ok(sink) => Some(sink),
+        Err(error) => {
+            warn!(%error, "Cannot start WAV dump thread");
+            None
+        }
+    }
+}
+
 /// Keep file permissions and diagnostics in the program.
-pub(super) struct WavDump {
+struct WavDump {
     writer: Option<Writer>,
     pending: Option<tempfile::TempPath>,
     path: PathBuf,
 }
 
 impl WavDump {
-    pub(super) fn open(path: &Path) -> Option<Self> {
+    fn open(path: &Path) -> Option<Self> {
         match Self::create(path) {
             Ok(dump) => Some(dump),
             Err(e) => {
@@ -56,7 +88,7 @@ impl WavDump {
         })
     }
 
-    pub(super) fn write_samples(&mut self, samples: &[f32]) {
+    fn write_samples(&mut self, samples: &[f32]) {
         if samples.is_empty() {
             return;
         }
@@ -75,7 +107,10 @@ impl WavDump {
                 self.writer = None;
                 return;
             }
-            info!("Dumping all microphone audio, including cancelled speech, to {path}");
+            info!(
+                "Dumping microphone audio, including cancelled speech, to {path}. \
+                 Gaps are unmarked and refused audio is included, so replay can differ"
+            );
         }
         match writer.write_samples(samples) {
             Ok(MAX_MONO_SAMPLES) => {

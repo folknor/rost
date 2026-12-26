@@ -420,6 +420,43 @@ fn a_growing_section_matches_a_fresh_clip_including_temperature_retries() {
 }
 
 #[test]
+fn a_failed_encode_identifies_the_longer_half_on_either_side() {
+    let mut engine = engine(1);
+    let short = Frames::new(30);
+    let long = Frames::new(90);
+    let end = short + long;
+    // Only the longer half reads this positional embedding.
+    let encoder = &mut engine.model.encoder;
+    let index = FIT.length(short).positions().get() * encoder.conv2.weight.rows();
+    encoder.positions[index] = f32::NAN;
+    let samples = sound(end.get());
+    let cancel = Cancel::never();
+    let input =
+        Input::new(&engine.model.mel_filters, &engine.compute, &samples, cancel).expect("mel");
+    let prepared = engine.prepare_options(options(FIT)).expect("options");
+    let pass = Pass {
+        engine: &engine,
+        plan: engine.checked_options(&prepared).expect("same engine"),
+        input: &input,
+        cancel,
+    };
+    let mut workspace = Workspace::default();
+    for cut in [short, long] {
+        let Workspace {
+            decoder,
+            right,
+            audio,
+        } = &mut workspace;
+        let result = pass.pair([decoder, right], audio, [Frames::ZERO..cut, cut..end]);
+        match result.expect_err("nonfinite encoder output") {
+            decoding::PairError::Left(Error::NonFiniteAudio) => assert_eq!(cut, long),
+            decoding::PairError::Right(Error::NonFiniteAudio) => assert_eq!(cut, short),
+            other => panic!("unexpected failure: {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn paired_windows_match_standalone_with_and_without_retries() {
     for isa in Isa::all() {
         let engine = load(3, Some(isa.level()));

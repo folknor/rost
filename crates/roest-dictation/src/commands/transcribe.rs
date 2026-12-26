@@ -1,17 +1,13 @@
 use anyhow::Result;
 use roest::live::{Source, Update};
 
-use crate::{config, report, stt, vad};
+use crate::{config, listener, report, stt};
 
 /// The whole file as one dictation, cut into pieces and cleaned as røst
 /// types a dictation.
 pub(crate) fn run_transcribe(path: &std::path::Path, config: &config::Config) -> Result<()> {
     let samples = super::read_wav(path)?;
-    let vad_config = config.transcribe_vad();
-    let source = Source::Whole {
-        vad: vad::load(vad_config)?.stream(),
-        threshold: vad_config.speech_threshold,
-    };
+    let source = Source::Listener(listener::whole(config.transcribe_vad())?);
     let decoders = stt::decoders(config.stt()?, false)?;
     let mut result = Err(anyhow::anyhow!("The transcription ended without a result"));
     stt::run_file(source, decoders, &samples, |update| match update {

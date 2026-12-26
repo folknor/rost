@@ -2,12 +2,13 @@
 //! observes in the log.
 
 use anyhow::{Context, Result};
-use roest::listen::{Dropped, Kept, Observation, Role, WakeWords, WordObservation};
+use roest::audio::StreamPosition;
+use roest::listen::{Dropped, Kept, Observation, Role, WordObservation};
 use tracing::{info, warn};
 
 pub use roest::listen::Listener;
 
-use crate::config::ListenConfig;
+use crate::config::{ListenConfig, VadConfig};
 use crate::vad::VadDiag;
 use crate::wakeword::WakeDiag;
 
@@ -31,16 +32,25 @@ pub fn new(config: &ListenConfig<'_>, ready: impl FnMut() + Send + 'static) -> R
         max_ms = endpoint.max.as_millis(),
         "Effective recording times"
     );
-    let mut diag = ListenerDiag::new(&words);
+    let mut diag = ListenerDiag::new(Some(WakeDiag::new(&words)));
     let mut readiness = Readiness::new(ready);
     Ok(
-        Listener::new(words, vad, endpoint).with_observer(move |_, observation| {
+        Listener::new(words, vad, endpoint).with_observer(move |at, observation| {
             if let Observation::Words(words) = observation {
                 readiness.observe(words);
             }
-            diag.observe(observation);
+            diag.observe(at, observation);
         }),
     )
+}
+
+/// All of a file as one dictation, without a wake word, with the same log
+/// lines about speech detection as a dictation from the microphone.
+pub fn whole(config: &VadConfig) -> Result<Listener> {
+    let vad = crate::vad::load(config)?.stream();
+    let mut diag = ListenerDiag::new(None);
+    Ok(Listener::open_ended(vad, config.speech_threshold)
+        .with_observer(move |at, observation| diag.observe(at, observation)))
 }
 
 /// The detector needs about two seconds of audio before its first score. An
@@ -70,22 +80,23 @@ impl<F: FnMut()> Readiness<F> {
 
 /// The log lines of a listener.
 struct ListenerDiag {
-    words: WakeDiag,
+    /// None for a file, which has no words to listen for.
+    words: Option<WakeDiag>,
     vad: VadDiag,
     /// Frames of this dictation that the VAD failed on.
     vad_failures: usize,
 }
 
 impl ListenerDiag {
-    fn new(words: &WakeWords) -> Self {
+    fn new(words: Option<WakeDiag>) -> Self {
         Self {
-            words: WakeDiag::new(words),
+            words,
             vad: VadDiag::default(),
             vad_failures: 0,
         }
     }
 
-    fn observe(&mut self, observation: Observation<'_>) {
+    fn observe(&mut self, at: StreamPosition, observation: Observation<'_>) {
         if matches!(observation, Observation::RecordingEnded { .. }) {
             self.vad.flush();
         }
@@ -98,13 +109,7 @@ impl ListenerDiag {
                 result: Ok(probability),
                 ..
             } => self.vad.frame(Some(probability.get())),
-            Observation::Vad { id, result: Err(e) } => {
-                self.vad.frame(None);
-                self.vad_failures += 1;
-                if self.vad_failures == 1 {
-                    warn!(dictation_id = id.get(), failed_frames = self.vad_failures, error = %format_args!("{e:#}"), "VAD frame failed");
-                }
-            }
+            Observation::Vad { id, result: Err(e) } => self.vad_failed(id.get(), at, &e),
             Observation::RecordingEnded {
                 id,
                 outcome: Ok(Kept::VadFault) | Err(Dropped::VadFault),
@@ -127,13 +132,36 @@ impl ListenerDiag {
                     dictation_id = id.get(),
                     "No clear pause before the submit word, so it may be typed too"
                 );
+                self.recording_ended(id.get());
             }
-            Observation::RecordingEnded { .. } => {}
+            Observation::RecordingEnded { id, .. } => self.recording_ended(id.get()),
             Observation::Words(observation) => {
-                if let Some(faults) = self.words.observe(observation) {
+                if let Some(words) = &mut self.words
+                    && let Some(faults) = words.observe(observation)
+                {
                     faults.log();
                 }
             }
+        }
+    }
+
+    /// Faults come in rows. Warn of the first and count the rest.
+    fn vad_failed(&mut self, dictation_id: u64, at: StreamPosition, error: &dyn std::fmt::Display) {
+        self.vad.frame(None);
+        self.vad_failures += 1;
+        if self.vad_failures == 1 {
+            let at_s = at.time().as_secs_f32();
+            warn!(dictation_id, at_s, %error, "VAD frame failed");
+        }
+    }
+
+    fn recording_ended(&self, dictation_id: u64) {
+        if self.vad_failures > 1 {
+            warn!(
+                dictation_id,
+                failed_frames = self.vad_failures,
+                "Speech detection failed in parts of the recording"
+            );
         }
     }
 }
@@ -142,8 +170,21 @@ impl ListenerDiag {
 mod tests {
     use super::*;
     use roest::Probability;
-    use roest::audio::StreamPosition;
     use roest::listen::{Classification, Score};
+
+    #[test]
+    fn faults_in_speech_detection_warn_once_and_are_counted_at_the_end() {
+        let mut diag = ListenerDiag::new(None);
+        let log = crate::sink::capture(tracing::Level::WARN, || {
+            diag.vad_failed(1, StreamPosition::START + crate::SAMPLE_RATE, &"broken");
+            diag.vad_failed(1, StreamPosition::START, &"broken");
+            diag.recording_ended(1);
+        });
+        let lines: Vec<_> = log.lines().collect();
+        assert_eq!(lines.len(), 2, "{log}");
+        assert!(lines[0].contains("dictation_id=1") && lines[0].contains("at_s=1"));
+        assert!(lines[1].contains("failed_frames=2"));
+    }
 
     #[test]
     fn ready_follows_the_first_wake_score_after_each_start_and_reset() {

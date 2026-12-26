@@ -34,9 +34,10 @@ decides. The default type in the file's header is not used.
 The file must be a regular file, not a pipe. Before it reads any weights, the engine refuses a model
 that could need more than 8 GiB for them (`ModelError::WeightBudget`), counted from the sizes in the
 header as if every weight were `f32`. The largest Whisper models fit. On 32-bit systems the limit is
-just under 2 GiB, which keeps out medium and large also as q5_0. Memory that runs out while the
-file is read is `ModelError::Allocation`, but later, while the weights are packed, it still ends the
-program.
+just under 2 GiB, which keeps out medium and large also as q5_0. If memory for the weights cannot be
+reserved, while the file is read or while they are packed, loading fails with
+`ModelError::Allocation`. Linux often grants more memory than there is, and may then end the program
+later instead.
 
 - For Norwegian, [nb-whisper](https://huggingface.co/NbAiLab/nb-whisper-small) from the National Library of
   Norway: `ggml-model-q5_0.bin`. The engine is developed and tested with these models, mostly
@@ -101,8 +102,24 @@ them against the model once. Keep the result and use it for every clip, on the e
 
 An `Engine` can be shared between threads. `Cancel::when` stops a transcription early.
 
-If a computation overflows, a transcription fails with `Error::NonFiniteAudio` or `Error::Scores`
-rather than give made-up text. The engine can be used again after that.
+With options that were prepared by the same engine, a transcription can fail in these ways:
+
+| Error | What happened |
+|---|---|
+| `Cancelled` | The caller asked to stop |
+| `Options(ClipRange)` | The range is not in the `GrowingClip` |
+| `NonFiniteAudio` | The encoder's output overflowed |
+| `NonFiniteProjection` | The audio overflowed on its way into the decoder |
+| `NoSpeechScores` | The scores gave no probability of silence |
+| `Scores` | Greedy or beam search got scores it cannot rank |
+| `SamplingScores` | A retry at a higher temperature did. It says which |
+
+An overflow is an error rather than made-up text, and the engine can be used again after it. Options of
+another engine give `Options(WrongEngine)`.
+
+A window can be tried again in two halves, see `Timing::Recover` above. If that attempt fails, the text
+from before it is kept, and `WindowReport::recovery` says which half failed and how. For an error that
+should not happen there, `Recovery::Unexpected`, it gives only the kind. Only `Cancelled` gets through.
 
 An error does not repeat its cause in its own text. Print the whole chain of `source()`, or you will not see
 why a model file was refused.
@@ -137,8 +154,15 @@ text use `Engine::transcribe_range`, which gives the same text as `Engine::trans
 
 ## Speed and CPUs
 
-On x86_64 the engine picks its kernels at run time: AVX2 with FMA, AVX alone, or plain Rust. Other
-architectures, ARM among them, run the plain Rust kernels, which have no hand-written vector code.
+On x86_64 the engine picks the best kernels that the CPU has every instruction for:
+
+| `KernelLevel` | Needs |
+|---|---|
+| `Avx2` | AVX2 and FMA, and all that `Avx` needs |
+| `Avx` | AVX, SSSE3 and SSE4.1 |
+| `Scalar` | Nothing. Plain Rust |
+
+Other architectures, ARM among them, run the plain Rust kernels, which have no hand-written vector code.
 
 As an example, 27 seconds of speech took 3.2 seconds on a Xeon E5-1650 with 6 threads, nb-whisper-small q5_0
 and a beam of 5. That is a single measurement.

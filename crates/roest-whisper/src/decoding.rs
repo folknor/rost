@@ -20,7 +20,7 @@ use crate::vocab::Vocab;
 #[cfg(test)]
 use crate::{Error, TranscribeOptions};
 use batch::Session;
-pub(crate) use batch::decode_pair;
+pub(crate) use batch::{PairError, decode_pair};
 pub(crate) use draft::Draft;
 pub(crate) use plan::Plan;
 #[cfg(test)]

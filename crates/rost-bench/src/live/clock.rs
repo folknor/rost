@@ -72,6 +72,8 @@ pub(super) fn replay(
     silero: &Silero,
     samples: &[f32],
 ) -> Result<Replay> {
+    // Without a sample no dictation begins, so there would be no end to wait for.
+    ensure!(!samples.is_empty(), "the recording is empty");
     let (diagnostics, jobs) = mpsc::sync_channel(DIAGNOSTICS);
     let (mut dictation, updates) = Dictation::start(
         Source::Whole {
@@ -109,8 +111,8 @@ pub(super) fn replay(
             if ClockTime::of_audio(next) > clock.now() {
                 break;
             }
-            dictation.feed(&samples[pushed..next]);
-            pushed = next;
+            pushed += dictation.feed(&samples[pushed..next]);
+            ensure!(pushed == next, "driver stopped after {pushed} samples");
             if pushed == samples.len() {
                 dictation.end_of_input();
             }
@@ -148,21 +150,44 @@ pub(super) fn replay(
         dictation.join() == 0,
         "diagnostics were lost, so the job counts are wrong"
     );
-    for Diagnostic::Job {
-        range,
-        preview,
-        took,
-        outcome,
-    } in jobs.try_iter()
-    {
+    count_jobs(&mut replay, jobs.try_iter())?;
+    replay.busy_on_clock = clock.on_clock(replay.busy);
+    Ok(replay)
+}
+
+/// Add what every transcription job cost. A job that failed fails the replay.
+fn count_jobs(replay: &mut Replay, jobs: impl Iterator<Item = Diagnostic>) -> Result<()> {
+    for event in jobs {
+        let (job, range, took, outcome) = match event {
+            Diagnostic::Job {
+                job,
+                range,
+                took,
+                outcome,
+            } => (job, range, took, outcome),
+            Diagnostic::VadFailed { at, error } => {
+                anyhow::bail!("speech detection failed at sample {at}: {error}")
+            }
+        };
+        let what = || {
+            let phase = job.phase.name();
+            format!("the {phase} job of piece {}, samples {range:?},", job.piece)
+        };
         replay.jobs += 1;
         replay.busy += took;
         match outcome {
-            JobOutcome::Done(work) => replay.work += work,
+            JobOutcome::Done {
+                work,
+                retry_failure: None,
+            } => replay.work += work,
+            // The work of the decode that failed is unknown.
+            JobOutcome::Done {
+                retry_failure: Some(error),
+                ..
+            } => anyhow::bail!("{} failed at the full context: {error}", what()),
             JobOutcome::Cancelled => replay.cancelled += 1,
-            JobOutcome::Failed => anyhow::bail!("a job failed: {range:?}, preview {preview}"),
+            JobOutcome::Failed(error) => anyhow::bail!("{} failed: {error}", what()),
         }
     }
-    replay.busy_on_clock = clock.on_clock(replay.busy);
-    Ok(replay)
+    Ok(())
 }

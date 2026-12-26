@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Transcribes a public clip with a release build of the program, and checks that it used the
-# kernels named by the first argument: scalar, avx or avx2. A runner set for the target, such as
+# kernels named by ROST_TEST_KERNEL_LEVEL. A runner set for the target, such as
 # an emulator, applies to `cargo run` as it does to `cargo test`.
 #
 # The sentence shows that the whole way from a WAV file to text works. It says little about how good
 # the text is in general, which `rost-bench score` measures.
 set -euo pipefail
 
-level=$1
+level=${ROST_TEST_KERNEL_LEVEL:?set the expected kernel level for this runner}
 mkdir -p target
 scratch=$(mktemp -d target/smoke.XXXXXXXX)
 trap 'rm -rf "$scratch"' EXIT
@@ -31,8 +31,7 @@ if ! bash .github/check-transcription.sh "$level" "$scratch/event" "$text"; then
   exit 1
 fi
 # The same event must fail for a different kernel level.
-wrong=scalar
-if [[ $level == scalar ]]; then wrong=avx2; fi
+wrong="wrong-$level"
 if bash .github/check-transcription.sh "$wrong" "$scratch/event" "$text" > "$scratch/failure"; then
   echo "::error::Accepted the wrong kernel level"
   exit 1
