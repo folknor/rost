@@ -58,8 +58,23 @@ impl std::fmt::Debug for DecodedWindow {
     }
 }
 
+/// Calls [`decode_one`] with an empty draft for tests.
+#[cfg(test)]
+pub(crate) fn decode_window(
+    model: &mut dyn TokenModel,
+    vocab: &Vocab,
+    options: &TranscribeOptions,
+    window: Window,
+    cancel: Cancel<'_>,
+) -> Result<DecodedWindow> {
+    let plan = Plan::for_model(model, vocab, options.clone())?;
+    decode_one(model, vocab, &plan, window, &Draft::default(), cancel)
+}
+
 /// Finds the text of a window, including the retries of
-/// [`TranscribeOptions::fallback`].
+/// [`crate::TranscribeOptions::fallback`].
+/// The draft never changes the text, just how many passes it takes.
+/// Only a preview has one that is not empty.
 ///
 /// As whisper.cpp does by default, a text cannot begin with a blank or end at once, and a timestamp
 /// it begins with is at most one second. Unlike there, a timestamp that ends a segment is always
@@ -78,20 +93,6 @@ impl std::fmt::Debug for DecodedWindow {
 ///
 /// `window` must have encoded audio, and `model`
 /// must know the tokens of `vocab` and allow as many beams as the search is wide.
-#[cfg(test)]
-pub(crate) fn decode_window(
-    model: &mut dyn TokenModel,
-    vocab: &Vocab,
-    options: &TranscribeOptions,
-    window: Window,
-    cancel: Cancel<'_>,
-) -> Result<DecodedWindow> {
-    let plan = Plan::for_model(model, vocab, options.clone())?;
-    decode_one(model, vocab, &plan, window, &Draft::default(), cancel)
-}
-
-/// Finds the text of one window. The draft never changes the text, just how many passes it takes.
-/// Only a preview has one that is not empty.
 pub(crate) fn decode_one<M: TokenModel + ?Sized>(
     model: &mut M,
     vocab: &Vocab,
