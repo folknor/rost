@@ -160,6 +160,8 @@ The three crates share one version. Before 1.0 the API can change in any release
   each dictation.
 - If a thread of røst crashes, or live text cannot be shown, while the microphone is being opened or opened again,
   røst no longer waits for the microphone before it stops.
+- After a crash røst types the finished texts that wait before it ends, and says so. They used to be lost. Ctrl+C
+  still drops them. `live-test` likewise shows what is finished.
 - `ROST_DUMP_WAV` never replaces a file. røst does not start if the name is taken.
 - `probe-dictation` prints what was said only with `--show-text`.
 - Ctrl+C in a terminal no longer stops `ydotool` in the middle of a text. A second one exits at once.

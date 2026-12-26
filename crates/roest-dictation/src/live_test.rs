@@ -329,46 +329,51 @@ pub fn run(config: &Config, driver: roest::live::Settings, stop: &crate::Stop) -
     ));
     crate::report::check()?;
     let display_stop = stop.clone();
-    let display = std::thread::Builder::new()
-        .name("live-display".into())
-        .spawn(move || {
-            // Also stops røst if this thread panics.
-            let stop = display_stop;
-            let mut screen = Screen::default();
-            loop {
-                use std::sync::mpsc::RecvTimeoutError;
-                let update = updates.recv_timeout(std::time::Duration::from_millis(50));
-                // A blocked screen may still have to process the ending
-                // that preceded this announcement. Leave it pending.
-                if screen.display.is_none() {
-                    let count = ready.swap(0, std::sync::atomic::Ordering::Relaxed);
-                    if count > 1 {
-                        tracing::warn!(skipped = count - 1, "Repeated wake readiness notices");
-                    }
-                    if count > 0 {
-                        say(format_args!(
-                            "{DIM}{OFF} waiting for the wake word ({word}){RESET}"
-                        ));
-                    }
+    let show = move || {
+        // Also stops røst if this thread panics.
+        let stop = display_stop;
+        let mut screen = Screen::default();
+        loop {
+            use std::sync::mpsc::RecvTimeoutError;
+            let update = updates.recv_timeout(std::time::Duration::from_millis(50));
+            // A blocked screen may still have to process the ending
+            // that preceded this announcement. Leave it pending.
+            if screen.display.is_none() {
+                let count = ready.swap(0, std::sync::atomic::Ordering::Relaxed);
+                if count > 1 {
+                    tracing::warn!(skipped = count - 1, "Repeated wake readiness notices");
                 }
-                match update {
-                    Ok(update) => screen.handle(&update),
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => break,
+                if count > 0 {
+                    say(format_args!(
+                        "{DIM}{OFF} waiting for the wake word ({word}){RESET}"
+                    ));
                 }
             }
-            // If the driver ended by a panic, the main loop may be parked.
-            stop.request();
-            if let Some((_, mut d)) = screen.display {
-                d.release();
+            match update {
+                Ok(update) => screen.handle(&update),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
             }
-        })
-        .context("Failed to start the display thread")?;
-    let result = crate::capture(input, dictation, stop, None);
-    display
-        .join()
-        .map_err(|_| anyhow::anyhow!("Display thread panicked"))?;
-    result
+        }
+        // If the driver ended by a panic, the main loop may be parked.
+        stop.request();
+        if let Some((_, mut d)) = screen.display {
+            d.release();
+        }
+    };
+    // As in røst, a panic of the driver goes on only when the display has read what
+    // was finished before it. The driver is dropped in here, which ends the updates.
+    std::thread::scope(|scope| {
+        let display = std::thread::Builder::new()
+            .name("live-display".into())
+            .spawn_scoped(scope, show)
+            .context("Failed to start the display thread")?;
+        let result = crate::capture(input, dictation, stop, None);
+        display
+            .join()
+            .map_err(|_| anyhow::anyhow!("Display thread panicked"))?;
+        result
+    })
 }
 
 /// Ring, or say why nothing is typed. The final text and its "enter" come

@@ -1,16 +1,18 @@
 //! Ctrl+C and SIGTERM.
 //!
-//! The first one while røst listens asks for an orderly stop, which finishes the
-//! text being typed and closes the WAV dump. Any other ends the process at once,
-//! by that same signal. So a shell sees 130 or 143 as usual, and a service
-//! manager that stopped røst while it was starting counts that as a clean stop,
-//! which an exit code of 143 would not be. It first gives log lines that wait to
-//! be written a fifth of a second, since they may say why someone lost patience.
+//! The first one once røst has begun to listen asks for an orderly stop, which
+//! finishes the text being typed, drops those that wait and closes the WAV dump.
+//! That also holds after a crash, while the texts that wait are typed. Any other
+//! ends the process at once, by that same signal. So a shell sees 130 or 143 as
+//! usual, and a service manager that stopped røst while it was starting counts
+//! that as a clean stop, which an exit code of 143 would not be. It first gives
+//! log lines that wait to be written a fifth of a second, since they may say why
+//! someone lost patience.
 
 use std::io::Read;
 use std::os::fd::IntoRawFd;
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
 
 use anyhow::{Context, Result};
 
@@ -18,13 +20,26 @@ use crate::Stop;
 
 // Static, since a signal handler is given nothing but the signal's number.
 static WAKE: AtomicI32 = AtomicI32::new(-1);
-static LISTENING: AtomicBool = AtomicBool::new(false);
+static STATE: AtomicU8 = AtomicU8::new(STARTING);
+
+// Only ever goes forward. Neither a stop nor a crash of the driver changes it.
+const STARTING: u8 = 0;
+const LISTENING: u8 = 1;
+const INTERRUPTED: u8 = 2;
+
+fn advance(from: u8, to: u8) -> bool {
+    STATE
+        .compare_exchange(from, to, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+}
 
 // During startup and file commands there is no capture loop to wake.
-// During capture only the first signal waits for typing and WAV close.
+// After that only the first signal waits for typing and WAV close.
 // Never take a Rust lock or run exit hooks in the emergency path.
 extern "C" fn interrupt(signal: libc::c_int) {
-    if LISTENING.swap(false, Ordering::SeqCst) {
+    // Here and not on the thread it wakes, which may run late: the typist must
+    // not start another text once the user has asked for a stop.
+    if advance(LISTENING, INTERRUPTED) {
         let fd = WAKE.load(Ordering::SeqCst);
         // SAFETY: The socket stays open for the process lifetime. Only
         // one byte ever goes into it. write is signal-safe.
@@ -56,7 +71,7 @@ extern "C" fn interrupt(signal: libc::c_int) {
 }
 
 pub(crate) fn install(stop: &Stop) -> Result<()> {
-    let (mut reader, writer) = UnixStream::pair().context("Failed to prepare for signals")?;
+    let mut reader = handle()?;
     let stop = stop.clone();
     let _shutdown_thread = std::thread::Builder::new()
         .name("shutdown".into())
@@ -67,6 +82,12 @@ pub(crate) fn install(stop: &Stop) -> Result<()> {
             stop.request();
         })
         .context("Failed to start shutdown thread")?;
+    Ok(())
+}
+
+/// Set the handlers, and return the socket that gets a byte at the interrupt.
+pub(crate) fn handle() -> Result<UnixStream> {
+    let (reader, writer) = UnixStream::pair().context("Failed to prepare for signals")?;
     WAKE.store(writer.into_raw_fd(), Ordering::SeqCst);
     for signal in [libc::SIGINT, libc::SIGTERM] {
         // SAFETY: Linux signal installs this process-lifetime C handler
@@ -77,10 +98,18 @@ pub(crate) fn install(stop: &Stop) -> Result<()> {
             return Err(std::io::Error::last_os_error()).context("Failed to set signal handler");
         }
     }
-    Ok(())
+    Ok(reader)
 }
 
-/// From now on the first signal asks for an orderly stop.
+/// From now on the first signal asks for an orderly stop. Calling it again does
+/// nothing, so no later call can take back an interrupt.
 pub(crate) fn listening() {
-    LISTENING.store(true, Ordering::SeqCst);
+    advance(STARTING, LISTENING);
+}
+
+/// Whether the user has asked for an orderly stop, and so taken back the texts
+/// that wait to be typed. True before the stop that follows from it can be seen.
+/// A driver that stops by itself, such as by a crash, does not make it true.
+pub(crate) fn interrupted() -> bool {
+    STATE.load(Ordering::SeqCst) == INTERRUPTED
 }

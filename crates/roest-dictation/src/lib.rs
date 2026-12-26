@@ -320,6 +320,9 @@ fn capture(
 /// There is no other state for this than the driver's own. So a panic of the
 /// driver is seen at once wherever røst looks for a stop, also before the last
 /// updates are read, but does not wake the main loop by itself.
+///
+/// It says nothing of the finished texts that wait to be typed. Only the user
+/// takes those back, see [`signals::interrupted`].
 #[derive(Clone)]
 struct Stop {
     driver: StopHandle,
@@ -428,6 +431,25 @@ mod tests {
         Ok(())
     }
 
+    /// The handler itself takes back what waits to be typed, however late the
+    /// thread that it wakes gets to run. Here there is none.
+    fn interrupt_without_a_reader() -> Result<()> {
+        use std::io::Read;
+
+        let mut wake = signals::handle()?;
+        signals::listening();
+        assert!(!signals::interrupted());
+        // SAFETY: Send the handled signal to this test thread.
+        assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+        assert!(signals::interrupted());
+        // Cannot arm it again.
+        signals::listening();
+        assert!(signals::interrupted());
+        wake.set_nonblocking(true)?;
+        wake.read_exact(&mut [0])?;
+        Ok(())
+    }
+
     fn send_interrupt(case: &str) -> Result<()> {
         let stop = Stop::without_driver();
         signals::install(&stop)?;
@@ -435,9 +457,11 @@ mod tests {
             signals::listening();
             if case == "failed" {
                 stop.driver.stop();
+                assert!(!signals::interrupted());
             }
             // SAFETY: Send the installed signal to this test thread.
             assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+            assert!(signals::interrupted());
             wait_until(|| stop.requested());
         }
         if case == "graceful" {
@@ -467,6 +491,7 @@ mod tests {
                 "help" => (vec!["rost", "--help"], 0),
                 "usage" => (vec!["rost", "--bad-option"], 2),
                 "config" => (vec!["rost", "--config", "/dev/null/missing"], 1),
+                "unread" => return interrupt_without_a_reader(),
                 _ => return send_interrupt(case),
             };
             assert_eq!(finish(Cli::try_parse_from(args)), ExitCode::from(expected));
@@ -480,6 +505,7 @@ mod tests {
             ("config", Some(0), None),
             ("startup", None, Some(libc::SIGTERM)),
             ("graceful", Some(0), None),
+            ("unread", Some(0), None),
             ("failed", None, Some(libc::SIGINT)),
             ("mixed", None, Some(libc::SIGTERM)),
         ] {

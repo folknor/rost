@@ -8,8 +8,6 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
-use crate::Stop;
-
 /// Time ydotool gets whatever the length of the text.
 const BASE_LIMIT: Duration = Duration::from_secs(10);
 
@@ -29,7 +27,9 @@ const REAP_LIMIT: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 pub enum TypeError {
-    /// No child started for this text. Every other error may follow keystrokes.
+    /// The user took the text back before a child started for it.
+    Withdrawn,
+    /// No child could be started for this text.
     NotTyped(anyhow::Error),
     Wait(io::Error),
     TimedOut(Duration),
@@ -44,6 +44,7 @@ pub enum TypeError {
 impl fmt::Display for TypeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Withdrawn => f.write_str("Interrupted before typing"),
             Self::NotTyped(error) => write!(f, "{error:#}"),
             Self::Wait(error) => write!(f, "Failed to wait for ydotool: {error}"),
             Self::TimedOut(limit) => write!(
@@ -59,6 +60,37 @@ impl fmt::Display for TypeError {
             Self::CheckInput(error) => write!(f, "Failed to check ydotool stdin: {error}"),
             Self::Partial { read, total } => write!(f, "ydotool read only {read} of {total} bytes"),
         }
+    }
+}
+
+impl TypeError {
+    /// Whether keystrokes can have been sent, so that part of the text may be there.
+    pub fn may_have_typed(&self) -> bool {
+        match self {
+            Self::Withdrawn | Self::NotTyped(_) => false,
+            Self::Wait(_)
+            | Self::TimedOut(_)
+            | Self::Failed(_)
+            | Self::CheckInput(_)
+            | Self::Partial { .. } => true,
+        }
+    }
+}
+
+/// What to look at while a text is prepared and typed.
+pub trait Watch {
+    /// Whether the user has taken back every text that is not started. Once true
+    /// it stays true.
+    fn withdrawn(&mut self) -> bool;
+
+    /// Called before the last look at [`Self::withdrawn`], and now and then while
+    /// a text is typed. What takes time, such as a log line, belongs here.
+    fn notice(&mut self) {}
+}
+
+impl<F: FnMut() -> bool> Watch for F {
+    fn withdrawn(&mut self) -> bool {
+        self()
     }
 }
 
@@ -82,14 +114,14 @@ impl Typist {
     /// if it takes far longer than the text should. The text must not be typed
     /// again if the child may already have sent keystrokes.
     ///
-    /// Shutdown prevents a start, but lets a child that has started finish within
-    /// that same limit. Killing it would leave half a text in the user's window,
-    /// and perhaps a key held down.
+    /// A withdrawal prevents a start, but lets a child that has started finish
+    /// within that same limit. Killing it would leave half a text in the user's
+    /// window, and perhaps a key held down.
     pub fn type_text(
         &mut self,
         dictation_id: u64,
         text: &str,
-        stop: &Stop,
+        watch: &mut dyn Watch,
     ) -> Result<(), TypeError> {
         if text.is_empty() {
             return Ok(());
@@ -103,7 +135,7 @@ impl Typist {
             command,
             text,
             time_limit(text),
-            || stop.requested(),
+            watch,
             Instant::now,
         )?;
         info!(
@@ -122,7 +154,7 @@ impl Typist {
         mut command: Command,
         input: &str,
         limit: Duration,
-        mut shutting_down: impl FnMut() -> bool,
+        watch: &mut dyn Watch,
         mut now: impl FnMut() -> Instant,
     ) -> Result<(), TypeError> {
         if self.reaper_failed {
@@ -150,12 +182,12 @@ impl Typist {
             )
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        // This check orders dispatch against a stop. Once it passes,
-        // even a pending spawn counts as dispatched and must never be retried.
-        if shutting_down() {
-            return Err(TypeError::NotTyped(anyhow::anyhow!(
-                "Interrupted before typing"
-            )));
+        watch.notice();
+        // This check orders dispatch against a withdrawal. Once it passes, even a
+        // pending spawn counts as dispatched and must never be retried. Nothing
+        // that takes time belongs between the two.
+        if watch.withdrawn() {
+            return Err(TypeError::Withdrawn);
         }
         let mut child = command
             .spawn()
@@ -165,7 +197,8 @@ impl Typist {
         let deadline = now() + limit;
         let mut told = false;
         let status = loop {
-            let stopping = !told && shutting_down();
+            watch.notice();
+            let withdrawn = !told && watch.withdrawn();
             match child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) => {}
@@ -174,7 +207,7 @@ impl Typist {
                     return Err(TypeError::Wait(e));
                 }
             }
-            if stopping {
+            if withdrawn {
                 told = true;
                 info!(
                     dictation_id,
@@ -286,7 +319,7 @@ mod tests {
     const LONG: Duration = Duration::from_secs(60);
 
     fn run(command: Command, input: &str, limit: Duration) -> Result<(), TypeError> {
-        Typist::default().run(1, command, input, limit, || false, Instant::now)
+        Typist::default().run(1, command, input, limit, &mut || false, Instant::now)
     }
 
     fn shell(script: &str) -> Command {
@@ -296,24 +329,32 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_after_preparation_prevents_spawn() {
-        let stop = Stop::without_driver();
+    fn a_withdrawal_during_the_last_notice_prevents_spawn() {
+        #[derive(Default)]
+        struct Late(bool);
+
+        impl Watch for Late {
+            fn withdrawn(&mut self) -> bool {
+                self.0
+            }
+
+            fn notice(&mut self) {
+                self.0 = true;
+            }
+        }
+
         let error = Typist::default()
             .run(
                 1,
                 shell("exit 2"),
                 "hei",
                 LONG,
-                || {
-                    std::thread::scope(|scope| {
-                        scope.spawn(|| stop.request());
-                    });
-                    stop.requested()
-                },
+                &mut Late::default(),
                 Instant::now,
             )
             .expect_err("dispatch cancelled");
-        assert!(matches!(error, TypeError::NotTyped(_)));
+        assert!(matches!(error, TypeError::Withdrawn));
+        assert!(!error.may_have_typed());
     }
 
     #[test]
@@ -334,14 +375,14 @@ mod tests {
             })),
             reaper_failed: false,
         };
-        assert!(typist.type_text(1, "", &Stop::without_driver()).is_ok());
+        assert!(typist.type_text(1, "", &mut || false).is_ok());
         let error = typist
             .run(
                 1,
                 shell("cat >/dev/null"),
                 "hei",
                 LONG,
-                || false,
+                &mut || false,
                 Instant::now,
             )
             .expect_err("the previous child is still being reaped");
@@ -360,7 +401,7 @@ mod tests {
                 shell("cat >/dev/null"),
                 "hei",
                 LONG,
-                || false,
+                &mut || false,
                 Instant::now,
             )
             .expect("typing resumes");
@@ -377,7 +418,7 @@ mod tests {
                 shell("exec sleep 120"),
                 "hei",
                 LONG,
-                || false,
+                &mut || false,
                 || tick.next().expect("deadline reached on first poll"),
             )
             .expect_err("should time out");
@@ -389,7 +430,7 @@ mod tests {
                 shell("cat >/dev/null"),
                 "hei",
                 LONG,
-                || false,
+                &mut || false,
                 Instant::now,
             )
             .expect("typing resumes after the kill");
@@ -404,7 +445,7 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_lets_a_dispatched_child_finish_within_its_limit() {
+    fn a_withdrawal_lets_a_dispatched_child_finish_within_its_limit() {
         // Not yet at the check before the start, but at every one after it.
         fn after_dispatch(checks: &mut usize) -> bool {
             *checks += 1;
@@ -421,11 +462,11 @@ mod tests {
                 shell(script),
                 "hei",
                 LONG,
-                || after_dispatch(&mut checks),
+                &mut || after_dispatch(&mut checks),
                 Instant::now,
             )
             .expect("typed to the end");
-        assert!(checks > 1, "shutdown was checked after dispatch");
+        assert!(checks > 1, "looked again after dispatch");
 
         let start = Instant::now();
         let mut tick = [start, start + LONG].into_iter();
@@ -437,7 +478,7 @@ mod tests {
                 shell("exec sleep 120"),
                 "hei",
                 LONG,
-                || after_dispatch(&mut checks),
+                &mut || after_dispatch(&mut checks),
                 || tick.next().expect("deadline reached on first poll"),
             )
             .expect_err("a hung child is still bounded");
@@ -450,16 +491,33 @@ mod tests {
     fn a_hanging_command_is_stopped() {
         use std::os::unix::process::ExitStatusExt;
 
+        #[derive(Default)]
+        struct Notices(usize);
+
+        impl Watch for Notices {
+            fn withdrawn(&mut self) -> bool {
+                false
+            }
+
+            fn notice(&mut self) {
+                self.0 += 1;
+            }
+        }
+
         let mut typist = Typist::default();
+        let mut notices = Notices::default();
         let limit = LONG;
         let error = typist
-            .run(1, shell("exec sleep 120"), "hei", limit, || false, {
+            .run(1, shell("exec sleep 120"), "hei", limit, &mut notices, {
                 let start = Instant::now();
                 let mut tick = [start, start + limit].into_iter();
                 move || tick.next().expect("deadline reached on first poll")
             })
             .expect_err("should time out");
         assert!(matches!(error, TypeError::TimedOut(actual) if actual == limit));
+        // Once before the start and once at the only poll. A crash while the last
+        // text is typed can be told of only at the polls.
+        assert_eq!(notices.0, 2);
         assert!(typist.reaped_within(crate::TEST_TIMEOUT));
         let status = typist
             .reaper

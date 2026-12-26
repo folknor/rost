@@ -178,10 +178,17 @@ finished first, so that you are not left with half of it. A second Ctrl+C exits 
 go on typing on its own. Then a `ROST_DUMP_WAV` recording may also be left incomplete. SIGTERM works like
 Ctrl+C. While røst is starting, and in the commands that read a file, the first one exits at once.
 
-If you run røst as a systemd service, set `KillMode=mixed`, or systemd stops `ydotool` in the middle of a text
-too, and a `TimeoutStopSec` long enough for the texts you dictate.
+If røst crashes while it listens, it stops listening but first types the finished texts that wait, in order, and
+ends with the error after that. So text can still come after the error shows, for minutes if much waits: keep the
+window focused, or press Ctrl+C to drop the texts it has not started to type. The dictation you were speaking, and
+any that had no final text yet, are lost. `live-test` likewise shows what is finished before it ends.
 
-If the part of røst that types or shows the text fails, røst stops listening too.
+If the part of røst that types or shows the text fails, røst stops listening too. If it was the typing itself,
+the texts that wait are lost.
+
+If you run røst as a systemd service, set `KillMode=mixed`, or systemd stops `ydotool` in the middle of a text
+too, and a `TimeoutStopSec` long enough for the texts you dictate. After a crash, systemd can start røst again only
+when the old one is done typing.
 
 røst discards what `ydotool` prints, to keep dictated text out of the log. If the log says that `ydotool`
 failed, the check above can show its diagnostics.

@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use roest::live::Settings;
 use tracing::info;
 
-use crate::{Stop, audio, config, env, listener, output, playback};
+use crate::{Stop, audio, config, env, listener, output, playback, signals};
 
 pub(crate) fn run(config: &config::Config, driver: Settings, stop: &Stop) -> Result<()> {
     let sound = config.audio()?;
@@ -22,14 +22,11 @@ pub(crate) fn run(config: &config::Config, driver: Settings, stop: &Stop) -> Res
 
     // Nothing shows the text before it is typed, so no previews.
     let (dictation, updates) = super::start(listener, stt, false, driver)?;
-    let output = output::spawn(updates, wake_sound, stop.clone())?;
-
-    info!("Press Ctrl+C to exit");
-    let result = crate::capture(sound.input_device.clone(), dictation, stop, dump);
-    output
-        .join()
-        .map_err(|_| anyhow::anyhow!("The output thread panicked"))??;
-    result?;
+    let input = sound.input_device.clone();
+    output::run(updates, wake_sound, stop, signals::interrupted, || {
+        info!("Press Ctrl+C to exit");
+        crate::capture(input, dictation, stop, dump)
+    })?;
     info!("Røst stopped.");
     Ok(())
 }

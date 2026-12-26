@@ -16,18 +16,6 @@
 Found while reading the code for performance, and extended by the defect hunt where it found the same problem. None was
 reproduced. The later entries come from the hygiene hunt and from later work. Each entry names who reported it.
 
-## BUG-032 - A crash of the driver throws away finished texts that wait to be typed
-
-Reported by the work on stopping the driver.
-
-`typist` in `crates/roest-dictation/src/output.rs` skips every text once a stop is requested, and a panic of either driver
-thread counts as one. The texts in its queue are complete and were spoken before the crash. `rost` then ends with the
-panic, and they are gone with only "Interrupted before typing" in the log. It takes a panic in the listener or the decoder
-while an earlier text is still being typed, which can take minutes for a long one. For Ctrl+C the program's readme promises
-this. For a crash the root readme says only that `rost` stops with the panic. The behavior was kept on purpose when the
-shared stop flag was replaced, and `nothing_that_waits_is_typed_after_the_driver_stopped_by_itself` holds it. Proposed:
-type what waits before ending, since losing what the user said is ruled the worst this program can do.
-
 ## BUG-033 - After a crash of the driver the main loop can stay parked for up to 16 seconds
 
 Reported by the work on stopping the driver.

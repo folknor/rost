@@ -34,7 +34,7 @@ the output is one driver, `roest::live::Dictation`, which any program can use.
 - **The driver** has one thread for wake words, speech detection and recording, and one that transcribes a piece at
   a time. Whisper hears at most 30 seconds at once. The driver looks for at least three quiet frames (96 ms)
   in the allowed cut range. If it finds none, it may cut through a word. It transcribes each piece while you
-  speak. If either thread panics, `rost` stops with the panic.
+  speak. If either thread panics, `rost` types the finished texts that wait and then stops with the panic.
 - **The output** has one thread that logs and plays the wake sound, and one that types finished dictations in order.
 
 More is in [`reference/`](reference).
