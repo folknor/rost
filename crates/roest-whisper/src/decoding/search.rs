@@ -271,6 +271,9 @@ impl Attempt {
         // segment end can change how many repetitions the model hears much later. On
         // nb-whisper medium, two such paths cover the same audio but differ by a whole
         // phrase before segment cutting. See reference/whisper-omissions.md.
+        // Keep the full width even across a large gap. A leader can split over
+        // many timestamps and lose to a word below one percent on the next step.
+        // Either result can pass the retry checks.
         candidates.sort_by(|a, b| b.sum.total_cmp(&a.sum));
 
         // Every ending on the way counts, also more than needed. When a limit ends all of them,
@@ -310,6 +313,9 @@ impl Attempt {
                 next.push(text);
             }
         }
+        // A non-loop could also win outright if every live sum divided by the
+        // maximum final length fell below its rank. That saved no passes on
+        // the recordings in reference/performance.md.
         if next.is_empty() || self.ended.len() >= width {
             rows.truncate(first);
             let mut text = search.best(std::mem::take(&mut self.ended));

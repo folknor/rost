@@ -39,6 +39,8 @@ pub enum Feed<'a> {
     /// `i` is to what row `i` here asks.
     ///
     /// A window that is finished has none, and a batch leaves it alone.
+    /// All parents belong to the preceding pass. Predicting descendants here
+    /// would displace competing parents, unlike checking a single draft in order.
     Rows(Vec<Row<'a>>),
     /// Continue the sole text in order. Every position asks the same question, as it can
     /// when all the new tokens are words. Answer `i` is for the position after token `i`.

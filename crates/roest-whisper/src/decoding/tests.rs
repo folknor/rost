@@ -652,6 +652,27 @@ fn a_beam_keeps_looking_when_a_text_ends() {
 }
 
 #[test]
+fn a_fork_below_one_percent_can_win_at_the_next_step() {
+    // A is confident about the word but splits its mass across 150 possible
+    // boundaries. B has just one successor, ahead of every one of them.
+    // With the common prefix even the losing text passes the retry checks.
+    let script = |text: &[u32]| match text.get(4..) {
+        None => vec![(D, 1.0)],
+        Some([]) => vec![(A, 0.991), (B, 0.009)],
+        Some([A]) => (1..=150).map(|i| (t(i * 2), 1.0 / 150.0)).collect(),
+        Some([B]) => vec![(C, 1.0)],
+        _ => vec![(END, 1.0)],
+    };
+    for (width, expected) in [(1, [A, t(2), END]), (5, [B, C, END])] {
+        let mut opts = beam(width);
+        opts.fallback = TemperatureLadder::default();
+        let decoded = decode(&mut Scripted::new(script), &opts, whole());
+        assert_eq!(decoded.report.fallbacks, 0);
+        assert_eq!(&decoded.tokens[4..], expected);
+    }
+}
+
+#[test]
 fn a_beam_of_one_is_greedy() {
     // The second choice would rank higher, as it has words, also where the limit ends every text.
     let script = |text: &[u32]| match text {

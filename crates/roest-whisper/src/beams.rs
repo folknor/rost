@@ -73,6 +73,10 @@ impl BeamStorage {
 /// Keep text rows in f32 throughout. Rounding when a row changes layout would
 /// make its value depend on which of the other beams survived.
 ///
+/// Branches advance together. A tree with descendants in the same five rows
+/// would need spare rows after resolving the parents. Even knowing the next
+/// scores in advance usually left none (see reference/performance.md).
+///
 /// The texts are replaced through a [`Step`], from [`Self::prompt`], [`Self::extend`] or [`Self::begin`]. Opening one
 /// takes the live texts away, and only [`Finished::publish`] gives new ones. So
 /// whatever becomes of a step that does not get there, also if it is forgotten, there is no text
