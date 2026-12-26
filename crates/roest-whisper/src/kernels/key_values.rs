@@ -1,8 +1,12 @@
 //! A cache stores chunks of positions, one position for scalar kernels or
-//! one line for vector kernels. Each chunk contains all heads in order.
+//! one line for vector kernels. Text interleaves heads in each chunk.
+//! Audio keeps each head's keys and each strip of its values contiguous.
 //! Only the audio that the decoder reads can use reduced precision.
 
 mod audio;
+mod planes;
+pub(super) use planes::View;
+use planes::{Heads, Planes};
 mod run;
 mod shape;
 #[cfg(test)]
@@ -36,33 +40,23 @@ struct Cache<S> {
 }
 
 /// Memory that keys and values are written to.
-trait Parts {
-    /// One head of one chunk, which has `len` elements.
-    fn part(&mut self, at: Elements, len: Elements) -> Head<'_>;
-}
-
-impl Parts for [f32] {
-    fn part(&mut self, at: Elements, len: Elements) -> Head<'_> {
-        Head::Floats(&mut self[at.0..][..len.0])
-    }
-}
-
-trait Storage: Parts {
-    fn initialize(&mut self, elements: Elements);
+trait Storage {
+    fn pair(&mut self, shape: Shape, head: usize, position: usize, key: &[f32], value: &[f32]);
+    fn initialize(&mut self, shape: Shape, positions: usize);
 
     #[cfg(test)]
     fn initialized(&self) -> Elements;
 }
 
-impl Parts for Buffer {
-    fn part(&mut self, at: Elements, len: Elements) -> Head<'_> {
-        self[..].part(at, len)
-    }
-}
-
 impl Storage for Buffer {
-    fn initialize(&mut self, elements: Elements) {
-        self.grow(elements.0);
+    fn pair(&mut self, shape: Shape, head: usize, position: usize, key: &[f32], value: &[f32]) {
+        let slot = shape.slot(position);
+        let at = shape.head(head, slot).0;
+        Head::Floats(&mut self[at..][..shape.part().0]).pair(shape, slot.lane, key, value);
+    }
+
+    fn initialize(&mut self, shape: Shape, positions: usize) {
+        self.grow(shape.size(positions).0);
     }
 
     #[cfg(test)]
@@ -74,7 +68,7 @@ impl Storage for Buffer {
 impl<S: Storage> Cache<S> {
     fn new(shape: Shape, capacity: usize, reserve: impl FnOnce(Elements) -> S) -> Self {
         assert!(capacity > 0);
-        // Reserve the whole cache but only initialize chunks on first use.
+        // Check the whole size up front. Audio planes reserve on their first write.
         Self {
             shape,
             capacity,
@@ -116,7 +110,7 @@ impl<S: Storage> Write<'_, S> {
         let end = self.next + count;
         #[cfg(test)]
         let used = self.cache.data.initialized();
-        self.cache.data.initialize(self.cache.shape.size(end));
+        self.cache.data.initialize(self.cache.shape, end);
         #[cfg(test)]
         self.leave_stale(used, end);
     }
@@ -188,12 +182,10 @@ impl Cache<Buffer> {
     }
 }
 
-/// A single head of a chunk. Both the row scatter and the stacked
-/// projection use these writers, including for padded heads.
+/// A text chunk or a scalar audio row.
 enum Head<'a> {
     Floats(&'a mut [f32]),
     Rounded(&'a mut [f32]),
-    Bf16(&'a mut [Bf16Line]),
 }
 
 impl Head<'_> {
@@ -235,12 +227,6 @@ impl Head<'_> {
                     *to = f32::from(Bf16::from(x));
                 }
             }
-            Self::Bf16(data) => {
-                for (i, &x) in row.iter().enumerate() {
-                    let index = at + i * step;
-                    data[index / LINE].set(index % LINE, Bf16::from(x));
-                }
-            }
         }
     }
 
@@ -255,15 +241,13 @@ impl Shape {
     /// Writes every head of one position, whose key and value come from `heads`.
     fn write<'r>(
         self,
-        data: &mut (impl Parts + ?Sized),
+        data: &mut impl Storage,
         position: usize,
         heads: impl Fn(usize) -> (&'r [f32], &'r [f32]),
     ) {
-        let slot = self.slot(position);
         for head in 0..self.heads {
             let (key, value) = heads(head);
-            data.part(self.head(head, slot), self.part())
-                .pair(self, slot.lane, key, value);
+            data.pair(self, head, position, key, value);
         }
     }
 
@@ -372,7 +356,8 @@ impl StepTable {
 pub(super) enum Source<'a> {
     Rows(&'a [f32]),
     Floats(&'a [Line]),
-    Bf16(&'a [Bf16Line]),
+    Audio(Heads<'a, Line>),
+    Bf16(Heads<'a, Bf16Line>),
 }
 
 impl std::fmt::Debug for Source<'_> {

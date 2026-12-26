@@ -168,7 +168,8 @@ fn only_chunks_that_were_written_are_initialized() {
             let visible = match run.source {
                 Source::Rows(data) => data.len(),
                 Source::Floats(data) => data.len() * LINE,
-                Source::Bf16(data) => data.len() * LINE,
+                Source::Audio(data) => data.lines() * LINE,
+                Source::Bf16(data) => data.lines() * LINE,
             };
             assert_eq!(visible, shape.size(3).0);
         }
@@ -188,7 +189,7 @@ fn views_end_with_the_chunk_of_the_last_visible_position() {
     let elements = |run: Run<'_>| match run.source {
         Source::Rows(data) => data.len(),
         Source::Floats(data) => data.len() * LINE,
-        Source::Bf16(data) => data.len() * LINE,
+        Source::Audio(_) | Source::Bf16(_) => unreachable!("text"),
     };
     for isa in Isa::all() {
         let compute = compute(isa, 1);
@@ -436,33 +437,57 @@ fn audio_strips_can_start_inside_a_line_and_leave_padding() {
             })
             .expect("finite");
             let run = cache.all(1);
-            let get = |line: usize, lane: usize| match run.source {
-                Source::Rows(_) => panic!("expected panels"),
-                Source::Floats(data) => data[line].0[lane],
-                Source::Bf16(data) => f32::from(data[line].get(lane)),
-            };
             for (position, row) in kept(format, &rows)
                 .as_chunks::<{ 2 * STATE }>()
                 .0
                 .iter()
                 .enumerate()
             {
-                for h in 0..HEADS {
-                    let lane = position % LINE;
-                    let keys = run.shape.key_lines(h, position - lane);
-                    for col in 0..WIDTH {
-                        let value = run.shape.value_line(h, position, col / LINE);
-                        assert_eq!(value, keys.end + (col / LINE) * LINE + lane);
-                        assert_eq!(
-                            get(keys.start + col, lane).to_bits(),
-                            row[h * WIDTH + col].to_bits()
-                        );
-                        assert_eq!(
-                            get(value, col % LINE).to_bits(),
-                            row[STATE + h * WIDTH + col].to_bits()
-                        );
+                assert_eq!(run.position(position), row);
+            }
+        }
+    }
+}
+
+/// A head streams all positions of a strip, while text interleaves the
+/// heads every 16 positions. Both must do exactly the same arithmetic.
+#[test]
+fn projected_planes_match_interleaved_attention_bit_for_bit() {
+    const WIDTH: usize = 64;
+    const STATE: usize = 3 * WIDTH;
+    let shape = CacheShape {
+        heads: 3,
+        state: STATE,
+        capacity: 513,
+    };
+    let product = noise(shape.capacity * 2 * STATE, 231);
+    for isa in Isa::all().filter(|isa| matches!(isa, Isa::Vector(_))) {
+        let team = compute(isa, 2);
+        for format in [CacheFormat::F32, CacheFormat::Bf16] {
+            let rows = kept(format, &product);
+            let mut text = team.text_cache(shape);
+            text.store(0, Rows::dense(&rows, 2 * STATE));
+            let mut audio = team.audio_cache(shape, format);
+            for (len, count) in [(513, 5), (257, 25), (32, 1), (17, 7)] {
+                project::<32>(std::slice::from_mut(&mut audio), len, &team, 2, |strip| {
+                    for (i, row) in product
+                        .as_chunks::<{ 2 * STATE }>()
+                        .0
+                        .iter()
+                        .take(len)
+                        .enumerate()
+                    {
+                        strip.write(i, row[strip.source()..].first_chunk().expect("a strip"));
                     }
-                }
+                })
+                .expect("finite");
+                let q = noise(count * STATE, 71);
+                let attend = |run| {
+                    let mut out = vec![0.; count * STATE];
+                    team.attention(Rows::dense(&q, STATE), &[run], &mut out);
+                    out.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+                };
+                assert_eq!(attend(audio.all(count)), attend(text.first(len, count)));
             }
         }
     }

@@ -6,6 +6,8 @@ use crate::{Cancel, Error, Result};
 /// How a cache keeps its keys and values.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CacheFormat {
+    /// Keep full precision by default. Rounding the whole audio cache added
+    /// invented words on dialect clips with both small and medium.
     #[default]
     F32,
     /// Rounded to the upper 16 bits of their `f32`, bfloat16, to halve what attention reads. The
@@ -37,38 +39,60 @@ pub struct AudioCache(Cache<AudioData>);
 enum AudioData {
     Floats(Buffer),
     Rounded(Buffer),
-    Bf16(Vec<Bf16Line>),
+    Panels(Vec<Planes<Line>>),
+    Bf16(Vec<Planes<Bf16Line>>),
 }
 
 impl AudioData {
     fn format(&self) -> CacheFormat {
         match self {
-            Self::Floats(_) => CacheFormat::F32,
+            Self::Floats(_) | Self::Panels(_) => CacheFormat::F32,
             Self::Rounded(_) | Self::Bf16(_) => CacheFormat::Bf16,
         }
     }
 }
 
-impl Parts for AudioData {
-    fn part(&mut self, at: Elements, len: Elements) -> Head<'_> {
+enum Destination<'a> {
+    Floats(&'a mut Planes<Line>),
+    Bf16(&'a mut Planes<Bf16Line>),
+}
+
+impl Destination<'_> {
+    fn grow(&mut self, shape: Shape, positions: usize) {
         match self {
-            Self::Floats(data) => Head::Floats(&mut data[at.0..][..len.0]),
-            Self::Rounded(data) => Head::Rounded(&mut data[at.0..][..len.0]),
-            Self::Bf16(data) => Head::Bf16(&mut data[at.lines().0..][..len.lines().0]),
+            Self::Floats(p) => p.grow(shape, positions),
+            Self::Bf16(p) => p.grow(shape, positions),
+        }
+    }
+
+    fn row(&mut self, shape: Shape, position: usize, col: usize, key: bool, row: &[f32]) {
+        match self {
+            Self::Floats(p) => p.row(shape, position, col, key, row),
+            Self::Bf16(p) => p.row(shape, position, col, key, row),
         }
     }
 }
 
 impl Storage for AudioData {
-    fn initialize(&mut self, elements: Elements) {
-        match self {
-            Self::Floats(data) | Self::Rounded(data) => data.grow(elements.0),
-            Self::Bf16(data) => {
-                let Lines(lines) = elements.lines();
-                if data.len() < lines {
-                    data.resize(lines, Bf16Line::default());
-                }
+    fn pair(&mut self, shape: Shape, head: usize, position: usize, key: &[f32], value: &[f32]) {
+        let mut dst = match self {
+            Self::Floats(data) => return data.pair(shape, head, position, key, value),
+            Self::Rounded(data) => {
+                let at = shape.head(head, shape.slot(position)).0;
+                return Head::Rounded(&mut data[at..][..shape.part().0]).pair(shape, 0, key, value);
             }
+            Self::Panels(data) => Destination::Floats(&mut data[head]),
+            Self::Bf16(data) => Destination::Bf16(&mut data[head]),
+        };
+        dst.row(shape, position, 0, true, key);
+        dst.row(shape, position, 0, false, value);
+    }
+
+    fn initialize(&mut self, shape: Shape, positions: usize) {
+        match self {
+            Self::Floats(data) | Self::Rounded(data) => data.initialize(shape, positions),
+            Self::Panels(data) => data.iter_mut().for_each(|p| p.grow(shape, positions)),
+            Self::Bf16(data) => data.iter_mut().for_each(|p| p.grow(shape, positions)),
         }
     }
 
@@ -76,22 +100,30 @@ impl Storage for AudioData {
     fn initialized(&self) -> Elements {
         match self {
             Self::Floats(data) | Self::Rounded(data) => Elements(data.len()),
-            Self::Bf16(data) => Elements(data.len() * LINE),
+            Self::Panels(data) => Elements(data.iter().map(Planes::initialized).sum()),
+            Self::Bf16(data) => Elements(data.iter().map(Planes::initialized).sum()),
         }
     }
 }
 
 impl Compute {
-    /// Reserve the keys and values for up to `capacity` audio positions.
+    /// Make a cache for the keys and values of up to `capacity` audio positions.
     pub fn audio_cache(&self, request: CacheShape, format: CacheFormat) -> AudioCache {
         let shape = Shape::new(self.isa().layout(), request.heads, request.state);
         AudioCache(Cache::new(shape, request.capacity, |size| {
             match (format, shape.layout) {
-                (CacheFormat::F32, _) => AudioData::Floats(Buffer::reserved(size.0)),
+                (CacheFormat::F32, Layout::Rows) => AudioData::Floats(Buffer::reserved(size.0)),
                 (CacheFormat::Bf16, Layout::Rows) => AudioData::Rounded(Buffer::reserved(size.0)),
-                (CacheFormat::Bf16, Layout::Panels) => {
-                    AudioData::Bf16(Vec::with_capacity(size.lines().0))
-                }
+                (CacheFormat::F32, Layout::Panels) => AudioData::Panels(
+                    (0..shape.heads)
+                        .map(|_| Planes::new(shape, request.capacity))
+                        .collect(),
+                ),
+                (CacheFormat::Bf16, Layout::Panels) => AudioData::Bf16(
+                    (0..shape.heads)
+                        .map(|_| Planes::new(shape, request.capacity))
+                        .collect(),
+                ),
             }
         }))
     }
@@ -151,7 +183,8 @@ impl AudioCache {
             AudioData::Floats(data) | AudioData::Rounded(data) => {
                 Source::floats(shape, data, self.len())
             }
-            AudioData::Bf16(data) => Source::Bf16(&data[..shape.size(self.len()).lines().0]),
+            AudioData::Panels(data) => Source::Audio(Heads::new(data, shape, self.len())),
+            AudioData::Bf16(data) => Source::Bf16(Heads::new(data, shape, self.len())),
         }
     }
 
@@ -255,12 +288,6 @@ impl AudioLayers<'_, '_> {
         cancel: Cancel<'_>,
         project: impl Fn(&mut AudioStrip<'_, '_, N>) + Sync,
     ) -> Result<()> {
-        for write in &mut *self.0 {
-            // The first window of a length zeroes its storage here, megabytes per layer.
-            cancel.check()?;
-            assert_eq!(write.next, 0);
-            write.reserve(write.end);
-        }
         let mut heads = Vec::new();
         for (layer, write) in self.0.iter_mut().enumerate() {
             write.split_heads(layer, &mut heads);
@@ -284,40 +311,30 @@ impl Write<'_, AudioData> {
         let shape = self.cache.shape;
         assert_eq!(shape.layout, Layout::Panels);
         let format = self.cache.data.format();
-        let chunks = shape.chunks(self.end);
-        let first = out.len();
-        out.extend((0..shape.heads).map(|head| {
+        assert_eq!(self.next, 0);
+        let mut push = |(head, dst)| {
             let (key, value) = Kv(shape.state()).head(shape, layer, head);
-            AudioHead {
+            out.push(AudioHead {
                 columns: [(key, true), (value, false)],
                 shape,
                 format,
                 positions: self.end,
                 finite: true,
-                chunks: Vec::with_capacity(chunks),
-            }
-        }));
-        let heads = &mut out[first..];
+                dst,
+            });
+        };
         match &mut self.cache.data {
-            AudioData::Rounded(_) => unreachable!("rounded floats require scalar layout"),
-            AudioData::Floats(data) => {
-                for chunk in data.chunks_exact_mut(shape.chunk().0).take(chunks) {
-                    for (head, part) in heads.iter_mut().zip(chunk.chunks_exact_mut(shape.part().0))
-                    {
-                        head.chunks.push(Head::Floats(part));
-                    }
-                }
-            }
-            AudioData::Bf16(data) => {
-                for chunk in data.chunks_exact_mut(shape.chunk_lines().0).take(chunks) {
-                    for (head, part) in heads
-                        .iter_mut()
-                        .zip(chunk.chunks_exact_mut(shape.part().lines().0))
-                    {
-                        head.chunks.push(Head::Bf16(part));
-                    }
-                }
-            }
+            AudioData::Floats(_) | AudioData::Rounded(_) => unreachable!("scalar layout"),
+            AudioData::Panels(data) => data
+                .iter_mut()
+                .map(Destination::Floats)
+                .enumerate()
+                .for_each(&mut push),
+            AudioData::Bf16(data) => data
+                .iter_mut()
+                .map(Destination::Bf16)
+                .enumerate()
+                .for_each(push),
         }
     }
 }
@@ -330,12 +347,13 @@ struct AudioHead<'a> {
     format: CacheFormat,
     positions: usize,
     finite: bool,
-    chunks: Vec<Head<'a>>,
+    dst: Destination<'a>,
 }
 
 impl<'a> AudioHead<'a> {
     #[inline(always)]
     fn fill<const N: usize>(&mut self, project: &impl Fn(&mut AudioStrip<'_, 'a, N>)) {
+        self.dst.grow(self.shape, self.positions);
         let width = self.shape.head_width;
         assert!(width.is_multiple_of(N));
         for (first, key) in self.columns {
@@ -346,6 +364,7 @@ impl<'a> AudioHead<'a> {
                     key,
                     next: 0,
                     head: self,
+                    rows: [[0.0; N]; LINE],
                 };
                 project(&mut strip);
                 assert_eq!(strip.next, strip.head.positions, "positions are missing");
@@ -361,6 +380,7 @@ pub(in crate::kernels) struct AudioStrip<'h, 'a, const N: usize> {
     col: usize,
     key: bool,
     next: usize,
+    rows: [[f32; N]; LINE],
 }
 
 impl<const N: usize> AudioStrip<'_, '_, N> {
@@ -374,9 +394,21 @@ impl<const N: usize> AudioStrip<'_, '_, N> {
         // A chunk has lanes after the last position, so this needs its own check.
         assert!(position == self.next && position < self.head.positions);
         let head = &mut *self.head;
-        let slot = head.shape.slot(position);
         head.finite &= head.format.keeps_finite(row);
-        head.chunks[slot.chunk].write(head.shape, slot.lane, self.col, self.key, row);
         self.next += 1;
+        if !N.is_multiple_of(LINE) {
+            head.dst.row(head.shape, position, self.col, self.key, row);
+            return;
+        }
+        let lane = position % LINE;
+        self.rows[lane] = *row;
+        if lane + 1 == LINE || self.next == head.positions {
+            self.rows[lane + 1..].fill([0.0; N]);
+            let first = position - lane;
+            match &mut head.dst {
+                Destination::Floats(p) => p.tile(head.shape, first, self.col, self.key, &self.rows),
+                Destination::Bf16(p) => p.tile(head.shape, first, self.col, self.key, &self.rows),
+            }
+        }
     }
 }

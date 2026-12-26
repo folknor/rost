@@ -239,8 +239,8 @@ impl<'a> VectorGemm<'a> {
     }
 
     /// One stacked product. Each task owns one head of one layer,
-    /// both K and V, for the whole window. The only f32 intermediate
-    /// is a strip of sums, even when the caches are bf16.
+    /// both K and V, for the whole window. The only f32 scratch
+    /// storage it needs beyond the strip of sums is one panel of finished rows.
     ///
     /// It is cut into loops, with a question to the caller before each. All but the
     /// last have the same number of tasks for every thread, so that the cuts leave few

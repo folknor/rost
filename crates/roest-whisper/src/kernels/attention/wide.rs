@@ -34,7 +34,8 @@ fn retry_body<S: Simd>(
     match run.source {
         Source::Rows(_) => panic!("incompatible cache layout"),
         Source::Floats(lines) => packed(s, run.shape, lines, head, query, seen, &mut mean),
-        Source::Bf16(lines) => packed(s, run.shape, lines, head, query, seen, &mut mean),
+        Source::Audio(heads) => audio(s, heads.head(head), query, seen, &mut mean),
+        Source::Bf16(heads) => audio(s, heads.head(head), query, seen, &mut mean),
     }
     if let Seen::Branches(branches) = run.seen {
         for block in 0..branches.panel_count() {
@@ -70,6 +71,27 @@ fn retry_window_body<S: Simd>(
         panel(s, query, tile.keys(at / LINE), seen, value, &mut mean);
     }
     mean.finish(out);
+}
+
+#[inline(always)]
+fn audio<S: Simd, U: Unit>(
+    s: S,
+    view: crate::kernels::key_values::View<'_, U>,
+    query: &[f32],
+    seen: usize,
+    mean: &mut Mean,
+) {
+    for first in (0..seen).step_by(LINE) {
+        let value = |lane: usize, strip: usize| view.strip(strip)[first + lane];
+        panel(
+            s,
+            query,
+            view.keys(first),
+            LINE.min(seen - first),
+            value,
+            mean,
+        );
+    }
 }
 
 #[inline(always)]

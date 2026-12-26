@@ -74,17 +74,37 @@ impl<'a> Run<'a> {
         assert!(position < self.len);
         let shape = *self.shape;
         let slot = shape.slot(position);
-        let get = |head: usize, offset: usize| {
+        let get = |head: usize, col: usize, key: bool| {
+            let offset = if key {
+                shape.key(slot.lane, col)
+            } else {
+                shape.value(slot.lane, col)
+            };
             let at = shape.head(head, slot).0 + offset;
             match self.source {
                 Source::Rows(data) => data[at],
                 Source::Floats(data) => data[at / LINE].0[at % LINE],
-                Source::Bf16(data) => f32::from(data[at / LINE].get(at % LINE)),
+                Source::Audio(data) => {
+                    let view = data.head(head);
+                    if key {
+                        view.keys(position - slot.lane)[col].0[slot.lane]
+                    } else {
+                        view.strip(col / LINE)[position].0[col % LINE]
+                    }
+                }
+                Source::Bf16(data) => {
+                    let view = data.head(head);
+                    f32::from(if key {
+                        view.keys(position - slot.lane)[col].get(slot.lane)
+                    } else {
+                        view.strip(col / LINE)[position].get(col % LINE)
+                    })
+                }
             }
         };
         let columns = || (0..shape.heads).flat_map(|h| (0..shape.head_width).map(move |c| (h, c)));
-        let keys = columns().map(|(head, col)| get(head, shape.key(slot.lane, col)));
-        let values = columns().map(|(head, col)| get(head, shape.value(slot.lane, col)));
+        let keys = columns().map(|(head, col)| get(head, col, true));
+        let values = columns().map(|(head, col)| get(head, col, false));
         keys.chain(values).collect()
     }
 

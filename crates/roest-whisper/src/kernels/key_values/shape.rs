@@ -19,10 +19,11 @@ pub(super) struct Slot {
     pub lane: usize,
 }
 
-/// One head in a chunk holds keys as `[head_width][lanes]`, then values as
+/// In a text chunk one head holds keys as `[head_width][lanes]`, then values as
 /// `[strip][lane][column within strip]`. Attention reads a strip across
 /// successive positions, so those lines are adjacent. The scalar layout
-/// has one lane and keeps the unpadded value contiguous.
+/// has one lane and keeps the unpadded value contiguous. Vector audio uses the
+/// same counts and lane indices, with separate planes for each head.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::kernels) struct Shape {
     pub heads: usize,

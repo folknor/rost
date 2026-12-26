@@ -355,8 +355,82 @@ fn attention_body<S: Simd>(
         Source::Floats(lines) => {
             attention_in(s, queries, group, lines, head, positions, scores, result);
         }
-        Source::Bf16(lines) => {
-            attention_in(s, queries, group, lines, head, positions, scores, result);
+        Source::Audio(heads) => {
+            audio(
+                s,
+                queries,
+                group,
+                heads.head(head),
+                positions,
+                scores,
+                result,
+            );
+        }
+        Source::Bf16(heads) => {
+            audio(
+                s,
+                queries,
+                group,
+                heads.head(head),
+                positions,
+                scores,
+                result,
+            );
+        }
+    }
+}
+
+/// A piece sees a dense interval of every value strip. Keep the same
+/// position order and one softmax per piece as for a text prefix. Online
+/// rescaling within the piece would change the rounding and can change text.
+#[inline(always)]
+fn audio<S: Simd, U: Unit>(
+    s: S,
+    queries: Rows<'_>,
+    group: Group<'_>,
+    view: crate::kernels::key_values::View<'_, U>,
+    positions: Range<usize>,
+    scores: &mut [[f32; LINE]],
+    result: &mut [[f32; LINE]],
+) {
+    let count = queries.count();
+    let width = queries.width();
+    let result = SumsMut::new(result, count);
+    let lines = positions.len().div_ceil(LINE);
+    let scale = scale_of(width);
+    let keys = positions.clone().step_by(LINE).map(|at| view.keys(at));
+    score_keys(s, queries, keys, lines, scores, &mut result.strips[..count]);
+    let scores = scores.as_flattened_mut();
+    let stride = lines * LINE;
+    for (i, row) in scores.chunks_exact_mut(stride).enumerate() {
+        weights(
+            s,
+            &mut row[..positions.len()],
+            scale,
+            group.split,
+            &mut result.stats[i],
+        );
+    }
+    let weights = Rows::dense(scores, stride).columns(0, positions.len());
+    result.strips.fill([0.0; LINE]);
+    for (strip, sums) in result.strips.chunks_exact_mut(count).enumerate() {
+        float_tiles(
+            s,
+            weights,
+            Panel::dense(&view.strip(strip)[positions.clone()]),
+            sums,
+        );
+    }
+}
+
+#[inline(always)]
+fn weights<S: Simd>(s: S, row: &mut [f32], scale: f32, split: Split, stats: &mut [f32; LINE]) {
+    match split {
+        Split::Whole => softmax_body(s, row, scale),
+        Split::Pieces { .. } => {
+            let max = scale_scores(s, row, scale);
+            stats[MAX] = max;
+            stats[DENOMINATOR] = total(s, powers(s, row, max, s.splat(0.0)));
         }
     }
 }
@@ -424,15 +498,7 @@ fn attention_in<S: Simd, U: Unit>(
         }
         let visible = run.seen(i);
         let row = &mut scores[..len.min(visible - start)];
-        match split {
-            Split::Whole => softmax_body(s, row, scale),
-            Split::Pieces { .. } => {
-                let max = scale_scores(s, row, scale);
-                let stats = &mut result.stats[i];
-                stats[MAX] = max;
-                stats[DENOMINATOR] = total(s, powers(s, row, max, s.splat(0.0)));
-            }
-        }
+        weights(s, row, scale, split, &mut result.stats[i]);
     }
     let sums = result.strips;
     sums.fill([0.0; LINE]);

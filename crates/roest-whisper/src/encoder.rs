@@ -486,7 +486,6 @@ mod tests {
                             })
                             .into();
                     }
-                    let layers = tiny.network.layout().dims().text_layers;
                     let [before, after] = [&before, &after]
                         .map(|rows| Encoded::of_rows(&tiny.network, &compute, rows));
                     let project = |window: &Encoded<'_, '_>, audio: &mut AudioStorage| {
@@ -508,11 +507,10 @@ mod tests {
                         result?;
                         Ok(())
                     });
-                    // First and last, and between them for each cache and each loop over two heads,
+                    // First and last, and between them for each loop over two heads,
                     // or for each slice of positions of each stack.
                     let between = if matches!(isa, Isa::Vector(_)) && heads < 4 {
-                        let loops = if mixed { 2 } else { heads };
-                        layers + loops
+                        if mixed { 2 } else { heads }
                     } else {
                         3 * if mixed { 2 } else { 1 }
                     };

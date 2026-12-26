@@ -74,7 +74,7 @@ impl Inputs {
             compute,
             inputs: self,
             len: rows.len(),
-            state: shape.state,
+            shape,
             quantized: false,
         }
     }
@@ -155,7 +155,7 @@ impl Inputs {
 pub(crate) struct Shared<'a> {
     compute: &'a Compute,
     inputs: &'a mut Inputs,
-    state: usize,
+    shape: BlockShape,
     len: usize,
     quantized: bool,
 }
@@ -163,15 +163,26 @@ pub(crate) struct Shared<'a> {
 impl Shared<'_> {
     pub(crate) fn product<'a>(&'a mut self, layer: &'a Linear) -> Gemm<'a> {
         match self.compute.consumer(layer) {
-            Consumer::Floats(w) => w.with(Rows::dense(&self.inputs.floats[..self.len], self.state)),
+            Consumer::Floats(w) => w.with(Rows::dense(
+                &self.inputs.floats[..self.len],
+                self.shape.state,
+            )),
             Consumer::Blocks(w) => {
                 if !self.quantized {
-                    self.inputs.quantize(w.isa(), self.len);
+                    let blocks = Blocks::covering(self.len);
+                    self.inputs.blocks(blocks);
+                    self.compute.normalize_rows(
+                        &self.inputs.floats[..self.len],
+                        self.shape,
+                        &mut self.inputs.blocks[..blocks.count()],
+                        Blocks::covering(self.shape.state).count(),
+                        &|rows, dst| micro::quantize(w.isa(), rows, dst),
+                    );
                     self.quantized = true;
                 }
                 w.with(
                     &self.inputs.blocks[..Blocks::covering(self.len).count()],
-                    self.state,
+                    self.shape.state,
                 )
             }
         }
