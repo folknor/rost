@@ -11,6 +11,17 @@ The three crates share one version. Before 1.0 the API can change in any release
 
 ### roest-whisper
 
+- Retries at different temperatures share decoder rows until they choose different tokens.
+  Each retry keeps its own sequence of random draws.
+- `GrowingClip::extended` keeps stable spectrogram rows when extending a clip still in use.
+  A repeated request scales cached rows as it copies them.
+- Decoder workers pack beam histories in parallel. Self-attention shares packed
+  panels across beams in any order and scores recent keys in vectors on AVX
+  and AVX2. The results stay the same.
+- Long prompts and drafts share q5_0 decoder weights across all rows of each
+  layer product. Attention divides each query tile by head across the team.
+- Decoder workers quantize hidden and attention rows as they finish them for q5_0
+  projections. The decoder also reads queries and requested rows in place.
 - On AVX2 the encoder and final audio projection share each input broadcast across
   two groups of q5_0 weights. The packed model and the results stay the same.
 - The encoder shares convolution work across identical trailing silence and adds positions
@@ -94,7 +105,13 @@ The three crates share one version. Before 1.0 the API can change in any release
 
 ### roest
 
-- Live text can keep whole preview windows after a cut. Silence stops repeated previews
+- `wav::Reader` decodes a file in blocks. `live::Dictation::run_blocks` reads them on the
+  feeder thread and stops on a read error. Earlier updates still count.
+- The listener keeps track of pauses and possible cuts as the piece grows.
+- Wake detection reuses embeddings during exact digital silence and scores for unchanged
+  classifier windows. Every word still reports on every hop once its window fills.
+- Live text can keep whole preview windows after a cut, including the growing window's
+  cached mel frames and draft when its start survives. Silence stops repeated previews
   after three silent frames. A finished search for a possible end in a pause shows as
   tentative text, and previews continue after it if speech resumes.
 - Dictation releases audio as pieces are transcribed. When 30 seconds of sealed pieces await text,
@@ -214,6 +231,8 @@ The three crates share one version. Before 1.0 the API can change in any release
 
 ### roest-dictation
 
+- `transcribe` and all three WAV probes read audio in blocks. A late read error can follow
+  results already shown.
 - The microphone reader feeds the driver directly. While waiting for a wake word it can send two or
   three frames together, up to the frame containing the next score. The extra 256-frame queue is gone.
 - `transcribe` prints the text it has and then fails if a part could not be transcribed. `probe-wakeword`

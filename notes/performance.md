@@ -86,37 +86,6 @@ window shape, independently of worker count, cache warmth and preview history.
   and emitting q5_0 input blocks directly after merging a head. Keep the reduction order independent
   of the neighbours and the worker count.
 
-## PERF-005 - A preview encodes nearly the same audio from nothing
-
-Reported by encoder and live. Both call it a change of model behavior with high upside and lower confidence.
-
-**Bottleneck.** `Pass::stream` always runs the full encoder and then the projection for every decoder layer. A
-growing clip saves only the unscaled spectrogram and a draft. With a fixed start, every added frame buys another
-encoding of the whole prefix plus the 2 s margin. Every old query sees every new key, so exact reuse ends at the
-first self-attention: see PERF-006.
-
-**Redesign.** A preview encoder with fixed blocks, bounded right context for a settled prefix, and full recomputation
-of a revisable suffix. Define block boundaries from the piece start and fix which future keys each block sees at
-each layer. Cache settled per-layer K/V and the projected audio, and recompute open blocks through the stack. New
-queries may attend to the whole settled past. Exclude temporary right padding from settled state. Bound total
-lookahead over the depth, for example a small lookahead in the first layer and block-local after that, or one extra
-block per layer leaves the entire window unsettled. Invalidate from the first changed scaled input with the full
-halo. The calculation must be the same from scratch for any prefix, whichever previews ran.
-
-Live adds: finalize scale and positions on a fixed sample grid and bound memory by the revision horizon. For truly
-append-only decoder state, old text positions need a fixed audio horizon in cross-attention too, or the text must
-be prefilled again. Live would try the exact ordinary model on short windows first (PERF-017), and names a smaller
-dedicated preview model as an alternative, weighing a second set of weights and loss of dialect accuracy.
-
-**Payoff.** Dense work and final projection fall from N rows to the changed suffix, and scores to roughly suffix
-length times N. Helps the program with live text only.
-
-**Risks.** It changes a bidirectional model's attention. Old words may stop correcting themselves, especially across
-blocks. Compare provisional word error, omissions, revisions and time to a correct visible word on growing dialect
-speech, and reject on accuracy loss. Finals stay fully bidirectional, and never read approximate frozen rows.
-Encoder would not start by shortening the silence margin or merging silent rows, since positional embeddings make
-them distinct.
-
 ## PERF-006 - Finished encodings are thrown away even when the input is identical
 
 Reported by encoder, live and search. Exact, bounded reuse.
@@ -170,62 +139,26 @@ and measure the cost of another dispatch first. Heads of width 64 already write 
 
 # Decoder step
 
-## PERF-008 - The decoder's caller works between every parallel phase
+## PERF-008 - The caller still packs three decoder inputs and writes text history
 
-Reported by decoder step (high conviction on removing serialized preparation) and threads (its first rewrite).
+**Bottleneck.** For a short step with q5_0 matrices and whole blocks per head, the caller
+normalizes and quantizes the inputs of self QKV, cross Q and the feed-forward expansion.
+That is 3D values per row per layer, or 368,640 at five medium rows across 24 layers.
+It also writes each stream's K/V in `Step::layer` and builds the runs.
 
-**Bottleneck.** A decoder pass opens a pool region for each group of layers (`Activations::forward`) and one for the
-scores (`Pass::run`), so there is no thread wakeup per product. But
-each phase of a region publishes a borrowed job, the caller runs the last range, and every worker must respond, even with
-an empty range. Each layer has six dense product phases and two attentions, plus a merge when heads divide
-unevenly. For small on 16 threads at 1500 positions that is 108 phases per token and 1620 acknowledgments before
-scoring, and 96 phases on 12 or six threads. A preempted worker with no work holds up everyone.
+**Coordination.** In `decoder/activations.rs` a layer of a short step still has six dense
+product phases, two attentions and sometimes a merge per attention. Even an empty range
+owes a response. Measure scheduling complete rows of normalization and packing on workers
+without adding a phase at every norm. Compare greedy and beam separately. A fixed subset
+of the pool and the lifetime proof for borrowed jobs belong to PERF-024.
 
-Between phases the caller normalizes up to 12 rows, copies queries, scatters self K/V and builds runs.
-`VectorProduct::prepared` quantizes every input with `InputBlock::with_rows` before spreading the product. Over the
-six products that is 9D values per row per layer: 1,105,920 per step for five medium rows, 491,520 of them hidden
-values. The worst seam is expand to contract: five by 4096 f32 values on medium, 80 KiB, are read by one thread,
-which writes 640 quantized blocks before anyone starts contract.
-
-`BeamCache::begin` also walks every layer on the caller: see PERF-011.
-
-**Redesign, common to both.**
-
-- *Feed-forward.* Assign whole 32-output hidden strips across all beams, apply bias and GELU, quantize at once to
-  the contraction's blocks and write disjoint strips, then split contraction by output columns. The shared
-  intermediate is about 25 KiB. `Inputs::gelu`, `VectorGemm::gelu_blocks` and `micro::gelu_blocks` already have
-  the producer side. Keep the packed kernel for up to five rows: the encoder product unchanged would lose it.
-- *Self-attention by head.* One owner reads its Q, K and V weight ranges for all beams, writes K/V to its history
-  slots, keeps Q local and attends at once. No other head is needed. Causal prefill needs all visible K/V of that
-  head first. This needs a head-local cache view and scoped writer like the `AudioStrip` of `AudioLayers::fill`.
-- *Cross-attention.* The same with immutable audio. A finished Q releases helpers for fixed ranges, and the last
-  arrival merges partials in position order without a team phase.
-- *Residual and norm.* Output owners add the residual. The final norm reads requested rows by index and packs once:
-  `finish_some` gathers even identity requests.
-
-**Where they differ.** Threads wants the workers to run the layer loop themselves from one typed step plan, with
-stable indices and a small fixed set of dependency counters, joins only where dense inputs must be complete, and
-designated norm workers that take complete rows. Decoder step describes an execution plan per layer in place of
-generic linear calls, with output strips producing fixed-order partial norm statistics where that pays, and warns
-that extra synchronization can be worse for small D. It adds a more aggressive feed-forward: each hidden range also
-owns its columns of contract and produces a private B x D partial, 320 KiB per layer for 16 ranges at five by 1024
-plus a reduction. That is to be kept only if the barrier and contract distribution dominate.
-
-**Balance (threads).** Twelve heads on 16 cores waste four slots. Sixteen on 12 give four workers two and eight one.
-Thirty-six pieces on 16 cores take three waves, and only piece zero does the whole groups. Plan head teams from
-panel counts, queries, visible positions, precision and ancestry. Preserve `Split::of`, group boundaries and
-ordered merges whatever the team, and never choose an arithmetic partition by core count.
-
-**Local balance (decoder step).** `VectorProduct::linear` rounds panels per range up and assigns ranges as
-indivisible jobs: 96 panels on 11 threads become ten jobs of nine and one of six, and 128 on 12 eleven of eleven
-and one of seven. Pass balanced contiguous panel ranges instead, keeping whole 32-channel strips.
-
-**Payoff.** Paid for every token. Threads expects the Xeon to gain mostly from removing serial passes and the Ryzen
-machines from shorter phases and fewer transfers between L3 groups.
-
-**Risks.** Losing contiguous weight streams, or making every head a synchronization object. Per-row flags on inner
-products would fracture reuse across beams. Pipelining whole layers across beams gives up shared weight reads.
-A full immutable `Run` over a cache still being written would be unsound. Compare greedy and beam separately.
+**Head ownership.** Try projecting a head's Q, K and V together across beams and attending
+as soon as its visible history is ready. It needs a scoped writer and a read view of that
+head alone, including all visible K/V during causal prefill. A whole immutable `Run` cannot
+borrow history still being written. For immutable audio, try releasing helpers per finished
+query head and merging the pieces on the last arrival. Keep `Split::of`, query groups and
+merge order independent of the team. Measure uneven head counts and mixed histories, where
+only piece zero does whole groups, against the cost of synchronization and broken weight streams.
 
 ## PERF-009 - The five-row integer product does not fit Sandy Bridge
 
@@ -250,97 +183,47 @@ themselves permit F16C. For a single greedy row, try independent output panels i
 
 **Payoff.** Applies to all six layer products and the vocabulary, and matters even with little audio.
 
-## PERF-010 - Prefill walks the same weights and audio once per block of rows
+## PERF-010 - Work left in long prompts and paired recovery
 
-Reported by decoder step (high-conviction rewrite for wide steps) and threads (ranked below the per-token plan for
-short prompts).
+Reported by decoder step and threads. On plantasjen the medium model with 12 threads and 192 prompt rows
+took 188.58 ms with strips against 183.01 ms with independent blocks, four faster pairs in ten. See
+`reference/performance.md`. Measure the cost of the team waiting after every attention tile and of keeping
+the hidden rows for a whole pass. Try grouping tiles of a head to reuse audio across the 24-query boundary.
+Keep the split and merge order for each query and never multiply by a masked future value. Measure the
+Xeon too.
 
-**Bottleneck.** `Compute::for_blocks` changes the parallel axis with row and thread count. From a share of four,
-at 6 x threads + 1 rows, it hands out small row blocks and nested pool calls run inline, so each block walks all
-weights and audio itself. Below that, caps of 48, 24 and 12 rows force separate traversals. On six threads a
-four-token prompt with a 32-token draft is 36 rows: feed-forward takes three passes, cross-attention two, QKV one.
-At 37 rows there are ten tasks, each doing its own. On 16 threads, 96 rows give eight feed-forward blocks and 97
-give 25 small tasks, where nine participants get two and seven one. `normalize_rows` has a cliff at 13 rows. The
-range split ignores the causal triangle: with 192 rows on 16 threads the first participant sees 78 visible positions
-and the caller 2238.
+In `decoder/activations.rs`, all positions still go through the whole last layer even when only a few need
+scores. After writing self K/V, try carrying only the requested rows with their original histories and audio.
+Account for repeated and out-of-order requests and unscored windows. Also measure sharing the first layer
+through cross Q for identical prompts in recovery, or caching that part for a static prompt.
 
-**Redesign.** A separate prefill plan. Own 32 output channels through all positions, loop over K slices, unpack once
-and reuse across input tiles, as `VectorGemm::strip` does. Reuse `Inputs::normalize` and `gelu`, write causal K/V
-per head, and read audio position-major within a head. Distribute causal query blocks by visible work, pairing
-early and late or by descending cost. Tell attention the actual participants. Handle text as a common rectangle in
-tiles plus the triangle with true visibility: never include masked future values, not even multiplied by zero. Keep
-the small direct kernel for ordinary steps. For paired recovery at ten rows, unpack once and use two or more query
-tiles.
+## PERF-011 - Traffic and packing for long, distinct text histories
 
-*Also:* in the last layer, positions whose scores nobody wants need only their self K/V. The first layer up to cross
-Q does not depend on audio and can be shared by a recovery pair or cached for the static prompt.
+On medium, five independent histories of 100 positions read 93.8 MiB per step.
+Even in parallel `BeamCache::begin` still writes 15 MiB every 16 steps before
+the layer work starts, about 1 ms on plantasjen (see `reference/performance.md`).
+Once a panel has been packed, a sole survivor still takes the branching path.
 
-**Payoff.** The strongest evidence of outright repeated work, by decoder step's account. Helps previews with drafts
-and long prompts.
-
-**Risks.** The small row blocks can return to direct packed products, so counting unpacks alone misses the effect.
-Machines may differ in register shapes, not in which terms a row uses.
-
-## PERF-011 - Text history has a slow fringe and a periodic stall
-
-Reported by decoder step and threads.
-
-**Bottleneck.** Recent keys use a serial scalar dot over 64 channels per position, beam and head in `attention_in`.
-Recent values use vectors but chase the row again. A 16-position tail at five beams on medium is up to 1,966,080
-scalar multiply-adds in a step. Long packed ancestry only groups adjacent equal panels, while search orders rows by
-score. `BeamCache::begin` promotes common rows, rotates tables and packs panels for every layer on the caller before
-the region. Packing 16 positions for five distinct parents on medium writes 15 MiB in that call. Once packing
-starts, even a sole survivor stays on the branching path.
-
-**Local first.** Vectorize recent dots with one fixed channel reduction for all forms, or across positions with a
-small transpose. Compute the panel-to-query list once per ancestry block across layers, with a reverse map.
-
-**Rewrite.** `begin` plans only indices and surviving groups. Conversion moves into each layer's head work, or ahead
-while waiting for a dense result. Store recent rows head-major in immutable node slots, pack surviving runs once per
-distinct ancestry, group queries by slot even when nonadjacent, retire slots by generation and pin prompt
-checkpoints. Use the same precision at insertion, promotion, rewind and repacking: bf16 from the first write halves
-text traffic, which is 35.2 MiB per step on small and 93.8 on medium for 100 positions and five distinct histories.
-Alternatively transpose only keys into small scratch at read time. Beam indices, lengths and commit stay under one
-logical owner, and an abandoned generation stays inaccessible.
-
-**Risks.** A vector reduction only on recent rows would make results depend on storage history. Page management can
-lose on short histories. Decoder step would commit to the full design only with gains on long histories or a tree
-search.
+Measure packing during the head work and retiring unused panels on long runs.
+Keep the retained prompt available for rewind and abandoned steps inaccessible.
+Compare with the short histories too. Any trial of bf16 must round on the first
+write in every layout and check accuracy. Recent values still look up the row
+again after scoring the key.
 
 # Search
 
-## PERF-014 - Carry raw proposals across preview rolls and into finals
+## PERF-015 - Reuse failed beam work and measure parallel draws
 
-A draft belongs to one engine and start in `GrowingClip`. A rolling preview can get another clip in
-`roest/src/live/inputs.rs`, and finals get no draft. Measure how many tokens would still match across
-those boundaries. Keep the raw token proposals with their sample ranges separate from the audio snapshot.
-Shown text is filtered and untimed words have no exact sample positions. Recheck every proposal against
-the receiving search, including its timestamps and branches. A missing or late preview must give the same
-final.
+Within one retry batch the search submits one row per distinct prefix. Across batches and after the
+initial beam, only the prompt survives. Measure how often retries stay on an evaluated path and for
+how long. Ranked candidates cannot supply a draw. Saving normalized states for lazy reprojection costs
+about 4 MiB per 1000 rows at width 1024, but gives no keys or values to continue a branch that leaves
+the saved path. Include the cost of rebuilding or retaining those histories and the cost on successful
+windows. Keep the 32-token repetition check.
 
-## PERF-015 - Retries compute the same prefix once per temperature
-
-Reported by search (full rewrite for expensive failures, exact in principle). Decoder step adds the sampling path.
-
-**Bottleneck.** When the winning beam loops or is unlikely, `Session::next` discards everything after the prompt.
-Each temperature then owns a row, even when draws chose the same tokens. Each raw row
-is also copied in `pick`, reduced there on one thread, and gets a fresh weights vector in `draw`.
-
-**Redesign.** One prefix tree per window. Separate a draw's temperature, random cursor, score and stopping state from
-the physical row, submit one row per distinct prefix, and split only on different choices. Keep the stride of
-`Random::for_attempt` and advance once per logical choice. Preserve the last-resort sample, silence rule, error
-precedence and ladder order. Then skip what the failed beam already covered: save the normalized decoder state of
-evaluated nodes, about 4 MiB for 1000 rows at width 1024 against 198 MiB of logits, and reproject shared chains with
-the embedding alone. A ranked top six cannot reconstruct a draw. The alternative is to follow virtual draws during
-the beam, which costs reductions on successful windows too. The hunter prefers lazy reprojection unless failures
-dominate. Decoder step: give each sampling row a private distribution and draw in parallel from fixed per-attempt
-streams, a secondary improvement.
-
-**Payoff.** Three temperatures sharing a 40-token stem need 40 rows instead of 120, possibly none on a cache hit.
-Nothing after they diverge.
-
-**Risks.** Do not shorten the 32-token repetition test to fail faster: real short repeated speech looks the same. A
-narrower wave can add a serial decode if it fails. Pinning every layer's K/V costs far more than saved states.
+Each distinct row is still copied and masked on the caller. Try parallel draws if the remaining
+softmax work warrants it. Preserve the per-attempt streams, cancellation checks and ladder order for
+successes and errors. Compare whole windows on `counting` with the same text and fallback counts.
 
 ## PERF-016 - Batch independent windows and the audio passes of recovery
 
@@ -379,25 +262,18 @@ spelling alone. Keep all final searches independent of previews.
 
 # From audio to jobs
 
-## PERF-021 - Copies of samples and spectrogram rows within a piece
+## PERF-021 - Cold finals and reuse across starts
 
-Reported by live, always-on and threads. The remaining work is within a bounded piece.
+Without previews a final starts cold. Measure whether preparing stable raw mel rows ahead of
+the first request pays for work lost on cancellation. A repeated 28 s section on the 5900X now
+takes 26 to 28 us including scaling. The separate copy to the convolution input in `encoder.rs`
+takes 16 to 20 us for 3000 frames. Compare direct scaling there including recovery, which can
+read several windows at the scale of one clip.
 
-- The mailbox owns a copy, the listener appends to a contiguous recording and `Input::through` copies
-  into growing clips. A seal can now extend a clip while a shorter preview still holds it. This rebuilds
-  the prefix and loses the cached frames. Measure how often before introducing immutable sample blocks
-  with cheap frozen views. The engine also needs contiguous samples for pauses and recovery.
-- `Spectrogram::section` copies shared rows out of the prefix, computes the edge and rescales.
-  `MelSection::copy_to` copies again. Without previews a final starts cold. Measure whether publishing
-  raw tiles before a request, or scaling them directly into the convolution input, pays. On a Ryzen
-  5900X a repeat request near 28 s including the edge takes about 36 us with synthetic filters.
-- Reuse across starts would change the single-start cache. Detector frames of 512 samples against a
-  hop of 160 give five phases. Only interior rows on the same grid can be shared. Rebuild the reflected
-  and padded edges and take peaks over the requested range only, even after a longer preview. With an
-  unchanged clamp, interior scaled rows and convolution outputs could be shared up to self-attention.
-  Check the memory traffic on the Xeon before caching wide intermediates.
-
-File input still loads a whole WAV before feeding the driver.
+Before expanding the single-start cache, measure how much overlap has the same grid. Detector
+frames of 512 samples against a hop of 160 give five phases. Only interior rows on that grid
+can be shared. Rebuild reflected and padded edges and use only the requested range for peaks,
+even after a longer preview. Check traffic on the Xeon before caching wider intermediates.
 
 ## PERF-022 - A second attempt decodes a recovered window again whole
 
@@ -416,56 +292,42 @@ search that takes its audio context apart from `Plan` would also spare making th
 
 # Threads
 
-## PERF-024 - Placement and width of the pool
+## PERF-024 - Placement under load and admission to the pool
 
-**Placement.** Phase ranges already belong to stable worker numbers. Linux counts sibling sets within
-the loading thread's affinity mask and caps the default by available parallelism, but `cpu::physical_cores`
-keeps no L3 identities. Measure the benefit of keeping workers and the bands they help in one L3 group.
-Keep the caller unbound, respect quotas and partial masks, and fall back to unbound workers. Rigid
-per-core pinning can strand work on a loaded desktop. Setting affinity needs a platform interface
-within the engine's dependency and unsafe code rules.
+**Placement and waking.** Measure end-to-end speech on a busy desktop. Compare unbound workers
+with L3 groups and a representative for the second group. Include longer windows and record
+the gaps between decoder regions, especially those between 250 us and 2 ms, and the tail of
+the first phase after a gap. The synthetic comparisons in "Waiting in the thread pool" in
+`reference/performance.md` cover only 180 positions and artificial pauses. Keep the caller
+unbound, respect quotas and partial masks and fall back to unbound workers. A permanent
+affinity interface must fit the engine's dependency and unsafe code rules.
 
-**Coordination.** Measure a fixed active subset across several phases of PERF-008, especially for narrow
-steps. Can one group handle them? Every worker now acknowledges even an empty range. Changing that
-needs a proof in `pool/loan.rs` that every possible reader still leaves before the borrowed job goes
-away, including after a panic. Compare a flat join with representatives on machines with several L3
-groups. Measure wake latency and tail times with the shorter idle wait between tokens under load.
+**Admission.** Measure how long an urgent call waits for a normal one in `engine/turns.rs`
+and how much of that time the normal caller works alone. Only one run may compute between
+cancellation checks. Lending a second run the idle workers needs a change there before it
+can pay. Compare a width cap for normal runs under contention, including the effect of
+longer stretches between checks.
 
-**Admission.** Measure a maximum width for background work, and the value of lending idle workers
-to another caller while the first works alone. Callers of one engine already take turns between
-cancellation checks in `engine/turns.rs`. Measure workspace allocations when urgent calls frequently
-interrupt long ones before keeping more than one spare.
+**Workspaces.** Count misses at `Engine::run` across repeated pairs of overlapping runs.
+One long run interrupted by successive urgent calls can reuse the same spare for all those
+calls after the first. When both finish only one workspace survives for the next pair.
+Measure the cost of that second allocation against the memory retained by a second spare.
 
 # Always on
 
-## PERF-031 - Dense layers of the word classifiers
+## PERF-031 - Measure the packed word classifiers
 
-Try keeping a panel of outputs in registers in `wake/classifier.rs`, preserving addition order and supporting
-arbitrary layer widths. Compare `word_us` and the digest in `brokkr bench wake`. The whole classifier for
-`hey_jarvis` costs about 0.13 ms of one core per second of audio on plantasjen. Keep all roles observable on
-every hop, including failures and the refill after each failure.
-
-**Exact digital silence.** When a whole receptive field and classifier history are proven constant after PCM
-conversion, advance without running the networks until the input changes. Never by an energy threshold, and never for
-speech detection. A working microphone may almost never produce it, so the hunter would not prioritize it.
-
-## PERF-032 - Small work per frame in the listener
-
-Reported by always-on. Local changes, none a first bet.
-
-Fuse the finite check, peak and PCM conversion while filling the wake buffer. Replace the result vector per hop with
-immediate delivery. Avoid moving a whole `FrameBuffer` through `mem::take` per call. Keep the latest gap, first
-speech and pause statistics incrementally for `Boundary::candidate`, which scans backwards every frame with submit
-enabled and rescans near the limit. The scans are bounded per piece. Midpoints of growing pauses, ties and the
-fallback must stay as they are.
+Compare `brokkr bench wake` with 3722c6e on plantasjen. Check the digest, `word_us` for the 32-output panels
+in `wake/classifier.rs` and `front_end_us` for the cost of checking for digital silence on ordinary audio.
+The whole classifier for `hey_jarvis` cost about 0.13 ms of one core per second of audio. Drop the packing
+if it does not pay. The sandbox could not prepare the model files warm.
 
 # What the hunters would do first
 
-- *Encoder:* PERF-002 on the Xeon, then what is left of PERF-001. The
-  preview encoder of PERF-005 is separate research.
+- *Encoder:* PERF-002 on the Xeon, then what is left of PERF-001.
 - *Decoder step:* The dense products of PERF-008 and PERF-009, PERF-010,
   then PERF-011.
-- *Search:* PERF-014, PERF-015, in that order.
+- *Search:* PERF-015.
 - *Live:* PERF-017, PERF-021.
 - *Threads:* PERF-008, on the runtime of PERF-024.
 - *Always-on:* PERF-031.

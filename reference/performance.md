@@ -24,6 +24,47 @@ One round on 21 December 2026 at commit 07d88d9: q5_0 models, 6 threads, beam 5,
 | small | 3.17 |
 | medium | 9.6 |
 
+## Rows shared by temperature retries
+
+On 27 December 2026, the scripted decoder tests counted rows after the
+prompt. Two retries of a repeating phrase needed 32 rows together in place
+of 64. Both still stopped at token 33. In a second test three retries shared
+one token and then followed two paths for three more steps. They used seven
+rows together and twelve when run separately, with identical results. These
+counts exclude the initial search. Elapsed time was not measured.
+
+## Branching text histories
+
+On plantasjen, Ryzen 5900X, 27 December 2026, working tree based on 33da877.
+A temporary test through `brokkr test` ran 12 threads on AVX2. Five prompt
+positions, then 192 steps of five beams, using deterministic noise for the
+queries (seed 44) and different projected rows at each step (seed 43).
+Small had 12 layers of width 768 and medium 24 of width 1024. Each step
+timed opening the cache, storing the rows and computing self-attention in
+every layer, through publication. No projections, search or audio.
+
+Four variants in one process, reversing their order each round. All planned
+the groups and allocated recent tables at layer writes. The first packed on
+the caller, scored recent keys one position at a time and shared products
+only between adjacent beams. Each subsequent column adds one change. Median
+microseconds per step after a warmup, six rounds. The last column gives the
+95th percentile for the first and last variants. All output bits agreed.
+
+| Model | Parents after first fork | Caller | Parallel packing | Vector dots | Group by ancestry | p95 before / after |
+|---|---|---:|---:|---:|---:|---:|
+| small | 0 1 2 3 4 | 324 | 289 | 241 | 231 | 1803 / 949 |
+| small | 0 1 0 1 0 | 213 | 212 | 200 | 172 | 822 / 269 |
+| small | 0 0 0 0 0 | 193 | 160 | 160 | 173 | 232 / 227 |
+| medium | 0 1 2 3 4 | 2018 | 2043 | 1844 | 1839 | 5197 / 4609 |
+| medium | 0 1 0 1 0 | 791 | 757 | 738 | 577 | 2114 / 1515 |
+| medium | 0 0 0 0 0 | 542 | 430 | 446 | 453 | 671 / 574 |
+
+With five distinct parents, opening a step that packed a panel took a median
+1496 and 262 us on small, 3608 and 999 us on medium, first and last variants.
+Grouping helps when siblings are separated. With just one parent every step
+promotes one row and there are no packed panels or full vectors of recent
+positions, so differences between the last three columns there show the noise.
+
 ## Preparing decoder products
 
 On plantasjen, Ryzen 5900X, 26 December 2026, a working tree based on 301ff99.
@@ -113,6 +154,47 @@ of counts changed. Medium on dialect clip 24 had one fewer wrong word and two fe
 On `npsc-long.wav` small missed two fewer words and medium missed one more. Keep the full beam.
 A word below 1% can win when the leader splits over many timestamps, even when either result
 passes the retry checks.
+
+## Block attention in previews
+
+On plantasjen, 27 December 2026, a temporary engine test under `brokkr test` ran
+`Engine::preview` on the four dialect recordings, small and medium q5_0, 12 threads.
+It rolled every 8 s, keeping the last text of each completed window. Within each window
+it asked at 1 s, every 512 ms thereafter and at the end, with 100 positions of silence.
+That gave 136 previews per setting. These are raw greedy texts before the driver's
+agreement check. No final search ran.
+
+Blocks started at the window origin. Once the fitted length covered a block, its
+lookahead, three guard positions and the silence margin, queries in that block saw
+all keys up to the block end plus lookahead in layer one, and up to the block end
+in later layers. All other queries saw the whole window. Each position is 20 ms.
+The test recomputed every row with these limits to check accuracy before caching.
+
+| Model | Block / lookahead | Prefix errors | Words revised | Last errors | Of those, missing | Common correct | Mean delay, s |
+|---|---|---|---|---|---|---|---|
+| small | full | 1939 | 277 | 64 | 13 | - | - |
+| small | 96 / 0 | 1926 | 229 | 76 | 33 | 33 | 4.44 |
+| small | 96 / 48 | 1929 | 284 | 71 | 32 | 36 | 4.59 |
+| small | 96 / 96 | 2019 | 315 | 70 | 21 | 38 | 3.87 |
+| small | 192 / 48 | 1951 | 289 | 70 | 31 | 41 | 0.40 |
+| medium | full | 1783 | 211 | 53 | 15 | - | - |
+| medium | 96 / 0 | 1373 | 182 | 84 | 65 | 20 | 15.04 |
+| medium | 96 / 48 | 1463 | 299 | 83 | 59 | 24 | 13.27 |
+| medium | 96 / 96 | 1451 | 287 | 76 | 52 | 30 | 10.75 |
+| medium | 192 / 48 | 1790 | 235 | 74 | 35 | 33 | 6.93 |
+
+Words are lowercase alphanumeric runs, 106 in the answer keys, without spelling
+alternatives or ignore rules. Last errors count word edits against the whole key
+at each recording's end. Earlier previews use the shortest key prefix giving the
+fewest edits. Prefix errors sum both across all updates, so an early error can count
+many times and saying less can improve the score. Words revised count the old words
+after the common prefix at each change.
+
+For reference words aligned correctly at the end in both runs, delay measures how
+much later they first stayed correct through the end with blocks than with full
+attention. This uses audio time only. Alignments can shift, especially across
+repeated words, and the keys lack word times. Every limit increased both errors
+and omissions at the end. Keep full attention. No cache speed was measured.
 
 ## Checking a preview after a correction
 
@@ -513,6 +595,28 @@ short of the stated length, so only the edge needs a transform.
 The short calls gained from keeping the Fourier coefficients and filter spans and running up to two
 tasks inline. Workers also find each frame's peak and the caller checks for cancellation more often.
 The spread leaves the cost of full pieces uncertain. These times exclude the encoder and decoder.
+
+## Growing clips and piece boundaries
+
+27 December 2026, plantasjen, Ryzen 5900X. Temporary tests through `brokkr test`, working
+tree before and after each change. These times exclude both neural networks.
+
+- Repeating a 28 s spectrogram section, including the padded edge, took 36.8 to 37.1 us
+  before and 26.2 to 28.0 us scaling the cached rows as they were copied. Three means of
+  1000 calls, one thread, noise with seed 1, 80 filters with unit weights at twice the
+  filter index and the next frequency, zero elsewhere. A separate copy to a 3000-frame
+  input took 16 to 20 us. Results at 8 s were inconclusive.
+- A scripted preview worker took a job every 4, 8 or 16 detector frames, finishing the
+  previous job then. Speech lengths from 40 to 840 frames in steps of 8. An abrupt end
+  needed a longer clip while a job held the old one 29, 30 and 32 times respectively
+  in 101 recordings. Ending after another 62 silent frames never did. These counts
+  describe the schedules, not how often speakers stop that way.
+- Pushing 875 frames into a recording with sample capacity reserved, asking for both
+  possible cuts and ends with submit enabled after each frame and refreshing a rolling
+  preview every eighth frame. Median of three means of 500 pieces in us, before and
+  after tracking pauses incrementally. Continuous speech 138 to 32, with 15 quiet
+  frames at the start of every 90 frames 132 to 32, all quiet 760 to 32. Scores 0.9
+  and 0.0. No detector, decoding or text handling in the loop.
 
 ## Against whisper.cpp
 
