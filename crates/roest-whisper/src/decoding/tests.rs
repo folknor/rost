@@ -603,6 +603,42 @@ fn times_at_the_end_of_the_clip_do_not_fill_the_beam() {
 }
 
 #[test]
+fn equivalent_endings_prefer_the_tail_that_passes_entropy() {
+    for fallback in [TemperatureLadder::OFF, ladder(vec![1.0])] {
+        let mut opts = beam(2);
+        opts.fallback = fallback;
+        // The word repeats, the timestamp brings the count to 33, and
+        // only EOT qualifies for the short-text exemption.
+        let script = |text: &[u32]| {
+            if text.len() < 32 {
+                vec![(A, 1.0)]
+            } else {
+                vec![(A, 0.50), (t(300), 0.30), (END, 0.20)]
+            }
+        };
+        let decoded = decode(&mut Scripted::new(script), &opts, whole());
+        let mut expected = vec![A; 32];
+        expected.push(END);
+        assert_eq!(decoded.tokens, expected);
+        assert_eq!(decoded.report.fallbacks, 0);
+
+        // After 33 tokens, EOT keeps 31 As and one B (0.14 nats).
+        // The timestamp displaces an A, raising entropy to 0.28 nats.
+        opts.thresholds.entropy = crate::Entropy::new(0.2).expect("threshold");
+        let script = |text: &[u32]| match text.len() {
+            0..32 => vec![(A, 1.0)],
+            32 => vec![(B, 1.0)],
+            _ => vec![(END, 0.55), (t(300), 0.45)],
+        };
+        let decoded = decode(&mut Scripted::new(script), &opts, whole());
+        expected[32] = B;
+        expected.push(t(300));
+        assert_eq!(decoded.tokens, expected);
+        assert_eq!(decoded.report.fallbacks, 0);
+    }
+}
+
+#[test]
 fn at_a_limit_the_best_text_wins_and_not_the_likeliest() {
     // Words win from saying nothing, although that is likelier in two ways.
     let script = |text: &[u32]| match text {
@@ -997,6 +1033,35 @@ fn draft_and_search_share_the_limit_and_context_wins_a_tie() {
 }
 
 #[test]
+fn a_wider_beam_does_not_start_extra_draws() {
+    let mut opts = beam(2);
+    opts.timing = limited_to(2);
+    opts.fallback = ladder(vec![1.0; 4]);
+    // The beam follows A and B. The first draw starts with C and passes.
+    let mut model = Scripted::new(|text| match text {
+        [] => vec![(A, 0.35), (B, 0.34), (C, 0.31)],
+        [C] => vec![(END, 1.0)],
+        _ => vec![(A, 0.25), (B, 0.25), (C, 0.25), (END, 0.25)],
+    });
+    let vocab = vocab();
+    let mut plan = Plan::for_model(&model, &vocab, opts).expect("plan");
+    plan.retry_batch = 1;
+    assert_eq!(plan.capacity(), 2);
+    let decoded = decode_one(
+        &mut model,
+        &vocab,
+        &plan,
+        whole(),
+        &Draft::default(),
+        Cancel::never(),
+    )
+    .expect("decode");
+    assert_eq!(model.widest, 2);
+    assert_eq!(decoded.tokens, [C, END]);
+    assert_eq!(decoded.report.fallbacks, 1);
+}
+
+#[test]
 fn plan_reserves_the_larger_of_the_beam_and_a_fallback_batch() {
     for (width, attempts, capacity) in [(1, 0, 1), (5, 2, 5), (2, 5, 5), (2, 40, 8)] {
         let options = TranscribeOptions {
@@ -1004,7 +1069,7 @@ fn plan_reserves_the_larger_of_the_beam_and_a_fallback_batch() {
             ..beam(width)
         };
         let plan = Plan::new(&vocab(), options, 448).expect("plan");
-        assert_eq!(plan.capacity, capacity);
+        assert_eq!(plan.capacity(), capacity);
         assert!(plan.recover && plan.timestamps);
     }
 }

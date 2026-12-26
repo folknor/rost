@@ -62,7 +62,8 @@ pub struct Args {
     /// Print each update's text
     #[arg(long, conflicts_with = "json")]
     show_text: bool,
-    /// Print measurements as JSON, without any text, for one recording
+    /// Print JSON measurements for one recording. Stored digests link equal final transcripts
+    /// across runs and let readers check guesses.
     #[arg(long)]
     json: bool,
     /// How many times to replay each recording

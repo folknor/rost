@@ -21,12 +21,9 @@
 //!
 //! # Sizes
 //!
-//! Each block, tile and depth is a constant beside the loop it shapes, since its reason is what that
-//! loop keeps in the caches or registers. Loops that share the reason share the constant. The sizes
-//! of vectors, lines, groups and blocks are the layout, and the code relies on them. The pieces and
-//! position tiles of attention have a maximum each, so they are part of how its result is rounded.
-//! The rest is tiling and scheduling, which can be tuned without changing a bit of any result. What
-//! such a size still has to fit is asserted where it is defined or used.
+//! Schedule holds cuts that preserve arithmetic order. Layout sizes stay with the data.
+//! Attention's position tiles and pieces each have their own maximum, so they affect
+//! rounding and stay with the arithmetic even when a different schedule runs it.
 
 // The generic vector bodies and the panel data they read have no callers
 // where entry! has no instruction set to compile them for.
@@ -43,18 +40,23 @@ mod micro;
 mod q5_0;
 mod rows;
 mod scalar;
+mod schedule;
 mod simd;
 mod stacked;
 #[cfg(test)]
 pub(crate) mod tests;
 
+#[cfg(test)]
+pub(crate) use attention::{POSITIONS, WHOLE};
 pub use isa::{Isa, VectorIsa};
 pub use key_values::{AudioCache, CacheFormat, CacheShape, Run, TextCache, WindowCache};
 pub use matrix::Matrix;
 #[cfg(feature = "bench")]
 pub use matrix::MatrixError;
+pub(crate) use q5_0::nonfinite_scale;
 pub use q5_0::{BLOCK as Q5_0_BLOCK, BLOCK_BYTES as Q5_0_BLOCK_BYTES, dequantize, f16_to_f32};
 pub use rows::{RowLayout, Rows};
+use schedule::Schedule;
 pub use stacked::Qkv;
 use std::num::NonZeroUsize;
 
@@ -68,9 +70,26 @@ pub(crate) use stacked::Kv;
 use crate::error::Result;
 use crate::pool::Pool;
 
-/// Positions, or rows of weights, that the vector kernels keep side by side. Work that is cut at
-/// multiples of it never splits a panel.
-pub(crate) const PANEL: usize = buffer::LINE;
+/// Common row cut for both weight layouts. It bounds padding when planning
+/// storage and keeps vocabulary tiles aligned to the probability reduction
+/// lanes as well. For powers of two the largest is the common multiple.
+pub(crate) const PANEL: usize = {
+    let widths = [buffer::LINE, matrix::GROUP, simd::LANES];
+    let mut cut = 1;
+    let mut i = 0;
+    while i < widths.len() {
+        assert!(widths[i].is_power_of_two());
+        if widths[i] > cut {
+            cut = widths[i];
+        }
+        i += 1;
+    }
+    cut
+};
+
+/// Beam history packs one full cache line of positions even in scalar
+/// storage. The ancestry table and both attention paths use the same cut.
+pub(crate) const HISTORY: usize = buffer::LINE;
 
 /// A matrix and what is added to its products.
 #[derive(Debug)]
@@ -113,15 +132,12 @@ pub enum Epilogue {
     Add,
 }
 
-/// Rows that go through products together. With it, the 3072 values between the two products of a
-/// feed-forward block in the small model take 150 KB.
-pub(crate) const PRODUCT_BLOCK: usize = 12;
-
 /// The instruction set and the threads to compute with. What it leaves open to the benchmarks is
 /// `pub`, see the crate's `bench` module.
 pub struct Compute {
     isa: Isa,
     pool: Pool,
+    schedule: &'static Schedule,
 }
 
 impl Compute {
@@ -129,6 +145,7 @@ impl Compute {
         Ok(Self {
             isa,
             pool: Pool::new(threads)?,
+            schedule: &Schedule::DEFAULT,
         })
     }
 
@@ -139,6 +156,10 @@ impl Compute {
 
     pub(crate) fn pool(&self) -> &Pool {
         &self.pool
+    }
+
+    pub(crate) fn product_rows(&self) -> usize {
+        self.schedule.product_rows
     }
 
     pub fn threads(&self) -> usize {
@@ -154,14 +175,13 @@ impl Compute {
         most: usize,
         task: &(dyn Fn(usize, &mut [f32]) + Sync),
     ) {
-        /// Rows that the kernels take at once. Smaller blocks would read the weights more often.
-        const FEWEST: usize = 4;
-        assert!(most >= FEWEST);
+        let fewest = self.schedule.row_step;
+        assert!(most >= fewest);
 
         // Two blocks or more for each thread, so that none waits long for the others at the end.
         let share = (data.len() / width).div_ceil(2 * self.threads());
-        if share >= FEWEST {
-            let rows = share.min(most) / FEWEST * FEWEST;
+        if share >= fewest {
+            let rows = share.min(most) / fewest * fewest;
             self.pool
                 .for_each_chunk(data, rows * width, &|i, block| task(i * rows, block));
         } else {
@@ -197,20 +217,17 @@ impl Compute {
         per_row: usize,
         task: &(dyn Fn(&[f32], &mut [T]) + Sync),
     ) {
-        /// Rows per task.
-        const ROWS: usize = 4;
-        /// So few rows stay on the calling thread.
-        const SERIAL: usize = 12;
+        let rows = self.schedule.norm_rows;
 
         let count = input.len() / state;
         assert_eq!(input.len(), count * state);
         assert_eq!(out.len(), count * per_row);
-        if count <= SERIAL {
+        if count <= self.schedule.norm_serial {
             task(input, out);
         } else {
-            self.pool.for_each_chunk(out, ROWS * per_row, &|i, out| {
+            self.pool.for_each_chunk(out, rows * per_row, &|i, out| {
                 let count = out.len() / per_row;
-                task(&input[i * ROWS * state..][..count * state], out);
+                task(&input[i * rows * state..][..count * state], out);
             });
         }
     }

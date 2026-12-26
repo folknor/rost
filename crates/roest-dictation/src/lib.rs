@@ -124,8 +124,9 @@ impl DiagWindow {
 #[derive(Parser)]
 #[command(name = "rost", version)]
 struct Cli {
-    /// Read configuration from this file instead of ~/.config/rost/config.toml
-    /// or, if there is none, config.toml in the current directory
+    /// Read configuration from this file. Without it, røst reads
+    /// $XDG_CONFIG_HOME/rost/config.toml, or $HOME/.config/rost/config.toml if XDG_CONFIG_HOME
+    /// is not an absolute path, and only if that file does not exist ./config.toml
     #[arg(long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
 

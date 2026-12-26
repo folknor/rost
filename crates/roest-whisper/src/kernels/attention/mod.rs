@@ -8,15 +8,18 @@ mod wide;
 use super::buffer::{self, LINE};
 use super::key_values::{Seen, Shape, Source};
 use super::micro::{
-    FLOAT_INPUTS, Panel, Unit, exp, float_tiles, powers, scale_scores, softmax_body, store_part,
-    total,
+    Panel, Unit, exp, float_tiles, powers, scale_scores, softmax_body, store_part, total,
 };
 use super::simd::{LANES, Simd, entry};
-use super::{Compute, Isa, RowLayout, Rows, Run, VectorIsa, WindowCache};
+use super::{Compute, Isa, RowLayout, Rows, Run, Schedule, VectorIsa, WindowCache};
 pub(super) use encoder::heads;
 
 /// Queries that go over the same keys and values together, at most.
-const ATTENTION_BLOCK: usize = 24;
+const ATTENTION_BLOCK: usize = Schedule::DEFAULT.decoder_queries;
+#[cfg(test)]
+pub(crate) use decoder::WHOLE;
+#[cfg(test)]
+pub(crate) use encoder::POSITIONS;
 
 /// Queries and visibility sliced together to fit the decoder's fixed arrays.
 pub(crate) struct Block<'a> {
@@ -48,7 +51,8 @@ impl Compute {
         let state = queries.width();
         assert_eq!(Some(out.len()), queries.count().checked_mul(state));
         Self::check_runs(queries, runs);
-        self.for_blocks(out, state, ATTENTION_BLOCK, &|first, out| {
+        let limit = self.schedule.decoder_queries;
+        self.for_blocks(out, state, limit, &|first, out| {
             let count = out.len() / state;
             let mut block = [runs[0]; ATTENTION_BLOCK];
             let runs = Run::slice(runs, first, count, &mut block);
@@ -87,7 +91,7 @@ impl Block<'_> {
         assert_eq!(out.len(), queries.count() * queries.width());
         match compute.isa() {
             Isa::Scalar => scalar::attention(compute.pool(), queries, runs, out),
-            Isa::Vector(isa) => decoder::compute(compute.pool(), isa, queries, runs, out),
+            Isa::Vector(isa) => decoder::compute(compute, isa, queries, runs, out),
         }
     }
 }
@@ -104,15 +108,12 @@ fn sum_values<S: Simd, U: Unit>(
     lines_of: &[U],
     head: usize,
     seen: usize,
+    together: usize,
     sums: &mut [[f32; LINE]],
 ) {
-    /// Positions whose values stay in the first-level cache while all queries go over them. Chunks of
-    /// the cache can be whole pages apart, so each takes the same places in a cache with 8 ways.
-    const TOGETHER: usize = 4 * LINE;
-
     let count = scores.len() / stride;
-    for first in (0..seen).step_by(TOGETHER) {
-        let some = (seen - first).min(TOGETHER);
+    for first in (0..seen).step_by(together) {
+        let some = (seen - first).min(together);
         let whole = some / LINE;
         // Whole chunks of the cache, then what is seen of the last one.
         let parts = [(0, LINE, whole), (whole * LINE, some % LINE, 1)];

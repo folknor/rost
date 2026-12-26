@@ -96,7 +96,8 @@ fn a_short_neighbour_does_not_change_a_split_softmax() {
 #[test]
 fn runs_in_a_block_do_not_change_each_other() {
     let (heads, state) = (3, 60);
-    let rows = noise(2 * state * 300, 23);
+    let capacity = WHOLE + 44;
+    let rows = noise(2 * state * capacity, 23);
     let data = noise(24 * state, 24);
     let queries = Rows::dense(&data, state);
     for isa in vectors() {
@@ -104,16 +105,16 @@ fn runs_in_a_block_do_not_change_each_other() {
         let mut cache = serial.text_cache(CacheShape {
             heads,
             state,
-            capacity: 300,
+            capacity,
         });
         cache.store(0, Rows::dense(&rows, 2 * state));
-        let each: Vec<Run<'_>> = (0..24).map(|i| cache.first(250 + i, 1)).collect();
+        let each: Vec<Run<'_>> = (0..24).map(|i| cache.first(WHOLE - 6 + i, 1)).collect();
         let mixed = [
             cache.first(9, 3),
-            cache.first(300, 4),
-            cache.causal(283, 10),
-            cache.first(256, 2),
-            cache.first(257, 5),
+            cache.first(capacity, 4),
+            cache.causal(capacity - 17, 10),
+            cache.first(WHOLE, 2),
+            cache.first(WHOLE + 1, 5),
         ];
         for runs in [&each[..], &mixed] {
             let mut expected = Vec::new();
@@ -332,23 +333,26 @@ fn attention_to_bf16_matches_rounded_floats() {
 
 #[test]
 fn flash_matches_scalar_across_tiles() {
-    let count = 53;
+    let count = 2 * Schedule::DEFAULT.window_queries + 1;
     for (heads, width) in [(2, 64), (3, 17)] {
         let state = heads * width;
         let q = noise(count * state, 41);
         let queries = Rows::dense(&q, state);
-        for len in [64, 65, 128, 129, 256, 1500] {
+        let tile = POSITIONS;
+        // Include the full Whisper window as well as the moving tile boundaries.
+        for len in [tile - 1, tile, tile + 1, 2 * tile, 2 * tile + 1, 1500] {
+            let capacity = len + HISTORY;
             let kv = noise(len * 2 * state, 42);
             let run = |isa, threads| {
                 let compute = compute(isa, threads);
                 let mut source = compute.window_cache(CacheShape {
                     heads,
                     state,
-                    capacity: 1504,
+                    capacity,
                 });
                 source.store(
                     &compute,
-                    Rows::dense(&vec![f32::NAN; 1504 * 2 * state], 2 * state),
+                    Rows::dense(&vec![f32::NAN; capacity * 2 * state], 2 * state),
                 );
                 source.store(&compute, Rows::dense(&kv, 2 * state));
                 let mut out = vec![0.; count * state];
@@ -367,7 +371,9 @@ fn flash_matches_scalar_across_tiles() {
 #[test]
 fn causal_tiles_follow_each_query_across_partition_boundaries() {
     const WIDTH: usize = 40;
-    let values = noise(2 * WIDTH * 349, 80);
+    let before = WHOLE - 23;
+    let capacity = before + 116;
+    let values = noise(2 * WIDTH * capacity, 80);
     let data = noise(116 * WIDTH, 81);
     let queries = Rows::dense(&data, WIDTH);
     for isa in vectors() {
@@ -375,18 +381,18 @@ fn causal_tiles_follow_each_query_across_partition_boundaries() {
         let mut cache = serial.text_cache(CacheShape {
             heads: 2,
             state: WIDTH,
-            capacity: 349,
+            capacity,
         });
         cache.store(0, Rows::dense(&values, 2 * WIDTH));
         let mut expected = vec![0.; data.len()];
         for (i, row) in expected.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
-            let run = cache.first(234 + i, 1);
+            let run = cache.first(before + 1 + i, 1);
             serial.attention(queries.slice(i, 1), &[run], row);
         }
         for threads in [1, 3, 6] {
             let team = compute(isa, threads);
             let mut got = vec![0.; data.len()];
-            let run = cache.causal(233, 116);
+            let run = cache.causal(before, 116);
             team.pool()
                 .region(|| team.attention(queries, &[run], &mut got));
             assert_eq!(bits(&expected), bits(&got));
@@ -403,7 +409,7 @@ fn attention_keeps_finite_means_across_tiles_and_pieces() {
     for isa in Isa::all() {
         let serial = compute(isa, 1);
         let parallel = compute(isa, 3);
-        for len in [10, 64, 65, 256, 257] {
+        for len in [10, POSITIONS, POSITIONS + 1, WHOLE - 1, WHOLE, WHOLE + 1] {
             let shape = CacheShape {
                 heads: 4,
                 state: 4,
@@ -435,26 +441,27 @@ fn attention_keeps_finite_means_across_tiles_and_pieces() {
 
 #[test]
 fn wide_attention_reads_the_last_strip_and_only_visible_positions() {
+    let visible = WHOLE + 1;
     let shape = CacheShape {
         heads: 1,
         state: 19,
-        capacity: 258,
+        capacity: visible + 1,
     };
-    let mut data = vec![[0.; 38]; 258];
+    let mut data = vec![[0.; 38]; shape.capacity];
     let large = 2.0_f32.powi(123);
-    for row in &mut data[..257] {
+    for row in &mut data[..visible] {
         row[19] = 3.;
         row[37] = large;
     }
-    data[257].fill(f32::NAN);
+    data[visible].fill(f32::NAN);
     let queries = Rows::dense(&[0.; 19], 19);
     for isa in vectors() {
         let team = compute(isa, 3);
         let mut audio = team.audio_cache(shape, CacheFormat::Bf16);
-        audio.store(0, Rows::dense(data[..257].as_flattened(), 38));
+        audio.store(0, Rows::dense(data[..visible].as_flattened(), 38));
         let mut text = team.text_cache(shape);
         text.store(0, Rows::dense(data.as_flattened(), 38));
-        for run in [audio.all(1), text.causal(256, 1)] {
+        for run in [audio.all(1), text.causal(WHOLE, 1)] {
             let mut out = [0.; 19];
             team.attention(queries, &[run], &mut out);
             assert_eq!(bits(&out), bits(&data[0][19..]));
@@ -472,16 +479,16 @@ fn wide_attention_follows_each_beam_through_panels_and_recent_rows() {
             CacheShape {
                 heads: 1,
                 state: 1,
-                capacity: 257,
+                capacity: WHOLE + 1,
             },
         );
         beams.reset();
-        let prefix = [[0., 1e37]; 240];
+        let prefix = [[0., 1e37]; WHOLE - HISTORY];
         beams.layer(0, Rows::dense(prefix.as_flattened(), 2));
-        beams.commit(240);
-        // The prefix overflows. The next 16 positions share the maximum
+        beams.commit(prefix.len());
+        // The prefix overflows. The next panel shares the maximum
         // with the newest row, but their values follow different parents.
-        for i in 0..16 {
+        for i in 0..HISTORY {
             beams.begin(if i == 0 { &[0, 0] } else { &[0, 1] });
             beams.layer(0, Rows::dense(&[120., 1., 120., -1.], 2));
             beams.commit(1);

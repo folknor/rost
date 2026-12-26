@@ -1,20 +1,12 @@
 use anyhow::Result;
 use roest::live::{Source, Update};
-use tracing::info;
 
 use crate::{config, report, stt, vad};
-use roest::audio::duration;
 
 /// The whole file as one dictation, cut into pieces and cleaned as røst
 /// types a dictation.
 pub(crate) fn run_transcribe(path: &std::path::Path, config: &config::Config) -> Result<()> {
     let samples = super::read_wav(path)?;
-    info!(
-        path = ?path,
-        samples = samples.len(),
-        seconds = duration(samples.len()).as_secs_f32(),
-        "Loaded WAV"
-    );
     let vad_config = config.transcribe_vad();
     let source = Source::Whole {
         vad: vad::load(vad_config)?.stream(),
@@ -30,7 +22,7 @@ pub(crate) fn run_transcribe(path: &std::path::Path, config: &config::Config) ->
             result = Err(anyhow::anyhow!("The transcription was abandoned: {reason}"));
         }
         _ => {}
-    });
+    })?;
     result
 }
 

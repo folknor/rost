@@ -23,9 +23,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/rust
+      - name: Check model references
+        run: bash .github/check-models.sh
       - uses: ./.github/actions/download
-        with:
-          whisper: "true"
 
       # For whisper.cpp in rost-bench. .cargo/config.toml names the folder of the pthread variant.
       - name: Install OpenBLAS and libclang
@@ -42,12 +42,16 @@ jobs:
       - name: Compare VAD and wake words with ONNX Runtime
         run: cargo test --locked -p roest --all-features --lib -- --ignored
 
-      # One at a time, because crates built together share their features.
-      - name: Build each feature of roest alone
+      # One at a time, because crates built together share their features. The manifest has the list.
+      - name: Build and test each feature of roest alone
         run: |
-          for feature in "" vad wake listen transcribe live wav; do
+          set -o pipefail
+          features=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "roest") | .features | keys[] | select(. != "default")')
+          for feature in "" $features; do
             echo "::group::${feature:-no features}"
             cargo check --locked -p roest --no-default-features --features "$feature"
+            cargo test --locked -p roest --lib --no-default-features --features "$feature"
             cargo doc --no-deps --locked -p roest --no-default-features --features "$feature"
             echo "::endgroup::"
           done
@@ -58,6 +62,26 @@ jobs:
       # In one call, so that each finds the others although none is on crates.io yet.
       - name: Package the published crates and build them from their packages
         run: cargo package --locked -p roest-whisper -p roest -p roest-dictation
+
+      # Packaging builds only the crates themselves. Unpacked outside the repository, or cargo would
+      # take them for members of its workspace. The patches are for a version that crates.io lacks,
+      # or has with other contents.
+      - name: Compile the tests of the packages
+        run: |
+          unpacked="$RUNNER_TEMP/unpacked"
+          mkdir "$unpacked"
+          for package in target/package/*.crate; do
+            tar -xf "$package" -C "$unpacked"
+          done
+          version=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "roest") | .version')
+          for crate in roest-whisper roest roest-dictation; do
+            cargo test --no-run --all-features \
+              --manifest-path "$unpacked/$crate-$version/Cargo.toml" \
+              --target-dir "$RUNNER_TEMP/unpacked-target" \
+              --config "patch.crates-io.roest-whisper.path='$unpacked/roest-whisper-$version'" \
+              --config "patch.crates-io.roest.path='$unpacked/roest-$version'"
+          done
 
       - name: Transcribe with the program
         run: bash .github/parallel.sh avx2

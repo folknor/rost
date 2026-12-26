@@ -46,7 +46,12 @@ cargo build --release -p roest-dictation
 ```
 
 The program is then `target/release/rost`. The [`config.toml`](config.toml) here expects the models in `models/`,
-laid out as in the program's README. Its `input_device` is the author's microphone, so set your own, or `"default"`.
+laid out as in the program's README. Its `input_device` is the author's microphone, so set your own, or
+`"default"`. [`models.tsv`](models.tsv) has the source, size and checksum of each model.
+
+Use `target/release/rost --config ./config.toml` to select the checkout explicitly. Otherwise an absolute
+`$XDG_CONFIG_HOME` (or `$HOME/.config` with absolute `HOME`) supplies `rost/config.toml` first. Only a missing
+installed file or no absolute root lets røst try the current directory.
 
 Without `-p roest-dictation`, cargo also builds the benchmarks, in plain Rust like the rest. With `--all-features`
 they include whisper.cpp to compare the engine with, which needs a C++ compiler, cmake, libclang and

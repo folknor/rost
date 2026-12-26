@@ -294,3 +294,21 @@ fn commands_and_limit_use_the_last_whole_frame_before_loss() {
         }
     }
 }
+
+#[test]
+fn cancellation_is_local_to_each_listener() {
+    let start = || {
+        let listener = Listener::scripted(|| (WAKE, QUIET), endpoint());
+        let mut listening = Listening::new(listener);
+        listening.process(&[0.0; FRAME_SAMPLES], &mut Log::default());
+        let id = listening.active().expect("recording");
+        (listening, id)
+    };
+    let (mut first, a) = start();
+    let (mut second, b) = start();
+    assert_eq!((a.get(), b.get()), (1, 1));
+    assert!(!second.cancel(a));
+    assert!(!first.cancel(b));
+    assert!(first.cancel(a));
+    assert!(second.cancel(b));
+}

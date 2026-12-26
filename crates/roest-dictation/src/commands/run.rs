@@ -1,11 +1,9 @@
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use roest::live::{Dictation, Source};
 use tracing::info;
 
-use crate::{Stop, audio, config, env, listener, output, playback, stt};
+use crate::{Stop, audio, config, env, listener, output, playback};
 
 pub(crate) fn run(config: &config::Config, stop: &Stop) -> Result<()> {
     let sound = config.audio()?;
@@ -21,18 +19,12 @@ pub(crate) fn run(config: &config::Config, stop: &Stop) -> Result<()> {
 
     let wake_sound = wake_sound(sound)?;
 
-    let shutdown = &stop.shutdown;
     // Nothing shows the text before it is typed, so no previews.
-    let decoders = stt::decoders(stt, false).context("Failed to initialize STT")?;
-    let (dictation, updates) = Dictation::start(
-        Source::Listener(listener),
-        decoders,
-        stt::settings(Arc::clone(shutdown)),
-    );
+    let (dictation, updates) = super::start(listener, stt, false, stop)?;
     let output = output::spawn(updates, wake_sound, stop.clone())?;
 
     info!("Press Ctrl+C to exit");
-    let result = crate::capture(sound.input_device.clone(), dictation, shutdown, dump);
+    let result = crate::capture(sound.input_device.clone(), dictation, &stop.shutdown, dump);
     output
         .join()
         .map_err(|_| anyhow::anyhow!("The output thread panicked"))??;

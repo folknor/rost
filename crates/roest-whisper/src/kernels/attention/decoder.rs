@@ -3,10 +3,10 @@
 
 use super::*;
 use crate::beams::Branches;
-use crate::kernels::TextCache;
 use crate::kernels::buffer::Lines;
 use crate::kernels::micro::float_tile;
-use crate::pool::{Pool, Tile};
+use crate::kernels::{HISTORY, TextCache};
+use crate::pool::Tile;
 use std::ops::Range;
 
 /// Three nearly equal pieces give an integral number of tasks per core
@@ -14,7 +14,7 @@ use std::ops::Range;
 /// Changing this or `WHOLE` changes how the result is rounded. Neither may
 /// follow the thread count, which must not change the text.
 const PIECES: usize = 3;
-const WHOLE: usize = 256;
+pub(crate) const WHOLE: usize = 256;
 
 // The ratios of the pieces share a vector.
 const _: () = assert!(PIECES >= 2 && PIECES <= LANES);
@@ -62,13 +62,19 @@ pub(super) struct Group<'a> {
     first: usize,
     run: Run<'a>,
     split: Split,
+    together: usize,
 }
 
 impl<'a> Group<'a> {
     /// The longest group that starts at query `skip` of `run`.
-    fn starting_at(run: Run<'a>, skip: usize, first: usize) -> Self {
+    fn starting_at(run: Run<'a>, skip: usize, first: usize, together: usize) -> Self {
         let split = Split::of(run.seen(skip));
-        let mut group = Self { first, run, split };
+        let mut group = Self {
+            first,
+            run,
+            split,
+            together,
+        };
         if let Seen::Causal { before } = run.seen {
             group.run.seen = Seen::Causal {
                 before: before + skip,
@@ -96,12 +102,14 @@ struct Batch<'a> {
 }
 
 pub(super) fn compute(
-    pool: &Pool,
+    compute: &Compute,
     isa: VectorIsa,
     queries: Rows<'_>,
     runs: &[Run<'_>],
     out: &mut [f32],
 ) {
+    let pool = compute.pool();
+    let together = compute.schedule.value_positions;
     let rows = queries.count();
     // Every group has a row, so there are never more groups than a block has rows.
     assert!(rows <= ATTENTION_BLOCK);
@@ -109,13 +117,14 @@ pub(super) fn compute(
         first: 0,
         run: runs[0],
         split: Split::Whole,
+        together,
     };
     let mut groups = [unused; ATTENTION_BLOCK];
     let (mut n, mut row) = (0, 0);
     for &run in runs {
         let mut skip = 0;
         while skip < run.queries {
-            let group = Group::starting_at(run, skip, row);
+            let group = Group::starting_at(run, skip, row, together);
             groups[n] = group;
             n += 1;
             skip += group.run.queries;
@@ -193,7 +202,10 @@ impl Batch<'_> {
 
     fn finish(&self, isa: VectorIsa, head: usize, parts: &[[f32; LINE]], out: &mut Tile<'_, f32>) {
         let stride = self.queries.count() * self.lines;
-        for &Group { first, run, split } in self.groups {
+        for &Group {
+            first, run, split, ..
+        } in self.groups
+        {
             let count = run.queries;
             for i in 0..count {
                 let at = first * self.lines + i;
@@ -295,7 +307,12 @@ fn attention_body<S: Simd>(
 fn attention_in<S: Simd, U: Unit>(
     s: S,
     queries: Rows<'_>,
-    Group { run, split, .. }: Group<'_>,
+    Group {
+        run,
+        split,
+        together,
+        ..
+    }: Group<'_>,
     lines_of: &[U],
     head: usize,
     positions: Range<usize>,
@@ -355,7 +372,9 @@ fn attention_in<S: Simd, U: Unit>(
     }
     sums.fill([0.0; LINE]);
     let common = seen.min(run.seen(0) - start);
-    sum_values(s, scores, stride, source, lines_of, head, common, sums);
+    sum_values(
+        s, scores, stride, source, lines_of, head, common, together, sums,
+    );
     if common < seen {
         causal_values(
             s,
@@ -480,20 +499,20 @@ impl Panels {
     fn new(branches: Branches<'_>, start: usize, len: usize) -> Self {
         Self {
             offset: start.saturating_sub(branches.prefix_len),
-            end: (start + len - branches.prefix_len).min(branches.panels.len() * LINE),
+            end: (start + len - branches.prefix_len).min(branches.panels.len() * HISTORY),
         }
     }
 
     #[inline(always)]
     fn blocks(&self) -> Range<usize> {
-        self.offset / LINE..self.end.div_ceil(LINE)
+        self.offset / HISTORY..self.end.div_ceil(HISTORY)
     }
 
     #[inline(always)]
     fn lanes(&self, block: usize) -> (usize, usize) {
         (
-            self.offset.saturating_sub(block * LINE),
-            LINE.min(self.end - block * LINE),
+            self.offset.saturating_sub(block * HISTORY),
+            HISTORY.min(self.end - block * HISTORY),
         )
     }
 }
@@ -561,7 +580,7 @@ fn sum_panels<S: Simd>(
             let data = panel.lines();
             let weights = scores
                 .slice(first, end - first)
-                .columns(branches.prefix_len + block * LINE + lo - start, hi - lo);
+                .columns(branches.prefix_len + block * HISTORY + lo - start, hi - lo);
             for (strip, out) in sums.chunks_exact_mut(count).enumerate() {
                 let values = Panel {
                     data: &data[panel.shape().value_line(head, lo, strip)..],
@@ -598,7 +617,7 @@ mod tests {
 
     #[test]
     fn pieces_cover_every_position_in_order_and_none_is_empty() {
-        for seen in 1..=3000 {
+        for seen in 1..=3000.max(WHOLE + PIECES * LINE) {
             let split = Split::of(seen);
             assert_eq!(split == Split::Whole, seen <= WHOLE);
             let mut next = 0;

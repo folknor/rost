@@ -1,16 +1,14 @@
 //! The kernels in plain Rust. They favour being obviously right over being fast.
 
 use super::matrix::{Block, Matrix, Plain, ScalarProduct};
-use super::q5_0::BLOCK;
+use super::q5_0::{BLOCK, activation_scales};
 use super::{Epilogue, LayerNorm, Rows};
-
-/// Output values per task.
-const TASK: usize = 256;
 
 impl ScalarProduct<'_> {
     pub(super) fn linear(self, input: Rows<'_>, out: &mut [f32], epilogue: Epilogue) {
         let Self {
             pool,
+            schedule,
             layer,
             weights,
         } = self;
@@ -18,8 +16,8 @@ impl ScalarProduct<'_> {
         assert_eq!(Some(out.len()), input.count().checked_mul(rows));
         let bias = layer.bias.as_deref();
         let each = |product: &(dyn Fn(usize, usize) -> f32 + Sync), out: &mut [f32]| {
-            pool.for_each_chunk(out, TASK, &|task, out| {
-                for (at, out) in (task * TASK..).zip(out) {
+            pool.for_each_chunk(out, schedule.scalar_outputs, &|task, out| {
+                for (at, out) in (task * schedule.scalar_outputs..).zip(out) {
                     let row = at % rows;
                     let value = product(row, at / rows) + bias.map_or(0.0, |bias| bias[row]);
                     match epilogue {
@@ -69,20 +67,16 @@ pub(super) fn quantize(row: &[f32]) -> impl Iterator<Item = Block> + '_ {
             };
         }
         let largest = block.iter().fold(0.0f32, |max, x| max.max(x.abs()));
-        if largest < Matrix::SMALLEST_ACTIVATION {
+        let Some((scale, inverse)) = activation_scales(largest) else {
             return Block {
                 scale: 0.0,
                 weights: [0; BLOCK],
             };
-        }
-        let inverse = 127.0 / largest;
+        };
         // At most 127 in size, so the cast keeps every value.
         #[allow(clippy::cast_possible_truncation)]
         let weights = block.map(|x| (x * inverse).round_ties_even() as i8);
-        Block {
-            scale: largest / 127.0,
-            weights,
-        }
+        Block { scale, weights }
     })
 }
 

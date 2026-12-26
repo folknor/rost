@@ -4,9 +4,8 @@
 //! like it computes in the buffers of the pass before: the first pass also pays for making them. It is
 //! the engine's own code, through [`FirstWindow`].
 //!
-//! What "ready" takes may move between the encoder and the decoder, or into the load: the work stays
-//! the same as long as the next step could be the first token of a fresh transcription. Nothing is
-//! decoded, so there is no text to compare; the transcribe bench does that.
+//! The decoder gets exactly the requested beam width. Transcription reserves the larger of that
+//! width and the temperature retry batch. Compare encode runs at equal widths. No tokens are decoded.
 
 use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
@@ -34,7 +33,7 @@ pub struct Args {
     /// A 16 kHz mono PCM-16 WAV file
     #[arg(long)]
     recording: PathBuf,
-    /// Beams the decoder is made ready for
+    /// Decoder rows to prepare. Transcription may reserve more for temperature retries
     #[arg(long)]
     beam: BeamWidth,
     #[arg(long)]

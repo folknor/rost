@@ -52,13 +52,5 @@ dictations after the flag. A worker panic can lose the same race and escape `Wor
 The program's typist checks shutdown separately, but library clients have no such protection.
 
 Let shutdown take part in the same ending decision as cancellation, check it between frames and before publishing, and
-stop scheduling. Test drop and worker panic while the owner is in a callback. The same race for cancel is in `notes/bugs.md`.
-
-## DICT-010 - Dropping the driver from its own callback hangs
-
-Reported by live. Medium.
-
-`Settings::notes` runs on the worker thread and has no documented limits. If it takes the shared handle and drops it, for
-example to stop after a retry failure, `Dictation::drop` joins the owner, which joins the worker, which is still in the
-callback. An observer that drops it on the owner thread tries to join itself. Separate asking to stop from joining, or
-document the limits.
+stop scheduling. Test drop and worker panic while the owner is in a callback. A cancel already wins until `Done` is
+sent, and shutdown can share its decision.

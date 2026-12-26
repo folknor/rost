@@ -1,48 +1,34 @@
 name: Download the models
-description: Download the published models that the tests and the program read
+description: Download the five models used by the program and the ignored roest tests
 
-# This folder cannot be called "models", which .gitignore leaves out everywhere.
-
-# Tests that need an ONNX file pass without testing anything when it is missing, so a file that is
-# not there, or not the expected one, has to fail here.
-#
+# Even the library jobs run the live test that loads small. Medium and large are optional.
 # openWakeWord's Hey Jarvis is under CC BY-NC-SA 4.0. It is only read by tests here, never passed on.
-
-inputs:
-  whisper:
-    description: Also download the small Whisper model, about 175 MB
-    default: "false"
 
 runs:
   using: composite
   steps:
     - name: Download the models
       shell: bash
-      env:
-        WHISPER: ${{ inputs.whisper }}
       run: |
-        check() {
-          if [ "$RUNNER_OS" = macOS ]; then shasum -a 256 -c -; else sha256sum -c -; fi
-        }
-        # Arguments: checksum, file, address.
-        fetch() {
-          curl --fail --location --silent --show-error --retry 5 --retry-all-errors \
-            --create-dirs --output "$2" "$3"
-          echo "$1 *$2" | check
-        }
-
-        words=https://github.com/dscripka/openWakeWord/releases/download/v0.5.1
-        fetch ba2b0e0f8b7b875369a2c89cb13360ff53bac436f2895cced9f479fa65eb176f \
-          models/wake_word/melspectrogram.onnx "$words/melspectrogram.onnx"
-        fetch 70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f \
-          models/wake_word/embedding_model.onnx "$words/embedding_model.onnx"
-        fetch 94a13cfe60075b132f6a472e7e462e8123ee70861bc3fb58434a73712ee0d2cb \
-          models/wake_word/hey_jarvis_v0.1.onnx "$words/hey_jarvis_v0.1.onnx"
-        fetch 1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3 \
-          models/vad/silero_vad.onnx \
-          https://github.com/snakers4/silero-vad/raw/v6.2.1/src/silero_vad/data/silero_vad.onnx
-        if [ "$WHISPER" = true ]; then
-          fetch 2a9025afb6e825fc4ae6a46671e0cb2f43e62f1dec87270deea6fe61b5285a20 \
-            models/stt/nb-whisper-small-q5_0.bin \
-            https://huggingface.co/NbAiLab/nb-whisper-small/resolve/e9bb5cb83cb74c96239fd506163aa97cff2fce4c/ggml-model-q5_0.bin
+        set -euo pipefail
+        if [[ -e models || -L models ]]; then
+          echo "::error::Expected a clean checkout without models"
+          exit 1
         fi
+        awk -f .github/models.awk models.tsv
+        stage=$(mktemp -d .models.XXXXXXXX)
+        trap 'rm -rf "$stage"' EXIT
+        check=(sha256sum -c -)
+        if [[ $RUNNER_OS == macOS ]]; then check=(shasum -a 256 -c -); fi
+
+        while IFS=$'\t' read -r role path bytes sha xxh url || [[ -n $role ]]; do
+          case "$role" in
+            '# role'|medium|large) continue ;;
+          esac
+          file="$stage/$path"
+          curl --fail --location --silent --show-error --retry 5 --retry-all-errors \
+            --create-dirs --output "$file" "${url%$'\r'}"
+          [[ $(wc -c < "$file") -eq $bytes ]]
+          echo "$sha *$file" | "${check[@]}"
+        done < models.tsv
+        mv "$stage" models

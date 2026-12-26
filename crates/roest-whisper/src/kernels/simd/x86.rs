@@ -1,9 +1,12 @@
 use std::arch::x86_64::*;
 
 use super::super::isa::{Avx, Avx2};
-use super::{Bf16Line, F16, LANES, Line, Simd};
+use super::{BLOCK, Bf16Line, F16, LANES, Line, QUAD, Simd};
 
 // The loads and stores move a whole register, and the aligned ones need its alignment.
+const _: () = assert!(size_of::<__m128i>() == LANES * size_of::<F16>());
+const _: () = assert!(size_of::<__m256i>() == QUAD * LANES);
+const _: () = assert!(BLOCK == 2 * size_of::<__m128i>());
 const _: () = assert!(size_of::<__m256>() == LANES * size_of::<f32>());
 const _: () = assert!(align_of::<Line>() >= align_of::<__m256>());
 const _: () = assert!(align_of::<Bf16Line>() >= align_of::<__m256i>());
@@ -116,7 +119,7 @@ macro_rules! floats {
         }
 
         #[inline(always)]
-        fn to_bytes(self, x: [__m256; 4]) -> ([i8; 32], i32) {
+        fn to_bytes(self, x: [__m256; 4]) -> ([i8; BLOCK], i32) {
             // The rounding mode is always to nearest: Rust code may not change it.
             let words = x.map(|x| {
                 let (low, high) = halves(cpu!(_mm256_cvtps_epi32(x)));
@@ -124,9 +127,12 @@ macro_rules! floats {
             });
             let a = cpu!(_mm_packs_epi16(words[0], words[1]));
             let b = cpu!(_mm_packs_epi16(words[2], words[3]));
-            let mut bytes = [0; 32];
+            let mut bytes = [0; BLOCK];
             cpu!(_mm_storeu_si128(bytes.as_mut_ptr().cast(), a));
-            cpu!(_mm_storeu_si128(bytes.as_mut_ptr().add(16).cast(), b));
+            cpu!(_mm_storeu_si128(
+                bytes.as_mut_ptr().add(BLOCK / 2).cast(),
+                b
+            ));
             // Sum adjacent signed bytes, keeping the two pairs
             // of each quad separate through the horizontal reduction.
             let ones = cpu!(_mm_set1_epi8(1));
@@ -150,7 +156,9 @@ macro_rules! floats {
 fn bf16_words(x: &Bf16Line) -> (__m256i, __m256) {
     // A `Bf16Line` is aligned to 32 bytes, as this load needs.
     let words = cpu!(_mm256_load_si256(x.0.as_ptr().cast()));
-    let mask = cpu!(_mm256_castsi256_ps(_mm256_set1_epi32(-0x1_0000)));
+    let mask = cpu!(_mm256_castsi256_ps(_mm256_set1_epi32(
+        Bf16Line::HIGH.cast_signed()
+    )));
     (words, cpu!(_mm256_and_ps(_mm256_castsi256_ps(words), mask)))
 }
 
@@ -180,7 +188,7 @@ impl Simd for Avx {
     fn load_bf16(self, x: &Bf16Line) -> [__m256; 2] {
         let (words, first) = bf16_words(x);
         let (low, high) = halves(words);
-        let shift = |x| cpu!(_mm_slli_epi32::<16>(x));
+        let shift = |x| cpu!(_mm_slli_epi32::<{ Bf16Line::SHIFT }>(x));
         [
             first,
             cpu!(_mm256_castsi256_ps(join(shift(low), shift(high)))),
@@ -206,12 +214,12 @@ impl Simd for Avx {
     }
 
     #[inline(always)]
-    fn bytes(self, x: &[u8; 32]) -> Self::I {
+    fn bytes(self, x: &[u8; QUAD * LANES]) -> Self::I {
         cpu!(_mm256_loadu_si256(x.as_ptr().cast()))
     }
 
     #[inline(always)]
-    fn store_bytes(self, x: Self::I, out: &mut [u8; 32]) {
+    fn store_bytes(self, x: Self::I, out: &mut [u8; QUAD * LANES]) {
         cpu!(_mm256_storeu_si256(out.as_mut_ptr().cast(), x));
     }
 
@@ -244,7 +252,7 @@ impl Simd for Avx {
     }
 
     #[inline(always)]
-    fn repeat(self, x: [i8; 4]) -> Self::I {
+    fn repeat(self, x: [i8; QUAD]) -> Self::I {
         self.integers(i32::from_le_bytes(x.map(i8::cast_unsigned)))
     }
 
@@ -294,7 +302,9 @@ impl Simd for Avx2 {
         let (words, first) = bf16_words(x);
         [
             first,
-            cpu!(_mm256_castsi256_ps(_mm256_slli_epi32::<16>(words))),
+            cpu!(_mm256_castsi256_ps(
+                _mm256_slli_epi32::<{ Bf16Line::SHIFT }>(words)
+            )),
         ]
     }
 
@@ -316,12 +326,12 @@ impl Simd for Avx2 {
     }
 
     #[inline(always)]
-    fn bytes(self, x: &[u8; 32]) -> __m256i {
+    fn bytes(self, x: &[u8; QUAD * LANES]) -> __m256i {
         cpu!(_mm256_loadu_si256(x.as_ptr().cast()))
     }
 
     #[inline(always)]
-    fn store_bytes(self, x: __m256i, out: &mut [u8; 32]) {
+    fn store_bytes(self, x: __m256i, out: &mut [u8; QUAD * LANES]) {
         cpu!(_mm256_storeu_si256(out.as_mut_ptr().cast(), x));
     }
 
@@ -346,7 +356,7 @@ impl Simd for Avx2 {
     }
 
     #[inline(always)]
-    fn repeat(self, x: [i8; 4]) -> __m256i {
+    fn repeat(self, x: [i8; QUAD]) -> __m256i {
         self.integers(i32::from_le_bytes(x.map(i8::cast_unsigned)))
     }
 

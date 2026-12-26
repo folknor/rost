@@ -9,6 +9,15 @@ license.workspace = true
 description = "What røst's benchmarks run: the speech-to-text engine beside whisper.cpp, and its kernels"
 publish = false
 
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+
+[[bin]]
+name = "rost-bench"
+path = "src/main.rs"
+
 [lints]
 workspace = true
 

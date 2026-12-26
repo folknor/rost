@@ -136,6 +136,37 @@ multiline = true
 pattern = '\bstatic\s+(?:mut\s+)?\w+\s*:[^;=]*\bAtomic\w+\b'
 message = "Pass cancellation state to the worker explicitly"
 
+# What røst takes from the environment is decided where it starts and where it looks for its config,
+# sound server and test hooks, so that nothing deep inside depends on a variable unnoticed.
+[[textlint]]
+name = "environment-is-read-in-few-places"
+paths = ["crates/roest-dictation/src/**/*.rs"]
+exclude = [
+  "crates/roest-dictation/src/env.rs",
+  "crates/roest-dictation/src/lib.rs",
+  "crates/roest-dictation/src/commands/run.rs",
+  "crates/roest-dictation/src/config.rs",
+  "crates/roest-dictation/src/pulse/discover.rs",
+  "crates/roest-dictation/src/stt.rs",
+]
+region = "code"
+test_code = "skip"
+pattern = '\benv::var\b|\bcrate::(?:\{[^}]*?)?\benv\b'
+message = "Read the variable in one of the files this rule excludes, and pass the value on"
+
+# The driver counts the bytes of unread text itself, so its updates need no other limit.
+[[textlint]]
+name = "live-channels-have-limits"
+paths = [
+  "crates/roest/src/live/**/*.rs", "crates/roest/src/listen/**/*.rs",
+  "crates/roest-dictation/src/**/*.rs",
+]
+region = "code"
+test_code = "skip"
+pattern = '\bunbounded\b|\bmpsc::(?:\{[^}]*?)?\bchannel\b'
+except = ['let \(send_updates, updates\) = mpsc::channel\(\);']
+message = "Use a channel with a limit, and decide what happens when it is full"
+
 # The engine is left out: it has no dependencies, and its loader checks each length before it reads.
 [[textlint]]
 name = "files-are-read-up-to-a-limit"

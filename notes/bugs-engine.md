@@ -18,12 +18,17 @@ the released models produce the extreme values. Each entry names the scopes that
 are relative to `crates/roest-whisper/src`. T40 is the timestamp at 40 frames of 10 ms, EOT the end token. More engine
 findings are in `notes/bugs.md`.
 
+## ENG-026 - Packing the weights cannot fail politely
+
+The loader plans a model's memory from its header and reserves fallibly, but the constructors in `kernels/matrix.rs` and
+`kernels/buffer.rs` still allocate infallibly. If memory runs out there, the program aborts.
+
 ## ENG-023 - Comments and documents that do not match the engine
 
 Reported by the scopes in parentheses.
 
-- `reference/whisper-tunables.md` names `LATEST_FIRST_STEP`. The constant is `LATEST_FIRST`, and its one-second cap applies
-  only when the first token is a timestamp (encoder, decoder step, search).
+- `reference/whisper-tunables.md` does not say that the one-second cap of `LATEST_FIRST` applies only when the first token is
+  a timestamp (encoder, decoder step, search).
 - The crate readme says AVX alone. `cpu.rs` also requires SSSE3 and SSE4.1. Without them it falls back to scalar or
   refuses an explicit request (encoder, decoder step, threads).
 - `gelu` in `bench.rs` and `kernels/mod.rs` is called exact. It is the erf form by approximation, and vectors return zero

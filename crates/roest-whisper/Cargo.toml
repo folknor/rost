@@ -21,6 +21,11 @@ include = [
     "/THIRD-PARTY-NOTICES.md",
 ]
 
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+
 [lints]
 workspace = true
 

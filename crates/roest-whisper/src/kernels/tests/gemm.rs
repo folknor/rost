@@ -141,7 +141,7 @@ fn check_products(rows: usize, cols: usize, count: usize) {
 #[test]
 fn products_of_any_shape_match_the_scalar_kernels() {
     // More columns than the kernels take at a time, and rows that do not fill a panel.
-    for (rows, cols) in [(1, 32), (8, 64), (35, 1120), (65, 96)] {
+    for (rows, cols) in [(1, 32), (8, 64), (35, 1120), (2 * Q5_0_BLOCK + 1, 96)] {
         for count in [1, 2, 3, 4, 5, 6, 7, 13, 50] {
             check_products(rows, cols, count);
         }
@@ -167,6 +167,45 @@ fn packed_scales_widen_exactly() {
                 group.scales.map(f32::to_bits),
                 scales.map(f16_to_f32).map(f32::to_bits)
             );
+        }
+    }
+}
+
+#[test]
+fn each_file_bit_reaches_only_its_weight_in_both_products() {
+    // Independent file fixture. One row per bit, one input per column.
+    // An activation of 127 gives an exact scale of one.
+    let mut bytes = [[0_u8; 22]; 160];
+    for (bit, row) in bytes.iter_mut().enumerate() {
+        row[1] = 0x3c;
+        row[2 + bit / 8] = 1 << (bit % 8);
+    }
+    let mut inputs = [[0.; 32]; 32];
+    let mut expected = [[-16.0_f32 * 127.0; 160]; 32];
+    for (col, input) in inputs.iter_mut().enumerate() {
+        input[col] = 127.;
+        expected[col][col] = 0.;
+        let nibble = 32 + (col % 16) * 8 + (col / 16) * 4;
+        for (i, delta) in [1., 2., 4., 8.].into_iter().enumerate() {
+            expected[col][nibble + i] += delta * 127.;
+        }
+    }
+    let input = Rows::dense(inputs.as_flattened(), 32);
+    for isa in Isa::all() {
+        let team = compute(isa, 1);
+        let layer = Linear {
+            weight: team
+                .matrix_q5_0(160, 32, bytes.as_flattened())
+                .expect("fixture"),
+            bias: None,
+        };
+        let mut out = vec![0.; 32 * 160];
+        team.window_linear(&layer, input, &mut out, Epilogue::Store);
+        assert_eq!(bits(&out), bits(expected.as_flattened()));
+        for (i, row) in out.as_chunks_mut::<160>().0.iter_mut().enumerate() {
+            row.fill(f32::NAN);
+            team.product(&layer, input.slice(i, 1), row, Epilogue::Store);
+            assert_eq!(bits(row), bits(&expected[i]));
         }
     }
 }
@@ -273,7 +312,11 @@ fn every_kernel_quantizes_activations_alike() {
 /// weight and K tiles and the overlapping stride of the second convolution.
 #[test]
 fn window_products_match_row_blocks_bit_for_bit() {
-    let (count, cols, width) = (101, 1056, 69);
+    let plan = Schedule::DEFAULT;
+    let count = 2 * plan.encoder_rows.max(plan.linear_rows) + 1;
+    let blocks = plan.encoder_blocks.max(plan.decoder_blocks);
+    let cols = (blocks.max(plan.float_depth / Q5_0_BLOCK) + 1) * Q5_0_BLOCK;
+    let width = 2 * Q5_0_BLOCK + 5;
     let data = noise(count * cols, 32);
     let input = Rows::dense(&data, cols);
     for isa in Isa::all() {

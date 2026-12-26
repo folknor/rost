@@ -31,6 +31,13 @@ tensors that are missing, extra, of another shape or with values that are not fi
 without text, and a filter bank that is zero everywhere. What each tensor says about its type
 decides. The default type in the file's header is not used.
 
+The file must be a regular file, not a pipe. Before it reads any weights, the engine refuses a model
+that could need more than 8 GiB for them (`ModelError::WeightBudget`), counted from the sizes in the
+header as if every weight were `f32`. The largest Whisper models fit. On 32-bit systems the limit is
+just under 2 GiB, which keeps out medium and large also as q5_0. Memory that runs out while the
+file is read is `ModelError::Allocation`, but later, while the weights are packed, it still ends the
+program.
+
 - For Norwegian, [nb-whisper](https://huggingface.co/NbAiLab/nb-whisper-small) from the National Library of
   Norway: `ggml-model-q5_0.bin`. The engine is developed and tested with these models, mostly
   small and medium.

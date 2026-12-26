@@ -18,12 +18,14 @@ mod connection;
 mod device;
 mod discover;
 mod dispatch;
+mod interrupt;
 mod play;
 mod record;
 mod wire;
 
 pub use connection::Connection;
 pub use device::{Device, DeviceName, Direction, Target};
+pub(crate) use interrupt::Interrupt;
 pub use record::Recording;
 
 pub const SERVER_LIMIT: Duration = Duration::from_secs(5);
@@ -96,6 +98,9 @@ pub(crate) enum SetupCause {
 #[derive(Debug)]
 pub(crate) struct SetupError {
     pub cause: Option<SetupCause>,
+    // Keep the outer message separate so the first typed error is a source
+    // and each message appears exactly once in the chain.
+    context: Option<String>,
     detail: anyhow::Error,
 }
 
@@ -103,12 +108,15 @@ impl SetupError {
     fn new(cause: SetupCause, detail: anyhow::Error) -> Self {
         Self {
             cause: Some(cause),
+            context: None,
             detail,
         }
     }
 
-    pub fn context(mut self, message: impl fmt::Display + Send + Sync + 'static) -> Self {
-        self.detail = self.detail.context(message);
+    pub fn context(mut self, message: impl Into<String>) -> Self {
+        if let Some(inner) = self.context.replace(message.into()) {
+            self.detail = self.detail.context(inner);
+        }
         self
     }
 }
@@ -119,19 +127,26 @@ impl From<anyhow::Error> for SetupError {
         let cause = detail
             .downcast_ref::<std::io::Error>()
             .map(|e| SetupCause::Io(e.kind()));
-        Self { cause, detail }
+        Self {
+            cause,
+            context: None,
+            detail,
+        }
     }
 }
 
 impl fmt::Display for SetupError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.detail, f)
+        if f.alternate() {
+            return write!(f, "{}", roest::diagnostic::chain(self));
+        }
+        f.write_str(self.context.as_deref().unwrap_or("Sound server error"))
     }
 }
 
 impl std::error::Error for SetupError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.detail.source()
+        Some(self.detail.as_ref())
     }
 }
 

@@ -57,7 +57,7 @@ pub(crate) struct DecodedWindow {
 ///
 /// A timestamp leaving at most 100 ms before the local clip end stops the text, unless it is the
 /// first token. If it ends a segment, what is left is too short for another. If it starts one,
-/// the model is trusted that nothing is said between the segment before and this one.
+/// the whole window advances, subject to the same recovery check as the end token.
 ///
 /// A text that reaches a limit is kept as it is, including the token that reached it. That limit is
 /// [`crate::Timing::max_tokens`], or having no room left to give the model the next token.

@@ -43,7 +43,8 @@ pub(in crate::kernels) fn heads<T: Send>(
     assert!(source.len() > 0);
     assert!(shape.accepts(compute));
     let width = shape.head_width;
-    let padded = count.next_multiple_of(QUERIES);
+    let block = compute.schedule.window_queries;
+    let padded = count.next_multiple_of(block);
     // Transpose just the row references. Each task can then write directly
     // to its disjoint columns in the row-major input of the next GEMM.
     let mut rows: Vec<&mut [T]> = Vec::new();
@@ -55,15 +56,15 @@ pub(in crate::kernels) fn heads<T: Send>(
     }
     compute
         .pool()
-        .for_each_chunk(&mut rows, QUERIES, &|task, out| {
-            let head = task * QUERIES / padded;
-            let first = task * QUERIES % padded;
-            let n = QUERIES.min(count - first);
+        .for_each_chunk(&mut rows, block, &|task, out| {
+            let head = task * block / padded;
+            let first = task * block % padded;
+            let n = block.min(count - first);
             let q = queries.slice(first, n).columns(head * width, width);
             buffer::with_floats(n * shape.padded + width, |scratch| {
                 let (sums, row) = scratch.split_at_mut(n * shape.padded);
                 let sums = sums.as_chunks_mut().0;
-                flash(isa, q, source, head, sums);
+                flash(isa, q, source, head, compute.schedule.value_positions, sums);
                 for (i, dst) in out[..n].iter_mut().enumerate() {
                     for (to, from) in row
                         .chunks_mut(buffer::LINE)
@@ -80,19 +81,19 @@ pub(in crate::kernels) fn heads<T: Send>(
         });
 }
 
-/// Whole register tiles, so that only the last queries of a window can leave registers unused.
-const QUERIES: usize = 24;
-const _: () = assert!(QUERIES.is_multiple_of(FLOAT_INPUTS));
+/// Capacity of the stack scratch, also when tests schedule smaller batches.
+const QUERIES: usize = Schedule::DEFAULT.window_queries;
 
 /// Positions between updates of the sums, which have to be whole panels of the cache. The scores of
 /// a tile take 6 KiB, whatever the length of the window.
-const POSITIONS: usize = 64;
-const _: () = assert!(POSITIONS.is_multiple_of(LINE));
+pub(crate) const POSITIONS: usize = 64;
+const _: () = assert!(POSITIONS > 0 && POSITIONS.is_multiple_of(LINE));
 
 entry! {
     /// One head, with the result in strips of 16 columns, all queries per strip.
     flash => flash_body(
-        queries: Rows<'_>, source: &WindowCache, head: usize, sums: &mut [[f32; LINE]]
+        queries: Rows<'_>, source: &WindowCache, head: usize, together: usize,
+        sums: &mut [[f32; LINE]]
     )
 }
 
@@ -102,6 +103,7 @@ fn flash_body<S: Simd>(
     queries: Rows<'_>,
     source: &WindowCache,
     head: usize,
+    together: usize,
     sums: &mut [[f32; LINE]],
 ) {
     let data = source.lines();
@@ -151,7 +153,7 @@ fn flash_body<S: Simd>(
             maxima[i] = max;
             totals[i] = powers(s, row, max, totals[i]);
         }
-        sum_values(s, scores, stride, &shape, data, head, seen, sums);
+        sum_values(s, scores, stride, &shape, data, head, seen, together, sums);
     }
     if source.len() > POSITIONS {
         for i in 0..count {

@@ -4,29 +4,13 @@
 //! next. Each sum follows the decoder kernel's K order, including across slices.
 
 use super::*;
-use crate::kernels::micro::FLOAT_INPUTS;
 use crate::kernels::stacked::Kv;
 
 /// One strip is a whole quantization block. No two tasks can own part of the
 /// same block, even when expand and contract use different weight formats.
 const STRIP: usize = BLOCK;
-const _: () = assert!(STRIP.is_multiple_of(GROUP) && STRIP.is_multiple_of(LINE));
-
-/// Reuse this much input across the panels in a strip before taking more.
-/// Whole register tiles, so that a full block leaves no register unused.
-const POSITIONS: usize = 48;
-const _: () = assert!(POSITIONS.is_multiple_of(FLOAT_INPUTS));
-#[cfg(target_arch = "x86_64")]
-const _: () = {
-    use crate::kernels::isa::{Avx, Avx2};
-    use crate::kernels::simd::Simd;
-
-    assert!(POSITIONS.is_multiple_of(<Avx as Simd>::INTEGER_INPUTS));
-    assert!(POSITIONS.is_multiple_of(<Avx2 as Simd>::INTEGER_INPUTS));
-};
-
-/// Blocks of q5_0 weights unpacked at a time, for all four panels of a strip: 18 KiB.
-const BLOCKS: usize = 16;
+// gelu_blocks below emits exactly one InputBlock per strip.
+const _: () = assert!(STRIP == BLOCK && STRIP.is_multiple_of(super::super::PANEL));
 
 /// The scalar kernel quantizes its own float rows, even for q5_0.
 /// Only q5_0 panels can consume blocks directly from a producer.
@@ -121,6 +105,7 @@ enum Pair<'a> {
 
 pub(crate) struct VectorGemm<'a> {
     pool: &'a crate::pool::Pool,
+    schedule: &'static Schedule,
     isa: VectorIsa,
     layer: &'a Linear,
     pair: Pair<'a>,
@@ -184,6 +169,7 @@ impl<'a> VectorGemm<'a> {
     fn new(product: VectorProduct<'a>, pair: Pair<'a>, count: usize) -> Self {
         Self {
             pool: product.pool,
+            schedule: product.schedule,
             isa: product.isa,
             layer: product.layer,
             pair,
@@ -270,7 +256,7 @@ impl<'a> VectorGemm<'a> {
                     let first = col / LINE * x.width();
                     let weights = &w[first..][..width.div_ceil(LINE) * x.width()];
                     let sums = sums.as_chunks_mut().0;
-                    floats(isa, weights, x, sums);
+                    floats(self.schedule, isa, weights, x, sums);
                     gather(sums, count, |i, row| emit(i, &row[..width], bias));
                 }
                 Pair::Blocks(w, x) => {
@@ -278,7 +264,7 @@ impl<'a> VectorGemm<'a> {
                     let first = col / GROUP * blocks_per_row;
                     let weights = &w[first..][..width.div_ceil(GROUP) * blocks_per_row];
                     let sums = sums.as_chunks_mut().0;
-                    integers(isa, weights, x, sums);
+                    integers(self.schedule, isa, weights, x, sums);
                     gather(sums, count, |i, row| emit(i, &row[..width], bias));
                 }
             }
@@ -303,14 +289,20 @@ fn gather<const N: usize>(
     }
 }
 
-fn floats(isa: VectorIsa, weights: &[Line], input: Rows<'_>, sums: &mut [[f32; LINE]]) {
+fn floats(
+    schedule: &Schedule,
+    isa: VectorIsa,
+    weights: &[Line],
+    input: Rows<'_>,
+    sums: &mut [[f32; LINE]],
+) {
     let cols = input.width();
     let count = input.count();
-    for k in (0..cols).step_by(FLOAT_DEPTH) {
-        let depth = FLOAT_DEPTH.min(cols - k);
+    for k in (0..cols).step_by(schedule.float_depth) {
+        let depth = schedule.float_depth.min(cols - k);
         let x = input.columns(k, depth);
-        for i in (0..count).step_by(POSITIONS) {
-            let n = POSITIONS.min(count - i);
+        for i in (0..count).step_by(schedule.encoder_rows) {
+            let n = schedule.encoder_rows.min(count - i);
             let x = x.slice(i, n);
             for (w, y) in weights.chunks_exact(cols).zip(sums.chunks_exact_mut(count)) {
                 micro::float_products(isa, x, &w[k..][..depth], &mut y[i..][..n]);
@@ -319,15 +311,21 @@ fn floats(isa: VectorIsa, weights: &[Line], input: Rows<'_>, sums: &mut [[f32; L
     }
 }
 
-fn integers(isa: VectorIsa, weights: &[Packed], input: BlockRows<'_>, sums: &mut [[f32; GROUP]]) {
+fn integers(
+    schedule: &Schedule,
+    isa: VectorIsa,
+    weights: &[Packed],
+    input: BlockRows<'_>,
+    sums: &mut [[f32; GROUP]],
+) {
     let blocks_per_row = input.per_row.count();
     let count = input.data.len() / blocks_per_row;
     let panels = weights.len() / blocks_per_row;
     // Keeping the model packed saves a third of the weight traffic and space.
     // Unlike unpacking per query batch, this costs one unpack per window.
-    buffer::with_groups(panels * BLOCKS, |scratch| {
-        for k in (0..blocks_per_row).step_by(BLOCKS) {
-            let depth = BLOCKS.min(blocks_per_row - k);
+    buffer::with_groups(panels * schedule.encoder_blocks, |scratch| {
+        for k in (0..blocks_per_row).step_by(schedule.encoder_blocks) {
+            let depth = schedule.encoder_blocks.min(blocks_per_row - k);
             let groups = &mut scratch[..panels * depth];
             for (w, g) in weights
                 .chunks_exact(blocks_per_row)
@@ -335,8 +333,8 @@ fn integers(isa: VectorIsa, weights: &[Packed], input: BlockRows<'_>, sums: &mut
             {
                 micro::unpack(isa, &w[k..][..depth], g);
             }
-            for i in (0..count).step_by(POSITIONS) {
-                let n = POSITIONS.min(count - i);
+            for i in (0..count).step_by(schedule.encoder_rows) {
+                let n = schedule.encoder_rows.min(count - i);
                 let x = input.starting_at(i, Blocks(k));
                 for (g, y) in groups.chunks_exact(depth).zip(sums.chunks_exact_mut(count)) {
                     micro::integer_products(isa, x, g, &mut y[i..][..n]);

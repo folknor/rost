@@ -5,8 +5,9 @@ use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
 
+use super::plan::{LIMIT, Plan};
 use crate::error::{Error, ModelError, Result};
-use crate::kernels::{Q5_0_BLOCK, Q5_0_BLOCK_BYTES, f16_to_f32};
+use crate::kernels::{Q5_0_BLOCK, Q5_0_BLOCK_BYTES, f16_to_f32, nonfinite_scale};
 use crate::mel::{FFT_SIZE, MelFilters};
 use crate::model::Dims;
 use crate::vocab::{SpecialTokens, Vocab};
@@ -92,23 +93,41 @@ pub(crate) struct ModelFile<'p, R> {
 
 impl<'p, R: Read + Seek> ModelFile<'p, R> {
     pub fn open(input: R, path: &'p Path) -> Result<Self> {
+        Self::with_limit(input, path, LIMIT)
+    }
+
+    pub(super) fn with_limit(input: R, path: &'p Path, limit: u64) -> Result<Self> {
         let mut input = Input::new(input, path)?;
         let (dims, special, quantization_version) = read_header(&mut input)?;
+        let mut plan = Plan::new(&dims, limit).map_err(|source| input.invalid(source))?;
         let mel_filters = read_mel_filters(&mut input, dims.mel_bins)?;
         let vocab = read_vocab(&mut input, dims.vocab, special)?;
         let mut records = HashMap::new();
+        records
+            .try_reserve(plan.slots.len())
+            .map_err(|_| input.invalid(ModelError::Allocation))?;
         while input.position < input.len {
-            let (name, record) = read_record(&mut input)?;
+            let (name, record) = read_record(&mut input, &mut plan, &records)?;
             if record.kind == TensorType::Q5_0 && quantization_version != QUANTIZATION_VERSION {
                 return Err(input.invalid(ModelError::QuantizationVersion {
                     found: quantization_version,
                     expected: QUANTIZATION_VERSION,
                 }));
             }
-            if records.contains_key(&name) {
-                return Err(input.invalid(ModelError::DuplicateTensor(name)));
-            }
+            input.skip(record.bytes, &name)?;
             records.insert(name, record);
+        }
+        if let Some(name) = plan.slots.into_keys().min() {
+            return Err(input.invalid(ModelError::MissingTensor(name)));
+        }
+        for tensors in plan.groups {
+            let quantized = |name: &String| records[name].kind == TensorType::Q5_0;
+            if tensors
+                .iter()
+                .any(|name| quantized(name) != quantized(&tensors[0]))
+            {
+                return Err(input.invalid(ModelError::MixedMatrixFormats { tensors }));
+            }
         }
         Ok(Self {
             dims,
@@ -124,39 +143,24 @@ impl<'p, R: Read + Seek> ModelFile<'p, R> {
     }
 
     pub fn quantized(&self, name: &str) -> bool {
-        self.records
-            .get(name)
-            .is_some_and(|r| r.kind == TensorType::Q5_0)
-    }
-
-    /// Checks the slot before reading any of its weights.
-    pub(super) fn check(&self, name: &str, extents: &[usize]) -> Result<TensorType> {
-        let record = self
-            .records
-            .get(name)
-            .ok_or_else(|| self.invalid(ModelError::MissingTensor(name.to_owned())))?;
-        if record.extents != without_final_ones(extents) {
-            return Err(self.invalid(ModelError::TensorShape {
-                tensor: name.to_owned(),
-                found: record.extents.clone(),
-                expected: extents.to_vec(),
-            }));
-        }
-        Ok(record.kind)
+        self.records[name].kind == TensorType::Q5_0
     }
 
     /// Each checked slot can be taken once.
-    pub(super) fn take(&mut self, name: &str) -> Result<(TensorType, Vec<u8>)> {
+    pub(super) fn take(&mut self, name: &str, shape: &[usize]) -> Result<(TensorType, Vec<u8>)> {
         let record = self
             .records
             .remove(name)
             .ok_or_else(|| self.invalid(ModelError::MissingTensor(name.to_owned())))?;
+        assert_eq!(record.extents, without_final_ones(shape), "plan for {name}");
         self.input.seek(record.offset)?;
         let bytes = self.input.bytes(record.bytes, name)?;
-        if record.kind == TensorType::Q5_0 {
-            let (blocks, _) = bytes.as_chunks::<Q5_0_BLOCK_BYTES>();
-            let scales = blocks.iter().map(|block| half([block[0], block[1]]));
-            check_finite(name, scales).map_err(|source| self.invalid(source))?;
+        if record.kind == TensorType::Q5_0
+            && nonfinite_scale(bytes.as_chunks::<Q5_0_BLOCK_BYTES>().0).is_some()
+        {
+            return Err(self.invalid(ModelError::NonFiniteTensor {
+                tensor: name.to_owned(),
+            }));
         }
         Ok((record.kind, bytes))
     }
@@ -171,33 +175,36 @@ impl<'p, R: Read + Seek> ModelFile<'p, R> {
     }
 }
 
+pub(super) fn reserved<T>(count: usize) -> Result<Vec<T>, ModelError> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(count)
+        .map_err(|_| ModelError::Allocation)?;
+    Ok(values)
+}
+
 /// The values of the tensor `name`, which must not be quantized.
 pub(super) fn floats(
     name: &str,
     kind: TensorType,
     bytes: &[u8],
-) -> std::result::Result<Vec<f32>, ModelError> {
-    let values: Vec<f32> = match kind {
-        TensorType::F32 => bytes
-            .as_chunks()
-            .0
-            .iter()
-            .map(|&value| f32::from_le_bytes(value))
-            .collect(),
-        TensorType::F16 => bytes
-            .as_chunks()
-            .0
-            .iter()
-            .map(|&value| half(value))
-            .collect(),
+    values: &mut Vec<f32>,
+) -> Result<(), ModelError> {
+    let start = values.len();
+    match kind {
+        TensorType::F32 => {
+            values.extend(bytes.as_chunks().0.iter().copied().map(f32::from_le_bytes));
+        }
+        TensorType::F16 => {
+            values.extend(bytes.as_chunks().0.iter().copied().map(half));
+        }
         TensorType::Q5_0 => {
             return Err(ModelError::QuantizedNonMatrix {
                 tensor: name.to_owned(),
             });
         }
-    };
-    check_finite(name, values.iter().copied())?;
-    Ok(values)
+    }
+    check_finite(name, values[start..].iter().copied())
 }
 
 fn half(bytes: [u8; 2]) -> f32 {
@@ -272,12 +279,8 @@ fn read_mel_filters(input: &mut Input<'_, impl Read + Seek>, bins: usize) -> Res
         return Err(input.invalid(ModelError::MelShape { found, expected }));
     }
     let bytes = input.bytes(bins * frequencies * size_of::<f32>(), what)?;
-    let weights = bytes
-        .as_chunks()
-        .0
-        .iter()
-        .map(|&bytes| f32::from_le_bytes(bytes))
-        .collect();
+    let mut weights = reserved(bins * frequencies).map_err(|source| input.invalid(source))?;
+    weights.extend(bytes.as_chunks().0.iter().copied().map(f32::from_le_bytes));
     let filters = MelFilters::new(bins, frequencies, weights)
         .map_err(|error| input.invalid(ModelError::MelFilters(error)))?;
     // Individual silent bins are legal, but a silent bank erases every input.
@@ -308,14 +311,20 @@ fn read_vocab(
             maximum: size,
         }));
     }
-    let pieces = (0..count)
-        .map(|_| input.string(LONGEST_PIECE, what))
-        .collect::<Result<_>>()?;
+    let mut pieces = reserved(count).map_err(|source| input.invalid(source))?;
+    for _ in 0..count {
+        pieces.push(input.string(LONGEST_PIECE, what)?);
+    }
     Vocab::new(pieces, special).map_err(|source| input.invalid(source))
 }
 
-/// Reads what comes before a tensor's data, and skips the data.
-fn read_record(input: &mut Input<'_, impl Read + Seek>) -> Result<(String, Record)> {
+/// Only a required name can reach the payload or appear in an operation
+/// or truncation message.
+fn read_record(
+    input: &mut Input<'_, impl Read + Seek>,
+    plan: &mut Plan,
+    records: &HashMap<String, Record>,
+) -> Result<(String, Record)> {
     let what = "a tensor header";
     let axes = input.count(what)?;
     let name_len = input.count(what)?;
@@ -329,6 +338,12 @@ fn read_record(input: &mut Input<'_, impl Read + Seek>) -> Result<(String, Recor
     let name = input.string_of(name_len, LONGEST_NAME, what)?;
     let name = String::from_utf8(name)
         .map_err(|source| input.invalid(ModelError::TensorName { source }))?;
+    let Some(slot) = plan.slots.remove(&name) else {
+        if records.contains_key(&name) {
+            return Err(input.invalid(ModelError::DuplicateTensor(name)));
+        }
+        return Err(input.invalid(ModelError::ExtraTensor(name)));
+    };
     let kind = TensorType::from_number(number, &name).map_err(|source| input.invalid(source))?;
     let bytes = kind
         .bytes(&extents)
@@ -351,7 +366,16 @@ fn read_record(input: &mut Input<'_, impl Read + Seek>) -> Result<(String, Recor
         offset: input.position,
         bytes,
     };
-    input.skip(bytes, &name)?;
+    if record.extents != without_final_ones(&slot.shape) {
+        return Err(input.invalid(ModelError::TensorShape {
+            tensor: name,
+            found: record.extents,
+            expected: slot.shape,
+        }));
+    }
+    if !slot.matrix && kind == TensorType::Q5_0 {
+        return Err(input.invalid(ModelError::QuantizedNonMatrix { tensor: name }));
+    }
     Ok((name, record))
 }
 
@@ -409,7 +433,8 @@ impl<'p, R: Read + Seek> Input<'p, R> {
 
     fn bytes(&mut self, count: usize, what: &str) -> Result<Vec<u8>> {
         self.end_of(count, what)?;
-        let mut bytes = vec![0; count];
+        let mut bytes = reserved(count).map_err(|source| self.invalid(source))?;
+        bytes.resize(count, 0);
         self.fill(&mut bytes, what)?;
         Ok(bytes)
     }

@@ -58,7 +58,7 @@ impl<'a> Session<'a> {
         window: Window,
     ) -> Result<Self> {
         assert!(window.longest_advance() > Frames::ZERO);
-        debug_assert!(model.max_beams() >= plan.capacity);
+        debug_assert!(model.max_beams() >= plan.capacity());
         let first = if plan.fallback.as_slice().is_empty() {
             Vec::new()
         } else {
@@ -192,7 +192,7 @@ impl<'a> Session<'a> {
             }
             model.rewind(self.search.plan.prompt.tokens.len());
             restarting = true;
-            let end = (self.started + self.search.plan.capacity).min(temperatures.len());
+            let end = (self.started + self.search.plan.retry_batch).min(temperatures.len());
             for (i, &temperature) in temperatures.iter().enumerate().take(end).skip(self.started) {
                 self.active.push(Attempt::new(Choice::Draw {
                     temperature,

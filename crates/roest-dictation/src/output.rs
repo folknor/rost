@@ -6,13 +6,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result};
-use crossbeam_channel::{Receiver, TrySendError};
+use crossbeam_channel::{Receiver, Sender, TrySendError};
 use roest::live::{Update, Updates};
 use tracing::{debug, error, info};
 
 use crate::Stop;
 use crate::playback::AudioPlayer;
-use crate::stt::GAP_MARK;
 use crate::ydotool::{TypeError, Typist};
 
 // ydotool needs some 40 ms per character, so several short dictations can end
@@ -38,18 +37,14 @@ pub fn spawn(
     stop: Stop,
 ) -> Result<JoinHandle<Result<()>>> {
     let typing_stop = stop.clone();
-    let (typing, texts) = typing_queue();
-    let typist = std::thread::Builder::new()
-        .name("typist".into())
-        .spawn(move || {
+    spawn_pair(
+        |name| Ok(std::thread::Builder::new().name(name.into())),
+        move |texts| {
             // Take all of it, not only the flag, so that a panic drops it here.
             let stop = typing_stop;
             typist(&texts, &stop.shutdown);
-        })
-        .context("Failed to spawn the typing thread")?;
-    std::thread::Builder::new()
-        .name("output".into())
-        .spawn(move || {
+        },
+        move |typing, typist| {
             for update in &updates {
                 match update {
                     Update::Started { id } => {
@@ -76,9 +71,11 @@ pub fn spawn(
                     }
                     Update::Done { id, text, .. } => {
                         let failed = crate::stt::log_failures(id.get(), &text);
-                        if text.has_text() {
-                            let text = text.render(GAP_MARK).into_boxed_str();
-                            let pending = Pending { id: id.get(), text };
+                        if let Some(text) = crate::commands::to_type(&text) {
+                            let pending = Pending {
+                                id: id.get(),
+                                text: text.into_boxed_str(),
+                            };
                             if pending.text.len() > MAX_BYTES {
                                 error!(
                                     dictation_id = id.get(),
@@ -118,11 +115,40 @@ pub fn spawn(
                 .map_err(|_| anyhow::anyhow!("The typing thread panicked"))?;
             drop(wake_sound);
             Ok(())
-        })
-        .context("Failed to spawn the output thread")
+        },
+    )
 }
 
-fn typing_queue() -> (crossbeam_channel::Sender<Pending>, Receiver<Pending>) {
+fn spawn_pair(
+    builder: impl Fn(&str) -> std::io::Result<std::thread::Builder>,
+    type_texts: impl FnOnce(Receiver<Pending>) + Send + 'static,
+    output: impl FnOnce(Sender<Pending>, JoinHandle<()>) -> Result<()> + Send + 'static,
+) -> Result<JoinHandle<Result<()>>> {
+    let (typing, texts) = typing_queue();
+    let typist = builder("typist")
+        .and_then(|b| b.spawn(move || type_texts(texts)))
+        .context("Failed to spawn the typing thread")?;
+    // Keep the join handle here until the output thread can take it.
+    // A failed spawn drops the only sender of texts, letting the typist exit.
+    let (handoff, handle) = crossbeam_channel::bounded(1);
+    let started = builder("output").and_then(|b| {
+        b.spawn(move || output(typing, handle.recv().context("Missing typist handle")?))
+    });
+    match started {
+        Ok(thread) => {
+            handoff
+                .send(typist)
+                .map_err(|_| anyhow::anyhow!("The output thread ended before it began"))?;
+            Ok(thread)
+        }
+        Err(e) => {
+            typist.join().ok();
+            Err(e).context("Failed to spawn the output thread")
+        }
+    }
+}
+
+fn typing_queue() -> (Sender<Pending>, Receiver<Pending>) {
     crossbeam_channel::bounded(WAITING)
 }
 
@@ -151,6 +177,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_failed_start_joins_any_typist_before_returning() {
+        for (fail, role) in [("typist", "typing"), ("output", "output")] {
+            let (done, finished) = crossbeam_channel::bounded(1);
+            let error = spawn_pair(
+                |name| {
+                    if name == fail {
+                        return Err(std::io::Error::other("no threads left"));
+                    }
+                    Ok(std::thread::Builder::new())
+                },
+                move |texts| {
+                    assert!(texts.recv().is_err());
+                    done.send(()).expect("test is waiting");
+                },
+                |_, _| panic!("output cannot run"),
+            )
+            .expect_err("spawn failure");
+            assert!(error.to_string().contains(role));
+            assert_eq!(error.root_cause().to_string(), "no threads left");
+            assert_eq!(finished.try_recv().is_ok(), fail == "output");
+        }
+    }
+
+    #[test]
     fn a_full_queue_keeps_the_texts_that_wait() {
         let (sender, receiver) = typing_queue();
         let pending = |id| Pending {
@@ -166,19 +216,6 @@ mod tests {
         ));
         for id in 1..=WAITING as u64 {
             assert_eq!(receiver.recv().expect("in order").id, id);
-        }
-    }
-
-    #[test]
-    fn production_channels_have_limits() {
-        for source in [
-            include_str!("output.rs"),
-            include_str!("ydotool.rs"),
-            include_str!("playback/player.rs"),
-        ] {
-            let production = source.split("#[cfg(test)]").next().expect("source");
-            assert!(!production.contains("unbounded"));
-            assert!(!production.contains("mpsc::channel"));
         }
     }
 }

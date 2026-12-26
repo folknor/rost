@@ -1,7 +1,5 @@
 //! Compose decoder operations a block at a time, reusing thread-local scratch.
-use crate::kernels::{
-    Compute, Epilogue, LayerNorm, Linear, PRODUCT_BLOCK, Qkv, Rows, Run, with_floats,
-};
+use crate::kernels::{Compute, Epilogue, LayerNorm, Linear, Qkv, Rows, Run, with_floats};
 use crate::model::FeedForward;
 
 /// Adds to every row, `[rows][state]`, what a feed-forward block makes of it: the row is
@@ -16,7 +14,7 @@ pub(crate) fn feed_forward(
     let state = norm.gain.len();
     assert!(rows.len().is_multiple_of(state));
     let hidden = expand.weight.rows();
-    compute.for_blocks(rows, state, PRODUCT_BLOCK, &|_, rows| {
+    compute.for_blocks(rows, state, compute.product_rows(), &|_, rows| {
         let count = rows.len() / state;
         with_floats(rows.len(), |normed| {
             compute.layer_norm(norm, rows, normed);

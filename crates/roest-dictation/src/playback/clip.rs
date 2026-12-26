@@ -1,5 +1,5 @@
 use std::fmt;
-use std::fs::File;
+use std::io::Cursor;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
@@ -13,6 +13,8 @@ use symphonia::core::meta::MetadataOptions;
 use tracing::{debug, info};
 
 const MAX_CLIP_SECONDS: usize = 10;
+// Enough for eight 32-bit channels at the sample limit, plus metadata.
+const MAX_CLIP_BYTES: usize = 64 * 1024 * 1024;
 // Bound memory even if the source advertises a very high sample rate.
 const MAX_CLIP_SAMPLES: usize = MAX_CLIP_SECONDS * 192_000;
 
@@ -56,7 +58,7 @@ impl SoundClip {
 
 /// The samples, averaged over the channels, and their rate.
 fn decode(path: &Path) -> Result<(Vec<f32>, u32)> {
-    let file = File::open(path).context("Failed to open it")?;
+    let file = Cursor::new(roest::input::read(path, MAX_CLIP_BYTES).context("Failed to read it")?);
     let stream = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
     let mut hint = Hint::new();
     if let Some(extension) = path.extension().and_then(|e| e.to_str()) {
@@ -91,7 +93,7 @@ fn decode(path: &Path) -> Result<(Vec<f32>, u32)> {
             Ok(audio) => audio,
             // Losing one packet is better than losing the sound.
             Err(Error::DecodeError(e)) => {
-                debug!("Skipped a damaged part of {path:?}: {e}");
+                debug!("Skipped a damaged part of {}: {e}", diagnostic::path(path));
                 continue;
             }
             Err(e) => return Err(e.into()),
@@ -179,6 +181,24 @@ mod tests {
         std::fs::write(&path, wav(1, 8_000, &samples))?;
         let error = decode(&path).expect_err("oversized wake sound");
         assert!(error.is::<ClipTooLarge>(), "{error:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn wake_sound_must_be_a_bounded_regular_file() -> Result<()> {
+        let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let path = folder.path().join("large.wav");
+        std::fs::File::create(&path)?.set_len(MAX_CLIP_BYTES as u64 + 1)?;
+        for (input, kind) in [
+            (folder.path(), std::io::ErrorKind::InvalidInput),
+            (path.as_path(), std::io::ErrorKind::InvalidData),
+        ] {
+            let error = decode(input).expect_err("rejected before probing");
+            let cause = error
+                .downcast_ref::<std::io::Error>()
+                .context("I/O error")?;
+            assert_eq!(cause.kind(), kind);
+        }
         Ok(())
     }
 

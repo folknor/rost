@@ -1,8 +1,8 @@
 use std::io::Cursor;
 use std::path::Path;
 
-use super::{frames_first, load, read};
-use crate::error::{Error, Result, chain};
+use super::{ModelFile, frames_first, load, read};
+use crate::error::{Error, ModelError, Result, chain};
 use crate::kernels::{Compute, Isa, LayerNorm, Linear, Matrix, dequantize, f16_to_f32};
 use crate::loader::WeightFormat::{self, AsStored, F32};
 use crate::model::{Model, SelfAttention};
@@ -303,7 +303,7 @@ fn convolutions_get_whole_frames() {
     let frames = [
         1.0, 10.0, 2.0, 20.0, 3.0, 30.0, 4.0, 40.0, 5.0, 50.0, 6.0, 60.0,
     ];
-    assert_same(&frames_first(&file, 2), &frames);
+    assert_same(&frames_first(&file, 2).expect("tiny"), &frames);
 }
 
 /// Compares every tensor of a loaded model with the sample it came from.
@@ -312,7 +312,10 @@ fn check(sample: &Sample, model: &Model) {
 
     let encoder = &model.encoder;
     let conv = values("encoder.conv1.weight");
-    assert_same(&rows(&encoder.conv1.weight), &frames_first(&conv, BINS));
+    assert_same(
+        &rows(&encoder.conv1.weight),
+        &frames_first(&conv, BINS).expect("tiny"),
+    );
     let conv = values("encoder.conv2.weight");
     let found = rows(&encoder.conv2.weight);
     for (output, input, frame) in [(0, 0, 0), (3, 17, 2), (31, 30, 1)] {
@@ -664,7 +667,6 @@ fn a_vocabulary_without_every_byte_is_refused_at_load() {
 
 #[test]
 fn validation_retains_the_path_and_reason() {
-    use crate::ModelError;
     use crate::error::MelFilterError;
 
     let mut sample = Sample::new(TYPE_F32);
@@ -686,6 +688,101 @@ fn validation_retains_the_path_and_reason() {
             source: ModelError::Dimension { field: "audio layer count", value: 999, maximum: 256 },
         }) if path == Path::new("sample.bin")
     ));
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn the_norwegian_model_headers_fit_even_with_expanded_weights() {
+    for (state, heads, layers, mel_bins, vocab) in [
+        (768, 12, 12, 80, 51_865),
+        (1024, 16, 24, 80, 51_865),
+        (1280, 20, 32, 128, 51_866),
+    ] {
+        let dims = crate::model::Dims {
+            vocab,
+            audio_context: 1500,
+            audio_layers: layers,
+            audio_heads: heads,
+            text_context: 448,
+            text_layers: layers,
+            text_heads: heads,
+            state,
+            mel_bins,
+        };
+        dims.validate().expect("valid header");
+        super::plan::Plan::new(&dims, super::plan::LIMIT).expect("fits expanded");
+    }
+}
+
+#[test]
+fn budget_is_checked_after_just_the_header() {
+    let mut sample = Sample::new(TYPE_Q5_0);
+    let bytes = sample.bytes();
+    let path = Path::new("sample.bin");
+    let mut source = Cursor::new(&bytes);
+    let required = match ModelFile::with_limit(&mut source, path, 1024) {
+        Err(Error::ModelFile {
+            source:
+                ModelError::WeightBudget {
+                    required,
+                    limit: 1024,
+                },
+            ..
+        }) => required,
+        _ => panic!("small budget should fail"),
+    };
+    assert_eq!(source.position(), 48);
+    assert!(ModelFile::with_limit(Cursor::new(&bytes), path, required).is_ok());
+    assert!(ModelFile::with_limit(Cursor::new(&bytes), path, required - 1).is_err());
+
+    // Every dimension separately is legal.
+    sample.header[2] = 4096;
+    sample.header[6] = 4096;
+    sample.header[4] = 32;
+    assert!(matches!(
+        ModelFile::open(Cursor::new(sample.bytes()), path),
+        Err(Error::ModelFile {
+            source: ModelError::WeightBudget { .. },
+            ..
+        })
+    ));
+    assert!(matches!(
+        super::file::reserved::<f32>(usize::MAX),
+        Err(ModelError::Allocation)
+    ));
+}
+
+#[test]
+fn missing_and_unexpected_records_fail_before_build() {
+    let mut sample = Sample::new(TYPE_Q5_0);
+    let path = Path::new("bad\npath");
+    sample.tensors.pop().expect("one less");
+    assert!(matches!(
+        ModelFile::open(Cursor::new(sample.bytes()), path),
+        Err(Error::ModelFile {
+            source: ModelError::MissingTensor(_),
+            ..
+        })
+    ));
+
+    let name = format!("bad\n\u{202e}{}", "\r".repeat(240));
+    sample.tensors.insert(0, Tensor::new(&name, TYPE_F32, &[1]));
+    let bytes = sample.bytes();
+    let at = bytes
+        .windows(name.len())
+        .position(|w| w == name.as_bytes())
+        .expect("name");
+    let mut source = Cursor::new(&bytes);
+    let error = ModelFile::open(&mut source, path)
+        .err()
+        .expect("unexpected name");
+    assert_eq!(source.position(), (at + name.len()) as u64);
+    let messages = chain(&error);
+    assert_eq!(messages[0], "unusable model bad\\npath");
+    assert!(messages[1].starts_with("tensor bad\\n\\u{202e}"));
+    assert!(messages[1].contains("... does not belong"));
+    assert!(messages[1].len() < 320);
+    assert!(!messages[1].chars().any(char::is_control));
 }
 
 #[test]

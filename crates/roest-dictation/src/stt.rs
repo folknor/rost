@@ -1,6 +1,8 @@
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use roest::diagnostic;
 use roest::live::{Decoders, Dictation, PreviewPolicy, Settings, Source, Update};
 use roest::roest_whisper::{Cancel, Engine, EngineOptions, GrowingClip, Prompt, TranscribeOptions};
 use roest::transcribe::{FinalText, Note, policy};
@@ -18,7 +20,7 @@ pub const GAP_MARK: &str = "[...]";
 /// A failed decode stops startup. Silence may leave no draft to verify.
 pub fn decoders(config: &SttConfig, previews: bool) -> Result<Arc<Decoders>> {
     let model_path = &config.model_path;
-    info!(path = %model_path.display(), "Loading whisper model");
+    info!(path = %diagnostic::path(model_path), "Loading whisper model");
     let engine = Engine::load(model_path, &EngineOptions::default())
         .context("Failed to load whisper model")?;
     info!(
@@ -87,27 +89,26 @@ pub fn run_file(
     decoders: Arc<Decoders>,
     samples: &[f32],
     mut each: impl FnMut(Update),
-) {
-    let (mut dictation, updates) = Dictation::start(source, decoders, settings(Arc::default()));
-    // Read the updates while the file goes in, so that they never pile up.
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            for chunk in samples.chunks(crate::CHUNK_SAMPLES) {
-                dictation.feed(chunk);
-                if dictation.stopped() || crate::report::failed() {
-                    break;
-                }
-            }
-            dictation.end_of_input();
-        });
-        for update in &updates {
+) -> Result<()> {
+    Dictation::run(
+        source,
+        decoders,
+        settings(Arc::default()),
+        samples,
+        |update| {
             if let Update::Done { id, text, .. } = &update {
                 log_failures(id.get(), text);
             }
             each(update);
-        }
-    });
-    dictation.join();
+            // Nobody reads the rest once the output is gone.
+            if crate::report::failed() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        },
+    )?;
+    Ok(())
 }
 
 /// Report only failures that left gaps. A speculative decode may have

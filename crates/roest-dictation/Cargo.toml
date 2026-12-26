@@ -14,10 +14,12 @@ readme = "README.md"
 keywords = ["dictation", "speech-to-text", "whisper", "norwegian", "wake-word"]
 categories = ["command-line-utilities", "multimedia::audio", "accessibility"]
 # An allowlist, so a new file stays out of the published crate unless it is named here. The test
-# fixtures under src/ (sounds and sound server replies) and the repository's config.toml are left
-# out on purpose: the tests need them and run only from the repository. Building does not.
+# replies from sound servers ship with the tests. Models and the repository config stay
+# outside the package.
 include = [
     "/src/**/*.rs",
+    "/src/pulse/sources-pipewire.bin",
+    "/src/pulse/sources-pulseaudio.bin",
     "/Cargo.toml",
     "/README.md",
     "/LICENSE",

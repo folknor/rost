@@ -32,26 +32,43 @@ cargo install roest-dictation
 
 ### Models
 
-Download these four files. The commands put them beside the config file, where røst looks for them:
+røst needs five files: nb-whisper-small, which turns speech into text (175 MB), two files that every wake word
+needs and "Hey Jarvis" itself, and Silero VAD, which detects speech. Paste all of this at once. It downloads them
+to a folder of their own, checks them, and only then puts them beside the config file, where røst looks for them:
 
 ```bash
-mkdir -p ~/.config/rost/models/{stt,wake_word,vad}
-cd ~/.config/rost
-
-# Speech to text: nb-whisper-small, 175 MB
-wget -O models/stt/nb-whisper-small-q5_0.bin \
-  https://huggingface.co/NbAiLab/nb-whisper-small/resolve/main/ggml-model-q5_0.bin
-
-# Wake word: two files that every wake word needs, and "Hey Jarvis" itself
-wget -P models/wake_word \
-  https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/melspectrogram.onnx \
-  https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/embedding_model.onnx \
-  https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/hey_jarvis_v0.1.onnx
-
-# Speech detection: Silero VAD
-wget -O models/vad/silero_vad.onnx \
-  https://github.com/snakers4/silero-vad/raw/v6.2.1/src/silero_vad/data/silero_vad.onnx
+(
+set -e
+mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/rost"
+cd "${XDG_CONFIG_HOME:-$HOME/.config}/rost"
+if [ -e models ] || [ -L models ]; then
+  echo "Nothing done: $PWD/models is there already"
+  exit 1
+fi
+new=$(mktemp -d models.XXXXXX)
+cd "$new"
+mkdir stt wake_word vad
+wget -O stt/nb-whisper-small-q5_0.bin https://huggingface.co/NbAiLab/nb-whisper-small/resolve/e9bb5cb83cb74c96239fd506163aa97cff2fce4c/ggml-model-q5_0.bin
+wget -O wake_word/melspectrogram.onnx https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/melspectrogram.onnx
+wget -O wake_word/embedding_model.onnx https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/embedding_model.onnx
+wget -O wake_word/hey_jarvis_v0.1.onnx https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/hey_jarvis_v0.1.onnx
+wget -O vad/silero_vad.onnx https://github.com/snakers4/silero-vad/raw/v6.2.1/src/silero_vad/data/silero_vad.onnx
+sha256sum -c - <<'EOF'
+2a9025afb6e825fc4ae6a46671e0cb2f43e62f1dec87270deea6fe61b5285a20  stt/nb-whisper-small-q5_0.bin
+ba2b0e0f8b7b875369a2c89cb13360ff53bac436f2895cced9f479fa65eb176f  wake_word/melspectrogram.onnx
+70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f  wake_word/embedding_model.onnx
+94a13cfe60075b132f6a472e7e462e8123ee70861bc3fb58434a73712ee0d2cb  wake_word/hey_jarvis_v0.1.onnx
+1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3  vad/silero_vad.onnx
+EOF
+cd ..
+mv -T "$new" models
+echo "The models are in $PWD/models"
+)
 ```
+
+If it stops before the last line, no models were installed, and what it downloaded is in a folder named `models.`
+and six characters, which you can delete. It never touches a `models` folder that is there already. To add or
+replace a file in one, use the address and checksum above for that file alone.
 
 The models are not part of røst and have their own licenses:
 
@@ -63,7 +80,8 @@ The models are not part of røst and have their own licenses:
 
 ### Config file
 
-Save this as `~/.config/rost/config.toml`:
+Save this as `config.toml` beside the folder `models`, which is `~/.config/rost/config.toml` unless you have set
+`XDG_CONFIG_HOME`:
 
 ```toml
 [audio]
@@ -150,8 +168,10 @@ If a piece fails, røst logs why and types `[...]` in its place if another piece
 was empty, røst types nothing.
 
 If the microphone disappears, røst keeps the interrupted dictation only if the speech detector has
-already counted enough speech in one attempt (by default seven 32 ms frames). It keeps trying to reopen
-the microphone. It cannot hear the wake word until the log says "Waiting for the wake word" once more.
+already counted enough speech in one attempt (by default seven 32 ms frames). It tries to open the microphone
+again at once, and then every 2 seconds for as long as it is gone. A microphone that opens but gives no lasting
+sound is tried less and less often, at most 16 seconds apart. røst cannot hear the wake word until the log says
+"Waiting for the wake word" once more.
 
 Ctrl+C stops røst and drops the texts it has not started to type. A text that `ydotool` is already typing is
 finished first, so that you are not left with half of it. A second Ctrl+C exits at once, and `ydotool` can then
@@ -181,8 +201,10 @@ røst reads the first of these that it finds:
 2. `$XDG_CONFIG_HOME/rost/config.toml`, or `~/.config/rost/config.toml` if `XDG_CONFIG_HOME` is not set
 3. `config.toml` in the current directory
 
-An explicit file must be readable. An empty or relative `XDG_CONFIG_HOME` falls back to an absolute
-`HOME`. Relative paths count from the config folder, except word models below. No tilde expansion.
+An explicit file must be readable. røst looks in the current directory only if the installed file does not exist, or
+if neither variable is an absolute path. An empty or relative `XDG_CONFIG_HOME` counts as not set. The log shows
+which file was read. Relative command-line paths and `ROST_DUMP_WAV` start in the current directory.
+Relative paths in TOML count from the config folder, except word models below. No tilde expansion.
 Every supplied section is validated, including unused sections. Unknown keys are errors.
 
 | Command | audio | words.wake | vad | stt |
@@ -204,10 +226,15 @@ local Unix sockets (absolute paths or `unix:/path`, optionally prefixed with thi
 Otherwise røst tries `$PULSE_RUNTIME_PATH/native`, `$XDG_RUNTIME_DIR/pulse/native`,
 `/run/user/<uid>/pulse/native` and `/run/pulse/native` in order. `PULSE_COOKIE` selects a required
 256-byte cookie file. Otherwise røst tries `$XDG_CONFIG_HOME/pulse/cookie`, `~/.config/pulse/cookie`
-and `~/.pulse-cookie`, then sends a zero cookie.
+and `~/.pulse-cookie`, then sends a zero cookie. The home cookies remain candidates even with XDG set.
+Use absolute paths for Pulse variables. A relative `PULSE_COOKIE` is an error. Relative directories
+and relative or empty socket addresses are skipped. At least one usable address is required when
+`PULSE_SERVER` is set. The first audio connection fixes the search order for the process, skipping
+duplicate paths. Each connection reads cookie files afresh. Debug logs show skipped cookie errors.
 
 røst reads only regular files, up to a limit: 1 MiB for the config file and for the JSON file beside a word model,
-and 16 MiB for each ONNX model. So the config cannot come from a pipe.
+16 MiB for each ONNX model and 64 MiB for the wake sound. So the config cannot come from a pipe. A speech model
+must be a regular file too.
 
 The client uses Unix domain sockets on Linux with `SO_PASSCRED` and requires PulseAudio protocol 14 or newer.
 For addresses tagged with a machine ID, røst reads the first nonempty ID from `/etc/machine-id` or
@@ -238,9 +265,9 @@ wake_sound = "wake.wav"   # played when røst hears the wake word
 sound_volume = 1.0        # 0 to 1
 ```
 
-The sound can be WAV, MP3, Ogg Vorbis, FLAC, MP4 or AAC. It must fit both limits after mixing to mono,
-10 seconds and 1,920,000 samples. At 384 kHz that allows 5 seconds. The decoder skips damaged packets
-and logs them at debug level.
+The sound can be WAV, MP3, Ogg Vorbis, FLAC, MP4 or AAC, in a regular file of at most 64 MiB. It
+must fit both limits after mixing to mono, 10 seconds and 1,920,000 samples. At 384 kHz that allows 5 seconds.
+The decoder skips damaged packets and logs them at debug level.
 
 røst tries the speaker for the first time when it hears the wake word. The server must accept the file's sample rate.
 røst listens while the sound plays and skips a new sound if the previous one is still playing.
@@ -325,9 +352,17 @@ Bokmål, but no fewer in dialect.
 
 | Model | Size | Download |
 |---|---|---|
-| small | 175 MB | [ggml-model-q5_0.bin](https://huggingface.co/NbAiLab/nb-whisper-small/resolve/main/ggml-model-q5_0.bin) |
-| medium | 540 MB | [ggml-model-q5_0.bin](https://huggingface.co/NbAiLab/nb-whisper-medium/resolve/main/ggml-model-q5_0.bin) |
-| large | 1.1 GB | [ggml-model-q5_0.bin](https://huggingface.co/NbAiLab/nb-whisper-large/resolve/main/ggml-model-q5_0.bin) |
+| small | 175 MB | [ggml-model-q5_0.bin](https://huggingface.co/NbAiLab/nb-whisper-small/resolve/e9bb5cb83cb74c96239fd506163aa97cff2fce4c/ggml-model-q5_0.bin) |
+| medium | 540 MB | [ggml-model-q5_0.bin](https://huggingface.co/NbAiLab/nb-whisper-medium/resolve/d3a8e74ee398b63facc4a79ae9d0466cf807fe0c/ggml-model-q5_0.bin) |
+| large | 1.1 GB | [ggml-model-q5_0.bin](https://huggingface.co/NbAiLab/nb-whisper-large/resolve/78cb1b6fd47d697cdd7f3106d64138a0009c5b76/ggml-model-q5_0.bin) |
+
+All three files have the same name, so save each under a name of its own. The links are to fixed versions. If you
+save medium and large under these names, run `sha256sum` in the folder `models` and compare:
+
+```
+18733de634af639a43b0f8c5f5a2ea0920de4c5b32a5570ec130981581c0e5e7  stt/nb-whisper-medium-q5_0.bin
+feb5951ae694a62cfeb81fb501f6cfa8cc50d96bcddb1e4e8215f7006bac23a2  stt/nb-whisper-large-q5_0.bin
+```
 
 The file must be in whisper.cpp's GGML format, as q5_0 or without quantization. Other quantizations do not
 load. [OpenAI's multilingual models](https://huggingface.co/ggerganov/whisper.cpp) have the same format and
@@ -357,6 +392,10 @@ rost probe-vad dump.wav         # where there is speech
 rost transcribe dump.wav        # the text of the whole file
 rost probe-dictation dump.wav   # everything but the microphone and the typing
 ```
+
+`probe-wakeword` prints every score above 0.01 and marks each rise across the threshold. `probe-vad` prints every
+frame above 0.05 and every frame it takes for speech. These two cutoffs do not follow the config, so that you see
+weak scores too.
 
 `probe-dictation` prints when each dictation starts, is cut and ends, but not what was said. Add `--show-text`
 for the text of each piece and what would be typed.

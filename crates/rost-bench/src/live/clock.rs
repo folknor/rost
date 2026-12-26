@@ -83,7 +83,7 @@ pub(super) fn replay(
             diagnostics: Some(diagnostics),
             ..Settings::default()
         },
-    );
+    )?;
     let mut replay = Replay {
         length: ClockTime::of_audio(samples.len()),
         changes: Vec::new(),

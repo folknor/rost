@@ -1,5 +1,5 @@
-//! A closing timestamp followed by the end token can leave seconds of speech unaccounted
-//! for. The words can even be from the *end* of the recording, timed much too early.
+//! A segment can close early, with only the end token or a timestamp at the clip end
+//! following it. The words can be from the *end* of the recording, timed much too early.
 //! Appending a decode from the timestamp would then repeat them. See reference/whisper-omissions.md.
 
 use std::ops::Range;
@@ -34,7 +34,9 @@ impl Split {
     /// Where to split `window` of the clip `samples`, if its text seems to have missed speech.
     pub fn find(decoded: &DecodedWindow, window: Window, samples: &[f32]) -> Option<Self> {
         let frames = decoded.advance;
-        if frames != window.longest_advance() || decoded.report.stop != StopReason::EndToken {
+        // An opening at the clip end can stand in for EOT after an early
+        // close. Check the gap from the last segment with words in either case.
+        if frames != window.longest_advance() || !complete(decoded.report.stop) {
             return None;
         }
         let end = decoded.segments.last()?.end;
@@ -101,15 +103,20 @@ impl Split {
     }
 }
 
+/// A full advance alone is insufficient. An unclosed first segment gets the
+/// whole span even when search was interrupted.
+fn complete(stop: StopReason) -> bool {
+    match stop {
+        StopReason::EndToken | StopReason::ClipEnd => true,
+        StopReason::Repetition | StopReason::ContextLimit | StopReason::TokenLimit => false,
+    }
+}
+
 /// A speculative replacement needs two complete, confident pieces. Even a confident loop
 /// can run far beyond plausible speech speed.
 fn credible(piece: &DecodedWindow, frames: Frames) -> bool {
-    // An unclosed first segment gets the whole span even when search was interrupted.
-    // Trust a voluntary end token without a closing timestamp, or a timestamp at the
-    // clip end. A speculative replacement can afford to decline every forced stop.
-    match piece.report.stop {
-        StopReason::EndToken | StopReason::ClipEnd => {}
-        StopReason::Repetition | StopReason::ContextLimit | StopReason::TokenLimit => return false,
+    if !complete(piece.report.stop) {
+        return false;
     }
     let Some(last) = piece.segments.last() else {
         return false;

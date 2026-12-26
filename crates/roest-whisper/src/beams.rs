@@ -1,6 +1,6 @@
 //! The self-attention cache of several texts that keep branching off each other.
 
-use crate::kernels::{CacheShape, Compute, PANEL, Rows, Run, StepTable, TextCache};
+use crate::kernels::{CacheShape, Compute, HISTORY, Rows, Run, StepTable, TextCache};
 
 /// One packed prefix, then packed panels, then up to one panel of recent positions.
 /// Each recent position holds the beams in the order they were projected in, however
@@ -164,7 +164,7 @@ impl BeamCache {
             0
         };
         let recent = first.len() - self.packed;
-        let pack = recent - common == PANEL;
+        let pack = recent - common == HISTORY;
         let depth = if pack { 0 } else { recent - common };
         let branching = parents.len() > 1 || self.packed > 0;
         let mut representatives = Vec::new();
@@ -289,7 +289,7 @@ pub(crate) struct Branches<'a> {
 
 impl<'a> Branches<'a> {
     pub(crate) fn len(self) -> usize {
-        self.panels.len() * PANEL + self.steps.len()
+        self.panels.len() * HISTORY + self.steps.len()
     }
 
     pub(crate) fn slice(self, range: std::ops::Range<usize>) -> Self {
@@ -306,11 +306,11 @@ impl<'a> Branches<'a> {
 
     #[inline(always)]
     pub(crate) fn row(self, head: usize, query: usize, position: usize) -> (&'a [f32], &'a [f32]) {
-        let packed = self.panels.len() * PANEL;
+        let packed = self.panels.len() * HISTORY;
         if position < packed {
             return self
-                .panel(query, position / PANEL)
-                .row(head, position % PANEL);
+                .panel(query, position / HISTORY)
+                .row(head, position % HISTORY);
         }
         let i = position - packed;
         self.steps[i].row(head, self.paths[query][self.panels.len() + i])
@@ -490,7 +490,7 @@ mod tests {
     fn a_partial_write_after_packing_cannot_commit_or_escape_reset() {
         let mut t = Checked::new(2, &[1]);
         t.step(&[0, 0], &[2, 3]);
-        for _ in 1..PANEL {
+        for _ in 1..HISTORY {
             t.step(&[0, 1], &[4, 5]);
         }
         t.cache.begin(&[1, 0]);

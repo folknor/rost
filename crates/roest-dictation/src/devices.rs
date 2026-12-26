@@ -99,6 +99,7 @@ pub fn choose(
     Ok(Target::Named(device.name.clone()))
 }
 
+// Keep device names in the local log so a failed match shows which pattern to use.
 fn names(devices: &[impl std::fmt::Display]) -> String {
     devices
         .iter()

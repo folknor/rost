@@ -33,9 +33,26 @@ The three crates share one version. Before 1.0 the API can change in any release
   a filter bank that is zero everywhere. That one old slot is never written. A text context as long as the prompt,
   which leaves room for one token, is accepted.
 - A preview without audio for a window no longer makes the next one forget its words.
+- Beam search keeps both ways to end a text at the end of the clip until it knows which of them passes the
+  repetition test, and looks for missed speech after either. Before, it could take a good text for a loop, or
+  miss speech. Both can change words.
+- The loader finds missing, extra and wrongly shaped tensors before it starts threads or reads weights. It refuses
+  anything but a regular file, and a model that could need more than 8 GiB for its weights, or just under 2 GiB on
+  32-bit systems, counted as if all were `f32`. `ModelError::WeightBudget` and `ModelError::Allocation` are new.
+- Paths and foreign tensor names in errors fit on one line.
 
 ### roest
 
+- `live::Dictation::start` returns a `Result`. It waits until both threads run, and says which one could not start.
+- `live::Dictation::run` is new. It runs audio that is all there, such as a file, and feeds and reads at the same time.
+- `live::Dictation::cancel` always works until `Done` is sent, also when the text is ready or audio is waiting.
+- `DictationId` differs between listeners, so the id of one driver no longer cancels in another. `get` and the
+  printed number are as before.
+- `push` counts each chunk as at least 20 ms of the 30 s that can wait. Losses with no audio between them count as one,
+  with the first reason.
+- Dropping or joining the driver from one of its own callbacks no longer hangs. It asks the driver to stop.
+- `Listener::new` and `Listener::open_ended` clear what the detectors have heard before.
+- `transcribe::join` is public: the rule for the space between two pieces of text.
 - `wav::pcm16_header` returns a `Result`, and refuses rates, channels and counts that no header can hold.
   `WavError` has the new variant `InvalidHeader`, which the reader also gives for a byte rate or block
   alignment that does not match the format. A file cut off after its samples is refused as `Truncated`.
@@ -104,6 +121,18 @@ The three crates share one version. Before 1.0 the API can change in any release
   description no longer hides the others. The log says why a login to the sound server failed.
 - A wake sound that the server plays on another speaker than the chosen one is logged.
 - `live-test` marks words that are missing from the live text, and draws nothing in a terminal of one or two columns.
+  It says so when there is nothing to type.
+- A microphone that opens but gives no lasting sound is tried less and less often, at most 16 seconds apart. One that
+  is gone is still tried every 2 seconds.
+- Ctrl+C no longer waits for a microphone that is being opened again. The sound server has 5 seconds for all of it,
+  no longer for each step.
+- The wake sound must be a regular file of at most 64 MiB.
+- Relative paths in the variables of PulseAudio are skipped, and a relative `PULSE_COOKIE` is an error. The variables
+  are read once, but sockets and cookie files are tried again each time.
+- The log says which config file was read.
+- `probe-vad` prints the results of its synthetic signals like the rest, no longer in the log, and also every frame
+  judged as speech. The probes say what each time refers to. `probe-vad` fails if the recording is too short.
+- The README downloads fixed versions of the models, checks them, and never overwrites a `models` folder.
 
 ## 0.1.0 - 2026-12-22
 

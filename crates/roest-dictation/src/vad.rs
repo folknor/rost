@@ -70,7 +70,7 @@ impl Drop for VadDiag {
 /// Load the Silero VAD model file.
 pub fn load(config: &VadConfig) -> Result<Silero> {
     let model_path = &config.model_path;
-    info!(path = %model_path.display(), "Loading Silero VAD model");
+    info!(path = %roest::diagnostic::path(model_path), "Loading Silero VAD model");
     let silero = Silero::load(model_path)?;
     info!(file_fingerprint = %silero.file_fingerprint(), "Silero VAD loaded");
     Ok(silero)
@@ -78,6 +78,7 @@ pub fn load(config: &VadConfig) -> Result<Silero> {
 
 /// Run a few synthetic frames (silence, sine, noise) for sanity checking.
 pub fn synthetic_probe(silero: &Silero) -> Result<()> {
+    const FRAMES: usize = 30;
     let silence = [0.0f32; FRAME_SAMPLES];
     let sine = std::array::from_fn(|i| {
         (2.0 * std::f32::consts::PI * 440.0 * (i as f32 / crate::SAMPLE_RATE as f32)).sin() * 0.5
@@ -87,21 +88,43 @@ pub fn synthetic_probe(silero: &Silero) -> Result<()> {
         (x - x.floor()) * 0.6 - 0.3
     });
     for (label, frame) in [("silence", &silence), ("sine440", &sine), ("noise", &noise)] {
-        let probabilities = silero.probabilities(&frame.repeat(30))?;
-        let last = probabilities.last().copied().unwrap_or_default();
-        info!(
-            label,
-            probability = last,
-            frames = 30,
-            "Synthetic VAD probe"
-        );
+        let probabilities = silero.probabilities(&frame.repeat(FRAMES))?;
+        let line = synthetic_line(label, &probabilities, FRAMES)?;
+        crate::report::line(format_args!("{line}"));
+        crate::report::check()?;
     }
     Ok(())
+}
+
+fn synthetic_line(label: &str, probabilities: &[f32], frames: usize) -> Result<String> {
+    let Some(last) = probabilities
+        .last()
+        .filter(|_| probabilities.len() == frames)
+    else {
+        anyhow::bail!(
+            "Expected {frames} scores for {label}, got {}",
+            probabilities.len()
+        );
+    };
+    Ok(format!(
+        "Synthetic VAD {label} frames={frames} last={last:.4}"
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synthetic_output_requires_the_last_score() -> Result<()> {
+        assert_eq!(
+            synthetic_line("silence", &[0.5, 0.0], 2)?,
+            "Synthetic VAD silence frames=2 last=0.0000"
+        );
+        assert!(synthetic_line("silence", &[], 2).is_err());
+        assert!(synthetic_line("silence", &[0.5], 2).is_err());
+        Ok(())
+    }
 
     #[test]
     fn failed_windows_close_and_partial_frames_are_counted_once() {

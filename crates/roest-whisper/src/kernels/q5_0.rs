@@ -8,7 +8,31 @@
 pub const BLOCK: usize = 32;
 
 /// Bytes per block.
-pub const BLOCK_BYTES: usize = 22;
+pub const BLOCK_BYTES: usize = size_of::<F16>() + size_of::<u32>() + BLOCK / 2;
+
+pub(super) const QUAD: usize = 4;
+pub(super) const OFFSET: i8 = 16;
+const LIMIT: u8 = i8::MAX.cast_unsigned();
+
+// A pair dot uses unsigned weights before correction. Each of the two
+// i16 sums starts with -OFFSET times half the inputs. Each pair replaces
+// two coefficients of -OFFSET by weights of no greater magnitude.
+const _: () = {
+    assert!(BLOCK == 32 && BLOCK_BYTES == 22 && BLOCK / QUAD == 8);
+    assert!(OFFSET == 16 && LIMIT == 127);
+    let magnitude = OFFSET.cast_unsigned() as usize;
+    let limit = LIMIT as usize;
+    assert!(2 * (2 * magnitude - 1) * limit <= i16::MAX.cast_unsigned() as usize);
+    let half = (BLOCK / 2) * magnitude * limit;
+    assert!(half <= i16::MAX.cast_unsigned() as usize && 2 * half <= 1 << f32::MANTISSA_DIGITS);
+};
+
+/// Keep both divisions in this order in the scalar and vector quantizers.
+#[inline(always)]
+pub(super) fn activation_scales(largest: f32) -> Option<(f32, f32)> {
+    let limit = f32::from(LIMIT);
+    (largest >= super::Matrix::SMALLEST_ACTIVATION).then_some((largest / limit, limit / largest))
+}
 
 /// IEEE binary16 as stored in a q5_0 block, including in packed panels.
 #[repr(transparent)]
@@ -16,26 +40,46 @@ pub const BLOCK_BYTES: usize = 22;
 pub(super) struct F16(pub u16);
 
 impl F16 {
-    pub(super) fn scale(block: &[u8; BLOCK_BYTES]) -> Self {
-        Self(u16::from_le_bytes([block[0], block[1]]))
-    }
-
     pub(super) fn is_finite(self) -> bool {
         self.0 & 0x7c00 != 0x7c00
     }
 }
 
-/// The scale and the weights, from -16 to 15, of one block.
-pub(super) fn unpack(block: &[u8; BLOCK_BYTES]) -> (f32, [i8; BLOCK]) {
-    let scale = f32::from(F16::scale(block));
-    let high = u32::from_le_bytes([block[2], block[3], block[4], block[5]]);
-    let bit = |i: usize| if high >> i & 1 == 1 { 0 } else { -16 };
-    let mut weights = [0; BLOCK];
-    for (i, &byte) in block[6..].iter().enumerate() {
-        weights[i] = (byte & 15).cast_signed() + bit(i);
-        weights[i + 16] = (byte >> 4).cast_signed() + bit(i + 16);
+/// Both packing paths read the same complete little-endian file block.
+/// Dequantization also accepts nonfinite scales. Matrix creation checks
+/// them before the finite-only vector conversion can see them.
+pub(super) struct FileBlock<'a> {
+    pub scale: F16,
+    pub high: u32,
+    pub low: &'a [u8; BLOCK / 2],
+}
+
+impl<'a> FileBlock<'a> {
+    pub fn new(bytes: &'a [u8; BLOCK_BYTES]) -> Self {
+        let &[a, b, h0, h1, h2, h3, ref low @ ..] = bytes;
+        Self {
+            scale: F16(u16::from_le_bytes([a, b])),
+            high: u32::from_le_bytes([h0, h1, h2, h3]),
+            low,
+        }
     }
-    (scale, weights)
+
+    pub fn unpack(self) -> (f32, [i8; BLOCK]) {
+        let bit = |i: usize| if self.high >> i & 1 == 1 { 0 } else { -OFFSET };
+        let mut weights = [0; BLOCK];
+        for (i, &byte) in self.low.iter().enumerate() {
+            let j = i + BLOCK / 2;
+            weights[i] = (byte & 15).cast_signed() + bit(i);
+            weights[j] = (byte >> 4).cast_signed() + bit(j);
+        }
+        (f32::from(self.scale), weights)
+    }
+}
+
+pub(crate) fn nonfinite_scale(blocks: &[[u8; BLOCK_BYTES]]) -> Option<usize> {
+    blocks
+        .iter()
+        .position(|b| !FileBlock::new(b).scale.is_finite())
 }
 
 /// Expands whole blocks to floats.
@@ -43,7 +87,7 @@ pub fn dequantize(blocks: &[u8], out: &mut [f32]) {
     let (blocks, rest) = blocks.as_chunks::<BLOCK_BYTES>();
     assert!(rest.is_empty() && out.len() == blocks.len() * BLOCK);
     for (block, out) in blocks.iter().zip(out.as_chunks_mut::<BLOCK>().0) {
-        let (scale, weights) = unpack(block);
+        let (scale, weights) = FileBlock::new(block).unpack();
         for (out, weight) in out.iter_mut().zip(weights) {
             *out = f32::from(weight) * scale;
         }
@@ -75,6 +119,30 @@ impl From<F16> for f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_half_encodings_match_successive_exact_values() {
+        // Walk the positive half table by addition. Spacing doubles at each
+        // normal binade after the first. All these additions are exact in f32.
+        let mut value = 0.0_f32;
+        let mut step = 2.0_f32.powi(-24);
+        for code in 0..=0x7fff_u16 {
+            for sign in [0, 0x8000] {
+                let bits = code | sign;
+                let expected = match code {
+                    0..=0x7bff => value.to_bits(),
+                    0x7c00 => f32::INFINITY.to_bits(),
+                    _ => f32::INFINITY.to_bits() | (u32::from(code - 0x7c00) << 13),
+                } | (u32::from(sign) << 16);
+                assert_eq!(f16_to_f32(bits).to_bits(), expected, "{bits:#x}");
+                assert_eq!(F16(bits).is_finite(), code < 0x7c00);
+            }
+            if code >= 2048 && code.is_multiple_of(1024) {
+                step *= 2.0;
+            }
+            value += step;
+        }
+    }
 
     #[test]
     fn binary16_widens_exactly() {

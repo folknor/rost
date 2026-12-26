@@ -6,7 +6,7 @@ use tracing::warn;
 
 use super::dispatch::{Event, Phase};
 use super::wire::{self, Channel, Command, Reader, SampleSpec};
-use super::{Connection, DeviceName, SERVER_LIMIT, Target};
+use super::{Connection, DeviceName, Target};
 
 const PREBUFFER: Duration = Duration::from_millis(50);
 
@@ -21,7 +21,7 @@ impl Connection {
     ) -> Result<()> {
         let rate = NonZeroU32::new(rate).context("Playback needs a positive sample rate")?;
         let spec = SampleSpec::mono_float(rate.get());
-        let deadline = Instant::now() + SERVER_LIMIT;
+        let deadline = self.setup_deadline;
         *routed_sink = None;
         let length =
             u32::try_from(std::mem::size_of_val(samples)).context("The sound is too long")?;
@@ -60,9 +60,9 @@ impl Connection {
         {
             warn!("The sound server plays the wake sound on {actual} instead of {requested}");
         }
-        let deadline = Instant::now()
-            + SERVER_LIMIT
-            + Duration::from_secs_f64(samples.len() as f64 / f64::from(rate.get()));
+        // Only sending and draining get the duration of the clip in addition to setup.
+        let deadline =
+            deadline + Duration::from_secs_f64(samples.len() as f64 / f64::from(rate.get()));
         self.send_and_drain(channel, allowed, samples, deadline)
     }
 

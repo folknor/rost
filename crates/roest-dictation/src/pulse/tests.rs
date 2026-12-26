@@ -122,7 +122,7 @@ fn recording_passes_on_audio_and_reports_gaps() -> Result<()> {
         }
         assert_eq!(connection.next(wait())?, Some(vec![0.5]));
         let error = error(&mut connection);
-        assert!(error.contains(expected), "{error}");
+        assert!(error.contains(expected), "{error:#}");
     }
     Ok(())
 }
@@ -273,7 +273,7 @@ fn a_refusal_says_why() -> Result<()> {
         error.cause,
         Some(SetupCause::Refused(Refusal::NoSuchEntity))
     );
-    assert!(error.to_string().contains("no such device"), "{error}");
+    assert!(format!("{error:#}").contains("no such device"), "{error:#}");
     finish(server)
 }
 
@@ -309,7 +309,7 @@ fn playback_failure_retains_the_routed_sink() -> Result<()> {
     let error = connection
         .play(&Target::Default, &[], 44_100, &mut routed_sink)
         .expect_err("the server refused to drain the stream");
-    assert!(error.to_string().contains("no such device"), "{error}");
+    assert!(format!("{error:#}").contains("no such device"), "{error:#}");
     assert_eq!(
         routed_sink.as_ref().map(DeviceName::as_str),
         Some(PLAYBACK_SINK)
@@ -384,7 +384,7 @@ fn a_gap_cannot_complete_a_sample_even_during_uncork() -> Result<()> {
         fake.send_bytes(&[0; 2])?;
         fake.send_frame(&frame)?;
         let error = stream.next(Instant::now() + SERVER_LIMIT).expect_err("gap");
-        assert!(error.to_string().contains(expected), "{error}");
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
 
         let (connection, server) = connected(move |mut fake| {
             fake.answer_record(&[MIC], Some(MIC.0), None)?;
@@ -393,7 +393,7 @@ fn a_gap_cannot_complete_a_sample_even_during_uncork() -> Result<()> {
             fake.send_frame(&frame)
         })?;
         let error = connection.record(&Target::Default).expect_err("early gap");
-        assert!(error.to_string().contains(expected), "{error}");
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
         finish(server)?;
     }
     Ok(())
@@ -460,7 +460,7 @@ fn playback_reports_its_own_kill_and_overflow() -> Result<()> {
         let error = connection
             .play(&Target::Default, &[], 44_100, &mut None)
             .expect_err("playback interrupted");
-        assert!(error.to_string().contains(expected), "{error}");
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
         finish(server)?;
     }
     Ok(())
@@ -510,4 +510,63 @@ fn a_notification_before_creation_cannot_kill_a_future_stream() -> Result<()> {
         Some(vec![0.25])
     );
     finish(server)
+}
+
+#[test]
+fn bare_setup_errors_keep_their_typed_source() {
+    use std::error::Error;
+    let refusal = Refusal::AccessDenied;
+    let error = SetupError::from(anyhow::Error::new(refusal));
+    assert_eq!(
+        error.source().and_then(|e| e.downcast_ref::<Refusal>()),
+        Some(&refusal)
+    );
+    let error = SetupError::from(anyhow::Error::new(std::io::Error::other("gone")));
+    let wrapped = anyhow::Error::from(devices::OpenError::from(error));
+    assert!(wrapped.chain().any(<dyn Error>::is::<std::io::Error>));
+    assert_eq!(format!("{wrapped:#}"), "Sound server error: gone");
+}
+
+#[test]
+fn device_queries_and_stream_creation_share_the_login_deadline() -> Result<()> {
+    for playback in [false, true] {
+        let (mut connection, server) = connected(|mut fake| {
+            fake.answer_devices(Command::GetSourceInfoList, &[MIC])?;
+            fake.answer_devices(Command::GetSinkInfoList, &[MIC])?;
+            // No stream request can be sent once the budget is spent.
+            assert!(fake.read()?.is_none());
+            Ok(())
+        })?;
+        let end = connection.setup_deadline;
+        connection.now = Some(end - Duration::from_secs(3));
+        connection.devices(Direction::Capture)?;
+        connection.now = Some(end - Duration::from_secs(1));
+        connection.devices(Direction::Playback)?;
+        connection.now = Some(end);
+        assert!(connection.devices(Direction::Capture).is_err());
+        if playback {
+            assert!(
+                connection
+                    .play(&Target::Default, &[], 44_100, &mut None)
+                    .is_err()
+            );
+        } else {
+            assert!(connection.record(&Target::Default).is_err());
+        }
+        finish(server)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn queued_audio_cannot_beat_an_expired_deadline() -> Result<()> {
+    let (connection, server) = recording_server(|fake| fake.send_audio(&[0.5]))?;
+    let (mut recording, _) = connection.record(&Target::Default)?;
+    let _fake = finish(server)?;
+    assert_eq!(recording.next(Instant::now())?, None);
+    assert_eq!(
+        recording.next(Instant::now() + SERVER_LIMIT)?,
+        Some(vec![0.5])
+    );
+    Ok(())
 }

@@ -5,7 +5,7 @@ use crate::vad::Frames;
 /// Time without speech that is still part of one attempt to speak. After a longer gap the
 /// evidence starts over, so that separate clicks do not add up to speech.
 /// Use the same gap for clip grouping and live speech qualification.
-const MAX_GAP: Frames = Frames::floor(Duration::from_millis(320));
+const MAX_ATTEMPT_GAP: Frames = Frames::floor(Duration::from_millis(320));
 
 /// Counts the speech in one attempt to speak.
 #[derive(Clone, Copy, Debug)]
@@ -35,7 +35,7 @@ impl Attempt {
             self.gap = Frames::ZERO;
         } else if self.speech != Frames::ZERO {
             self.gap += Frames::ONE;
-            if self.gap > MAX_GAP {
+            if self.gap > MAX_ATTEMPT_GAP {
                 self.speech = Frames::ZERO;
             }
         }
@@ -55,7 +55,7 @@ mod tests {
     fn silence_only_counts_against_active_speech() {
         let mut attempt = Attempt::new(Frames::ONE);
         attempt.push(true);
-        for _ in 0..=MAX_GAP.get() {
+        for _ in 0..=MAX_ATTEMPT_GAP.get() {
             attempt.push(false);
         }
         assert_eq!(attempt.speech(), Frames::ZERO);

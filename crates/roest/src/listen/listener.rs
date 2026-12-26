@@ -128,13 +128,15 @@ pub struct Listener {
 }
 
 impl Listener {
+    /// Starts a fresh session at sample zero, clearing word and VAD history.
     /// The endpoint decides when to stop and its threshold where to cut.
-    pub fn new(wake_words: WakeWords, vad: Stream, endpoint: EndpointOptions) -> Self {
+    pub fn new(wake_words: WakeWords, mut vad: Stream, endpoint: EndpointOptions) -> Self {
+        vad.reset();
         let submit = wake_words.word(Role::Submit).is_some();
         Self::from_source(
             Mode::Wake(endpoint),
             Models {
-                words: Some(wake_words.detectors),
+                words: Some(wake_words.into_fresh_detectors()),
                 vad,
             },
             submit,
@@ -148,7 +150,8 @@ impl Listener {
     /// the dictation. Cutting pieces bounds each decode, but the samples alone
     /// take 64 kB per second for the whole recording, plus spare capacity.
     /// For a microphone, [`Self::new`] limits each recording with [`EndpointOptions::max`].
-    pub fn open_ended(vad: Stream, threshold: Threshold) -> Self {
+    pub fn open_ended(mut vad: Stream, threshold: Threshold) -> Self {
+        vad.reset();
         Self::from_source(Mode::Whole(threshold), Models { words: None, vad }, false)
     }
 
@@ -248,7 +251,9 @@ impl<T> Listening<T> {
         at: StreamPosition,
         hook: &mut impl RecordingHook<State = T>,
     ) {
-        let id = DictationId::next(self.last_id);
+        let id = self
+            .last_id
+            .map_or_else(DictationId::first, DictationId::next);
         self.last_id = Some(id);
         (self.listener.observer)(at, Observation::RecordingStarted { id });
         self.active = hook.started(id).map(|state| Active {

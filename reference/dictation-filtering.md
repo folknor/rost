@@ -37,7 +37,8 @@ A failed prediction that succeeds once the cut is known leaves no gap.
 `FinalText::render` joins the texts with one space,
 leaving out empty ones, and puts a mark (`[...]` in `rost`) where a piece
 failed. `FinalText::has_text` is false when every piece is empty or failed, and
-then `rost` types nothing. `live-test` and `transcribe` show the gap marks
-even when there is nothing to type. `transcribe` prints the text it has, and
+then `rost` types nothing. `live-test` says "(nothing to type)" there, and
+`probe-dictation --show-text` says it too. `transcribe` shows the gap marks
+even when there is nothing to type. It prints the text it has, and
 then exits with an error if any piece failed, so that a script never takes a
 text with a gap for a whole one.

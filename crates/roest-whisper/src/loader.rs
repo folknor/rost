@@ -3,14 +3,16 @@
 //! Everything about the file format stays in here: type numbers, tensor names, axis order. What
 //! comes out is checked, so the rest of the engine never meets a wrong size.
 //!
-//! The file is read in two passes. [`file`] reads what comes before the weights and notes where
-//! each tensor is. The functions here then build the model in its own order, taking one tensor
+//! The file is read in two passes. [`plan`] derives the required tensors and weight budget from
+//! the header. [`file`] checks the records against it before the engine starts any workers.
+//! The functions here then build the model in its own order, taking one tensor
 //! after another by name. Every tensor must be there once, and none may be left over.
 //! Header validation requires nonzero layer counts and heads that divide the state width.
 //! The loader matches the filters and first convolution to the same mel bin count and
 //! builds the audio projection from exactly one key and value matrix per decoder layer.
 
 mod file;
+mod plan;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -28,7 +30,7 @@ use crate::model::{
 };
 
 pub(crate) use file::ModelFile;
-use file::{TensorType, floats};
+use file::{floats, reserved};
 
 /// The form the weight matrices are kept in. Which one is faster depends on the CPU, and can differ
 /// between encoder and decoder.
@@ -62,12 +64,40 @@ pub fn load(
 /// Opens the file at `path`, reads what comes before the weights and finds each tensor. That needs
 /// no [`Compute`], so the engine starts no threads for a file that is not there or not a model.
 pub(crate) fn open(path: &Path) -> Result<ModelFile<'_, BufReader<File>>> {
-    let file = File::open(path).map_err(|source| Error::Io {
+    let file = regular_file(path).map_err(|source| Error::Io {
         operation: "open".to_owned(),
         path: path.to_owned(),
         source,
     })?;
     ModelFile::open(BufReader::new(file), path)
+}
+
+// A seek would reject a pipe too late. Opening it can wait for a writer.
+fn regular_file(path: &Path) -> std::io::Result<File> {
+    let check = |meta: std::fs::Metadata| {
+        if meta.is_file() {
+            Ok(())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "expected a regular file",
+            ))
+        }
+    };
+    check(path.metadata()?)?;
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "x86")
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(0o4000); // O_NONBLOCK in case the path changed.
+    }
+    let file = options.open(path)?;
+    check(file.metadata()?)?;
+    Ok(file)
 }
 
 /// Loads a model from `input`. `path` is only for error messages.
@@ -167,8 +197,7 @@ impl<R: Read + Seek> Weights<'_, '_, R> {
         let names: Vec<_> = (0..dims.text_layers)
             .map(|i| format!("decoder.blocks.{i}.cross_attn"))
             .collect();
-        // Keep accepting files with a mix of layer formats. matrix()
-        // still checks that each key and its value belong together.
+        // The plan checked each pair. Adjacent pairs may differ in format.
         let kinds: Vec<_> = names
             .iter()
             .map(|name| self.file.quantized(&format!("{name}.key.weight")))
@@ -248,6 +277,8 @@ impl<R: Read + Seek> Weights<'_, '_, R> {
         let mut names = Vec::new();
         let mut bias = Vec::new();
         for (name, has_bias) in parts {
+            bias.try_reserve(state)
+                .map_err(|_| self.file.invalid(ModelError::Allocation))?;
             names.push(format!("{name}.weight"));
             if has_bias {
                 bias.extend(self.floats(&format!("{name}.bias"), &[state])?);
@@ -266,42 +297,34 @@ impl<R: Read + Seek> Weights<'_, '_, R> {
     /// The tensors `names`, each `[rows][cols]`, stacked in that order.
     #[allow(clippy::unwrap_in_result)] // A bad file is an error, a broken contract panics.
     fn matrix(&mut self, names: &[&str], rows: usize, cols: usize) -> Result<Matrix> {
-        // Validate the whole stack before fetching its first payload.
         let quantized = self.file.quantized(names[0]);
-        for name in names {
-            let kind = self.file.check(name, &[cols, rows])?;
-            if (kind == TensorType::Q5_0) != quantized {
-                return Err(self.file.invalid(ModelError::MixedMatrixFormats {
-                    tensors: names.iter().map(|name| (*name).to_owned()).collect(),
-                }));
-            }
-        }
-        let parts = names
-            .iter()
-            .map(|name| self.file.take(name))
-            .collect::<Result<Vec<_>>>()?;
+        let shape = [cols, rows];
         let rows = rows * names.len();
-        // Each record has the requested shape and byte count, and take checks q5_0 scales.
-        // Stacking records with equal column counts preserves the matrix constructor contracts.
+        let count = rows * cols;
+        // Read one record at a time alongside the assembled stack.
         if quantized {
-            let blocks = parts
-                .into_iter()
-                .map(|(_, bytes)| bytes)
-                .collect::<Vec<_>>()
-                .concat();
+            let mut blocks = reserved(count / Q5_0_BLOCK * Q5_0_BLOCK_BYTES)
+                .map_err(|source| self.file.invalid(source))?;
+            for name in names {
+                let (_, bytes) = self.file.take(name, &shape)?;
+                blocks.extend_from_slice(&bytes);
+            }
             return Ok(match self.format {
                 WeightFormat::AsStored => self.compute.matrix_q5_0(rows, cols, &blocks),
                 WeightFormat::F32 => {
-                    let mut weights = vec![0.0; blocks.len() / Q5_0_BLOCK_BYTES * Q5_0_BLOCK];
+                    let mut weights =
+                        reserved(count).map_err(|source| self.file.invalid(source))?;
+                    weights.resize(count, 0.0);
                     dequantize(&blocks, &mut weights);
                     self.compute.matrix_f32(rows, cols, &weights)
                 }
             }
             .expect("validated quantized matrix records"));
         }
-        let mut weights = Vec::with_capacity(rows * cols);
-        for (name, (kind, bytes)) in names.iter().zip(&parts) {
-            weights.extend(floats(name, *kind, bytes).map_err(|kind| self.file.invalid(kind))?);
+        let mut weights = reserved(count).map_err(|source| self.file.invalid(source))?;
+        for name in names {
+            let (kind, bytes) = self.file.take(name, &shape)?;
+            floats(name, kind, &bytes, &mut weights).map_err(|source| self.file.invalid(source))?;
         }
         Ok(self
             .compute
@@ -313,7 +336,7 @@ impl<R: Read + Seek> Weights<'_, '_, R> {
     #[allow(clippy::unwrap_in_result)] // A bad file is an error, a broken contract panics.
     fn convolution(&mut self, name: &str, outputs: usize, inputs: usize) -> Result<Linear> {
         let weights = self.floats(&format!("{name}.weight"), &[CONV_KERNEL, inputs, outputs])?;
-        let weights = frames_first(&weights, inputs);
+        let weights = frames_first(&weights, inputs).map_err(|source| self.file.invalid(source))?;
         Ok(Linear {
             weight: self
                 .compute
@@ -324,23 +347,21 @@ impl<R: Read + Seek> Weights<'_, '_, R> {
     }
 
     fn floats(&mut self, name: &str, extents: &[usize]) -> Result<Vec<f32>> {
-        if self.file.check(name, extents)? == TensorType::Q5_0 {
-            return Err(self.file.invalid(ModelError::QuantizedNonMatrix {
-                tensor: name.to_owned(),
-            }));
-        }
-        let (kind, bytes) = self.file.take(name)?;
-        floats(name, kind, &bytes).map_err(|kind| self.file.invalid(kind))
+        let (kind, bytes) = self.file.take(name, extents)?;
+        let mut values =
+            reserved(extents.iter().product()).map_err(|source| self.file.invalid(source))?;
+        floats(name, kind, &bytes, &mut values).map_err(|source| self.file.invalid(source))?;
+        Ok(values)
     }
 }
 
 /// From `[outputs][inputs][CONV_KERNEL]` to `[outputs][CONV_KERNEL][inputs]`.
-fn frames_first(weights: &[f32], inputs: usize) -> Vec<f32> {
-    let mut swapped = Vec::with_capacity(weights.len());
+fn frames_first(weights: &[f32], inputs: usize) -> Result<Vec<f32>, ModelError> {
+    let mut swapped = reserved(weights.len())?;
     for output in weights.chunks_exact(inputs * CONV_KERNEL) {
         for frame in 0..CONV_KERNEL {
             swapped.extend(output.iter().skip(frame).step_by(CONV_KERNEL));
         }
     }
-    swapped
+    Ok(swapped)
 }

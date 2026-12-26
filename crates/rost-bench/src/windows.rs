@@ -8,7 +8,7 @@
 //! do not say how long someone who speaks waits.
 
 use std::num::{NonZeroU16, NonZeroUsize};
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -195,45 +195,50 @@ fn pieces(decoders: &Arc<Decoders>, silero: &Silero, samples: &[f32]) -> Result<
         vad: silero.stream(),
         threshold: Threshold::default(),
     };
-    let (mut dictation, updates) = Dictation::start(
-        source,
-        Arc::clone(decoders),
-        Settings {
-            notes: cli::report_retry,
-            ..Settings::default()
-        },
-    );
-    dictation.feed(samples);
-    dictation.end_of_input();
-    let seconds = |samples: usize| samples as f64 / SAMPLE_RATE as f64;
+    let settings = Settings {
+        notes: cli::report_retry,
+        ..Settings::default()
+    };
     let mut done = false;
-    for update in &updates {
-        match update {
-            Update::Cut { range, forced, .. } => say!(
-                "  cut {:.2}-{:.2}, forced {forced}",
-                seconds(range.start),
-                seconds(range.end)
-            )?,
-            Update::Done { text, .. } => {
-                say!("pieces, cleaned: {:.2} s", started.elapsed().as_secs_f64())?;
-                if let Some((i, error)) = text.failures().next() {
-                    bail!("piece {i} failed to transcribe: {error}");
-                }
-                for piece in &text.pieces {
-                    if let PieceText::Text(text) = piece {
-                        say!("  {text:?}")?;
-                    }
-                }
-                say!("  joined: {:?}", text.render(""))?;
-                done = true;
+    let mut result = Ok(());
+    Dictation::run(source, Arc::clone(decoders), settings, samples, |update| {
+        done |= matches!(update, Update::Done { .. });
+        match show(&update, started) {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(error) => {
+                result = Err(error);
+                ControlFlow::Break(())
             }
-            Update::Abandoned { reason, .. } => bail!("the dictation was abandoned: {reason}"),
-            Update::Started { .. } | Update::Text { .. } | Update::Ended { .. } => {}
         }
-    }
-    dictation.join();
+    })?;
+    result?;
     ensure!(done, "the driver gave no final text");
     Ok(())
+}
+
+fn show(update: &Update, started: Instant) -> Result<()> {
+    let seconds = |samples: usize| samples as f64 / SAMPLE_RATE as f64;
+    match update {
+        Update::Cut { range, forced, .. } => say!(
+            "  cut {:.2}-{:.2}, forced {forced}",
+            seconds(range.start),
+            seconds(range.end)
+        ),
+        Update::Done { text, .. } => {
+            say!("pieces, cleaned: {:.2} s", started.elapsed().as_secs_f64())?;
+            if let Some((i, error)) = text.failures().next() {
+                bail!("piece {i} failed to transcribe: {error}");
+            }
+            for piece in &text.pieces {
+                if let PieceText::Text(text) = piece {
+                    say!("  {text:?}")?;
+                }
+            }
+            say!("  joined: {:?}", text.render(""))
+        }
+        Update::Abandoned { reason, .. } => bail!("the dictation was abandoned: {reason}"),
+        Update::Started { .. } | Update::Text { .. } | Update::Ended { .. } => Ok(()),
+    }
 }
 
 #[cfg(test)]

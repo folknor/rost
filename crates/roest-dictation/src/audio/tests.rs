@@ -5,6 +5,17 @@ use roest::wav::wav_header;
 
 static NO_STOP: AtomicBool = AtomicBool::new(false);
 
+fn fake_connect(
+    connection: Connection,
+) -> impl FnOnce(&pulse::Interrupt) -> Result<(Connection, Target), OpenError> {
+    move |interrupt| {
+        interrupt
+            .register(connection.test_socket())
+            .map_err(pulse::SetupError::from)?;
+        Ok((connection, Target::Default))
+    }
+}
+
 /// A stream from a microphone that the test plays.
 fn stream() -> Result<(AudioStream, FakeServer)> {
     stream_with(CaptureTiming::DEFAULT, capture_time)
@@ -15,7 +26,7 @@ fn stream_with(
     clock: impl Fn() -> Result<CaptureTime> + Send + 'static,
 ) -> Result<(AudioStream, FakeServer)> {
     let (connection, server) = recording_server(|_| Ok(()))?;
-    let (capture, _) = Capture::read(connection, &Target::Default, timing, clock)?;
+    let (capture, _) = Capture::read(fake_connect(connection), &NO_STOP, timing, clock)?;
     let stream = AudioStream {
         input: DeviceChoice::default(),
         capture: Ok(capture),
@@ -33,6 +44,26 @@ fn open_error_context_renders_each_message_once() {
     assert_eq!(
         format!("{error:#}"),
         "Failed to open the microphone: Device disappeared"
+    );
+}
+
+#[test]
+fn a_lost_microphone_keeps_the_type_of_its_cause() {
+    use std::error::Error;
+    let cause = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+    let text = cause.to_string();
+    let error = AudioError::Lost(Arc::new(anyhow::Error::from(cause).context("Read failed")));
+    let mut links = std::iter::successors(error.source(), |&link| link.source());
+    assert!(links.any(<dyn Error>::is::<std::io::Error>));
+    assert_eq!(
+        format!("{error:#}"),
+        format!("The microphone was interrupted: Read failed: {text}")
+    );
+    let bare = AudioError::Lost(Arc::new(anyhow::Error::from(std::io::Error::other("gone"))));
+    assert!(bare.source().is_some_and(<dyn Error>::is::<std::io::Error>));
+    assert_eq!(
+        format!("{:#}", anyhow::Error::from(bare)),
+        "The microphone was interrupted: gone"
     );
 }
 
@@ -59,7 +90,7 @@ fn audio_comes_whole_whatever_the_server_cuts_it_into() -> Result<()> {
     let (heard, why) = rest(&mut stream);
     assert_eq!(heard, sent);
     let AudioError::Lost(reason) = why else {
-        panic!("expected lost capture, got {why}");
+        panic!("expected lost capture, got {why:#}");
     };
     // Repeated reads report the same terminal error.
     assert!(
@@ -95,11 +126,11 @@ fn partial_packets_do_not_renew_the_frame_deadline() -> Result<()> {
         let reads = std::sync::atomic::AtomicUsize::new(usize::from(first));
         let (mut stream, mut server) = stream_with(CaptureTiming::DEFAULT, move || {
             // Baseline, start and any warmup frame at zero. The final packet
-            // comes just too late, only 200 ms after the single sample.
+            // comes exactly at expiry, 100 ms after the single sample.
             let boot = match reads.fetch_add(1, Ordering::Relaxed) {
                 0..=2 => Duration::ZERO,
                 3 => limit - Duration::from_millis(100),
-                _ => limit + Duration::from_millis(100),
+                _ => limit,
             };
             Ok(CaptureTime {
                 boot,
@@ -180,8 +211,12 @@ fn suspend_before_uncork_reply_discards_pending_audio() -> Result<()> {
         resumed.store(true, Ordering::SeqCst);
         Ok(())
     })?;
-    let (mut capture, _) =
-        Capture::read(connection, &Target::Default, CaptureTiming::DEFAULT, clock)?;
+    let (mut capture, _) = Capture::read(
+        fake_connect(connection),
+        &NO_STOP,
+        CaptureTiming::DEFAULT,
+        clock,
+    )?;
     let _server = finish(server)?;
     assert!(
         matches!(capture.recv(&NO_STOP), Err(AudioError::Lost(e)) if e.to_string().contains("suspended"))
@@ -347,9 +382,14 @@ fn a_real_server_is_heard() -> Result<()> {
     println!("opened in {:?}", started.elapsed());
     let mut heard = 0;
     let mut peak = 0.0f32;
-    while started.elapsed() < Duration::from_secs(seconds) {
+    let mut recovery = Recovery::default();
+    let end = started
+        .checked_add(Duration::from_secs(seconds))
+        .context("Test duration too long")?;
+    while Instant::now() < end {
         match stream.recv(&NO_STOP) {
             Ok(chunk) => {
+                recovery.heard(chunk.len());
                 if heard == 0 {
                     println!("first audio after {:?}", started.elapsed());
                 }
@@ -357,12 +397,8 @@ fn a_real_server_is_heard() -> Result<()> {
                 peak = chunk.iter().fold(peak, |m, s| m.max(s.abs()));
             }
             Err(e) => {
-                println!("{:?}: {e}", started.elapsed());
-                while let Err(e) = stream.reopen() {
-                    println!("{:?}: {e:#}", started.elapsed());
-                    std::thread::sleep(Duration::from_millis(500));
-                }
-                println!("{:?}: open again", started.elapsed());
+                println!("{:?}: {e:#}", started.elapsed());
+                recovery.reopen(&mut stream, &NO_STOP, Some(end));
             }
         }
     }
@@ -372,5 +408,46 @@ fn a_real_server_is_heard() -> Result<()> {
         started.elapsed()
     );
     assert!(heard > 0);
+    Ok(())
+}
+
+#[test]
+fn shutdown_leaves_setup_even_before_there_is_a_socket() -> Result<()> {
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let stop = crate::Stop::new(Arc::clone(&shutdown));
+    let (release, wait) = crossbeam_channel::bounded(1);
+    let (finished, done) = crossbeam_channel::bounded(1);
+    let result = Capture::read(
+        move |_| {
+            stop.request();
+            let released = wait.recv_timeout(pulse::SERVER_LIMIT).is_ok();
+            finished.send(released).ok();
+            Err(pulse::SetupError::from(anyhow::anyhow!("No server")).into())
+        },
+        &shutdown,
+        CaptureTiming::DEFAULT,
+        capture_time,
+    );
+    assert!(result.is_err());
+    release.send(())?;
+    assert!(done.recv_timeout(NO_AUDIO_TIMEOUT)?);
+    Ok(())
+}
+
+#[test]
+fn shutdown_closes_the_socket_while_waiting_for_uncork() -> Result<()> {
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let stop = crate::Stop::new(Arc::clone(&shutdown));
+    let (connection, server) = pulse::fake::stalled_uncork(stop)?;
+    let started = Instant::now();
+    let result = Capture::read(
+        fake_connect(connection),
+        &shutdown,
+        CaptureTiming::DEFAULT,
+        capture_time,
+    );
+    assert!(result.is_err());
+    finish(server)?;
+    assert!(started.elapsed() < NO_AUDIO_TIMEOUT);
     Ok(())
 }

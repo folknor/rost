@@ -285,7 +285,9 @@ impl TextCache {
     }
 
     pub(crate) fn panel(&self) -> Self {
-        Self(Cache::new(self.shape(), LINE, |n| Buffer::reserved(n.0)))
+        Self(Cache::new(self.shape(), super::HISTORY, |n| {
+            Buffer::reserved(n.0)
+        }))
     }
 
     pub(crate) fn step_table(&self, beams: usize) -> StepTable {

@@ -1,4 +1,3 @@
-use std::os::unix::net::UnixStream;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -6,7 +5,7 @@ use tracing::debug;
 
 use super::dispatch::{Event, Phase};
 use super::wire::{Channel, Command, Reader, SAMPLE_BYTES, SampleSpec};
-use super::{Connection, Device, DeviceName, SERVER_LIMIT, SetupError, Target};
+use super::{Connection, Device, DeviceName, SetupError, Target};
 
 /// Only a verified, uncorked recording can deliver samples.
 #[derive(Debug)]
@@ -25,7 +24,7 @@ pub(super) fn capture_format() -> Result<(SampleSpec, u32)> {
 impl Connection {
     /// Start on the configured source, or let the server choose a microphone.
     pub fn record(mut self, source: &Target) -> Result<(Recording, Device), SetupError> {
-        let deadline = Instant::now() + SERVER_LIMIT;
+        let deadline = self.setup_deadline;
         let (spec, fragment) = capture_format()?;
         // Corked at first, so that nothing is heard from the wrong device.
         let reply = self.request(deadline, Command::CreateRecordStream, |w| {
@@ -70,10 +69,6 @@ impl Connection {
 }
 
 impl Recording {
-    pub fn socket(&self) -> Result<UnixStream> {
-        self.connection.socket()
-    }
-
     /// Wait for recorded audio until `deadline`, as mono f32. `None`
     /// means that the time is up.
     ///

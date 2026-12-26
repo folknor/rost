@@ -5,7 +5,7 @@ use super::attempt::Attempt;
 use crate::vad::{Frames, Score, Threshold, Verdict};
 
 /// The recording ends after failed frames this long without intervening speech.
-const FAULT_LIMIT: Frames = Frames::floor(Duration::from_secs(2));
+const VAD_FAILURE_LIMIT: Frames = Frames::floor(Duration::from_secs(2));
 
 /// Why a recording ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,7 +142,7 @@ impl Endpointer {
             Verdict::Unknown => self.unknown += Frames::ONE,
         }
 
-        if self.unknown >= FAULT_LIMIT {
+        if self.unknown >= VAD_FAILURE_LIMIT {
             Some(End::Fault)
         } else if self.qualified && self.silence >= self.silence_limit {
             Some(End::Silence)
@@ -181,6 +181,23 @@ mod tests {
 
     fn endpointer() -> Endpointer {
         Endpointer::new(&options())
+    }
+
+    #[test]
+    fn independent_timing_boundaries() {
+        for (gap, qualifies) in [(9, true), (10, true), (11, false)] {
+            let mut detector = endpointer();
+            for score in frames(&[(SPEECH, 6), (QUIET, gap), (SPEECH, 1)]) {
+                assert_eq!(detector.push(score), None);
+            }
+            assert_eq!(detector.qualified(), qualifies, "gap {gap}");
+        }
+        for (count, reached) in [(61, false), (62, true), (63, true)] {
+            for (score, reason) in [(QUIET, End::Silence), (FAILED, End::Fault)] {
+                let end = run(frames(&[(SPEECH, 7), (score, count)]));
+                assert_eq!(end, reached.then_some((reason, 7 + 62)), "{count}");
+            }
+        }
     }
 
     #[test]
@@ -275,13 +292,13 @@ mod tests {
     #[test]
     fn the_first_end_freezes_evidence_and_reason() {
         let mut detector = endpointer();
-        for _ in 0..FAULT_LIMIT.get() {
+        for _ in 0..VAD_FAILURE_LIMIT.get() {
             detector.push(FAILED);
         }
         for _ in 0..10 {
             assert_eq!(detector.push(SPEECH), Some(End::Fault));
         }
-        assert_eq!(detector.frames, FAULT_LIMIT);
+        assert_eq!(detector.frames, VAD_FAILURE_LIMIT);
         assert!(!detector.qualified());
     }
 

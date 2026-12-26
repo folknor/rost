@@ -11,6 +11,8 @@ use crate::{ContextLength, Frames, Language, Positions};
 mod thresholds;
 pub use thresholds::{AverageLogProb, Entropy, NoSpeechProb, Thresholds};
 
+// A scheduling limit independent of BeamWidth::MAX. A wider beam can
+// reserve more rows without starting more speculative retries.
 const FALLBACK_BATCH_CAP: usize = 8;
 const DEFAULT_AVG_LOGPROB: f32 = -1.0;
 const DEFAULT_NO_SPEECH_PROB: f32 = 0.6;
@@ -148,6 +150,10 @@ impl Timing {
 pub struct BeamWidth(u8);
 
 impl BeamWidth {
+    // The library defaults to greedy. Dictation chooses its own width.
+    // Examples can request any supported width, and the packed decoder
+    // kernels select their fast paths by actual row count, which varies
+    // even within one search as paths branch and finish.
     pub const GREEDY: Self = Self(1);
 
     /// The widest the engine takes, to bound its decoder cache.

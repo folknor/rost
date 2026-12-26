@@ -117,7 +117,9 @@ vad = { from = "data.vad", default_only = true, help = "the speech detector" }
 # brokkr's command history may still have the command line.
 # `--context full` encodes the whole model window. Fit uses the recording length plus
 # `--margin` positions of silence, capped at the window size. Both engines keep that
-# size for every window. The app fits each remaining window separately. Compare
+# size for every window. The app fits each remaining window separately. A fixed context also
+# leaves out rost's search for a pause to cut at before a short last window, in every mode of
+# this bench, `fit` too. The live bench runs the program's own window policy. Compare
 # margins with `--versus margin`. For rost, `fit-then-full` always times both calls.
 # The app retries only when its filtered text is too long for the recording.
 #
@@ -125,9 +127,12 @@ vad = { from = "data.vad", default_only = true, help = "the speech detector" }
 # `npsc-short` one sentence, `npsc-window` short enough for one window and `npsc-long` too long for
 # one. How many windows an engine decodes still depends on the timestamps it writes.
 #
-# The verdict is a digest of the text, before røst's filters. The flite recordings are English, which
-# nb-whisper writes down in Norwegian, so a digest says whether two engines wrote the same, not which
-# is right. For which is right, outside brokkr and only for roest-whisper:
+# The verdict is a digest of the text, before røst's filters. It hides the text but not
+# everything: runs with the same text have the same digest, and whoever can read the stored runs
+# can check a guess at a short text against it. The same goes for the live bench. The flite
+# recordings are English, which nb-whisper writes down in Norwegian, so a digest says whether two
+# engines wrote the same, not which is right. For which is right, outside brokkr and only for
+# roest-whisper:
 #
 #   brokkr run rost-bench -- score --folder brokkr.d/speech --model models/stt/nb-whisper-small-q5_0.bin
 #
@@ -172,16 +177,17 @@ params.context = { choices = ["fit", "full", "fit-then-full"], default = "fit", 
 params.prompt = { from = "data.prompts", default = "none", help = "text the model reads first; only rost. Stored in the clear with the run" }
 
 # Commits from before the boundary are built without the feature, which they do not have. The
-# boundary belongs at the commit that added it. fac13a9 is the one just before, which itself cannot
-# be built as long as it stands here.
+# boundary is the commit that added it.
 [[bench.transcribe.before]]
-commit = "fac13a9"
+commit = "2d3ec00"
 features = []
 
 # The engine from a recording to the moment it could decode the first token of the first window: the
 # spectrogram, the encoder, and the audio's keys and values for every decoder layer. Nothing is
 # decoded. The record names encoder_weights and decoder_weights. The latter governs the audio
 # projection and stays as-stored even with --encoder-weights f32. Older reports omit both fields.
+# The decoder gets exactly as many rows as `--beam` says. A transcription can reserve more, for
+# the retries it starts together, so compare runs of this bench only at the same beam.
 # Where the encoder ends and the decoder begins may move; the work stays the same as long as
 # the next step could be the first token. Before and after a change:
 #
@@ -277,8 +283,7 @@ params.kernel = { from = "data.kernels", required = true, help = "the kernel" }
 params.isa = { choices = ["scalar", "avx", "avx2"], required = true, help = "instructions to compute with; fails on a CPU without them" }
 params.threads = { integer = "u16", min = 1, default = "1", help = "threads to compute with" }
 
-# Not in git, but at the same path on every machine. A new file needs a new digest here.
-# https://huggingface.co/NbAiLab/nb-whisper-small/resolve/e9bb5cb83cb74c96239fd506163aa97cff2fce4c/ggml-model-q5_0.bin
+# Keep these paths and xxHash values in sync with models.tsv, which pins the sources and SHA-256.
 [data.models.nb-whisper-small-q5_0]
 file = "models/stt/nb-whisper-small-q5_0.bin"
 xxhash = "d01e8407d8270fb3d474e9775954e6e6"
@@ -287,7 +292,6 @@ xxhash = "d01e8407d8270fb3d474e9775954e6e6"
 file = "models/stt/nb-whisper-medium-q5_0.bin"
 xxhash = "aca06d52318b541abab57e6adf4ee32c"
 
-# https://github.com/snakers4/silero-vad/raw/v6.2.1/src/silero_vad/data/silero_vad.onnx
 [data.vad.silero]
 file = "models/vad/silero_vad.onnx"
 xxhash = "fc0f0c9f559c25fd91107915b1b08d12"

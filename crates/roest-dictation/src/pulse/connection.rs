@@ -21,6 +21,10 @@ const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
 /// A connection to the sound server, used for one stream at most.
 #[derive(Debug)]
 pub struct Connection {
+    // Discovery, login, enumeration and stream creation spend one budget.
+    pub(super) setup_deadline: Instant,
+    #[cfg(test)]
+    pub(super) now: Option<Instant>,
     socket: UnixStream,
     sequence: Sequence,
     /// Received, but not yet a whole frame.
@@ -32,21 +36,20 @@ pub struct Connection {
 impl Connection {
     /// Connect and authenticate within the sound server setup budget.
     pub fn open() -> Result<Self, SetupError> {
-        Self::connect_with(|_| Ok(()))
+        Self::open_with(|_| Ok(()))
     }
 
     /// Expose the socket before authentication so a worker can be interrupted.
-    pub fn open_with(on_connect: impl FnOnce(&UnixStream) -> Result<()>) -> Result<Self> {
-        Ok(Self::connect_with(on_connect)?)
-    }
-
-    fn connect_with(
+    pub(crate) fn open_with(
         on_connect: impl FnOnce(&UnixStream) -> Result<()>,
     ) -> Result<Self, SetupError> {
-        let server = Server::discover()?;
         let deadline = Instant::now() + SERVER_LIMIT;
+        let server = Server::discover()?;
         let mut failures = Vec::new();
         for path in &server.paths {
+            if Instant::now() >= deadline {
+                return Err(anyhow::anyhow!("Sound server discovery timed out").into());
+            }
             match connect(path) {
                 Ok(socket) => {
                     on_connect(&socket)?;
@@ -98,6 +101,9 @@ impl Connection {
         deadline: Instant,
     ) -> Result<Self, SetupError> {
         let mut connection = Self {
+            setup_deadline: deadline,
+            #[cfg(test)]
+            now: None,
             socket,
             sequence: Sequence(0),
             buffer: Vec::new(),
@@ -128,11 +134,9 @@ impl Connection {
         Ok(connection)
     }
 
-    /// For shutting the socket down from another thread, which ends any wait.
-    pub(super) fn socket(&self) -> Result<UnixStream> {
-        self.socket
-            .try_clone()
-            .context("Failed to duplicate the socket to the sound server")
+    #[cfg(test)]
+    pub(crate) fn test_socket(&self) -> &UnixStream {
+        &self.socket
     }
 
     pub(super) fn next(
@@ -142,6 +146,9 @@ impl Connection {
     ) -> Result<Option<Event>, SetupError> {
         loop {
             let message = if !phase.setting_up() && !self.pending.is_empty() {
+                if self.time_left(deadline).is_none() {
+                    return Ok(None);
+                }
                 self.pending.pop_front()
             } else {
                 self.receive(deadline)?
@@ -167,14 +174,24 @@ impl Connection {
         }
     }
 
+    fn time_left(&self, deadline: Instant) -> Option<Duration> {
+        #[cfg(test)]
+        let now = self.now.unwrap_or_else(Instant::now);
+        #[cfg(not(test))]
+        let now = Instant::now();
+        deadline
+            .checked_duration_since(now)
+            .filter(|left| !left.is_zero())
+    }
+
     fn receive(&mut self, deadline: Instant) -> Result<Option<Message>> {
         loop {
+            let Some(left) = self.time_left(deadline) else {
+                return Ok(None);
+            };
             if let Some(message) = wire::take_frame(&mut self.buffer)? {
                 return Ok(Some(message));
             }
-            let Some(left) = time_left(deadline) else {
-                return Ok(None);
-            };
             self.socket.set_read_timeout(Some(left))?;
             let mut chunk = [0; 16 * 1024];
             match self.socket.read(&mut chunk) {
@@ -188,7 +205,9 @@ impl Connection {
 
     pub(super) fn send(&mut self, deadline: Instant, mut bytes: &[u8]) -> Result<()> {
         while !bytes.is_empty() {
-            let left = time_left(deadline).context("The sound server takes no data")?;
+            let left = self
+                .time_left(deadline)
+                .context("The sound server takes no data")?;
             self.socket.set_write_timeout(Some(left))?;
             match self.socket.write(bytes) {
                 Ok(n) => bytes = &bytes[n..],
@@ -244,12 +263,6 @@ fn message_bytes(message: &Message) -> usize {
     }
 }
 
-fn time_left(deadline: Instant) -> Option<Duration> {
-    deadline
-        .checked_duration_since(Instant::now())
-        .filter(|left| !left.is_zero())
-}
-
 /// Not a failure: the time may be up, which the caller finds out by itself.
 fn is_retry(error: &std::io::Error) -> bool {
     matches!(
@@ -285,4 +298,22 @@ fn connect(path: &PathBuf) -> std::io::Result<UnixStream> {
     socket.connect(&SockAddr::unix(path)?)?;
     socket.set_nonblocking(false)?;
     Ok(OwnedFd::from(socket).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pulse::fake::{CHANNEL, connected, finish};
+
+    #[test]
+    fn even_a_complete_frame_in_the_read_buffer_expires() -> Result<()> {
+        let (mut connection, server) = connected(Ok)?;
+        let _server = finish(server)?;
+        connection.buffer = wire::audio_frame(CHANNEL, &[0; 4])?;
+        let end = connection.setup_deadline;
+        connection.now = Some(end);
+        assert!(connection.receive(end)?.is_none());
+        assert!(connection.receive(end + Duration::from_secs(1))?.is_some());
+        Ok(())
+    }
 }

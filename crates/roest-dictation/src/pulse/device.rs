@@ -7,7 +7,7 @@ use tracing::debug;
 
 use super::dispatch::Phase;
 use super::wire::{Command, Reader};
-use super::{Connection, SERVER_LIMIT, SetupCause, SetupError};
+use super::{Connection, SetupCause, SetupError};
 
 /// Stable internal name returned by the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,7 +89,7 @@ impl Connection {
             Direction::Capture => Command::GetSourceInfoList,
             Direction::Playback => Command::GetSinkInfoList,
         };
-        let reply = self.request(Instant::now() + SERVER_LIMIT, command, Ok)?;
+        let reply = self.request(self.setup_deadline, command, Ok)?;
         Ok(parse_devices(&reply, direction)?
             .into_iter()
             .filter_map(|entry| match entry {

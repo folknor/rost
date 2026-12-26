@@ -32,7 +32,8 @@ pub struct Args {
     /// How many times to transcribe the recording
     #[arg(long)]
     passes: NonZeroU32,
-    /// The audio context of every window
+    /// Every mode fixes the context across windows. This skips the rost engine pause search
+    /// before a short tail. Use live for the program window policy.
     #[arg(long)]
     context: ContextMode,
     /// Positions of silence after the audio with `--context fit`
@@ -48,7 +49,8 @@ pub struct Args {
     #[arg(long, required_if_eq("engine", "rost"))]
     audio_cache: Option<Cache>,
     /// Print the text and nothing else, for comparing two engines by eye. This makes one pass,
-    /// whatever --passes says
+    /// whatever --passes says. By default, stored digests link equal transcripts across runs
+    /// and let readers check guesses. Brokkr also stores the prompt in clear text.
     #[arg(long)]
     show_text: bool,
 }

@@ -24,8 +24,3 @@ driver's owner thread, as is live-test's line that it is waiting for the wake wo
 reported. A dump also contains refused chunks and joins audio over interruptions without marks, so a replay cannot always
 repeat the live decisions, and the guide should say so. If capture is isolated, give each sink its own bounded queue and
 report its losses.
-
-## LIS-016 - Ctrl+C can wait while a microphone is reopened
-
-Ctrl+C now interrupts the wait for sound, but opening a microphone is synchronous. During a reopen, shutdown can wait until the
-sound server's own time limits run out.

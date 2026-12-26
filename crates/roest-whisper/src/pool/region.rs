@@ -13,8 +13,12 @@ pub(super) fn owned() -> bool {
     !OWNER.get().is_null()
 }
 
+// A cache line of its own, so that a thread spinning on one signal is not
+// disturbed by writes to another. The attribute takes only a literal.
 #[repr(align(64))]
 struct Signal(AtomicUsize);
+
+const _: () = assert!(align_of::<Signal>() == 64 && size_of::<Signal>() == 64);
 
 const STOP: usize = 2;
 const FAILED: usize = 4;

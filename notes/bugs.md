@@ -17,25 +17,15 @@ Found while reading the code for performance, and extended by the defect hunt wh
 reproduced. The later entries come from the hygiene hunt. Each entry names the scopes that reported it. The rest of the
 defect hunt is in `notes/bugs-engine.md`, `notes/bugs-dictation.md` and `notes/bugs-listening.md`.
 
-## BUG-002 - Cancel and finished text can wait behind queued audio
+## BUG-002 - Finished text can wait behind queued audio
 
 Reported by live.
 
-`Owner::drive` processes one whole audio vector and buffers its events before it publishes or dispatches. `Completed`
-and `Cancel` can sit behind up to 30 s of queued audio plus the chunk already taken, even with an idle worker. That is
-audio duration, not wall time. A large push can pass several events without starting a final that is ready. Proposed:
-split owner work at groups of frames, make revocation visible to the executor at once, and dispatch ready work at
-events. Keep the order of accepted audio, loss, end and cancel. A completion must not pass an already ordered cancel.
-Keep a wakeup for completions when no more input comes.
-
-Defect hunt, live, high: this breaks a promise. The readme of `roest` says that cancellation works until `Done` is sent,
-and `Dictation::cancel` and `Update::Ended` say the same. The real deadline is when the owner starts on the message that
-completes the dictation. With a matching predicted submit final ready, pause the owner in the `RecordingEnded` callback,
-call `cancel(id)`, let it return, and release. `Ended` was not yet sent when cancel returned, but the consumer still gets
-`Ended` and `Done` with the text, and the queued cancel finds nothing. A quiet recording, or a completion already in the
-mailbox, does the same. The caller is not told which side won. Proposed: a cancel and ending decision per open dictation,
-shared with the handle, or a weaker documented operation that is acknowledged. Test with a barrier, also when one
-completion releases several dictations.
+A cancel now works until `Done` is sent, however much is queued. What remains is finished work: `Owner::drive` processes one
+whole audio vector and buffers its events before it publishes or dispatches. `Completed` can sit behind up to 30 s of
+queued audio plus the chunk already taken, even with an idle worker. That is audio duration, not wall time. A large push can
+pass several events without starting a final that is ready. Proposed: split owner work at groups of frames and dispatch
+ready work at events. Keep the order of accepted audio, loss and end, and a wakeup for completions when no more input comes.
 
 ## BUG-003 - A slow display can cost the dictation
 
@@ -46,33 +36,9 @@ When the 8 MiB text budget is full, the driver calls `live.cancel` and ends the 
 Proposed: separate reliable lifecycle events and finals from tentative views that can be merged. Preserve committed
 text, gap markers and the last snapshot delivered before the end, so that `Done.shown` never names a dropped view.
 
-Defect hunt, live, medium: the file example in the `roest` readme hits this. It feeds the whole file before it reads
-updates and says that a long file is not refused. Turning previews off does not help, since each snapshot carries all
-committed text: 300 updates that each add 200 bytes cost at least 9,030,000 bytes. Whether it happens depends on how fast
-the pieces finish. The example ignores `Abandoned` and reports success without text. `rost-bench/src/windows.rs` also feeds
-first but reports it, while `stt::run_file` and the score path read at the same time. Use their pattern in the example,
-handle abandonment, and document the consumer's duty and the limit for one view. A view larger than the budget fails even
-with an empty queue, so the description "the updates were not read" is not accurate.
-
-## BUG-010 - Merged endings can hide missed speech from recovery
-
-Reported by search as a blind spot worth a scripted test.
-
-After `Last::Closing`, `Rules::merge_endings` treats end-of-text and a near-end opening timestamp as the same for
-words and advance. They differ later: with an early close and active sound left, end-of-text can trigger
-`Split::find`, while the opening gives `ClipEnd`, which cannot. Do not assume that merged endings are equally eligible
-for recovery.
-
-The merge can also throw away the only ending that passes the loop test (defect hunt, search). `Text::counted` leaves out
-end-of-text but counts a clip-ending timestamp, and `Thresholds::entropy` exempts 32 counted tokens. With width 2, 32 copies of a
-word, the word at 0.50, the timestamp at 0.30 and end-of-text at 0.20, the merge removes end-of-text. The word stops as a
-repetition and the timestamp makes 33, so both fail, while end-of-text would have passed with the same words. The engine then
-starts sampling. The same happens beyond 32 when a dropped token crosses the threshold. `Search::best` says that a loop wins
-only against other loops. Proposed: judge each ending, with its counted tail and quality, before choosing one to represent
-equals. Keep one per outcome, so that many timestamps cannot end a beam. Test 32 and 33 tokens with retries on and off.
-
-Merged endings now render the same. The search supplies enough candidates for two distinct endings and one repetition stop per
-parent.
+Turning previews off does not help, since each snapshot carries all committed text: 300 updates that each add 200 bytes cost
+at least 9,030,000 bytes. `Dictation::run` reads while it feeds, so files no longer hit this. A view larger than the budget
+fails even with an empty queue, so the description "the updates were not read" is not accurate.
 
 ## BUG-013 - Joining the driver, or only setting its shutdown flag, can wait forever
 
@@ -81,12 +47,3 @@ Hygiene hunt: live, threads, program.
 The owner and worker both hold a sender to the mailbox. `Dictation::join` before `end_of_input` waits without closing the input.
 Setting `Settings::shutdown` does not wake an idle owner, even if it was set before the start. Drop does wake it, as the
 documentation of the flag says. Proposed: a finishing call that closes the input itself, and a stop handle that wakes. Test idle, already stopped and busy.
-
-## BUG-014 - Too few threads on the machine is a panic, not an error
-
-Hygiene hunt: live, threads, always-on, program, files, tooling.
-
-`Dictation::start_with` and `Owner::run` expect both threads to start, the second after `start` may already have returned.
-`run_file` in `stt.rs` and `transcribe` in the bench's `score/run.rs` start theirs with `scope.spawn`, which also panics. The
-engine's pool, capture and output return errors. In `output.rs`, if the second thread fails to start, the first is not joined.
-Proposed: fallible start with the role and the system's reason, a ready signal, and cleanup of a partial start. Test a failure at each.

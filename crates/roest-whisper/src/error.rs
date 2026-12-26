@@ -43,13 +43,37 @@ pub enum Error {
     Cancelled,
 }
 
+// The engine has no dependencies. Keep foreign text on one line here too.
+// Only an unexpected tensor name can come from outside the header's plan.
+fn foreign(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        let start = out.len();
+        if c.is_control() {
+            out.extend(c.escape_debug());
+        } else if matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+        if out.len() > 256 {
+            out.truncate(start);
+            out.push_str("...");
+            break;
+        }
+    }
+    out
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io {
                 operation, path, ..
-            } => write!(f, "cannot {operation} {}", path.display()),
-            Self::ModelFile { path, .. } => write!(f, "unusable model {}", path.display()),
+            } => write!(f, "cannot {operation} {}", foreign(&path.to_string_lossy())),
+            Self::ModelFile { path, .. } => {
+                write!(f, "unusable model {}", foreign(&path.to_string_lossy()))
+            }
             Self::UnknownLanguage(code) => write!(f, "unknown language code {code:?}"),
             Self::Options(what) => write!(f, "invalid option: {what}"),
             Self::Threads {
@@ -180,6 +204,11 @@ impl std::error::Error for OptionError {}
 /// Why a model file could not be loaded.
 #[derive(Debug)]
 pub enum ModelError {
+    WeightBudget {
+        required: u64,
+        limit: u64,
+    },
+    Allocation,
     Gguf,
     Magic,
     Truncated(String),
@@ -271,6 +300,11 @@ impl fmt::Display for ModelError {
     #[allow(clippy::too_many_lines)] // One message per variant.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::WeightBudget { required, limit } => write!(
+                f,
+                "loading the weights requires a budget of {required} bytes, maximum {limit}"
+            ),
+            Self::Allocation => f.write_str("cannot reserve memory for the model"),
             Self::Gguf => f.write_str("a GGUF file; only legacy GGML Whisper files are supported"),
             Self::Magic => f.write_str("not a legacy GGML Whisper file"),
             Self::Truncated(what) => write!(f, "the file is incomplete: it ends inside {what}"),
@@ -286,7 +320,8 @@ impl fmt::Display for ModelError {
             Self::MissingTensor(name) => write!(f, "tensor {name} is missing"),
             Self::ExtraTensor(name) => write!(
                 f,
-                "tensor {name} does not belong in a Whisper model of this size"
+                "tensor {} does not belong in a Whisper model of this size",
+                foreign(name)
             ),
             Self::DuplicateTensor(name) => write!(f, "tensor {name} is there twice"),
             Self::TensorShape {

@@ -213,9 +213,9 @@ fn single_tile_window_layers_match_the_decoder_operations_bit_for_bit() {
                     let mut cache = serial.window_cache(CacheShape {
                         heads,
                         state: STATE,
-                        capacity: 101,
+                        capacity: POSITIONS,
                     });
-                    for count in [63, 1, 17] {
+                    for count in [POSITIONS - 1, 1, HISTORY + 1] {
                         let before = noise(count * STATE, 33);
                         let mut expected = before.clone();
                         let mut queries = vec![0.0; before.len()];
@@ -335,10 +335,10 @@ fn layers_across_threads() {
                 let shape = CacheShape {
                     heads,
                     state: STATE,
-                    capacity: 273,
+                    capacity: WHOLE + HISTORY + 1,
                 };
                 let mut cache = team.window_cache(shape);
-                for count in [273, 101] {
+                for count in [shape.capacity, POSITIONS + 1] {
                     let mut rows = noise(count * STATE, 33);
                     scratch.self_attention(team, &norm(), &attention, &mut rows, &mut cache);
                     result.extend_from_slice(&rows);

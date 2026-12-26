@@ -231,11 +231,16 @@ impl Attempt {
                     &raw
                 }
             };
-            candidates.extend(ranked.best.iter().map(|&(score, token)| Candidate {
-                parent,
-                token,
-                sum: text.sum + ranked.total.log_probability(score),
-            }));
+            let skip = search.duplicate(text, self.depth, &self.arena, ranked);
+            for &(score, token) in &ranked.best {
+                if Some(token) != skip {
+                    candidates.push(Candidate {
+                        parent,
+                        token,
+                        sum: text.sum + ranked.total.log_probability(score),
+                    });
+                }
+            }
         }
         // Timestamps compete for places just like words. Even a near tie for the first
         // segment end can change how many repetitions the model hears much later. On
@@ -293,6 +298,41 @@ impl Attempt {
 }
 
 impl Search<'_> {
+    /// Count a pair of equivalent endings just once towards stopping the beam.
+    /// Both have the same length for ranking, but only the timestamp counts
+    /// towards entropy. Prefer a non-loop, then the earlier entry in score order.
+    fn duplicate(&self, path: &Path, depth: usize, arena: &[Node], ranked: &Ranked) -> Option<u32> {
+        // With unfinished words after a finished segment, EOT leaves those
+        // words to the next window and a closing timestamp keeps them.
+        if ranked.best.len() < 2
+            || (path.progress.last == Last::Words && path.progress.finished.is_some())
+        {
+            return None;
+        }
+        let special = self.rules.vocab.special();
+        let end = special.end_of_text;
+        let eot = ranked.best.iter().position(|&(_, id)| id == end)?;
+        let clip = ranked
+            .best
+            .iter()
+            .position(|&(_, id)| match special.classify(id) {
+                Token::Timestamp(time) => self.rules.window.is_clip_end(time),
+                _ => false,
+            })?;
+        let timestamp = ranked.best[clip].1;
+        if depth >= TAIL {
+            let mut tail = [0; TAIL + 1];
+            path.suffix(arena, &mut tail[..TAIL]);
+            tail[TAIL] = timestamp;
+            let before = self.loop_tail(depth, &tail[..TAIL]);
+            let after = self.loop_tail(depth + 1, &tail[1..]);
+            if before != after {
+                return Some(if before { end } else { timestamp });
+            }
+        }
+        Some(if eot < clip { timestamp } else { end })
+    }
+
     /// Whether nothing may follow the last token of `text`.
     fn stop(&self, text: &Path, count: usize, arena: &[Node]) -> Option<StopReason> {
         if let Some(reason) = self.plan.limit.stop(count) {
@@ -319,9 +359,12 @@ impl Search<'_> {
     /// Whether `text` fails the entropy threshold.
     pub fn is_loop(&self, text: &Text) -> bool {
         let counted = text.counted();
-        counted.len() > TAIL
-            && entropy(&counted[counted.len() - TAIL..])
-                < f64::from(self.plan.thresholds.entropy.get())
+        self.loop_tail(counted.len(), counted)
+    }
+
+    fn loop_tail(&self, count: usize, tokens: &[u32]) -> bool {
+        let threshold = f64::from(self.plan.thresholds.entropy.get());
+        count > TAIL && entropy(&tokens[tokens.len() - TAIL..]) < threshold
     }
 
     /// The highest ranked text, or among equals the first. A repetition loop has confident tokens,

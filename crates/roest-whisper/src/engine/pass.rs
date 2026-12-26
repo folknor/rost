@@ -106,8 +106,14 @@ impl Pass<'_> {
         mel: MelSection<'_>,
         length: ContextLength,
     ) -> Result<Decoder<'a>> {
-        self.engine
-            .stream(storage, audio, mel, length, self.plan.capacity, self.cancel)
+        self.engine.stream(
+            storage,
+            audio,
+            mel,
+            length,
+            self.plan.capacity(),
+            self.cancel,
+        )
     }
 
     /// Decodes two parts of a clip side by side, each on its own.

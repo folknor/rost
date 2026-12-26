@@ -4,10 +4,11 @@ use roest::listen::{Roles, WordObservation};
 use roest::live::{Source, Update};
 use roest::transcribe::FinalText;
 use roest::vad::Frames;
-use tracing::info;
 
 use crate::{CHUNK_SAMPLES, config, listener, report, stt, vad, wakeword};
 
+// Keep weak signals visible even below the configured decision thresholds.
+const VAD_PRINT_THRESHOLD: f32 = 0.05;
 const WAKE_PROBE_PRINT_THRESHOLD: f32 = 0.01;
 
 fn rms(samples: &[f32]) -> f64 {
@@ -23,16 +24,15 @@ pub(crate) fn run_probe_vad(path: &std::path::Path, config: &config::VadConfig) 
     let silero = vad::load(config)?;
     vad::synthetic_probe(&silero)?;
     let samples = super::read_wav(path)?;
-    let global_peak = samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
-    let global_rms = rms(&samples);
-    info!(
-        path = ?path,
-        samples = samples.len(),
-        global_peak,
-        global_rms,
-        "Loaded WAV"
-    );
+    let peak = samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+    let level = if samples.is_empty() {
+        0.0
+    } else {
+        rms(&samples)
+    };
+    report::line(format_args!("Audio peak={peak:.4} rms={level:.4}"));
     let probs = silero.probabilities(&samples)?;
+    ensure!(!probs.is_empty(), "No VAD frames in the recording");
     let n = probs.len();
     let max = probs.iter().copied().fold(0.0f32, f32::max);
     let min = probs.iter().copied().fold(1.0f32, f32::min);
@@ -44,18 +44,37 @@ pub(crate) fn run_probe_vad(path: &std::path::Path, config: &config::VadConfig) 
         .map_or(0, |(i, _)| i);
     let max_t = Frames::new(max_idx).duration().as_secs_f32();
     report::line(format_args!(
-        "VAD frames={n} max={max:.4}@t={max_t:.2}s min={min:.4} avg={avg:.4}"
+        "VAD frames={n} max={max:.4}@frame_start={max_t:.3}s min={min:.4} avg={avg:.4}"
     ));
     report::check()?;
-    // Show ALL high-ish frames
     for (i, &p) in probs.iter().enumerate() {
-        if p > 0.05 {
-            let t = Frames::new(i).duration().as_secs_f32();
-            report::line(format_args!("  [{i:4}] t={t:.2}s prob={p:.4}"));
+        if let Some(line) = vad_line(i, p, config.speech_threshold)? {
+            report::line(format_args!("{line}"));
             report::check()?;
         }
     }
     Ok(())
+}
+
+fn vad_line(i: usize, p: f32, threshold: roest::vad::Threshold) -> Result<Option<String>> {
+    let score = roest::Probability::new(p)
+        .ok_or_else(|| anyhow::anyhow!("Invalid VAD score at frame {i}"))?;
+    let verdict = threshold.verdict(roest::vad::Score::Heard(score));
+    Ok(
+        (p > VAD_PRINT_THRESHOLD || verdict == roest::vad::Verdict::Speech).then(|| {
+            let t = Frames::new(i).duration().as_secs_f32();
+            format!("  [{i:4}] frame_start={t:.3}s prob={p:.4} {verdict:?}")
+        }),
+    )
+}
+
+fn wake_line(at: std::time::Duration, word: &str, score: roest::wake::Score) -> Option<String> {
+    let confidence = score.confidence.get();
+    (score.rose || confidence > WAKE_PROBE_PRINT_THRESHOLD).then(|| {
+        let t = at.as_secs_f32();
+        let mark = if score.rose { "  <- rose" } else { "" };
+        format!("  embedding_end={t:.3}s {word} confidence = {confidence:.4}{mark}")
+    })
 }
 
 pub(crate) fn run_probe_wakeword(
@@ -63,12 +82,6 @@ pub(crate) fn run_probe_wakeword(
     config: &config::WordsConfig,
 ) -> Result<()> {
     let samples = super::read_wav(path)?;
-    info!(
-        path = ?path,
-        samples = samples.len(),
-        seconds = duration(samples.len()).as_secs_f32(),
-        "Loaded WAV"
-    );
     let mut words = wakeword::load(config)?;
     // Only it logs why an inference failed. The summary has just the counts.
     let mut diag = wakeword::WakeDiag::new(&words);
@@ -80,13 +93,8 @@ pub(crate) fn run_probe_wakeword(
         words.process(chunk, |_, observation| {
             for (at, role, score) in observation.scores() {
                 let word = role.as_str();
-                if score.rose || score.confidence.get() > WAKE_PROBE_PRINT_THRESHOLD {
-                    let t = at.time().as_secs_f32();
-                    let mark = if score.rose { "  <- rose" } else { "" };
-                    report::line(format_args!(
-                        "  t={t:6.2}s {word} confidence = {:.4}{mark}",
-                        score.confidence.get()
-                    ));
+                if let Some(line) = wake_line(at.time(), word, score) {
+                    report::line(format_args!("{line}"));
                 }
             }
             match observation {
@@ -153,8 +161,8 @@ fn finished(id: u64, text: &FinalText, show_text: bool) -> Vec<String> {
         .enumerate()
         .map(|(i, piece)| format!("dictation {id}: piece {i}: {piece:?}"))
         .collect();
-    lines.push(if text.has_text() {
-        format!("dictation {id}: typed: {:?}", text.render(stt::GAP_MARK))
+    lines.push(if let Some(typed) = super::to_type(text) {
+        format!("dictation {id}: typed: {typed:?}")
     } else {
         format!("dictation {id}: nothing to type")
     });
@@ -178,13 +186,9 @@ pub(crate) fn run_probe_dictation(
         |update| match update {
             Update::Started { id } => report::line(format_args!("dictation {id}: wake word")),
             Update::Cut { id, range, forced } => {
-                let how = if forced {
-                    "without a pause"
-                } else {
-                    "in a pause"
-                };
+                let how = super::cut(forced);
                 report::line(format_args!(
-                    "dictation {id}: cut {how} at {:.2}s",
+                    "dictation {id}: cut {how} at dictation offset {:.3}s",
                     duration(range.end).as_secs_f32()
                 ));
             }
@@ -201,13 +205,31 @@ pub(crate) fn run_probe_dictation(
                 }
             }
         },
-    );
-    Ok(())
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_lines_include_low_threshold_detections_without_logging() -> Result<()> {
+        let threshold = roest::vad::Threshold::new(0.02)?;
+        assert_eq!(vad_line(1, 0.01, threshold)?, None);
+        assert_eq!(
+            vad_line(1, 0.02, threshold)?.as_deref(),
+            Some("  [   1] frame_start=0.032s prob=0.0200 Speech")
+        );
+        let score = roest::wake::Score {
+            confidence: roest::Probability::new(0.005).expect("valid score"),
+            rose: true,
+        };
+        assert_eq!(
+            wake_line(std::time::Duration::from_millis(80), "wake", score).as_deref(),
+            Some("  embedding_end=0.080s wake confidence = 0.0050  <- rose")
+        );
+        Ok(())
+    }
 
     #[test]
     fn what_was_said_is_reported_only_when_asked_for() {
@@ -220,6 +242,19 @@ mod tests {
             step: 7,
             row: 2,
         }));
+        for pieces in [
+            vec![],
+            vec![PieceText::Text(String::new())],
+            vec![failure.clone()],
+        ] {
+            let empty = FinalText { pieces };
+            assert_eq!(super::super::to_type(&empty), None);
+            let lines = finished(3, &empty, true);
+            assert_eq!(
+                lines.last().expect("summary"),
+                "dictation 3: nothing to type"
+            );
+        }
         let text = FinalText {
             pieces: vec![PieceText::Text(MARKER.into()), failure],
         };

@@ -141,36 +141,27 @@ impl<'a> Rules<'a> {
         (words, times)
     }
 
-    /// Of the tokens that would end the text with the same words and the same advance, leaves only
-    /// the likeliest. Otherwise they fill a beam with copies of one text, and end its search.
+    /// Keep one clip-ending timestamp. It is later than every timestamp on the live
+    /// path, so all choices add a new token to the entropy tail. Keep EOT separately
+    /// until search can judge its unchanged tail.
     /// Returns the number of distinct endings still competing for beam slots.
     pub fn merge_endings(&self, offset: usize, scores: &mut [f32], progress: &Progress) -> usize {
         let clip_end = self.window.first_clip_end().get();
         let first = (self.timestamps(offset) + clip_end).min(scores.len());
         let end = self.end_token(offset);
         let eot = usize::from(scores[end].is_finite());
-        let merge_eot = match progress.last {
-            // An initial timestamp never stops the text. After an opening only words or EOT fit.
-            Last::Nothing | Last::Opening => return eot,
-            // After a finished segment the end token is another matter: it leaves this one to the
-            // next window.
-            Last::Words => progress.finished.is_none(),
-            Last::Closing => true,
-        };
-        let endings = merge_eot
-            .then_some(end)
-            .into_iter()
-            .chain(first..scores.len());
+        // An initial timestamp never stops the text. After an opening only words or EOT fit.
+        if matches!(progress.last, Last::Nothing | Last::Opening) {
+            return eot;
+        }
+        let endings = first..scores.len();
         let Some(best) = endings.reduce(|a, b| if scores[b] > scores[a] { b } else { a }) else {
             return eot;
         };
         let kept = scores[best];
-        if merge_eot {
-            scores[end] = f32::NEG_INFINITY;
-        }
         scores[first..].fill(f32::NEG_INFINITY);
         scores[best] = kept;
-        usize::from(kept.is_finite()) + if merge_eot { 0 } else { eot }
+        usize::from(kept.is_finite()) + eot
     }
 }
 

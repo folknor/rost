@@ -8,11 +8,10 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use roest::live::{Dictation, DictationId, Dropped, Kept, Snapshot, Source, Update};
+use roest::live::{DictationId, Dropped, Kept, Snapshot, Update};
 
 use crate::config::Config;
 use crate::report::line as say;
@@ -113,7 +112,7 @@ fn layout(
         return (String::new(), 0);
     }
     let fixed = head.len() + committed.len();
-    let line = format!("{head}{}", join(committed, tentative));
+    let line = format!("{head}{}", joined(committed, tentative));
     let rows = wrap(&line, width - 1);
     let room = height.saturating_sub(1).max(1);
     let rows = &rows[rows.len().saturating_sub(room)..];
@@ -232,11 +231,7 @@ impl Screen {
                 let Some(d) = self.active(id.get()) else {
                     return;
                 };
-                let how = if forced {
-                    "without a pause"
-                } else {
-                    "in a pause"
-                };
+                let how = crate::commands::cut(forced);
                 d.release();
                 say(format_args!("{DIM}  (listener cut {how}){RESET}"));
             }
@@ -263,7 +258,8 @@ impl Screen {
                 }
             }
             Update::Done { id, text, shown } => {
-                let typed = printable(&text.render(GAP_MARK));
+                let typed = crate::commands::to_type(&text)
+                    .map_or_else(|| "(nothing to type)".to_owned(), |line| printable(&line));
                 let wait = self
                     .ended
                     .remove(&id)
@@ -277,7 +273,7 @@ impl Screen {
                 ));
                 // The live text the final replaced, where they differ.
                 if let Some(shown) = shown {
-                    let live = printable(&join(
+                    let live = printable(&joined(
                         &shown.committed_with(GAP_MARK),
                         &shown.tentative_with(GAP_MARK),
                     ));
@@ -295,12 +291,11 @@ impl Screen {
     }
 }
 
-fn join(committed: &str, tentative: &str) -> String {
-    match (committed.is_empty(), tentative.is_empty()) {
-        (true, _) => tentative.to_owned(),
-        (_, true) => committed.to_owned(),
-        _ => format!("{committed} {tentative}"),
-    }
+/// The two parts of the live text, as the library joins the texts of pieces.
+fn joined(committed: &str, tentative: &str) -> String {
+    let mut text = committed.to_owned();
+    roest::transcribe::join(&mut text, tentative);
+    text
 }
 
 pub fn run(config: &Config, stop: &crate::Stop) -> Result<()> {
@@ -315,14 +310,9 @@ pub fn run(config: &Config, stop: &crate::Stop) -> Result<()> {
             "{DIM}{OFF} waiting for the wake word ({word}){RESET}"
         ));
     })?;
-    let decoders = crate::stt::decoders(stt, true)?;
     crate::report::stop_on_failure(stop);
     let shutdown = &stop.shutdown;
-    let (dictation, updates) = Dictation::start(
-        Source::Listener(listener),
-        decoders,
-        crate::stt::settings(Arc::clone(shutdown)),
-    );
+    let (dictation, updates) = crate::commands::start(listener, stt, true, stop)?;
 
     say(format_args!(
         "{DIM}{OFF} starting the microphone. Ctrl+C to quit.{RESET}"

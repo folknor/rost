@@ -1,6 +1,6 @@
 use super::buffer::{Buffer, LINE};
 use super::isa::Layout;
-use super::q5_0::{self, BLOCK, BLOCK_BYTES, F16};
+use super::q5_0::{BLOCK, BLOCK_BYTES, F16, FileBlock, OFFSET, QUAD};
 use super::simd::LANES;
 use super::{Compute, Isa, Linear, VectorIsa};
 use crate::pool::Pool;
@@ -100,7 +100,7 @@ pub(super) const GROUP: usize = LANES;
 pub(super) struct Group {
     pub scales: [f32; GROUP],
     /// `[cols / 4][rows][4]`, and 16 more than the weights, so that none is negative.
-    pub weights: [[u8; 4 * GROUP]; BLOCK / 4],
+    pub weights: [[u8; QUAD * GROUP]; BLOCK / QUAD],
 }
 
 /// Eight file blocks, transposed without expanding even the binary16 scales.
@@ -110,11 +110,13 @@ pub(super) struct Group {
 pub(super) struct Packed {
     pub scales: [F16; GROUP],
     /// Bit `i` is the fifth bit of the same byte in `weights[i]` of the group.
-    pub high: [u8; 4 * GROUP],
+    pub high: [u8; QUAD * GROUP],
     /// The other bits: of `weights[2 * i]` in the low half of a byte, of the next one in the high half.
-    pub low: [[u8; 4 * GROUP]; BLOCK / 8],
+    pub low: [[u8; QUAD * GROUP]; BLOCK / (2 * QUAD)],
 }
 
+const _: () = assert!(align_of::<Group>() == GROUP * size_of::<f32>());
+const _: () = assert!(align_of::<Packed>() == GROUP * size_of::<F16>());
 const _: () = assert!(size_of::<Packed>() == GROUP * BLOCK_BYTES);
 
 impl Matrix {
@@ -178,7 +180,7 @@ impl Compute {
         check(rows, cols, blocks.len(), bytes)?;
         let (blocks, _) = blocks.as_chunks::<BLOCK_BYTES>();
         // The vector conversion uses the exponent range of finite binary16 scales.
-        if let Some(block) = blocks.iter().position(|b| !F16::scale(b).is_finite()) {
+        if let Some(block) = super::nonfinite_scale(blocks) {
             return Err(MatrixError::NonFiniteScale { block });
         }
         let weights = if self.isa().layout() == Layout::Rows {
@@ -186,7 +188,7 @@ impl Compute {
                 blocks
                     .iter()
                     .map(|block| {
-                        let (scale, weights) = q5_0::unpack(block);
+                        let (scale, weights) = FileBlock::new(block).unpack();
                         Block { scale, weights }
                     })
                     .collect(),
@@ -218,11 +220,13 @@ impl Compute {
         match (self.isa(), &layer.weight.weights) {
             (Isa::Scalar, Weights::Rows(rows)) => Product::Scalar(ScalarProduct {
                 pool: self.pool(),
+                schedule: self.schedule,
                 layer,
                 weights: rows,
             }),
             (Isa::Vector(isa), Weights::Panels(panels)) => Product::Vector(VectorProduct {
                 pool: self.pool(),
+                schedule: self.schedule,
                 isa,
                 layer,
                 panels,
@@ -240,6 +244,7 @@ pub(super) enum Product<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct ScalarProduct<'a> {
     pub(super) pool: &'a Pool,
+    pub(super) schedule: &'static super::Schedule,
     pub(super) layer: &'a Linear,
     pub(super) weights: &'a Plain,
 }
@@ -247,6 +252,7 @@ pub(crate) struct ScalarProduct<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct VectorProduct<'a> {
     pub(super) pool: &'a Pool,
+    pub(super) schedule: &'static super::Schedule,
     pub(super) isa: VectorIsa,
     pub(super) layer: &'a Linear,
     pub(super) panels: &'a Panels,
@@ -311,11 +317,10 @@ impl Block {
 
 impl Packed {
     fn set_file_block(&mut self, row: usize, block: &[u8; BLOCK_BYTES]) {
-        let [_, _, h0, h1, h2, h3, low @ ..] = *block;
-        self.scales[row] = F16::scale(block);
-        let high = u32::from_le_bytes([h0, h1, h2, h3]);
-        for lane in 0..4 {
-            let at = 4 * row + lane;
+        let FileBlock { scale, high, low } = FileBlock::new(block);
+        self.scales[row] = scale;
+        for lane in 0..QUAD {
+            let at = QUAD * row + lane;
             // Gather this lane's bit from each successive group of four weights.
             let bits = (high >> lane) & 0x1111_1111;
             let pairs = (bits | bits >> 3) & 0x0303_0303;
@@ -344,9 +349,9 @@ impl Packed {
     fn get(&self, row: usize) -> Block {
         let mut weights = [0; BLOCK];
         for (i, weight) in weights.iter_mut().enumerate() {
-            let (quad, at) = (i / 4, 4 * row + i % 4);
+            let (quad, at) = (i / QUAD, QUAD * row + i % QUAD);
             let low = self.low[quad / 2][at] >> (4 * (quad % 2)) & 15;
-            *weight = (low | (self.high[at] >> quad & 1) << 4).cast_signed() - 16;
+            *weight = (low | (self.high[at] >> quad & 1) << 4).cast_signed() - OFFSET;
         }
         Block {
             scale: f32::from(self.scales[row]),
@@ -369,6 +374,7 @@ fn check(rows: usize, cols: usize, got: usize, expected: Option<usize>) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernels::q5_0;
 
     #[test]
     fn wrong_sizes_are_errors() {
@@ -435,7 +441,7 @@ mod tests {
                         .to_le_bytes()[0];
                 }
                 group.set_file_block(row, &bytes);
-                let (scale, weights) = q5_0::unpack(&bytes);
+                let (scale, weights) = FileBlock::new(&bytes).unpack();
                 expected.set(row, &Block { scale, weights });
                 assert_eq!(group.get(row).scale.to_bits(), scale.to_bits());
                 assert_eq!(group.high, expected.high);

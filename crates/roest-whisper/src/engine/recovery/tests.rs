@@ -324,7 +324,35 @@ fn failed_recovery_keeps_the_original_and_reports_the_failure() {
 }
 
 #[test]
-fn only_a_full_advance_at_the_end_token_can_trigger_recovery() {
+fn an_opening_at_the_clip_end_leaves_the_same_gap_as_the_end_token() {
+    use crate::vocab::{SpecialTokens, Vocab};
+
+    let special = SpecialTokens::for_vocab_size(51_865).expect("multilingual");
+    let vocab = Vocab::scripted(vec![b" a".to_vec()], special);
+    let open = special.timestamp_begin;
+    for stop in [StopReason::EndToken, StopReason::ClipEnd] {
+        let mut tokens = vec![open, 0, open + 150];
+        if stop == StopReason::ClipEnd {
+            tokens.push(open + 600);
+        }
+        let mut decoded = original(300, " a");
+        decoded.report.stop = stop;
+        (decoded.segments, decoded.advance) =
+            crate::decoding::cut(&tokens, &vocab, window(0), |start, end, text| {
+                WindowSegment {
+                    start,
+                    end,
+                    text,
+                    avg_logprob: -0.25,
+                    no_speech_prob: 0.0,
+                }
+            });
+        assert_eq!(Split::find(&decoded, window(0), &audio()), Some(HALVES));
+    }
+}
+
+#[test]
+fn a_partial_advance_or_a_forced_stop_cannot_trigger_recovery() {
     for (advance, stop) in [
         (1199, crate::StopReason::EndToken),
         (1200, crate::StopReason::ContextLimit),

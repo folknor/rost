@@ -150,3 +150,99 @@ fn the_crates_pin_each_other_and_the_readmes_say_the_same_versions() {
     }
     assert!(library.contains(&format!("roest = \"{exact}\"")));
 }
+
+#[test]
+fn every_member_has_workspace_lints_and_a_dependency_rule() {
+    let rules = manifest("brokkr.toml");
+    let mut members = PUBLISHED.to_vec();
+    members.push("rost-bench");
+    for entry in std::fs::read_dir(root().join("crates")).expect("workspace crates") {
+        let path = entry.expect("crate directory").path().join("Cargo.toml");
+        if !path.exists() {
+            continue;
+        }
+        let cargo: Table = read(&path).parse().expect("crate manifest");
+        let package = &cargo["package"];
+        let name = package["name"].as_str().expect("package name");
+        assert!(members.contains(&name), "review release policy for {name}");
+        assert_eq!(cargo["lints"]["workspace"].as_bool(), Some(true), "{name}");
+        for key in ["autobins", "autoexamples", "autotests", "autobenches"] {
+            assert_eq!(package[key].as_bool(), Some(false), "{name}: {key}");
+        }
+        assert!(
+            rules["dependency_rule"]
+                .as_array()
+                .expect("dependency rules")
+                .iter()
+                .any(|rule| rule["from"].as_str() == Some(name)),
+            "{name} has no dependency rule"
+        );
+    }
+}
+
+#[test]
+fn each_library_feature_has_a_module_and_a_readme_row() {
+    let cargo = manifest("crates/roest/Cargo.toml");
+    let source = read("crates/roest/src/lib.rs");
+    let readme = read("crates/roest/README.md");
+    for feature in cargo["features"].as_table().expect("features").keys() {
+        if feature == "default" {
+            continue;
+        }
+        let module = format!("#[cfg(feature = \"{feature}\")]\npub mod {feature};");
+        assert!(source.contains(&module), "{feature} in lib.rs");
+        assert!(
+            readme.contains(&format!("| `{feature}` |")),
+            "{feature} in README"
+        );
+    }
+}
+
+/// Cargo.lock includes optional and target-specific edges. Follow them all for the shipped
+/// crates. The bench deliberately has the native comparison in its lock graph. A dependency
+/// rule of brokkr sees only what one build on this machine compiles, and the workflows run
+/// without brokkr.
+#[test]
+fn published_trees_stay_clear_of_native_build_tools() {
+    let lock = manifest("Cargo.lock");
+    let packages = lock["package"].as_array().expect("locked packages");
+    let mut pending = PUBLISHED.to_vec();
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(edge) = pending.pop() {
+        if !seen.insert(edge) {
+            continue;
+        }
+        // A name, and its version only where the lock has several.
+        let mut parts = edge.split_whitespace();
+        let name = parts.next().expect("package name");
+        let version = parts.next();
+        assert!(
+            ![
+                "cc",
+                "cmake",
+                "bindgen",
+                "pkg-config",
+                "whisper-rs",
+                "whisper-rs-sys",
+            ]
+            .contains(&name),
+            "native dependency under a published crate: {name}"
+        );
+        let mut found = false;
+        for package in packages {
+            if package["name"].as_str() != Some(name)
+                || version.is_some_and(|v| package["version"].as_str() != Some(v))
+            {
+                continue;
+            }
+            found = true;
+            let deps = package.get("dependencies").and_then(Value::as_array);
+            pending.extend(
+                deps.into_iter()
+                    .flatten()
+                    .map(|dep| dep.as_str().expect("locked dependency")),
+            );
+        }
+        assert!(found, "{edge} is not in Cargo.lock");
+    }
+}

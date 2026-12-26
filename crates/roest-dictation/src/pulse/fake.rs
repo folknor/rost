@@ -220,3 +220,14 @@ pub fn recording_server(
 pub(super) fn named(name: &str) -> Target {
     Target::Named(DeviceName(name.to_owned()))
 }
+
+/// Stop while the client is waiting for the server to acknowledge uncork.
+pub fn stalled_uncork(stop: crate::Stop) -> Result<(Connection, JoinHandle<Result<()>>)> {
+    connected(move |mut fake| {
+        fake.answer_record(&[MIC], Some(MIC.0), None)?;
+        fake.read_command(Command::CorkRecordStream)?;
+        stop.request();
+        ensure!(fake.read()?.is_none(), "Expected the client to disconnect");
+        Ok(())
+    })
+}

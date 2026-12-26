@@ -1,3 +1,4 @@
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -296,31 +297,20 @@ fn transcribe(engine: &Engine, how: &How<'_>, samples: &[f32]) -> Result<String>
                 vad: silero.stream(),
                 threshold: roest::vad::Threshold::default(),
             };
-            let (mut dictation, updates) = Dictation::start(
-                source,
-                Arc::clone(decoders),
-                Settings {
-                    notes: cli::report_retry,
-                    ..Settings::default()
-                },
-            );
-            // Read the updates while the clip goes in, so that they never pile up.
+            let settings = Settings {
+                notes: cli::report_retry,
+                ..Settings::default()
+            };
             let mut text = None;
             let mut abandoned = None;
-            std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    dictation.feed(samples);
-                    dictation.end_of_input();
-                });
-                for update in &updates {
-                    match update {
-                        Update::Done { text: done, .. } => text = Some(done),
-                        Update::Abandoned { reason, .. } => abandoned = Some(reason),
-                        _ => {}
-                    }
+            Dictation::run(source, Arc::clone(decoders), settings, samples, |update| {
+                match update {
+                    Update::Done { text: done, .. } => text = Some(done),
+                    Update::Abandoned { reason, .. } => abandoned = Some(reason),
+                    _ => {}
                 }
-            });
-            dictation.join();
+                ControlFlow::Continue(())
+            })?;
             if let Some(reason) = abandoned {
                 anyhow::bail!("abandoned: {reason}");
             }

@@ -11,8 +11,8 @@ pub(crate) struct Plan {
     pub recover: bool,
     pub(super) prompt: PromptTokens,
     pub beam: BeamWidth,
-    /// Rows shared by the initial beam and subsequent temperature batches.
-    pub capacity: usize,
+    /// How many temperatures may start together, even with a wider beam.
+    pub(super) retry_batch: usize,
     pub(super) context: usize,
     /// The most tokens of a draft that this prompt and limit have room to verify.
     pub(super) draft_tokens: usize,
@@ -27,15 +27,13 @@ pub(crate) struct Plan {
 impl Plan {
     pub fn new(vocab: &Vocab, options: TranscribeOptions, context: usize) -> Result<Self> {
         let prompt = prompt(vocab, &options, context)?;
-        let width = usize::from(options.beam.get());
-        let capacity = width.max(options.fallback.batch_size());
         let limit = TokenLimit::new(options.timing, context - prompt.tokens.len());
         Ok(Self {
             audio_context: options.audio_context,
             recover: options.timing == Timing::Recover,
             prompt,
             beam: options.beam,
-            capacity,
+            retry_batch: options.fallback.batch_size(),
             context,
             // The last possible output never has to go back into the model.
             draft_tokens: limit.count - 1,
@@ -46,6 +44,11 @@ impl Plan {
             suppress_non_speech: options.suppress_non_speech,
             limit,
         })
+    }
+
+    /// Rows shared by the initial beam and subsequent temperature batches.
+    pub fn capacity(&self) -> usize {
+        usize::from(self.beam.get()).max(self.retry_batch)
     }
 
     // The engine allocates exactly the planned capacity. An independently
@@ -64,7 +67,7 @@ impl Plan {
                 capacity: model.max_beams(),
             }));
         }
-        plan.capacity = plan.capacity.min(model.max_beams());
+        plan.retry_batch = plan.retry_batch.min(model.max_beams());
         Ok(plan)
     }
 }

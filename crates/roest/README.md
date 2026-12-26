@@ -102,6 +102,7 @@ the 30 seconds Whisper hears at a time: it is cut into pieces of 10 to 28 second
 pause of at least three quiet frames (96 ms) in that range. Without one it may go through a word.
 
 ```rust,no_run
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use roest::live::{Decoders, Dictation, Settings, Source, Update};
@@ -118,22 +119,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         vad: Silero::load("models/silero_vad.onnx".as_ref())?.stream(),
         threshold: Threshold::default(),
     };
-    let (mut dictation, updates) = Dictation::start(source, decoders, Settings::default());
-
-    // Unlike push, feed waits for room, so a long file is not refused.
-    dictation.feed(&roest::wav::read("recording.wav".as_ref())?);
-    dictation.end_of_input();
-    for update in &updates {
+    let audio = roest::wav::read("recording.wav".as_ref())?;
+    let mut result = Err("the recording is empty".to_owned());
+    // It feeds the audio on a thread of its own while the closure gets the updates.
+    Dictation::run(source, decoders, Settings::default(), &audio, |update| {
         match update {
-            Update::Done { text, .. } => println!("{}", text.render("[...]")),
-            Update::Abandoned { reason, .. } => return Err(format!("no text: {reason}").into()),
+            Update::Done { text, .. } => result = Ok(text.render("[...]")),
+            Update::Abandoned { reason, .. } => result = Err(format!("no text: {reason}")),
             _ => {}
         }
-    }
-    dictation.join();
+        ControlFlow::Continue(())
+    })?;
+    println!("{}", result?);
     Ok(())
 }
 ```
+
+If you feed a file yourself with `feed`, read the updates at the same time. Those that nobody reads
+pile up, and beyond 8 MiB of text the dictation is abandoned.
 
 ## Dictation from a microphone
 
@@ -182,10 +185,10 @@ fn dictate(microphone: impl Iterator<Item = Vec<f32>>) -> Result<()> {
     let previews = Some(PreviewPolicy::default());
     let decoders = Arc::new(Decoders::new(Arc::new(engine), options, previews)?);
     let source = Source::Listener(listener()?);
-    let (mut dictation, updates) = Dictation::start(source, decoders, Settings::default());
+    let (mut dictation, updates) = Dictation::start(source, decoders, Settings::default())?;
 
     // Updates come while the audio goes in, so read them on a thread of their own.
-    let shown = std::thread::spawn(move || {
+    let shown = std::thread::Builder::new().spawn(move || {
         for update in &updates {
             match update {
                 Update::Started { id } => println!("{id}: listening"),
@@ -208,7 +211,7 @@ fn dictate(microphone: impl Iterator<Item = Vec<f32>>) -> Result<()> {
                 Update::Cut { .. } => {}
             }
         }
-    });
+    })?;
     for chunk in microphone {
         match dictation.push(&chunk) {
             Ok(()) => {}
@@ -225,20 +228,27 @@ fn dictate(microphone: impl Iterator<Item = Vec<f32>>) -> Result<()> {
 
 What to know when you build on it:
 
-- `push` never blocks, so you can call it from the thread that records. `Dictation` transcribes on
-  threads of its own.
+- `Dictation::start` waits for both threads to start. An error names the thread and gives the
+  system's reason.
+- `push` never blocks, so you can call it from the thread that records. Up to 30 seconds can
+  wait, counting each nonempty chunk as at least 20 ms.
 - Every dictation that starts ends once, with `Done` or `Abandoned`. The next one can start while
   the text of the last is still being made, and texts come in the order the dictations ended.
 - `Done` also has the text last shown before the end. The final text can differ from it, since it
   comes from a more thorough search.
-- `Dictation::cancel` drops a dictation by its `id`, until its `Done` is sent.
+- `Dictation::cancel` drops a dictation by its `id`, until its `Done` is sent, also when audio is
+  waiting or the text is ready. It is never refused. An `id` of another driver does nothing.
 - After `PushError::Overflow`, keep pushing new audio. After `PushError::Stopped`, stop.
 - Call `Dictation::lost` when the microphone was interrupted. The dictation going on ends there and
-  keeps its text if there was enough speech in it.
+  keeps its text if there was enough speech in it. Consecutive losses, including overflow,
+  count as one gap with the first cause.
 - To stop at once, drop the `Dictation`. What is not done is abandoned.
 - If one of its threads panics, the open dictations are abandoned, the updates end, and `join` or
   dropping the `Dictation` passes the panic on. `Settings::shutdown` is then set too: check it if
   your microphone can go quiet, since `push` cannot tell you while you are not calling it.
+- A listener observer and `Settings::notes` run on the driver's own threads. Never wait for
+  updates or feed a file from either callback. Dropping or joining there requests shutdown
+  without waiting, so it cannot pass on a later panic. Join from another thread to wait.
 - Nothing is logged. `Listener::with_observer` gives you every wake word score and speech
   probability, for finding out why a word is not heard. Do not follow dictations by it. It is called
   before the updates for the same audio are sent, and a dictation that ends by `Dictation::cancel` or

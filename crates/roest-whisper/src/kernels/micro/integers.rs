@@ -1,4 +1,5 @@
 use super::*;
+use crate::kernels::q5_0::{QUAD, activation_scales};
 
 use super::math::size_of;
 entry! {
@@ -58,7 +59,7 @@ fn integer_tile<S: Simd, const T: usize>(
         for t in 0..T {
             narrow[t] = s.integers(input[t][b].correction);
         }
-        for quad in 0..BLOCK / 4 {
+        for quad in 0..BLOCK / QUAD {
             let weights = s.bytes(&group.weights[quad]);
             for t in 0..T {
                 let x = s.repeat(input[t][b].values[quad]);
@@ -193,21 +194,18 @@ pub(super) fn quantize_body<S: Simd>(s: S, row: &[f32], out: &mut [InputBlock]) 
             largest = s.max(largest, size_of(s, x[i]));
         }
         let largest = s.largest(largest);
-        if largest < Matrix::SMALLEST_ACTIVATION {
+        let Some((scale, inverse)) = activation_scales(largest) else {
             *out = InputBlock::default();
             continue;
-        }
-        let inverse = s.splat(127.0 / largest);
+        };
+        let inverse = s.splat(inverse);
         for x in &mut x {
             *x = s.mul(*x, inverse);
         }
         let (bytes, correction) = s.to_bytes(x);
-        out.scale = largest / 127.0;
+        out.scale = scale;
         out.values.copy_from_slice(bytes.as_chunks().0);
-        // Each lane starts with -16 times its 16 inputs. Each dot replaces
-        // two coefficients of -16 by weights in -16..=15. Even intermediate
-        // sums fit i16: 16 * 16 * 127 = 32512. The pair dot itself is at
-        // most 2 * 31 * 127, so it never saturates. Widen just once at the end.
+        // q5_0 checks the bounds of both narrow sums, including this correction.
         out.correction = correction;
     }
 }

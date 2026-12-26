@@ -264,7 +264,12 @@ of the audio and the missing speech comes *before* them.
 The default `TranscribeOptions::timing` is `Timing::Recover`. It requests
 timestamps and leaves the token limit to the model. Both `Timing::Timed`
 and `Timing::Untimed` disable recovery and allow an explicit token limit.
-With recovery enabled, only consider a whole advance with the end token. Require at least nine seconds of audio in
+With recovery enabled, consider a whole advance that stops on the end
+token or a timestamp at the clip end. After an early close, an opening
+timestamp at the clip end leaves the same gap as the end token. The beam
+counts these endings once, preferring a text that passes the entropy
+test and then the likelier ending. Only the timestamp counts towards
+entropy. Require at least nine seconds of audio in
 the window and three seconds after the last segment. Allow one second
 of timestamp error before checking the remaining signal. Use the tenth
 and ninetieth percentiles of power in 10 ms frames. Require a factor of

@@ -9,8 +9,10 @@ fn driver(
     Dictation::start_with(
         LiveListener::new(listener, None),
         Settings::default(),
+        thread,
         decode,
     )
+    .expect("start")
 }
 
 fn speech() -> Listener {
@@ -142,6 +144,7 @@ fn two_cuts_while_the_worker_is_blocked_keep_the_last_text_through_done() {
     let (mut driver, updates) = Dictation::start_with(
         LiveListener::new(speech(), Some(Frames::ZERO)),
         Settings::default(),
+        thread,
         move |job| {
             if !job.is_preview() && std::mem::take(&mut first_final) {
                 blocked
@@ -150,7 +153,8 @@ fn two_cuts_while_the_worker_is_blocked_keep_the_last_text_through_done() {
             }
             job.answer(job.range().end.to_string())
         },
-    );
+    )
+    .expect("start");
     // One wake frame followed by speech. Wait for all the preview windows.
     driver.push(&vec![0.0; 801 * FRAME_SAMPLES]).expect("audio");
     let published = loop {
@@ -182,4 +186,241 @@ fn two_cuts_while_the_worker_is_blocked_keep_the_last_text_through_done() {
         rest.as_slice(),
         [Update::Done { shown: Some(view), .. }] if *view == published
     ));
+}
+
+fn deny(_: &str) -> io::Result<Builder> {
+    Err(io::Error::other("no threads left"))
+}
+
+#[test]
+fn a_run_gives_every_update_until_it_is_told_to_stop() {
+    for stop in [false, true] {
+        let (driver, updates) = driver(speech(), |job| job.answer("Hei".into()));
+        let shutdown = Arc::clone(&driver.shutdown);
+        let mut all = Vec::new();
+        driver
+            .run_with(
+                &updates,
+                thread,
+                |driver| driver.feed(&[0.0; 20 * FRAME_SAMPLES]),
+                |update| {
+                    all.push(update);
+                    if stop {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                },
+            )
+            .expect("run");
+        assert_eq!(shutdown.load(Ordering::SeqCst), stop);
+        if stop {
+            assert!(
+                matches!(all.as_slice(), [Update::Started { .. }]),
+                "{all:?}"
+            );
+        } else {
+            let Some(Update::Done { text, .. }) = all.last() else {
+                panic!("{all:?}")
+            };
+            assert_eq!(text.render("[...]"), "Hei");
+        }
+    }
+}
+
+#[test]
+fn a_feeder_that_fails_never_leaves_the_reader_waiting() {
+    {
+        let (driver, updates) = driver(speech(), |job| job.failed());
+        let error = driver
+            .run_with(
+                &updates,
+                deny,
+                |_| panic!("the feeder never started"),
+                |_| ControlFlow::Continue(()),
+            )
+            .expect_err("no thread");
+        assert!(error.to_string().contains("feeding"), "{error}");
+        assert!(error.to_string().contains("no threads left"), "{error}");
+        assert!(updates.recv().is_none());
+    }
+    // Speech is under way, so the reader has a dictation to wait for.
+    let (driver, updates) = driver(speech(), |job| job.failed());
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        driver.run_with(
+            &updates,
+            thread,
+            |driver| {
+                driver.feed(&[0.0; 20 * FRAME_SAMPLES]);
+                panic!("feeder failed");
+            },
+            |_| ControlFlow::Continue(()),
+        )
+    }))
+    .expect_err("original panic");
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"feeder failed"));
+}
+
+#[test]
+fn a_cancel_before_done_is_sent_always_wins() {
+    use crate::listen::Observation;
+
+    // Nothing here is speech, so the text is all there once the word is heard.
+    let mut frame = 0;
+    let (ended, end) = mpsc::sync_channel(1);
+    let (release, blocked) = mpsc::sync_channel(1);
+    let listener = Listener::scripted(
+        move || {
+            frame += 1;
+            let heard = Heard {
+                wake: frame == 1,
+                submit: frame == 2,
+                ..Heard::default()
+            };
+            (heard, Score::heard(0.1))
+        },
+        EndpointOptions::default(),
+    )
+    .with_observer(move |_, event| {
+        if let Observation::RecordingEnded { id, .. } = event {
+            ended.send(id).expect("end");
+            blocked
+                .recv_timeout(Duration::from_secs(5))
+                .expect("release");
+        }
+    });
+    let (mut driver, updates) = driver(listener, |job| job.failed());
+    driver.push(&[0.0; 2 * FRAME_SAMPLES]).expect("audio");
+    let id = end.recv_timeout(Duration::from_secs(5)).expect("id");
+    driver.cancel(id);
+    release.send(()).expect("owner");
+    driver.end_of_input();
+    let all = drain(&updates);
+    assert!(
+        matches!(all.as_slice(), [Update::Started { .. }, Update::Ended { .. }, Update::Abandoned { id: gone, reason: Dropped::Cancelled }] if *gone == id),
+        "{all:?}"
+    );
+    driver.join();
+}
+
+#[test]
+fn startup_reports_either_thread_and_releases_the_decoder() {
+    fn deny_worker(name: &str) -> io::Result<Builder> {
+        if name == "dictation-stt" {
+            deny(name)
+        } else {
+            thread(name)
+        }
+    }
+
+    let builders: [fn(&str) -> io::Result<Builder>; 2] = [deny, deny_worker];
+    for (build, role) in builders.into_iter().zip(["dictation", "transcription"]) {
+        let (held, released) = mpsc::sync_channel::<()>(1);
+        let result = Dictation::start_with(
+            LiveListener::new(speech(), None),
+            Settings::default(),
+            build,
+            move |job| {
+                let _held = &held;
+                job.failed()
+            },
+        );
+        let Err(error) = result else {
+            panic!("driver started without a {role} thread");
+        };
+        assert!(error.to_string().contains(role));
+        assert!(error.to_string().contains("no threads left"));
+        assert_eq!(released.try_recv(), Err(TryRecvError::Disconnected));
+    }
+}
+
+#[test]
+fn observer_can_drop_the_driver() {
+    let (send, handle) = mpsc::sync_channel::<Dictation>(1);
+    let mut first = true;
+    let listener = speech().with_observer(move |_, _| {
+        if std::mem::take(&mut first) {
+            drop(handle.recv_timeout(Duration::from_secs(5)).expect("handle"));
+        }
+    });
+    let (mut driver, updates) = driver(listener, |job| job.failed());
+    let shutdown = Arc::clone(&driver.shutdown);
+    driver.push(&[0.0; FRAME_SAMPLES]).expect("wake");
+    send.send(driver).expect("observer");
+    drain(&updates);
+    assert!(shutdown.load(Ordering::SeqCst));
+}
+
+#[test]
+fn worker_can_drop_or_join_the_driver() {
+    for join in [false, true] {
+        let (send, handle) = mpsc::sync_channel::<Dictation>(1);
+        let (mut driver, updates) = driver(speech(), move |job| {
+            let driver = handle.recv_timeout(Duration::from_secs(5)).expect("handle");
+            if join {
+                driver.join();
+            } else {
+                drop(driver);
+            }
+            job.failed()
+        });
+        let shutdown = Arc::clone(&driver.shutdown);
+        driver.push(&[0.0; 20 * FRAME_SAMPLES]).expect("speech");
+        driver.lost();
+        send.send(driver).expect("worker");
+        drain(&updates);
+        assert!(shutdown.load(Ordering::SeqCst));
+    }
+}
+
+#[test]
+fn stalled_owner_has_room_for_every_gap_and_the_end() {
+    use crate::listen::{Observation, WordObservation};
+
+    let (started, wake) = mpsc::sync_channel(1);
+    let (release, blocked) = mpsc::sync_channel(1);
+    let resets = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&resets);
+    let listener = speech().with_observer(move |_, event| match event {
+        Observation::RecordingStarted { id } => {
+            started.send(id).expect("wake");
+            blocked
+                .recv_timeout(Duration::from_secs(5))
+                .expect("release");
+        }
+        Observation::Words(WordObservation::Reset) => {
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+        _ => {}
+    });
+    let (mut driver, updates) = driver(listener, |job| job.failed());
+    driver.push(&[0.0; FRAME_SAMPLES]).expect("wake");
+    let id = wake.recv_timeout(Duration::from_secs(5)).expect("id");
+    for _ in 0..MAILBOX {
+        driver.cancel(id);
+    }
+    let chunks = AUDIO_BUDGET / MIN_CHARGE;
+    driver.lost();
+    for _ in 0..chunks {
+        driver.push(&[0.0]).expect("one sample");
+        driver.lost();
+        driver.lost();
+    }
+    for _ in 0..MAILBOX {
+        assert_eq!(driver.push(&[0.0]), Err(PushError::Overflow));
+        driver.lost();
+    }
+    for _ in 0..MAILBOX {
+        driver.end_of_input();
+    }
+    release.send(()).expect("owner");
+    let all = drain(&updates);
+    // The cancel does not wait behind the queued audio and losses.
+    assert!(
+        matches!(all.get(1), Some(Update::Abandoned { id: gone, reason: Dropped::Cancelled }) if *gone == id),
+        "{all:?}"
+    );
+    driver.join();
+    // One leading loss, one per accepted chunk and the end of input.
+    assert_eq!(resets.load(Ordering::SeqCst), chunks + 2);
 }

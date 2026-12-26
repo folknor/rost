@@ -10,9 +10,12 @@ Paths in the table are relative to `crates/roest-whisper/src`.
 |---|---|---|
 | Fallback quality thresholds | Average log probability -1.0, no-speech probability 0.6, tail entropy 2.4 nats | `options.rs` and `options/thresholds.rs`, `Thresholds::default` |
 | Fallback temperatures | 0.2, 0.4, 0.6, 0.8, 1.0 | `options.rs`, `DEFAULT_FALLBACK_TEMPERATURES` |
-| Beam width and fallback batch capacity | 8 each. Longer temperature ladders span multiple batches | `options.rs`, `BeamWidth::MAX` and `FALLBACK_BATCH_CAP` |
+| Beam width and fallback batch | 8 each, independent of each other: a wider beam never starts more retries together. Longer temperature ladders span multiple batches | `options.rs`, `BeamWidth::MAX` and `FALLBACK_BATCH_CAP` |
+| Memory for a model's weights | 8 GiB on 64-bit systems, just under 2 GiB on 32-bit ones, checked against the sizes in the header. Counted as if every weight were expanded to `f32`, whatever the file or `WeightFormat` says, plus what packing the largest stack needs | `loader/plan.rs`, `LIMIT` |
+| Kernel schedule | Blocks, tiles and tasks that can change without changing a bit of any result | `kernels/schedule.rs`, `Schedule::DEFAULT` |
+| Attention rounding | Position tiles of 64 in a window, and three pieces beyond 256 positions of text. These are part of how a result is rounded | `kernels/attention/encoder.rs`, `POSITIONS`, and `kernels/attention/decoder.rs`, `PIECES` and `WHOLE` |
 | Search repetition | Last 32 tokens, repeated phrases up to 8 tokens | `decoding/search.rs`, `TAIL` and `LONGEST_PHRASE` |
-| Latest first timestamp | 50 encoder positions (1 s) | `token_model/scoring/rules.rs`, `LATEST_FIRST_STEP` |
+| Latest first timestamp | 50 encoder positions (1 s) | `token_model/scoring/rules.rs`, `LATEST_FIRST` |
 | Minimum window | 10 frames or fewer produce no text | `token_model/window.rs`, `TOO_SHORT` |
 | Draft verification | Up to 32 candidate tokens per pass | `decoding/draft.rs`, `DRAFT_TOKENS` |
 | Omission recovery | Enabled by default. The selection constants and their rationale are in [Omissions](whisper-omissions.md) | `options.rs`, `Timing::Recover`, and `engine/recovery.rs` |

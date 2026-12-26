@@ -265,4 +265,17 @@ mod tests {
         };
         assert_eq!(policy, policy::Policy::default());
     }
+
+    /// The engine's own default is greedy, so its readme shows a width, which should be the one
+    /// that dictation uses.
+    #[test]
+    fn the_engine_readme_shows_the_dictation_beam() {
+        let readme = include_str!("../../roest-whisper/README.md");
+        let width = readme
+            .split_once("BeamWidth::try_from(")
+            .and_then(|(_, rest)| rest.split_once(')'))
+            .expect("the beam in the example")
+            .0;
+        assert_eq!(width, policy::DEFAULT_BEAM.to_string());
+    }
 }

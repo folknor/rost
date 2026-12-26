@@ -52,13 +52,6 @@ length 3 is spelled there and in `R/vad/policy/cut.rs`. 28 s is repeated in read
 Give a resolved policy with units, rounding and separate defaults for previews. *Hold it with* const assertions on the orderings,
 tests one frame each side, and a fallible constructor for overrides.
 
-## HYG-003 - 320 ms and other equal times that mean different things
-
-Live, always-on, program. `MIN_WORD_GAP` accepts exactly ten quiet frames, `MAX_GAP` in `R/vad/policy/attempt.rs` resets on the eleventh, and
-the preview lead-in is only padding. `FAULT_LIMIT` and the silence default are both 62 frames. `R/vad/policy/clip.rs` pads 300 ms, and
-`B/windows.rs` rolls 256 ms. Name them apart and share only what must agree. *Hold it with* one table test at 9, 10 and 11, and 61 to 63. No lint can
-say which should be equal.
-
 ## HYG-004 - Nobody can list the tunables
 
 All scopes. `reference/tunables.md` and `reference/whisper-tunables.md` are the index, but leave out:
@@ -71,39 +64,9 @@ All scopes. `reference/tunables.md` and `reference/whisper-tunables.md` are the 
 - Program: diagnostic window, probe cutoffs, synthetic probe, playback limits, fallback screen width.
 - Bench: anything beyond `bench.toml`. Experiments in `B/cli.rs`, `B/score/run.rs` and `B/windows.rs` have no list.
 
-The tables also have a wrong name, `LATEST_FIRST_STEP`, already filed, and `reference/tunables.md` points to `cli/stt.rs` for the gap mark, which
-is set in `crates/roest-dictation/src/stt.rs`. Separate format facts, resource limits and quality choices.
+The kernel schedule, the loader's budget and the microphone retry have since been added. Separate format facts, resource limits and quality choices.
 *Hold it with* a test that compares names and values in the tables to the code, or generates them. No check can tell whether a new literal is a
 policy or a rationale still holds.
-
-## HYG-005 - Panel, group, line and lane sizes in the kernels
-
-Encoder, decoder step, threads. `LANES` 8, `LINE` 16, `PANEL` as another name for `LINE`, and `GROUP` 8 are used for vector width, cache rows, q5
-groups and beam history. `beams.rs` counts `PANEL`, attention counts `LINE`, `TextCache::panel` reserves `LINE` even for scalar, and
-`tiles.rs` checks its 1024 against `PANEL` where it needs `GROUP` and `LANES`. Alignment 64 is spelled in `buffer.rs`, in the pool's signal and in a
-test, for different reasons. The fused output strip works only while `STRIP` equals one 32-value block: 64 would pass today's assertion and
-break it. *Hold it with* distinct names, a common cut derived from both products, and equality assertions where exactly one block is
-assumed. Alignment attributes must stay literal, so assert them.
-
-## HYG-006 - Tile, depth and task sizes
-
-Encoder, decoder step, threads. `POSITIONS` 48 and `LINEAR_BLOCK` 48, `BLOCKS` 16 and `INTEGER_DEPTH` 32, `FLOAT_DEPTH` 256, `QUERIES` 24 and
-`ATTENTION_BLOCK` 24, encoder `POSITIONS` 64 and `TOGETHER` of four lines, `PRODUCT_BLOCK` 12 and `SERIAL` 12, `FEWEST` 4, `TASK` 256. Equal numbers
-have different reasons and need not move together. Some change rounding: the 64-position tile, and `WHOLE` 256 with `PIECES` 3, chosen for
-six cores and now part of the answer. The rest is scheduling, which the comments do not say at each site. Nested loops choose their
-own thresholds. Several checks accept zero.
-
-Put schedule sizes in one typed plan, apart from numerical ones, so tests can vary them. Tests that spell 65, 257, 53, 101 and 1500 can
-stop crossing the boundary after a change: generate neighbors from the constants. *Hold it with* nonzero and divisibility assertions, and bit
-comparisons across schedules. No check proves a size fits a cache.
-
-## HYG-007 - Two limits of eight, and five with several meanings
-
-Decoder step, search, threads, files. `BeamWidth::MAX` and `FALLBACK_BATCH_CAP` in `W/options.rs` are both 8. `Plan::new` takes the larger of beam and batch, and
-`Session::next` schedules by it, so raising only the beam limit silently raises the retry batch. Keep allocated rows and scheduling width
-apart, and test unequal limits. The beam default 5 lives in `R/transcribe/policy.rs`, and is repeated on purpose in `bench.toml` and shown in readmes.
-`PACKED_INPUTS` 5 and the five-query path in `score_keys` are separate speed choices. *Hold it with* the existing CLI test, extended to
-readme examples, and a test that the default still uses the fast path if that is wanted.
 
 ## HYG-008 - Instruction sets are listed by hand in several places
 
@@ -114,16 +77,6 @@ leave detection and tests blind. Helpers in `K/simd/x86.rs` take no proof value 
 Level names are lowercase in `W/cpu.rs`, historical capitals in `B/report.rs`, and matched as log text by `.github/transcribe.sh`. Each workflow sets
 `ROST_TEST_KERNEL_LEVEL`, and three repeat the value as a script argument. Without the variable the check is off. *Hold it with* one macro that
 generates checks and attributes, one workflow value for both uses, and a rule keeping both mechanisms in their files.
-
-## HYG-009 - The q5_0 and half-float layouts are written out several times
-
-Encoder, files. 32 weights, 22 bytes, nibble masks, offset 16 and the quad order are in `K/q5_0.rs`, `K/matrix.rs` and `K/micro/integers.rs`, with
-shapes repeated in `K/simd/x86.rs`. Finite scales are checked by widening in the loader and by bit mask in `matrix.rs`. Half to float is implemented in
-`q5_0.rs` and again for vectors, only for finite values. bf16 word order is in `K/buffer.rs` and `x86.rs`. 127 and the scale rule are in the scalar and
-vector quantizers. The safe integer range depends on all of them.
-
-Share one checked block view and range constants, and keep specialized masks and independent test fixtures. *Hold it with* const assertions on the
-bounds, one-hot bit tests through both products, and all half values against an independent table.
 
 ## HYG-010 - Model geometry spelled where it is used
 
@@ -153,44 +106,10 @@ own ending gets two. `Prompt::new` trims a raw text, and `prompt` in `W/decoding
 has no final period. The readme's account of a list that does not fit is not what the refusal does. The limit is checked only after the whole text
 is tokenized. Expose one tested conversion, and bound the bytes first. *Hold it with* a test on the resulting tokens for each entry point.
 
-## HYG-014 - Model files: names, places, versions and hashes
-
-Always-on, program, files, tooling, encoder, search. The names and layout are in `config.toml`, `A/config.rs`, `R/wake/front_end.rs`, R and W test helpers, `B/transcribe.rs`,
-`bench.toml`, three Lua tests, `.github/actions/download/action.yml`, the notices and the readmes. The library examples use other folders. CI pins
-revisions and SHA-256, the bench pins xxhash with the source only in a comment, medium has no source, and the program readme downloads from a moving
-`main` with no checksum. An installed model can thus differ from the tested one.
-
-The install text says four files and downloads five. `wget -O` can truncate a good model on failure, `-P` can leave the old one in use, and it always
-installs under `~/.config` even when `XDG_CONFIG_HOME` is elsewhere. The download action writes the final path before checking it, and treats any
-switch but exactly `true` as false.
-
-Keep one manifest with role, revision, size and hashes, and generate or check the rest against it. Download to a staging folder and publish a complete
-set. *Hold it with* a consistency test. It cannot prove that the source stays available.
-
-## HYG-017 - Home, config and cookie lookup
-
-Always-on, program, files, live, tooling. `A/config.rs` takes an absolute `XDG_CONFIG_HOME`, else `HOME/.config`, then the current folder only if nothing is there.
-`A/pulse/discover.rs` accepts relative values and tries `HOME` even with XDG set. Help leaves out XDG, and the documents say less than the rule. A run from a
-checkout can use the installed config without saying so, and one from another folder can pick up a stray one. Relative dump and WAV paths follow the
-current folder, model paths the config, and words `models_dir`.
-
-Cookies, sockets, machine ID and environment are read again at each open and each sound. Errors on implied cookies vanish and a zero cookie is sent.
-Relative or empty sockets are allowed, candidates repeat, and the system server can be chosen when the user's is missing.
-
-Resolve once at startup into typed, validated paths, say which source won, and reread only cookie contents. Keep the product's rule and Pulse's
-compatibility rule apart, by name. *Hold it with* a pure resolver and a table test, and a text rule on who may call `env::var`.
-
-## HYG-022 - The gap mark, spaces and what counts as text
-
-Live, program, tooling. The library now says where gaps are, and each program chooses its mark. The one-space rule is in `R/transcribe/text.rs` and again
-in `A/live_test.rs`. The main command and one probe type nothing when every piece failed, two others print marks. Define one result with text, deliverability and failures. *Hold it with* one test of empty, mixed and
-all-failed through every command.
-
 ## HYG-023 - The same line is written in several places
 
-Always-on, program, live. Phrases for forced cuts are in the probe and live-test, and the listener also warns about the same cut. Fault text is repeated in
-`R/listen/outcome.rs`. "Loaded WAV" differs between commands. The driver setup in the main command and live-test is written twice. Use one renderer that
-knows the state. *Hold it with* event sequence tests with overlapping dictations.
+Always-on, program, live. The shared lines now have one owner. What remains is a test: no test runs a whole sequence of events with overlapping dictations through the
+commands and checks what is shown.
 
 # Output, logging and errors
 
@@ -205,12 +124,6 @@ chosen. Whole `WindowReport`s are dumped in one line.
 Define levels by effect, log allowed fields, and summarize repeats with a count and recovery. *Hold it with* captured-log tests for sequences.
 Whether a line is useful needs a person.
 
-## HYG-026 - Probes and diagnostics keep their own numbers
-
-Always-on, program, files, tooling. VAD prints above a bare 0.05 whatever the configured threshold, wake above a named 0.01. The synthetic probe says 30 in two
-places while `AGENTS.md` says three frames, and turns a missing result into zero. Its results go to the log, the rest to stdout. Times are
-frame start, embedding end or relative to the recording, unlabeled. Word scores and failures now have one accumulator. *Hold it with* snapshots of probe output with logging off.
-
 ## HYG-028 - The reason for a failure is lost on the way
 
 Decoder step, encoder, search, live, threads, files, tooling. `Split::settle` turns every error but cancel into `DecodeFailed`. Score errors say window, depth and row, but not
@@ -218,11 +131,6 @@ operation, temperature or that rows were renumbered. A preview error becomes `No
 discards. Bench errors leave out the pass. In `Owner::schedule` and the typing handoff, a failed send is ignored.
 
 Carry a small typed cause with stage, half and attempt, without text. *Hold it with* an exhaustive match on error kinds and tests of a failure in each half.
-
-## HYG-029 - Errors print in different ways
-
-Files, always-on, program. `roest::diagnostic` now owns chains, paths and foreign names. What remains: `SetupError::source` in the sound code skips the type of the first cause, and
-the engine's errors may still print names from a model file raw and without a length limit.
 
 ## HYG-030 - Panics on input a caller controls
 
@@ -232,26 +140,6 @@ expose only prepared operations. *Hold it with* negative tests through the publi
 
 # Policies made up at each site
 
-## HYG-032 - How much of a file is read before it is refused
-
-Files, always-on, program, live, tooling, encoder. `roest::input::read` now bounds every file but two kinds. The engine's model loader indexes any number of extra tensors, starts
-workers before finding a tensor missing, and caps each dimension alone, so valid sizes can still need many gigabytes. A wake sound that is a pipe can block.
-
-Give the loader a table of required tensors from the header, and a byte plan with fallible reservation. *Hold it with* fake sources and a small injected budget. The engine must keep
-its own reader, having no dependencies.
-
-## HYG-034 - Time limits against the sound server
-
-Always-on, program. `SERVER_LIMIT` is five seconds per phase, not in all: opening a named microphone can take about 15 s before the first-audio wait, and a
-sound about 20 s plus its length. Discovery is outside all of it. Buffered data is taken before the clock is checked, and expiry is strict in
-one place and not in another. Pass one deadline down with named parts. *Hold it with* a fake clock and slow but successful phases.
-
-## HYG-035 - Four ways to try again
-
-Always-on, program. Startup fails once, a loss reopens at once and then every two seconds forever, a sound waits for the next wake word, and a hardware test tries each 500 ms
-with no end. `same_cause` groups unlike failures and repeats unknown ones. A permanent setting error is treated as a passing one.
-Use one recovery state machine with backoff until sound has lasted. *Hold it with* flapping and permanent failure sequences.
-
 ## HYG-037 - A bad sample means something different at each stage
 
 Always-on, live, files, search, program. Capture takes any value. Wake refuses nonfinite chunks and clips the rest, VAD accepts up to 100 and resets, the spectrogram turns
@@ -260,12 +148,10 @@ clips for wake, is a fault for VAD and reaches Whisper, and a replay hears ordin
 Check once at capture and at the public entrance, with a stated headroom. *Hold it with* a type for checked audio and one table of values through every
 consumer.
 
-## HYG-038 - Reading a file through the driver is written five times
+## HYG-038 - What reading a file through the driver does not say
 
-Live, search, tooling, program, files. `A/stt.rs` and `B/score/run.rs` feed and read at once, `B/windows.rs` and the readme feed first. Chunks are a detector frame, a
-second or everything. Faults in speech detection are dropped without a word in whole-file mode, and a stream already used is not reset. `feed` polls
-each millisecond and does not say how much it took. Offer one runner in the library that feeds, reads, stops and joins. *Hold it with* tests of long,
-empty and failing input, and by removing the copies.
+Live, search, tooling, program, files. `Dictation::run` is now the one runner, and `B/live/clock.rs` keeps its own loop because it keeps time. What remains: faults in speech
+detection are dropped without a word in whole-file mode, and `feed` polls each millisecond and does not say how much it took.
 
 # What the code should have been handed
 
@@ -324,18 +210,7 @@ Live, always-on, program, threads. The program now has one stop handle that sets
 driver's drop, its owner and a panicking worker, and setting it wakes nobody. Sharing it between drivers lets one stop the other. Separate the reason from a stop handle that
 wakes. *Hold it with* a type whose only operation sets and wakes.
 
-## HYG-049 - Detectors and numbers carry over between sessions
-
-Always-on, live. A `Listener` accepts detectors that have already heard audio, but starts its clock at zero. Dictation numbers restart at one for each listener, so one driver's number can cancel
-in another. Require a fresh session or an explicit continuation, and scope the number to its driver.
-*Hold it with* types and a test with two drivers.
-
 # Growth and memory
-
-## HYG-050 - Queues without a limit
-
-Live. What remains is the driver's mailbox: lost, cancel and end messages are not counted, nor are many one-sample pushes. (Kept audio and unread updates are in
-`notes/performance.md`.) Bound them, and join repeated losses. *Hold it with* a text rule on unbounded channels.
 
 # Personal data
 
@@ -344,15 +219,6 @@ Live. What remains is the driver's mailbox: lost, cancel and end messages are no
 All scopes but tooling. `Transcript`, `Segment`, `Update`, `Snapshot`, `FinalText`, `Prompt`, `Policy`, `SttConfig`, drafts, token lists, caches, audio buffers and sound messages derive `Debug`.
 Nobody logs them today: ordinary logs have counts and lengths only. One new field in `WindowReport` would change that. Dropping memory does not erase it.
 Redact `Debug` and log allowed fields. *Hold it with* a marker text through success, failure and cancel, searched for in all output.
-
-## HYG-054 - Bench and probes print what was said
-
-Tooling, search, live, program, threads, files. Printing text is now a choice, and the bench config warns that brokkr stores a prompt in the clear. What remains: equal digests in
-stored records still link equal texts, which nothing says.
-
-## HYG-055 - Names, paths and devices in the log
-
-Always-on, program, files. Every device is listed when none matches, and model, config, cookie and socket paths are logged on success. They can show user names and hardware. Names are now escaped and shortened.
 
 # Code nobody needs
 
@@ -409,13 +275,6 @@ uses the real dequantizer and spectrogram, though it says it shares nothing. `as
 kernels run mostly on the best level found. `Box::leak` keeps each test decoder. Six of 25 bench kernels are run by the test named "every kernel". Share the
 stream, keep oracles independent, and run each level. *Hold it with* golden bits and tests over all variants.
 
-## HYG-065 - The benchmark measures other things than the program
-
-Tooling, threads, live, encoder, search. Reports now name the mode, and the live bench can run without previews, as røst does. What remains: fixed contexts skip the pause planning,
-`encode` prepares only the beam's rows, and comparisons across commits can carry the working tree's version over old work.
-
 ## HYG-068 - Rules that miss part of what they protect
 
-Tooling, files, live. Dependency rules see direct edges of three crates, not what those bring. A new crate can lack lints and rules. Feature names are repeated in the manifest, `lib.rs`, readme and
-Linux workflow, which compiles each alone and builds its docs, but runs no tests. Packages leave out test fixtures, so an unpacked test build fails, and only the program turns off automatic targets. Check the
-resolved tree, each feature's docs and tests, and archive contents. *Hold it with* exactly those checks.
+Tooling, files, live. What remains: the published program leaves out the test sounds, so its unpacked tests compile, but the test of sound formats would fail if run.

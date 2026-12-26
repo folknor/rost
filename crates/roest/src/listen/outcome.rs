@@ -2,25 +2,46 @@ use std::fmt;
 use std::num::NonZeroU64;
 
 /// Assigned in order by one listener, starting at one.
+/// Equality includes the listener session. Display and get give the local number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct DictationId(NonZeroU64);
+pub struct DictationId {
+    session: usize,
+    number: NonZeroU64,
+}
 
 impl DictationId {
     #[cfg(feature = "live")]
-    pub(super) fn next(previous: Option<Self>) -> Self {
-        Self(previous.map_or(NonZeroU64::MIN, |id| {
-            id.0.checked_add(1).expect("dictation count")
-        }))
+    pub(super) fn first() -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Global since it only hands out identities, to drivers that know
+        // nothing of each other. No state of a dictation belongs here.
+        static NEXT_SESSION: AtomicUsize = AtomicUsize::new(0);
+        let session = NEXT_SESSION
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .expect("listener count");
+        Self {
+            session,
+            number: NonZeroU64::MIN,
+        }
+    }
+
+    #[cfg(feature = "live")]
+    pub(super) fn next(self) -> Self {
+        Self {
+            session: self.session,
+            number: self.number.checked_add(1).expect("dictation count"),
+        }
     }
 
     pub fn get(self) -> u64 {
-        self.0.get()
+        self.number.get()
     }
 }
 
 impl fmt::Display for DictationId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+        self.number.fmt(f)
     }
 }
 
@@ -42,6 +63,9 @@ impl fmt::Display for Lost {
     }
 }
 
+/// The same fault whether the recording is kept or dropped.
+const VAD_FAULT: &str = "the VAD keeps failing";
+
 /// Why recording stopped and the text is being finalized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kept {
@@ -61,7 +85,7 @@ impl fmt::Display for Kept {
             Self::Silence => "silence",
             Self::Limit => "it reached the maximum length",
             Self::SubmitWord { .. } => "submit word",
-            Self::VadFault => "the VAD keeps failing",
+            Self::VadFault => VAD_FAULT,
             Self::AudioLost(reason) => return reason.fmt(f),
         })
     }
@@ -87,7 +111,7 @@ impl fmt::Display for Dropped {
         f.write_str(match self {
             Self::CancelWord => "cancel word",
             Self::NoSpeech => "no speech",
-            Self::VadFault => "the VAD keeps failing",
+            Self::VadFault => VAD_FAULT,
             Self::AudioLost(reason) => return reason.fmt(f),
             Self::Cancelled => "cancelled",
             Self::ConsumerLag => "the updates were not read",

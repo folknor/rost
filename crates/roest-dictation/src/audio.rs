@@ -1,8 +1,6 @@
 use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError};
 use roest::vad::FrameBuffer;
-use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,8 +13,11 @@ use crate::devices::{self, OpenError};
 use crate::pulse::{self, Connection, Device, Direction, Recording, Target};
 
 mod dump;
+mod open;
+mod recovery;
 use dump::WavDump;
 pub(crate) use dump::check_dump_name;
+pub(crate) use recovery::Recovery;
 
 #[derive(Clone, Debug)]
 pub(crate) enum AudioError {
@@ -33,7 +34,11 @@ impl std::fmt::Display for AudioError {
         match self {
             Self::NotOpen => f.write_str("The microphone is not open"),
             Self::Open(error) => std::fmt::Display::fmt(error, f),
-            Self::Lost(error) => std::fmt::Display::fmt(error, f),
+            // The cause itself is the source, so that its type stays in the chain.
+            Self::Lost(_) if f.alternate() => {
+                write!(f, "{}", roest::diagnostic::chain(self))
+            }
+            Self::Lost(_) => f.write_str("The microphone was interrupted"),
             Self::TimedOut(timeout) => write!(f, "No complete audio frame for {timeout:?}"),
             Self::TooSlow => {
                 f.write_str("røst could not keep up with the microphone, so audio was lost")
@@ -47,7 +52,10 @@ impl std::error::Error for AudioError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Open(error) => error.source(),
-            Self::Lost(error) => error.as_ref().source(),
+            Self::Lost(error) => {
+                let cause: &anyhow::Error = error;
+                Some(cause.as_ref())
+            }
             _ => None,
         }
     }
@@ -100,6 +108,7 @@ pub struct AudioStream {
 impl AudioStream {
     /// Open the configured microphone once and report startup failures to the caller.
     /// After capture starts, callers decide how to recover from interruptions.
+    /// Signals still exit immediately at startup. Recovery uses the live stop flag.
     pub fn start(input: DeviceChoice) -> Result<Self, OpenError> {
         let mut stream = Self {
             input,
@@ -107,7 +116,7 @@ impl AudioStream {
             device: Target::Default,
             dump: None,
         };
-        stream.reopen()?;
+        stream.reopen(&AtomicBool::new(false))?;
         Ok(stream)
     }
 
@@ -134,14 +143,14 @@ impl AudioStream {
     }
 
     /// Close the microphone and open it again.
-    pub fn reopen(&mut self) -> Result<(), OpenError> {
+    fn reopen(&mut self, shutdown: &AtomicBool) -> Result<(), OpenError> {
         // First, since a device may refuse to be opened twice.
         drop(std::mem::replace(
             &mut self.capture,
             Err(AudioError::NotOpen),
         ));
         let previous = self.device.name();
-        let opened = Capture::start(&self.input, previous);
+        let opened = Capture::start(self.input.clone(), previous.cloned(), shutdown);
         match opened {
             Ok((capture, device)) => {
                 if previous != Some(&device.name) {
@@ -174,8 +183,8 @@ struct Capture {
     receiver: Receiver<Vec<f32>>,
     /// After joining, repeated reads report the same interruption.
     ended: Option<AudioError>,
-    /// The thread's own socket. Shutting it down ends the thread.
-    socket: UnixStream,
+    /// Shared with the capture thread from setup through the final read.
+    socket: Arc<pulse::Interrupt>,
     /// The last partial frame has its own storage even when the queue is full.
     thread: Option<JoinHandle<(Vec<f32>, AudioError)>>,
 }
@@ -183,58 +192,12 @@ struct Capture {
 impl Drop for Capture {
     fn drop(&mut self) {
         // Fails only if the connection is already gone, which also ends it.
-        self.socket.shutdown(Shutdown::Both).ok();
+        self.socket.stop();
         drop(self.join());
     }
 }
 
 impl Capture {
-    fn start(
-        input: &DeviceChoice,
-        previous: Option<&pulse::DeviceName>,
-    ) -> Result<(Self, Device), OpenError> {
-        let mut connection = Connection::open()?;
-        let source = devices::choose(&mut connection, Direction::Capture, input, previous)?;
-        Self::read(connection, &source, CaptureTiming::DEFAULT, capture_time)
-            .map_err(OpenError::from)
-    }
-
-    /// Start recording and read until interrupted.
-    fn read(
-        connection: Connection,
-        source: &Target,
-        timing: CaptureTiming,
-        clock: impl Fn() -> Result<CaptureTime> + Send + 'static,
-    ) -> Result<(Self, Device), pulse::SetupError> {
-        // Fail startup here if the host lacks the capture clock. The baseline
-        // must also precede any audio queued before the uncork reply.
-        let baseline = clock()?;
-        let (mut recording, device) = connection
-            .record(source)
-            .map_err(|e| e.context("Failed to open the microphone"))?;
-        let socket = recording.socket()?;
-        let (sender, receiver) = crossbeam_channel::bounded(CHANNEL_CHUNKS);
-        let main = std::thread::current();
-        let thread = std::thread::Builder::new()
-            .name("audio-capture".into())
-            .spawn(move || {
-                let end = read_audio(&mut recording, &sender, &main, timing, baseline, clock);
-                drop(sender);
-                main.unpark();
-                end
-            })
-            .context("Failed to spawn the audio capture thread")?;
-        Ok((
-            Self {
-                receiver,
-                ended: None,
-                socket,
-                thread: Some(thread),
-            },
-            device,
-        ))
-    }
-
     fn join(&mut self) -> Option<(Vec<f32>, AudioError)> {
         self.thread
             .take()?
@@ -248,7 +211,7 @@ impl Capture {
     fn recv(&mut self, shutdown: &AtomicBool) -> Result<Vec<f32>, AudioError> {
         loop {
             if shutdown.load(Ordering::SeqCst) {
-                self.socket.shutdown(Shutdown::Both).ok();
+                self.socket.stop();
                 return Err(AudioError::Ended);
             }
             match self.receiver.try_recv() {
@@ -350,7 +313,7 @@ impl Watchdog {
     }
 
     fn expired(&self, now: Duration) -> bool {
-        now > self.capture || Instant::now() > self.socket
+        now >= self.capture || Instant::now() >= self.socket
     }
 }
 

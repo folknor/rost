@@ -99,10 +99,7 @@ fn compare(c: &Compute, size: usize) {
                             let has = |token| got.best.iter().any(|&(_, id)| id == token);
                             assert_eq!(has(1023), !suppress);
                             assert!(has(special.end_of_text));
-                            assert_eq!(
-                                has(special.timestamp_begin + 1086),
-                                rank.progress.finished.is_some()
-                            );
+                            assert!(has(special.timestamp_begin + 1086));
                             assert!(!has(special.timestamp_begin + 1500));
                         }
                     }

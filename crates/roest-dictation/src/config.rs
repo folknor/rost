@@ -29,6 +29,17 @@ pub(crate) struct ListenConfig<'a> {
     pub words: &'a WordsConfig,
 }
 
+fn installed_config(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let absolute = |name| {
+        env(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    absolute("XDG_CONFIG_HOME")
+        .or_else(|| absolute("HOME").map(|home| home.join(".config")))
+        .map(|dir| dir.join("rost/config.toml"))
+}
+
 impl Config {
     /// Check that the sections this command needs are there. The program's readme
     /// has the same table, and a test compares the two.
@@ -59,13 +70,10 @@ impl Config {
     }
 
     pub fn load(explicit: Option<&Path>) -> Result<Self> {
-        let xdg = crate::env::var("XDG_CONFIG_HOME").map(PathBuf::from);
-        let home = crate::env::var("HOME").map(PathBuf::from);
-        let installed = xdg.filter(|path| path.is_absolute()).or_else(|| {
-            home.filter(|path| path.is_absolute())
-                .map(|path| path.join(".config"))
-        });
-        let installed = installed.map(|path| path.join("rost/config.toml"));
+        let installed = match explicit {
+            Some(_) => None,
+            None => installed_config(crate::env::var),
+        };
         let (file, contents) = Self::read(explicit, installed.as_deref())?;
         let mut config: Self = toml::from_str(&contents)
             .map_err(|error| config_error(&contents, error))
@@ -89,7 +97,8 @@ impl Config {
         }
         // Keep an optional VAD section for commands that require the user to supply it.
         config.default_vad.resolve(base);
-        tracing::debug!(path = %diagnostic::path(&file), "Loaded configuration");
+        // The local log identifies the config and its model base when several installs coexist.
+        tracing::info!(path = %diagnostic::path(&file), "Loaded configuration");
         Ok(config)
     }
 
@@ -421,15 +430,37 @@ mod tests {
             .context("VAD example")?
             .1;
         let example = example.split_once("```").context("end of example")?.0;
-        let shipped: Config = toml::from_str(include_str!("../../../config.toml"))?;
-        let documented: VadConfig = toml::from_str(example)?;
-        for vad in [shipped.vad()?, &documented] {
+        let mut configs = vec![toml::from_str::<VadConfig>(example)?];
+        // The published crate has no config.toml beside it, and its tests must still build. In the
+        // repository, which brokkr.toml marks, the file has to be there.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        if root.join("brokkr.toml").exists() {
+            let shipped = std::fs::read_to_string(root.join("config.toml"))?;
+            let shipped: Config = toml::from_str(&shipped)?;
+            configs.push(shipped.vad.context("[vad] in config.toml")?);
+        }
+        for vad in configs {
             let policy = vad.endpoint().effective();
             assert_eq!(policy.min_speech.as_millis(), 224);
             assert_eq!(policy.silence.as_millis(), 1984);
             assert_eq!(policy.no_speech_timeout.as_millis(), 4992);
             assert_eq!(policy.max.as_millis(), 300000);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn the_guide_shows_the_default_language_and_beam() -> Result<()> {
+        let example = include_str!("../README.md")
+            .split("```toml\n")
+            .find(|block| block.starts_with("[stt]\n"))
+            .context("STT example")?;
+        let example = example.split_once("```").context("end of example")?.0;
+        assert!(example.contains("beam_size ="), "{example}");
+        let config: Config = toml::from_str(example)?;
+        let documented = config.stt()?;
+        assert_eq!(documented.beam_size, policy::DEFAULT_BEAM);
+        assert_eq!(documented.language, policy::LANGUAGE);
         Ok(())
     }
 
@@ -524,6 +555,22 @@ mod tests {
             }
         );
         Ok(())
+    }
+
+    #[test]
+    fn installed_config_uses_one_absolute_root() {
+        for (xdg, home, expected) in [
+            ("/x", "/h", Some("/x/rost/config.toml")),
+            ("relative", "/h", Some("/h/.config/rost/config.toml")),
+            ("", "relative", None),
+        ] {
+            let path = installed_config(|name| match name {
+                "XDG_CONFIG_HOME" => Some(xdg.into()),
+                "HOME" => Some(home.into()),
+                _ => None,
+            });
+            assert_eq!(path.as_deref(), expected.map(Path::new));
+        }
     }
 
     #[test]

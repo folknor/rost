@@ -1,15 +1,12 @@
-use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use anyhow::ensure;
 use tracing::{debug, info, warn};
 
 use super::clip::SoundClip;
 use crate::config::DeviceChoice;
 use crate::devices;
-use crate::pulse::{Connection, Direction, Target};
+use crate::pulse::{Connection, Direction, Interrupt, Target};
 
 /// Plays a clip on the configured speaker.
 ///
@@ -21,28 +18,7 @@ pub struct AudioPlayer {
     output: DeviceChoice,
     /// The last sound, which may be playing still.
     thread: Option<JoinHandle<Target>>,
-    stop: Arc<Mutex<PlaybackStop>>,
-}
-
-#[derive(Default)]
-struct PlaybackStop {
-    stopping: bool,
-    socket: Option<UnixStream>,
-}
-
-impl PlaybackStop {
-    fn finish(stop: &Mutex<Self>, report: impl FnOnce()) {
-        let stopping = {
-            let mut state = stop
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.socket = None;
-            state.stopping
-        };
-        if !stopping {
-            report();
-        }
-    }
+    stop: Arc<Interrupt>,
 }
 
 impl AudioPlayer {
@@ -57,6 +33,9 @@ impl AudioPlayer {
         }
     }
 
+    /// A wake sound belongs to this wake only. Retrying it on a timer would
+    /// play a stale cue during dictation. The next wake tries independently.
+    ///
     /// Play the clip without waiting for it. Does nothing if the last one is
     /// not over yet.
     pub fn play(&mut self) {
@@ -79,19 +58,18 @@ impl AudioPlayer {
             .spawn(move || {
                 let mut selected = None;
                 let mut routed_sink = None;
-                let result = Connection::open_with(|socket| {
-                    let mut stop = stop
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    ensure!(!stop.stopping, "Playback stopped");
-                    stop.socket = Some(socket.try_clone()?);
-                    Ok(())
-                })
-                .and_then(|mut connection| {
-                    let sink = devices::choose(&mut connection, Direction::Playback, &output, previous.name())?;
-                    connection.play(selected.insert(sink), &audio, rate, &mut routed_sink)
-                });
-                PlaybackStop::finish(&stop, || {
+                let result = Connection::open_with(|socket| stop.register(socket))
+                    .map_err(anyhow::Error::from)
+                    .and_then(|mut connection| {
+                        let sink = devices::choose(
+                            &mut connection,
+                            Direction::Playback,
+                            &output,
+                            previous.name(),
+                        )?;
+                        connection.play(selected.insert(sink), &audio, rate, &mut routed_sink)
+                    });
+                stop.finish(|| {
                     let Err(e) = result else { return };
                     if let Some(sink) = routed_sink.map(Target::Named).as_ref().or(selected.as_ref()) {
                         warn!(%sink, error = %format_args!("{e:#}"), "Could not play the sound");
@@ -112,14 +90,7 @@ impl AudioPlayer {
 
 impl Drop for AudioPlayer {
     fn drop(&mut self) {
-        let mut stop = self
-            .stop
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        stop.stopping = true;
-        if let Some(socket) = stop.socket.take() {
-            socket.shutdown(Shutdown::Both).ok();
-        }
+        self.stop.stop();
         // Detach on drop. Even connection setup can block in a log writer.
         // The worker owns its data and stopping prevents socket registration.
     }
@@ -143,7 +114,7 @@ mod tests {
         let (entered, writing) = std::sync::mpsc::sync_channel(1);
         let (release, blocked) = std::sync::mpsc::sync_channel(1);
         player.thread = Some(std::thread::spawn(move || {
-            PlaybackStop::finish(&stop, || {
+            stop.finish(|| {
                 entered.send(()).expect("test waiting");
                 blocked.recv().expect("release writer");
             });

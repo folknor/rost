@@ -219,7 +219,7 @@ impl Vocab {
     /// Refused if the pieces cannot be used to encode text: one is there twice, or a single byte
     /// has no piece of its own.
     pub fn new(pieces: Vec<Vec<u8>>, special: SpecialTokens) -> Result<Self, ModelError> {
-        let ids = encoder(&pieces, special).ok_or(ModelError::Vocabulary)?;
+        let ids = encoder(&pieces, special)?;
         Ok(Self::with_ids(pieces, special, ids))
     }
 
@@ -317,22 +317,32 @@ impl Vocab {
 
 /// The id of every text piece, if they are all different and every byte is one. Empty pieces are
 /// left out: multilingual models have one, where GPT-2's end token was.
-fn encoder(pieces: &[Vec<u8>], special: SpecialTokens) -> Option<HashMap<Vec<u8>, u32>> {
-    let mut ids = HashMap::with_capacity(pieces.len());
+fn encoder(
+    pieces: &[Vec<u8>],
+    special: SpecialTokens,
+) -> Result<HashMap<Vec<u8>, u32>, ModelError> {
+    let mut ids = HashMap::new();
+    ids.try_reserve(pieces.len())
+        .map_err(|_| ModelError::Allocation)?;
     for (id, piece) in special.text_ids().zip(pieces) {
         if piece.is_empty() {
             if special.placeholder(id, piece) {
                 continue;
             }
-            return None;
+            return Err(ModelError::Vocabulary);
         }
-        if ids.insert(piece.clone(), id).is_some() {
-            return None;
+        let mut key = Vec::new();
+        key.try_reserve_exact(piece.len())
+            .map_err(|_| ModelError::Allocation)?;
+        key.extend_from_slice(piece);
+        if ids.insert(key, id).is_some() {
+            return Err(ModelError::Vocabulary);
         }
     }
     (0..=u8::MAX)
         .all(|byte| ids.contains_key(&[byte][..]))
         .then_some(ids)
+        .ok_or(ModelError::Vocabulary)
 }
 
 /// Adds the tokens of one part of a text: its bytes, merged pair by pair, always the pair whose

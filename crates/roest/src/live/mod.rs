@@ -3,7 +3,8 @@
 //! [`Dictation`] is the one way in: it takes 16 kHz mono audio from a [`Source`], a listener or
 //! a whole file, and gives [`Update`]s. Every consumer runs it, the program that types as much as
 //! one that shows: while someone speaks, [`Update::Text`] gives a [`Snapshot`] in two parts, words
-//! that will not change any more and words that still may.
+//! that will not change any more and words that still may. For audio that is all there already,
+//! [`Dictation::run`] feeds and reads in one call.
 //!
 //! [`Update::Ended`] means recording has stopped. Every dictation that starts ends exactly once,
 //! with [`Update::Done`] or [`Update::Abandoned`]. `Done` gives the
@@ -11,7 +12,9 @@
 //!
 //! A driver thread panic sets [`Settings::shutdown`], abandons open dictations and closes the
 //! updates. [`Dictation::push`] returns [`PushError::Stopped`]. Joining or dropping the driver
-//! propagates the panic.
+//! from outside its threads propagates the panic. From a listener observer or [`Settings::notes`],
+//! either operation requests shutdown without waiting. These callbacks must never wait for
+//! the driver, including through [`Dictation::feed`] or [`Updates::recv`].
 //!
 //! What the final text is:
 //!

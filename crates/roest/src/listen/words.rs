@@ -18,13 +18,19 @@ pub type Heard = Roles<bool>;
 /// new state. This does not exclude a phrase spoken just before the change
 /// whose score first rises, or dips and rises again, just after it.
 pub struct WakeWords {
-    pub(super) detectors: Detectors,
+    detectors: Detectors,
     /// The standalone stream's clock. A listener takes just the detectors
     /// and supplies its own input clock.
     fed: StreamPosition,
 }
 
 impl WakeWords {
+    #[cfg(any(feature = "live", test))]
+    pub(super) fn into_fresh_detectors(mut self) -> Detectors {
+        self.detectors.reset();
+        self.detectors
+    }
+
     pub fn new(front_end: FrontEnd, words: Words) -> Self {
         Self {
             detectors: Detectors {
@@ -351,8 +357,7 @@ mod tests {
 
         // The listener reports a loss immediately. Its clock also counts
         // the partial frame fed just before the reset.
-        let mut detectors = words.detectors;
-        detectors.reset();
+        let mut detectors = words.into_fresh_detectors();
         let mut at = StreamPosition::new(123);
         let mut scores = Vec::new();
         for chunk in audio.chunks(crate::vad::FRAME_SAMPLES) {

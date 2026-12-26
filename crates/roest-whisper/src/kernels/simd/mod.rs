@@ -1,7 +1,7 @@
 //! The vector instructions, behind one trait for both instruction sets.
 
 use super::buffer::{Bf16Line, Line};
-use super::q5_0::F16;
+use super::q5_0::{BLOCK, F16, QUAD};
 
 /// Floats in one vector.
 pub(super) const LANES: usize = 8;
@@ -48,11 +48,11 @@ pub trait Simd: Copy {
 
     /// Rounds to nearest, ties to even. For values from -127 to 127.
     /// Also returns both packed pair corrections for the q5_0 dot.
-    fn to_bytes(self, x: [Self::F; 4]) -> ([i8; 32], i32);
+    fn to_bytes(self, x: [Self::F; 4]) -> ([i8; BLOCK], i32);
     /// Largest absolute activation in a quantization block.
     fn largest(self, x: Self::F) -> f32;
-    fn bytes(self, x: &[u8; 32]) -> Self::I;
-    fn store_bytes(self, x: Self::I, out: &mut [u8; 32]);
+    fn bytes(self, x: &[u8; QUAD * LANES]) -> Self::I;
+    fn store_bytes(self, x: Self::I, out: &mut [u8; QUAD * LANES]);
     fn and(self, a: Self::I, b: Self::I) -> Self::I;
     fn or(self, a: Self::I, b: Self::I) -> Self::I;
     /// Twice each byte, without what does not fit.
@@ -60,7 +60,7 @@ pub trait Simd: Copy {
     /// Moves the bits of numbers of 16 bits down by `N`.
     fn shift_right_16<const N: i32>(self, x: Self::I) -> Self::I;
     /// The same four bytes eight times.
-    fn repeat(self, x: [i8; 4]) -> Self::I;
+    fn repeat(self, x: [i8; QUAD]) -> Self::I;
     fn integers(self, x: i32) -> Self::I;
     /// Products of bytes, with neighbours added: 16 sums of 16 bits. They must fit.
     fn dot_pairs(self, unsigned: Self::I, signed: Self::I) -> Self::I;

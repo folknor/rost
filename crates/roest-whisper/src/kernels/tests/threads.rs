@@ -4,15 +4,20 @@ use super::*;
 pub(crate) fn independent(name: &str, run: impl Fn(&Compute) -> Vec<f32>) {
     for isa in Isa::all() {
         let expected = bits(&run(&compute(isa, 1)));
-        for threads in [1, 2, 3, 5, 7] {
-            let team = compute(isa, threads);
+        let defaults = [1, 2, 3, 5, 7].map(|n| (n, false));
+        for (threads, small) in defaults.into_iter().chain([(3, true)]) {
+            let mut team = compute(isa, threads);
+            if small {
+                team.schedule = &Schedule::SMALL;
+            }
             for region in [false, true] {
                 let actual = if region {
                     team.pool().region(|| run(&team))
                 } else {
                     run(&team)
                 };
-                let context = format!("{name}, {isa:?}, {threads} threads, region={region}");
+                let context =
+                    format!("{name}, {isa:?}, {threads} threads, region={region}, small={small}");
                 assert_eq!(expected.len(), actual.len(), "{context}");
                 for (i, (&want, got)) in expected.iter().zip(actual).enumerate() {
                     assert_eq!(want, got.to_bits(), "{context}, value {i}");
@@ -26,24 +31,26 @@ pub(crate) fn independent(name: &str, run: impl Fn(&Compute) -> Vec<f32>) {
 fn products_and_norm() {
     // 16 rows split into blocks of 8 with one thread and 4 with two.
     // This crosses the five-row cutoff for multiplying packed q5_0 directly.
-    let data = noise(16 * 1056, 91);
+    let cols = (Schedule::DEFAULT.decoder_blocks + 1) * Q5_0_BLOCK;
+    let width = 2 * PANEL + 3;
+    let data = noise(16 * cols, 91);
     independent("products and norm", |team| {
-        let input = Rows::dense(&data, 1056);
+        let input = Rows::dense(&data, cols);
         let mut result = vec![0.; data.len()];
         let norm = LayerNorm {
-            gain: noise(1056, 92),
-            bias: noise(1056, 93),
+            gain: noise(cols, 92),
+            bias: noise(cols, 93),
         };
         team.layer_norm(&norm, &data, &mut result);
         for make in LAYERS {
-            let layer = make(team, 35, 1056);
+            let layer = make(team, width, cols);
             if let Some(product) = team.vector_product(&layer) {
-                let mut tiles = [vec![0.; 16 * 16], vec![0.; 16 * 19]];
-                product.logits(input, &mut tiles, |i, tile, write| write(i * 16, tile));
+                let mut tiles = [vec![0.; 16 * PANEL], vec![0.; 16 * (width - PANEL)]];
+                product.logits(input, &mut tiles, |i, tile, write| write(i * PANEL, tile));
                 result.extend(tiles.into_iter().flatten());
             }
             for op in [Epilogue::Store, Epilogue::Gelu, Epilogue::Add] {
-                let mut out = vec![0.25; 16 * 35];
+                let mut out = vec![0.25; 16 * width];
                 team.linear(&layer, input, &mut out, op);
                 result.extend_from_slice(&out);
                 team.window_linear(&layer, input, &mut out, op);
@@ -56,12 +63,18 @@ fn products_and_norm() {
 
 #[test]
 fn attention() {
+    let count = 2 * Schedule::DEFAULT
+        .window_queries
+        .max(Schedule::DEFAULT.decoder_queries)
+        + 1;
+    let prefix = WHOLE + HISTORY - 2;
+    let steps = HISTORY + 2;
     let shape = CacheShape {
         heads: 2,
         state: 40,
-        capacity: 289,
+        capacity: (prefix + steps + 1).max(count),
     };
-    let data = noise(53 * shape.state, 94);
+    let data = noise(count * shape.state, 94);
     let kv = noise(2 * shape.capacity * shape.state, 95);
     let queries = Rows::dense(&data, shape.state);
     let rows = Rows::dense(&kv, 2 * shape.state);
@@ -73,7 +86,7 @@ fn attention() {
         let mut text = team.text_cache(shape);
         text.store(0, rows);
         let mut out = vec![0.; data.len()];
-        // Cross the 256-position boundary and change how partial sums are scheduled.
+        // Cross the split boundary and change how partial sums are scheduled.
         team.attention(
             queries,
             &[text.causal(shape.capacity - queries.count(), queries.count())],
@@ -82,12 +95,12 @@ fn attention() {
         result.extend_from_slice(&out);
         let mut beams = team.beam_cache(2, 1, shape);
         beams.reset();
-        beams.layer(0, rows.slice(0, 270));
-        beams.commit(270);
+        beams.layer(0, rows.slice(0, prefix));
+        beams.commit(prefix);
         let mut pair = [0.; 80];
-        for step in 0..18 {
+        for step in 0..steps {
             beams.begin(if step == 0 { &[0, 0] } else { &[1, 0] });
-            let run = beams.layer(0, rows.slice(270 + step, 2));
+            let run = beams.layer(0, rows.slice(prefix + step, 2));
             team.attention(queries.slice(0, 2), &[run], &mut pair);
             beams.commit(1);
             result.extend(pair);

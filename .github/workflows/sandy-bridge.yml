@@ -41,8 +41,6 @@ jobs:
         with:
           target-cpu: ${{ matrix.target-cpu }}
       - uses: ./.github/actions/download
-        with:
-          whisper: "true"
 
       - name: Install QEMU
         run: |

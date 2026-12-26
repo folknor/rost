@@ -349,6 +349,24 @@ mod tests {
     }
 
     #[test]
+    fn a_word_is_cut_from_ten_quiet_frames_on() {
+        // Longer than a word can be, so that it does not count as one with the pause in it.
+        const SAID: usize = MAX_WORD_FRAMES.get();
+        for (gap, cut) in [(9, false), (10, true), (11, true)] {
+            let mut boundary = Boundary::new(Threshold::default());
+            for (score, count) in [(0.9, SAID), (0.1, gap), (0.9, 5)] {
+                for _ in 0..count {
+                    boundary.push_frame(&[0.0; FRAME_SAMPLES], Score::heard(score));
+                }
+            }
+            assert_eq!(boundary.remove_last_word(), cut, "{gap} quiet frames");
+            // The quiet before the word stays.
+            let left = SAID + gap + if cut { 0 } else { 5 };
+            assert_eq!(boundary.audio().len(), left * FRAME_SAMPLES);
+        }
+    }
+
+    #[test]
     #[should_panic(expected = "audio after the end")]
     fn a_frame_cannot_replace_a_removed_word() {
         trimmed().push_frame(&[0.0; FRAME_SAMPLES], Score::Failed);

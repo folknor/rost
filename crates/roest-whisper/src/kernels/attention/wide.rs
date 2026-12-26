@@ -4,6 +4,7 @@
 //! normalized weights can round up enough to overflow near f32::MAX.
 
 use super::*;
+use crate::kernels::HISTORY;
 use crate::kernels::micro::float_tile;
 
 entry! {
@@ -31,9 +32,9 @@ fn retry_body<S: Simd>(
     if let Seen::Branches(branches) = run.seen {
         for block in 0..branches.panels.len() {
             let panel = branches.panel(index, block);
-            packed(s, run.shape, panel.lines(), head, query, LINE, &mut mean);
+            packed(s, run.shape, panel.lines(), head, query, HISTORY, &mut mean);
         }
-        for at in branches.panels.len() * LINE..branches.len() {
+        for at in branches.panels.len() * HISTORY..branches.len() {
             let (key, value) = branches.row(head, index, at);
             let mut dot = 0.0;
             for (&q, &k) in query.iter().zip(key) {

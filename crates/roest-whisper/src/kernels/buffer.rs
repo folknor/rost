@@ -33,9 +33,13 @@ const _: () = assert!(align_of::<Line>() == size_of::<Line>());
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Bf16Line(pub [u32; LANES]);
 
+const _: () = assert!(align_of::<Bf16Line>() == size_of::<Bf16Line>());
 const _: () = assert!(size_of::<Bf16Line>() == LINE * size_of::<Bf16>());
 
 impl Bf16Line {
+    pub(super) const SHIFT: i32 = u16::BITS.cast_signed();
+    pub(super) const HIGH: u32 = 0xffff << Self::SHIFT;
+
     #[cfg(test)]
     pub fn get(&self, i: usize) -> Bf16 {
         let word = self.0[i % LANES];
@@ -51,9 +55,9 @@ impl Bf16Line {
     pub fn set(&mut self, i: usize, Bf16(x): Bf16) {
         let word = &mut self.0[i % LANES];
         *word = if i < LANES {
-            (*word & 0xffff) | u32::from(x) << 16
+            (*word & !Self::HIGH) | u32::from(x) << Self::SHIFT
         } else {
-            (*word & 0xffff_0000) | u32::from(x)
+            (*word & Self::HIGH) | u32::from(x)
         };
     }
 }
@@ -184,7 +188,7 @@ mod tests {
     fn nested_scratch_is_separate_and_aligned() {
         let (outer_ptr, inner_ptr) = with_floats(20, |outer| {
             outer.fill(1.0);
-            assert_eq!(outer.as_ptr().align_offset(64), 0);
+            assert_eq!(outer.as_ptr().align_offset(align_of::<Line>()), 0);
             let inner_ptr = with_floats(40, |inner| {
                 assert_eq!(inner.len(), 40);
                 inner.fill(2.0);
