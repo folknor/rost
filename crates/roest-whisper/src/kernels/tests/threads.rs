@@ -101,7 +101,7 @@ fn attention() {
         prompt.finish().publish();
         let mut pair = [0.; 80];
         for step in 0..steps {
-            let mut open = beams.begin(if step == 0 { &[0, 0] } else { &[1, 0] });
+            let mut open = beams.begin(team, if step == 0 { &[0, 0] } else { &[1, 0] });
             let run = open.layer(0, rows.slice(prefix + step, 2));
             team.attention(queries.slice(0, 2), &[run], &mut pair);
             open.finish().publish();

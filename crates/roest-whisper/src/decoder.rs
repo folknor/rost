@@ -179,13 +179,13 @@ impl<'a> Decoder<'a> {
 }
 
 /// Starts to replace the live texts of a window. They are gone until the step is published.
-fn open<'s>(text: &'s mut BeamCache<'_>, feed: &Feed<'_>) -> Step<'s> {
+fn open<'s>(compute: &Compute, text: &'s mut BeamCache<'_>, feed: &Feed<'_>) -> Step<'s> {
     match feed {
         Feed::Prompt { tokens, .. } => text.prompt(tokens.len()),
         Feed::Extend { tokens, .. } => text.extend(tokens.len()),
         Feed::Rows(rows) => {
             let parents: Vec<_> = rows.iter().map(|row| row.parent).collect();
-            text.begin(&parents)
+            text.begin(compute, &parents)
         }
     }
 }

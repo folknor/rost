@@ -209,6 +209,13 @@ fn shared_histories_match_independent_caches_bit_for_bit() {
             (2, 19, 5, 177, 223),
             (3, 19, 5, 15, 18),
             (2, 64, 5, 64, 3),
+            // Partial and full vectors after a panel, with nonadjacent siblings.
+            (2, 64, 5, 36, 20),
+            (2, 64, 5, 37, 24),
+            (2, 64, 5, 37, 25),
+            (2, 64, 5, 225, 32),
+            // Split the same run across query tiles.
+            (1, 64, 33, 37, 29),
             (1, 1, 2, 1, 1),
             (2, 9, 33, 17, 37),
             (2, 64, 5, 3, 128),
@@ -245,7 +252,7 @@ fn shared_histories_match_independent_caches_bit_for_bit() {
                         _ => b,
                     })
                     .collect();
-                let mut step = cache.begin(&parents);
+                let mut step = cache.begin(&many, &parents);
                 histories = parents
                     .iter()
                     .zip(rows.chunks_exact(stride))
@@ -485,11 +492,11 @@ fn wide_attention_follows_each_beam_through_panels_and_recent_rows() {
         // The prefix overflows. The next panel shares the maximum
         // with the newest row, but their values follow different parents.
         for i in 0..HISTORY {
-            let mut step = beams.begin(if i == 0 { &[0, 0] } else { &[0, 1] });
+            let mut step = beams.begin(&team, if i == 0 { &[0, 0] } else { &[0, 1] });
             step.layer(0, Rows::dense(&[120., 1., 120., -1.], 2));
             step.finish().publish();
         }
-        let mut step = beams.begin(&[1, 0]);
+        let mut step = beams.begin(&team, &[1, 0]);
         let run = step.layer(0, Rows::dense(&[120., 33., 120., 18.], 2));
         let mut out = [0.; 2];
         team.attention(Rows::dense(&[1.; 2], 1), &[run], &mut out);

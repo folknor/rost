@@ -22,6 +22,45 @@ pub struct BeamStorage {
     paths: Vec<Vec<usize>>,
     /// Space for the next generation, so no parent is overwritten while still needed.
     next: Vec<Vec<usize>>,
+    groups: Groups,
+}
+
+/// One order for all layers and all packed blocks. A panel has just one
+/// ancestry, so sorting by path puts all users of each panel together.
+#[derive(Debug, Default)]
+struct Groups {
+    order: Vec<usize>,
+    /// At each group's first query, its panel slot and exclusive end.
+    blocks: Vec<(usize, usize)>,
+}
+
+impl Groups {
+    fn plan(&mut self, paths: &[Vec<usize>], packed: usize) {
+        self.order.clear();
+        self.blocks.clear();
+        if packed == 0 {
+            return;
+        }
+        let count = paths.len();
+        self.order.extend(0..count);
+        self.order
+            .sort_unstable_by_key(|&i| (&paths[i][..packed], i));
+        self.blocks.resize(packed * count, (0, 0));
+        for (block, slots) in self.blocks.chunks_exact_mut(count).enumerate() {
+            let mut first = 0;
+            for group in self
+                .order
+                .chunk_by(|&a, &b| paths[a][block] == paths[b][block])
+            {
+                let end = first + group.len();
+                slots[first] = (paths[group[0]][block], end);
+                first = end;
+            }
+        }
+        if self.order.is_sorted() {
+            self.order.clear();
+        }
+    }
 }
 
 impl BeamStorage {
@@ -146,9 +185,13 @@ impl BeamCache<'_> {
     }
 
     fn step(&mut self, start: usize, rows: usize, next: Live) -> Step<'_> {
+        let paths = &self.storage.paths[..next.texts];
+        self.storage.groups.plan(paths, next.packed);
         Step {
             layers: &mut self.storage.layers,
-            paths: &self.storage.paths[..next.texts],
+            paths,
+            groups: &self.storage.groups,
+            max_beams: self.max_beams,
             live: &mut self.live,
             next,
             start,
@@ -185,7 +228,7 @@ impl BeamCache<'_> {
     }
 
     /// Starts a step in which text `i` continues what was text `parents[i]`, with one row each.
-    pub fn begin(&mut self, parents: &[usize]) -> Step<'_> {
+    pub fn begin(&mut self, compute: &Compute, parents: &[usize]) -> Step<'_> {
         self.check(parents);
         let Live {
             texts,
@@ -207,6 +250,7 @@ impl BeamCache<'_> {
             layers,
             paths,
             next: new_paths,
+            ..
         } = &mut *self.storage;
         let first = &paths[parents[0]];
         // After the first panel, even a panel that becomes common stays in
@@ -220,7 +264,6 @@ impl BeamCache<'_> {
         };
         let recent = first.len() - packed;
         let pack = recent - common == HISTORY;
-        let depth = if pack { 0 } else { recent - common };
         let branching = parents.len() > 1 || packed > 0;
         let mut representatives = Vec::new();
         for (i, &p) in parents.iter().enumerate() {
@@ -243,13 +286,19 @@ impl BeamCache<'_> {
                 path.push(i);
             }
         }
-        for layer in layers {
-            for (&row, table) in first[..common].iter().zip(&layer.steps) {
-                layer.prefix.append_row(table, row);
-            }
-            // Only the descriptors move. All other rows stay where they were written.
-            layer.steps[..recent].rotate_left(common);
-            if pack {
+        // A full pack can write 15 MiB across the layers of medium. One
+        // dispatch shares it without adding a barrier to every layer.
+        if pack || common > 0 {
+            compute.pool().for_each_chunk(layers, 1, &|_, layer| {
+                let layer = &mut layer[0];
+                if common > 0 {
+                    for (&row, table) in first[..common].iter().zip(&layer.steps) {
+                        layer.prefix.append_row(table, row);
+                    }
+                    // Only descriptors move. A promotion leaves less than a full panel.
+                    layer.steps[..recent].rotate_left(common);
+                    return;
+                }
                 if layer.panels.len() == packed {
                     layer.panels.push(Vec::new());
                 }
@@ -264,15 +313,7 @@ impl BeamCache<'_> {
                         panel.append_row(table, row);
                     }
                 }
-            }
-            if branching {
-                let steps = &mut layer.steps;
-                if steps.len() == depth {
-                    steps.push(layer.prefix.step_table(self.max_beams));
-                } else if steps[depth].capacity() < self.max_beams {
-                    steps[depth] = layer.prefix.step_table(self.max_beams);
-                }
-            }
+            });
         }
         next.packed += usize::from(pack);
         std::mem::swap(paths, new_paths);
@@ -286,6 +327,8 @@ pub struct Step<'c> {
     layers: &'c mut [Layer],
     /// One for each of the new texts.
     paths: &'c [Vec<usize>],
+    groups: &'c Groups,
+    max_beams: usize,
     live: &'c mut Option<Live>,
     /// What is live once all layers have their rows.
     next: Live,
@@ -320,12 +363,18 @@ impl<'c> Step<'c> {
         } else {
             let packed = self.next.packed;
             let depth = self.paths[0].len() - packed;
+            if steps.len() < depth {
+                steps.push(prefix.step_table(self.max_beams));
+            } else if steps[depth - 1].capacity() < self.max_beams {
+                steps[depth - 1] = prefix.step_table(self.max_beams);
+            }
             steps[depth - 1].store(rows);
             self.written += 1;
             prefix.branching(Branches {
                 panels: &panels[..packed],
                 steps: &steps[..depth],
                 paths: self.paths,
+                groups: Some(self.groups),
             })
         }
     }
@@ -365,6 +414,7 @@ pub(crate) struct Branches<'a> {
     panels: &'a [Vec<TextCache>],
     steps: &'a [StepTable],
     paths: &'a [Vec<usize>],
+    groups: Option<&'a Groups>,
 }
 
 impl<'a> Branches<'a> {
@@ -383,10 +433,39 @@ impl<'a> Branches<'a> {
     }
 
     pub(crate) fn slice(self, range: std::ops::Range<usize>) -> Self {
+        if range == (0..self.queries()) {
+            return self;
+        }
         Self {
             paths: &self.paths[range],
+            groups: None,
             ..self
         }
+    }
+
+    pub(crate) fn order(self) -> &'a [usize] {
+        self.groups.map_or(&[], |g| &g.order)
+    }
+
+    #[inline(always)]
+    pub(crate) fn original(self, i: usize) -> usize {
+        self.order().get(i).copied().unwrap_or(i)
+    }
+
+    /// A tile that cuts through a run keeps its own query order. Only
+    /// adjacent users of a panel can share the product then.
+    #[inline(always)]
+    pub(crate) fn group(self, block: usize, first: usize) -> (&'a TextCache, usize) {
+        if let Some(groups) = self.groups {
+            let (slot, end) = groups.blocks[block * self.queries() + first];
+            return (&self.panels[block][slot], end);
+        }
+        let slot = self.paths[first][block];
+        let mut end = first + 1;
+        while end < self.queries() && self.paths[end][block] == slot {
+            end += 1;
+        }
+        (&self.panels[block][slot], end)
     }
 
     #[inline(always)]
@@ -413,6 +492,31 @@ mod tests {
     use crate::reference::compute;
 
     const LAYERS: usize = 2;
+
+    #[test]
+    fn one_order_groups_all_ancestors_and_resets_on_reuse() {
+        let mut groups = Groups::default();
+        let paths = [vec![1, 0], vec![0, 2], vec![1, 1], vec![0, 2], vec![1, 0]];
+        groups.plan(&paths, 2);
+        assert_eq!(groups.order, [1, 3, 0, 4, 2]);
+        for block in 0..2 {
+            let mut first = 0;
+            while first < paths.len() {
+                let (slot, end) = groups.blocks[block * paths.len() + first];
+                let expected: Vec<_> = paths
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, path)| (path[block] == slot).then_some(i))
+                    .collect();
+                let mut actual = groups.order[first..end].to_vec();
+                actual.sort_unstable();
+                assert_eq!(actual, expected);
+                first = end;
+            }
+        }
+        groups.plan(&paths[..1], 0);
+        assert!(groups.order.is_empty() && groups.blocks.is_empty());
+    }
 
     const SHAPE: CacheShape = CacheShape {
         heads: 1,
@@ -450,7 +554,7 @@ mod tests {
         }
 
         fn step(&mut self, parents: &[usize], tokens: &[u8]) {
-            let step = self.cache.begin(parents);
+            let step = self.cache.begin(&self.compute, parents);
             assert_eq!(step.start(), self.texts[0].len());
             write_all(step, tokens);
             self.texts = parents
@@ -484,6 +588,7 @@ mod tests {
                                 panels: &[],
                                 steps: &cache.steps[..len - cache.prefix.len()],
                                 paths: &self.cache.storage.paths[text..=text],
+                                groups: None,
                             })
                         };
                         self.compute
@@ -501,7 +606,7 @@ mod tests {
             use std::panic::{AssertUnwindSafe, catch_unwind};
 
             assert!(self.cache.live.is_none());
-            let step = AssertUnwindSafe(|| self.cache.begin(&[0]).start());
+            let step = AssertUnwindSafe(|| self.cache.begin(&self.compute, &[0]).start());
             assert!(catch_unwind(step).is_err());
             let rewind = AssertUnwindSafe(|| self.cache.rewind(1));
             assert!(catch_unwind(rewind).is_err());
@@ -603,7 +708,7 @@ mod tests {
                         write(&mut step, layer, tokens);
                     }
                 };
-                give_up(t.cache.begin(&[0, 0]), &[98, 99]);
+                give_up(t.cache.begin(&t.compute, &[0, 0]), &[98, 99]);
                 t.check_empty();
                 give_up(t.cache.prompt(2), &[96, 97]);
                 t.check_empty();
@@ -619,7 +724,7 @@ mod tests {
     fn a_forgotten_step_leaves_no_text() {
         let mut storage = BeamStorage::default();
         let mut t = Checked::new(&mut storage, 2, &[1, 2]);
-        std::mem::forget(t.cache.begin(&[0, 0]));
+        std::mem::forget(t.cache.begin(&t.compute, &[0, 0]));
         t.check_empty();
     }
 
@@ -627,7 +732,7 @@ mod tests {
     fn a_finished_step_is_not_live_before_it_is_published() {
         let mut storage = BeamStorage::default();
         let mut t = Checked::new(&mut storage, 2, &[1, 2]);
-        let mut step = t.cache.begin(&[0, 0]);
+        let mut step = t.cache.begin(&t.compute, &[0, 0]);
         for layer in 0..LAYERS {
             write(&mut step, layer, &[3, 4]);
         }
@@ -660,10 +765,10 @@ mod tests {
             let mut t = Checked::new(&mut storage, 2, &[1]);
             t.step(&[0, 0], &[2, 3]);
             for _ in 1..HISTORY {
-                let step = t.cache.begin(&[0, 1]);
+                let step = t.cache.begin(&t.compute, &[0, 1]);
                 write_all(step, &[4, 5]);
             }
-            let step = t.cache.begin(&[1, 0]);
+            let step = t.cache.begin(&t.compute, &[1, 0]);
             assert_eq!(step.next.packed, 1);
             assert!(catch_unwind(AssertUnwindSafe(|| fault(step))).is_err());
             t.check_empty();
@@ -675,7 +780,7 @@ mod tests {
     fn rows_that_were_written_stay() {
         let mut storage = BeamStorage::default();
         let mut t = Checked::new(&mut storage, 2, &[1]);
-        let mut step = t.cache.begin(&[0]);
+        let mut step = t.cache.begin(&t.compute, &[0]);
         write(&mut step, 0, &[2]);
         write(&mut step, 0, &[3]);
     }

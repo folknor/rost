@@ -37,6 +37,31 @@ macro_rules! floats {
         }
 
         #[inline(always)]
+        fn transpose(self, r: [__m256; LANES]) -> [__m256; LANES] {
+            // Interleave pairs, then fours within each half, then exchange halves.
+            let mut pairs = r;
+            for i in [0, 2, 4, 6] {
+                pairs[i] = cpu!(_mm256_unpacklo_ps(r[i], r[i + 1]));
+                pairs[i + 1] = cpu!(_mm256_unpackhi_ps(r[i], r[i + 1]));
+            }
+            let mut fours = pairs;
+            for i in [0, 4] {
+                for j in 0..2 {
+                    let a = pairs[i + j];
+                    let b = pairs[i + j + 2];
+                    fours[i + 2 * j] = cpu!(_mm256_shuffle_ps::<0x44>(a, b));
+                    fours[i + 2 * j + 1] = cpu!(_mm256_shuffle_ps::<0xee>(a, b));
+                }
+            }
+            let mut columns = fours;
+            for i in 0..4 {
+                columns[i] = cpu!(_mm256_permute2f128_ps::<0x20>(fours[i], fours[i + 4]));
+                columns[i + 4] = cpu!(_mm256_permute2f128_ps::<0x31>(fours[i], fours[i + 4]));
+            }
+            columns
+        }
+
+        #[inline(always)]
         fn load_line(self, x: &Line) -> [__m256; 2] {
             let x = x.0.as_ptr();
             // A line is aligned to 64 bytes, and these loads need 32.

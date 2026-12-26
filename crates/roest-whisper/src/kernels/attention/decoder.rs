@@ -3,11 +3,11 @@
 
 use super::*;
 use crate::beams::Branches;
+use crate::kernels::HISTORY;
 use crate::kernels::Q5_0_BLOCK;
 use crate::kernels::buffer::Lines;
 use crate::kernels::gemm::InputBlock;
 use crate::kernels::micro::{float_tile, quantize};
-use crate::kernels::{HISTORY, TextCache};
 use crate::pool::Tile;
 use std::ops::Range;
 
@@ -284,17 +284,37 @@ impl Batch<'_> {
             };
             let count = group.run.queries;
             let sums = &mut out[self.lines(group)];
-            buffer::with_floats(count * positions.len().next_multiple_of(LINE), |scores| {
-                attention(
-                    isa,
-                    queries.slice(group.first, count),
-                    *group,
-                    head,
-                    positions,
-                    scores.as_chunks_mut().0,
-                    sums,
-                );
-            });
+            // Every piece uses the same ancestry order, even a piece entirely
+            // in the prefix. Scatter only after merging, before any wide retry.
+            let order = match group.run.seen {
+                Seen::Branches(b) => b.order(),
+                _ => &[],
+            };
+            let extra = order.len() * self.width;
+            buffer::with_floats(
+                extra + count * positions.len().next_multiple_of(LINE),
+                |scratch| {
+                    let (ordered, scores) = scratch.split_at_mut(extra);
+                    let rows = queries.slice(group.first, count);
+                    let rows = if order.is_empty() {
+                        rows
+                    } else {
+                        for (dst, &i) in ordered.chunks_exact_mut(self.width).zip(order) {
+                            dst.copy_from_slice(rows.row(i));
+                        }
+                        Rows::dense(ordered, self.width)
+                    };
+                    attention(
+                        isa,
+                        rows,
+                        *group,
+                        head,
+                        positions,
+                        scores.as_chunks_mut().0,
+                        sums,
+                    );
+                },
+            );
         }
     }
 
@@ -305,6 +325,10 @@ impl Batch<'_> {
                 first, run, split, ..
             } = group;
             let queries = run.queries;
+            let destination = |i| match run.seen {
+                Seen::Branches(b) => first + b.original(i),
+                _ => first + i,
+            };
             let of_piece =
                 |piece: usize| Sums::new(&parts[piece * self.size()..][self.lines(group)], queries);
             match split {
@@ -312,7 +336,7 @@ impl Batch<'_> {
                     let Sums { strips, .. } = of_piece(0);
                     for query in 0..queries {
                         let found = strips_of(strips, queries, query).flatten();
-                        for (to, &x) in out.row(first + query).iter_mut().zip(found) {
+                        for (to, &x) in out.row(destination(query)).iter_mut().zip(found) {
                             *to = x;
                         }
                     }
@@ -320,7 +344,7 @@ impl Batch<'_> {
                 Split::Pieces { .. } => {
                     let pieces = std::array::from_fn(of_piece);
                     for query in 0..queries {
-                        merge(isa, &pieces, queries, query, out.row(first + query));
+                        merge(isa, &pieces, queries, query, out.row(destination(query)));
                     }
                 }
             }
@@ -537,15 +561,10 @@ fn attention_in<S: Simd, U: Unit>(
     };
     for (i, scores) in scores.chunks_exact_mut(stride).enumerate() {
         if let Some(Panels { branches, .. }) = suffix {
-            let query = queries.row(i);
-            for (j, score) in scores[recent..len].iter_mut().enumerate() {
-                let (key, _) = branches.row(head, i, start + recent - run.len + j);
-                let mut dot = 0.0;
-                for (&q, &k) in query.iter().zip(key) {
-                    dot = s.mul_add_scalar(q, k, dot);
-                }
-                *score = dot;
-            }
+            let first = start + recent - run.len;
+            score_recent(s, queries.row(i), &mut scores[recent..len], |j| {
+                branches.row(head, branches.original(i), first + j).0
+            });
         }
         let visible = run.seen(i);
         let row = &mut scores[..len.min(visible - start)];
@@ -574,7 +593,8 @@ fn attention_in<S: Simd, U: Unit>(
         sum_panels(s, panels, head, seen, sums);
         for (i, scores) in scores.chunks_exact(stride).enumerate() {
             for (j, &weight) in scores[recent..len].iter().enumerate() {
-                let (_, value) = branches.row(head, i, start + recent - run.len + j);
+                let (_, value) =
+                    branches.row(head, branches.original(i), start + recent - run.len + j);
                 for (sum, value) in sums[i..].iter_mut().step_by(count).zip(value.chunks(LINE)) {
                     let (chunks, tail) = value.as_chunks::<LANES>();
                     for (sum, chunk) in sum.as_chunks_mut().0.iter_mut().zip(chunks) {
@@ -584,6 +604,45 @@ fn attention_in<S: Simd, U: Unit>(
                         *sum = s.mul_add_scalar(weight, x, *sum);
                     }
                 }
+            }
+        }
+    }
+}
+
+/// A lane is a position, just as in a packed panel. Reducing across channels
+/// instead would change the rounding when the same row moves to the prefix.
+#[inline(always)]
+fn score_recent<'a, S: Simd>(
+    s: S,
+    query: &[f32],
+    scores: &mut [f32],
+    key: impl Fn(usize) -> &'a [f32],
+) {
+    for (block, out) in scores.chunks_mut(LANES).enumerate() {
+        let first = block * LANES;
+        if query.len() == 64 && out.len() >= LANES / 2 {
+            // Repeat a valid row in unused lanes. Only the live scores leave here.
+            let mut keys = [key(first).as_chunks::<LANES>().0; LANES];
+            for (i, row) in keys[1..out.len()].iter_mut().enumerate() {
+                *row = key(first + i + 1).as_chunks().0;
+            }
+            let mut dot = s.splat(0.);
+            for (i, q) in query.as_chunks::<LANES>().0.iter().enumerate() {
+                let columns = s.transpose(keys.map(|k| s.load(&k[i])));
+                for (&q, column) in q.iter().zip(columns) {
+                    dot = s.mul_add(s.splat(q), column, dot);
+                }
+            }
+            let mut result = [0.; LANES];
+            s.store(dot, &mut result);
+            out.copy_from_slice(&result[..out.len()]);
+        } else {
+            for (j, score) in out.iter_mut().enumerate() {
+                let mut dot = 0.0;
+                for (&q, &k) in query.iter().zip(key(first + j)) {
+                    dot = s.mul_add_scalar(q, k, dot);
+                }
+                *score = dot;
             }
         }
     }
@@ -776,7 +835,7 @@ fn score_panels<S: Simd>(
         let (lo, hi, at) = panels.lanes(block);
         let mut first = 0;
         while first < count {
-            let (panel, stop) = panel_group(panels.branches, block, first, count);
+            let (panel, stop) = panels.branches.group(block, first);
             let data = panel.lines();
             let keys = &data[panel.shape().key_lines(head, 0)];
             let local = &mut tile[..stop - first];
@@ -810,7 +869,7 @@ fn sum_panels<S: Simd>(
         let (lo, hi, at) = panels.lanes(block);
         let mut first = 0;
         while first < count {
-            let (panel, end) = panel_group(panels.branches, block, first, count);
+            let (panel, end) = panels.branches.group(block, first);
             let data = panel.lines();
             let weights = scores.slice(first, end - first).columns(at, hi - lo);
             for (strip, out) in sums.chunks_exact_mut(count).enumerate() {
@@ -825,22 +884,6 @@ fn sum_panels<S: Simd>(
             first = end;
         }
     }
-}
-
-/// Adjacent paths through this panel can use one product tile.
-#[inline(always)]
-fn panel_group(
-    branches: Branches<'_>,
-    block: usize,
-    first: usize,
-    count: usize,
-) -> (&TextCache, usize) {
-    let panel = branches.panel(first, block);
-    let mut end = first + 1;
-    while end < count && std::ptr::eq(branches.panel(end, block), panel) {
-        end += 1;
-    }
-    (panel, end)
 }
 
 #[cfg(test)]

@@ -22,6 +22,8 @@ pub trait Simd: Copy {
 
     fn splat(self, x: f32) -> Self::F;
     fn load(self, x: &[f32; LANES]) -> Self::F;
+    /// Exchange rows and columns of an eight by eight square.
+    fn transpose(self, rows: [Self::F; LANES]) -> [Self::F; LANES];
     /// Uses that the memory is aligned. Built for Sandy Bridge, every other 256-bit load is split.
     fn load_line(self, x: &Line) -> [Self::F; 2];
     /// The same for a line in 16 bits, widened exactly.

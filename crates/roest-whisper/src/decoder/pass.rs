@@ -100,7 +100,7 @@ impl<'s> Pass<'s> {
             raw.extend(asked.map(|_| spare.pop().unwrap_or_default()));
             lent.get_or_insert(&mut **scratch);
             Stream {
-                step: open(text, &feed),
+                step: open(compute, text, &feed),
                 audio: *audio,
                 rows,
                 questions: feed.requests(),
