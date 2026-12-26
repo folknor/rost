@@ -12,7 +12,7 @@ use std::borrow::Cow;
 
 use super::{Plan, Window};
 use crate::error::Result;
-use crate::kernels::Isa;
+use crate::kernels::{Isa, LogMass};
 use crate::token_model::scoring::{Last, Progress, RankRequest, Rules, index};
 use crate::token_model::{Answer, InvalidScores, Ranked, Row, Selection};
 use crate::vocab::{Token, Vocab};
@@ -76,6 +76,58 @@ impl Text {
     }
 }
 
+/// Equal prefixes have the same masks and unscaled probabilities. Each
+/// temperature still needs its own softmax and draw, in ladder order.
+#[derive(Default)]
+pub(super) struct Sampling {
+    rows: Vec<Scores>,
+    weights: Vec<f32>,
+}
+
+#[derive(Default)]
+struct Scores {
+    masked: Vec<f32>,
+    summary: Option<(LogMass, f32)>,
+}
+
+impl Scores {
+    fn prepare(
+        &mut self,
+        search: &Search<'_>,
+        progress: Progress,
+        answer: &Answer,
+    ) -> std::result::Result<(LogMass, f32), InvalidScores> {
+        if let Some(summary) = self.summary {
+            return Ok(summary);
+        }
+        self.masked.clear();
+        self.masked.extend_from_slice(answer.raw());
+        let distribution = search
+            .rules
+            .restrict(search.reductions, &mut self.masked, &progress)?;
+        // The total includes words even if timestamps alone may be drawn.
+        // Scale the draw by the maximum that survives that last mask.
+        let summary = (distribution.total, maximum(&self.masked));
+        self.summary = Some(summary);
+        Ok(summary)
+    }
+}
+
+impl Sampling {
+    pub fn begin_step(&mut self) {
+        for scores in &mut self.rows {
+            scores.summary = None;
+        }
+    }
+
+    fn row(&mut self, row: usize) -> (&mut Scores, &mut Vec<f32>) {
+        if row >= self.rows.len() {
+            self.rows.resize_with(row + 1, Scores::default);
+        }
+        (&mut self.rows[row], &mut self.weights)
+    }
+}
+
 /// How an attempt picks tokens.
 pub(super) enum Choice {
     /// The likeliest, for this many texts side by side.
@@ -127,8 +179,9 @@ impl Choice {
         &mut self,
         search: &Search<'_>,
         progress: Progress,
+        row: usize,
         answer: &'s Answer,
-        buffer: &mut Vec<f32>,
+        sampling: &mut Sampling,
     ) -> std::result::Result<Cow<'s, Ranked>, InvalidScores> {
         match self {
             Self::Likeliest(_) => answer.ranked().map(Cow::Borrowed),
@@ -137,14 +190,19 @@ impl Choice {
                 random,
                 ..
             } => {
-                let isa = search.reductions;
-                buffer.clear();
-                buffer.extend_from_slice(answer.raw());
-                let distribution = search.rules.restrict(isa, buffer, &progress)?;
-                let token = draw(isa, buffer, *temperature, random)?;
+                let (scores, weights) = sampling.row(row);
+                let (total, highest) = scores.prepare(search, progress, answer)?;
+                let token = draw(
+                    search.reductions,
+                    &scores.masked,
+                    highest,
+                    *temperature,
+                    random,
+                    weights,
+                )?;
                 Ok(Cow::Owned(Ranked {
-                    total: distribution.total,
-                    best: vec![(buffer[index(token)], token)],
+                    total,
+                    best: vec![(scores.masked[index(token)], token)],
                 }))
             }
         }
@@ -200,8 +258,7 @@ impl Path {
     }
 }
 
-/// A beam or one independent sample. Its rows are contiguous in the
-/// window's cache and get new indices whenever other samples finish.
+/// A beam with contiguous rows or one sample that can share its row with other samples.
 pub(super) struct Attempt {
     choice: Choice,
     live: Vec<Path>,
@@ -240,7 +297,7 @@ impl Attempt {
         &mut self,
         search: &'r Search<'_>,
         answer: impl Fn(usize) -> &'s Answer,
-        buffer: &mut Vec<f32>,
+        sampling: &mut Sampling,
         rows: &mut Vec<Row<'r>>,
     ) -> Result<Option<Text>> {
         let width = match self.choice {
@@ -249,9 +306,13 @@ impl Attempt {
         };
         let mut candidates = Vec::new();
         for (parent, text) in self.live.iter().enumerate() {
-            let picked = self
-                .choice
-                .pick(search, text.progress, answer(parent), buffer);
+            let picked = self.choice.pick(
+                search,
+                text.progress,
+                self.row + parent,
+                answer(parent),
+                sampling,
+            );
             let ranked = picked.map_err(|_| {
                 self.choice
                     .failure(search.rules.window.start, self.depth, self.row + parent)
@@ -324,9 +385,27 @@ impl Attempt {
             }
             return Ok(Some(text));
         }
-        self.row = first;
+        self.row = match self.choice {
+            Choice::Likeliest(_) => first,
+            Choice::Draw { .. } => share_last(rows),
+        };
         self.live = next;
         Ok(None)
+    }
+}
+
+/// Keep one row per distinct prefix in a batch of draws. The parent identifies
+/// the entire preceding text, even after two branches draw the same token again.
+fn share_last(rows: &mut Vec<Row<'_>>) -> usize {
+    let (child, earlier) = rows.split_last().expect("one row from the draw");
+    let shared = earlier
+        .iter()
+        .position(|row| row.parent == child.parent && row.token == child.token);
+    if let Some(row) = shared {
+        rows.pop();
+        row
+    } else {
+        earlier.len()
     }
 }
 
@@ -456,24 +535,31 @@ fn entropy(tokens: &[u32]) -> f64 {
         .sum()
 }
 
+fn maximum(scores: &[f32]) -> f32 {
+    scores.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+}
+
 /// A random token, as likely as its score at `temperature` makes it.
 fn draw(
     isa: Isa,
     scores: &[f32],
+    highest: f32,
     temperature: f32,
     random: &mut Random,
+    weights: &mut Vec<f32>,
 ) -> std::result::Result<u32, InvalidScores> {
-    let highest = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     // Subtract before scaling for cold draws. Opposite finite extremes can overflow
     // the difference in f32 even when a hot draw gives both tokens appreciable mass.
     let highest = f64::from(highest);
     let temperature = f64::from(temperature);
+    weights.clear();
     #[allow(clippy::cast_possible_truncation)]
-    let mut weights: Vec<f32> = scores
-        .iter()
-        .map(|&score| ((f64::from(score) - highest) / temperature) as f32)
-        .collect();
-    isa.softmax(&mut weights);
+    weights.extend(
+        scores
+            .iter()
+            .map(|&score| ((f64::from(score) - highest) / temperature) as f32),
+    );
+    isa.softmax(weights);
     let mut left = random.next() * weights.iter().map(|&w| f64::from(w)).sum::<f64>();
     let mut token = None;
     for (&weight, id) in weights.iter().zip(0..).filter(|(weight, _)| **weight > 0.0) {
@@ -552,7 +638,12 @@ mod tests {
                 attempt.live[0].sum = -10.0;
                 let selection = attempt.choice.selection(&search.rules, Progress::default());
                 let answer = selection.whole(reductions, &scores);
-                let result = attempt.pick(&search, |_| &answer, &mut Vec::new(), &mut Vec::new());
+                let result = attempt.pick(
+                    &search,
+                    |_| &answer,
+                    &mut Sampling::default(),
+                    &mut Vec::new(),
+                );
                 assert!(result.expect("valid").is_none());
                 assert!((attempt.live[0].sum + 10.0 + 4.0_f64.ln()).abs() < 1e-12);
             }
@@ -616,7 +707,7 @@ mod tests {
                 }
                 attempt.depth = TAIL + 2;
                 let mut rows = Vec::new();
-                let result = attempt.pick(&search, |_| answer, &mut Vec::new(), &mut rows);
+                let result = attempt.pick(&search, |_| answer, &mut Sampling::default(), &mut rows);
                 assert!(result.expect("scores").is_none());
                 assert_eq!(attempt.ended.len(), 3);
                 rows.iter()
@@ -663,6 +754,22 @@ mod tests {
         }
     }
 
+    fn draw_once(
+        isa: Isa,
+        scores: &[f32],
+        temperature: f32,
+        random: &mut Random,
+    ) -> std::result::Result<u32, InvalidScores> {
+        draw(
+            isa,
+            scores,
+            maximum(scores),
+            temperature,
+            random,
+            &mut Vec::new(),
+        )
+    }
+
     #[test]
     fn opposite_extremes_keep_their_mass_at_maximum_temperature() {
         let isa = Isa::detect();
@@ -670,7 +777,7 @@ mod tests {
         let scores = [f32::MAX, f32::NEG_INFINITY, -f32::MAX];
         let mut low = 0;
         for _ in 0..4000 {
-            match draw(isa, &scores, f32::MAX, &mut random).expect("positive weights") {
+            match draw_once(isa, &scores, f32::MAX, &mut random).expect("positive weights") {
                 0 => (),
                 2 => low += 1,
                 _ => panic!("masked token"),
@@ -688,7 +795,7 @@ mod tests {
             let mut counts = [0u32; 3];
             for _ in 0..4000 {
                 counts[index(
-                    draw(Isa::detect(), &scores, temperature, &mut random)
+                    draw_once(Isa::detect(), &scores, temperature, &mut random)
                         .expect("positive weights"),
                 )] += 1;
             }
@@ -703,9 +810,12 @@ mod tests {
         assert_eq!(count(1e-40), [0, 0, 4000]);
         let mut random = Random::new(1);
         let mut scores = [f32::NEG_INFINITY; 3];
-        assert!(draw(Isa::detect(), &scores, 1.0, &mut random).is_err());
+        assert!(draw_once(Isa::detect(), &scores, 1.0, &mut random).is_err());
         scores[2] = 0.0;
-        assert_eq!(draw(Isa::detect(), &scores, 1.0, &mut random).ok(), Some(2));
+        assert_eq!(
+            draw_once(Isa::detect(), &scores, 1.0, &mut random).ok(),
+            Some(2)
+        );
     }
 
     #[test]

@@ -858,7 +858,7 @@ fn a_bad_text_is_tried_again_at_each_temperature() {
     );
     assert!(decoded.segments[0].avg_logprob > -1.0);
     assert_eq!(model.prompts.len(), 1);
-    assert_eq!(model.widest, 5);
+    assert_eq!(model.widest, 2);
     let again = decode(&mut Scripted::new(better_when_sampled), &retries, whole());
     assert_eq!(again, decoded);
 
@@ -945,7 +945,7 @@ fn repetition_stops_early_and_is_tried_again() {
     model.no_speech = 0.9;
     decode(&mut model, &retries, whole());
     assert_eq!(model.prompts.len(), 1);
-    assert_eq!(model.widest, 2);
+    assert_eq!(model.widest, 1);
     assert_eq!(model.steps, 64);
 
     let unchecked = TranscribeOptions {
@@ -1005,18 +1005,13 @@ fn a_sampling_error_keeps_its_attempt_when_the_row_changes() {
     let mut opts = options();
     opts.fallback = ladder(vec![0.5, 0.5]);
     opts.thresholds.avg_logprob = AverageLogProb::ALWAYS_SUSPECT;
-    // The initial search and first draw end after A. The second draw continues
-    // from row one, then encounters bad scores in the only row left. The prompt runs the
-    // script twice: for the first token of the search and for that of the draws.
-    let calls = Cell::new(0);
-    let mut model = Scripted::new(|text| {
-        calls.set(calls.get() + 1);
-        match text {
-            [] => vec![(A, 1.0)],
-            [A] if calls.get() == 5 => vec![(B, 1.0)],
-            [A] => vec![(END, 1.0)],
-            _ => vec![(C, f32::NAN)],
-        }
+    // The initial search and first draw end after B. The second draw continues
+    // from row one with A, then encounters bad scores in the only row left.
+    let mut model = Scripted::new(|text| match text {
+        [] => vec![(A, 0.45), (B, 0.55)],
+        [B] => vec![(END, 1.0)],
+        [A] => vec![(C, 1.0)],
+        _ => vec![(C, f32::NAN)],
     });
     let error = decode_window(&mut model, &vocab(), &opts, whole(), Cancel::never())
         .expect_err("second fallback failed");
@@ -1105,9 +1100,36 @@ fn each_row_asks_for_what_its_text_needs_next() {
     let cancel = Cancel::when(&question);
     decode_window(&mut model, &vocab(), &opts, whole(), cancel).expect("decode");
     assert_eq!(model.opened, [[None, rank(1, Last::Nothing), None]]);
-    assert_eq!(model.asked, [vec![rank(1, Last::Words)], vec![None, None]]);
+    assert_eq!(model.asked, [vec![rank(1, Last::Words)], vec![None]]);
     // Once for the prompt and each step, and once for each token that an attempt picks.
     assert_eq!(asked.get(), 3 + 2 * 3);
+}
+
+#[test]
+fn retries_share_a_stem_and_stay_apart_after_a_fork() {
+    let mut opts = options();
+    opts.fallback = ladder(vec![0.5, 0.75, 1.0]);
+    opts.thresholds.avg_logprob = AverageLogProb::ALWAYS_SUSPECT;
+    // All draw A. Their second random numbers are 0.43, 0.55 and 0.73.
+    // Even a common D after the split must keep the two histories separate.
+    let script = |text: &[u32]| match text {
+        [] => vec![(A, 1.0)],
+        [A] => vec![(B, 0.5), (C, 0.5)],
+        [A, _] => vec![(D, 1.0)],
+        [A, token, D] => vec![(*token, 1.0)],
+        _ => vec![(END, 1.0)],
+    };
+    let mut model = Scripted::new(script);
+    let result = decode(&mut model, &opts, whole());
+    assert_eq!(result.tokens, [A, C, D, C, END]);
+    assert_eq!(result.report.fallbacks, 3);
+    let widths: Vec<_> = model.asked.iter().map(Vec::len).collect();
+    assert_eq!(widths, [1, 1, 1, 1, 1, 2, 2, 2]);
+    let mut serial = Scripted::new(script);
+    serial.capacity = 1;
+    assert_eq!(decode(&mut serial, &opts, whole()), result);
+    assert_eq!(serial.asked.len(), 4 + 12);
+    assert_eq!(serial.widest, 1);
 }
 
 #[test]

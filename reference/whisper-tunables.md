@@ -144,6 +144,10 @@ first equal candidate wins.
 `decoding/search.rs` starts SplitMix64 at seed zero and skips one full text
 context of draws per preceding index. Changing batch boundaries preserves each
 retry's stream.
+Within a batch, retries with the same parent row and token share one
+decoder row. The search masks and weighs it once per step. Each attempt
+still draws at its own temperature and keeps its own score and stopping
+state. Sharing a row never opens a place for another temperature.
 
 ## Execution choices
 

@@ -3,7 +3,7 @@
 //! together and use the same cache layout as branching beams.
 
 use super::draft::{Opening, Speculation};
-use super::search::{Attempt, Choice, Random, Search, Text};
+use super::search::{Attempt, Choice, Random, Sampling, Search, Text};
 use super::{DecodedWindow, Plan, Window, segments};
 use crate::decoder::Decoder;
 use crate::report::WindowSegment;
@@ -109,7 +109,7 @@ impl<'a, M: TokenModel + ?Sized> Session<'a, M> {
             attempts: Attempts {
                 no_speech_prob,
                 first,
-                buffer: Vec::new(),
+                sampling: Sampling::default(),
                 active: vec![Attempt::new(Choice::Likeliest(plan.beam))],
                 started: 0,
                 winner: None,
@@ -165,8 +165,7 @@ struct Attempts {
     // First-token scores for the retries, if there can be any. They survive the first
     // attempt, just like the prompt rows in the cache.
     first: Option<Answer>,
-    /// Scores to work on, kept for its allocation.
-    buffer: Vec<f32>,
+    sampling: Sampling,
     active: Vec<Attempt>,
     started: usize,
     winner: Option<Result<Text>>,
@@ -190,6 +189,7 @@ impl Attempts {
         let temperatures = search.plan.fallback.as_slice();
         let mut rows = Vec::new();
         while !self.active.is_empty() {
+            self.sampling.begin_step();
             let mut attempts = std::mem::take(&mut self.active).into_iter();
             while let Some(mut attempt) = attempts.next() {
                 cancel.check()?;
@@ -200,7 +200,7 @@ impl Attempts {
                         model.answer(speculation.answer().unwrap_or(row + parent))
                     })
                 };
-                match attempt.pick(search, answer, &mut self.buffer, &mut rows) {
+                match attempt.pick(search, answer, &mut self.sampling, &mut rows) {
                     Ok(None) => self.active.push(attempt),
                     Ok(Some(text)) => {
                         let last = attempts.len() == 0
