@@ -454,6 +454,62 @@ impl Dictation {
         Self::run_from(&control, start, samples, each)
     }
 
+    /// Like [`Self::run`] for a recording read in blocks on the feeder thread.
+    /// Fill as much of the supplied buffer as available and return the number
+    /// of samples, zero at EOF. After a stop this call waits for an outstanding
+    /// read to return. A bad sample's index counts from the start of its block.
+    ///
+    /// A read error or bad audio stops the driver and returns an error. Updates
+    /// already sent for earlier audio still count. Use [`Self::run`] to check
+    /// a whole clip before sending any of it.
+    pub fn run_blocks(
+        source: Source,
+        decoders: Arc<Decoders>,
+        settings: Settings,
+        read: impl FnMut(&mut [f32]) -> io::Result<usize> + Send,
+        each: impl FnMut(Update) -> ControlFlow<()>,
+    ) -> io::Result<()> {
+        let (driver, updates) = Self::start(source, decoders, settings)?;
+        let mut result = Ok(());
+        driver.run_with(
+            &updates,
+            thread,
+            |driver| {
+                result = driver.feed_blocks(read);
+                if result.is_err() {
+                    driver.control.stop();
+                }
+            },
+            each,
+        )?;
+        result
+    }
+
+    fn feed_blocks(
+        &mut self,
+        mut read: impl FnMut(&mut [f32]) -> io::Result<usize>,
+    ) -> io::Result<()> {
+        let mut block = [0.0; SAMPLE_RATE];
+        while !self.stopped() {
+            let count = read(&mut block)?;
+            let audio = block.get(..count).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "more samples than the buffer holds",
+                )
+            })?;
+            if audio.is_empty() {
+                break;
+            }
+            let samples = audio::checked(audio)
+                .map_err(|bad| io::Error::new(io::ErrorKind::InvalidInput, bad))?;
+            if !self.feed_chunk(samples.collect()) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn run_from(
         control: &Control,
         start: impl FnOnce() -> io::Result<(Self, Updates)>,
@@ -569,21 +625,8 @@ impl Dictation {
                 break;
             }
             let (samples, bad) = audio::admit(chunk);
-            while !self.fits(samples.len()) {
-                // Both room and a stop wake it.
-                if self.stopped()
-                    || self
-                        .room
-                        .get_mut()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .recv()
-                        .is_err()
-                {
-                    return Ok(accepted);
-                }
-            }
             let count = samples.len();
-            if self.stopped() || self.audio(samples).is_err() {
+            if !self.feed_chunk(samples) {
                 break;
             }
             // Taken, also if the driver goes away before the gap.
@@ -596,6 +639,24 @@ impl Dictation {
             }
         }
         Ok(accepted)
+    }
+
+    fn feed_chunk(&mut self, samples: Vec<Sample>) -> bool {
+        while !self.fits(samples.len()) {
+            // Both room and a stop wake it.
+            if self.stopped()
+                || self
+                    .room
+                    .get_mut()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .recv()
+                    .is_err()
+            {
+                return false;
+            }
+        }
+
+        !self.stopped() && self.audio(samples).is_ok()
     }
 
     /// Nothing always fits.

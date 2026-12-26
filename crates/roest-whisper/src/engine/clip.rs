@@ -38,6 +38,17 @@ impl GrowingClip {
         self.spectrogram.append(samples);
     }
 
+    /// Extend a clip while another reader still holds it. Copies the samples
+    /// and shares already published stable mel frames. Later appends and cache
+    /// updates are independent, and the new clip starts without a preview draft.
+    /// Prefer [`Self::append`] when the clip is yours alone.
+    pub fn extended(&self, extra: &[f32]) -> Self {
+        Self {
+            spectrogram: self.spectrogram.extended(extra),
+            preview: Mutex::default(),
+        }
+    }
+
     /// All samples appended so far, including any outside the last requested range.
     pub fn samples(&self) -> &[f32] {
         self.spectrogram.samples()

@@ -20,57 +20,64 @@ pub struct Cut {
 /// least like speech. No cut comes before `earliest` unless it is past the end.
 /// If no frames remain at or after `earliest`, returns the end without a pause.
 pub fn cut_point(scores: &[Score], threshold: Threshold, earliest: Frames) -> Cut {
-    // Below, frames are indices of `scores`.
-    let earliest = earliest.get();
-    match longest_pause(scores, threshold, earliest) {
-        Some(at) => Cut {
-            at: Frames::new(at),
-            in_pause: true,
-        },
-        None => Cut {
-            at: Frames::new(least_speechlike(scores, earliest)),
-            in_pause: false,
-        },
+    let mut search = CutSearch::default();
+    // Of the runs that start before the lower bound, only the one
+    // touching it can win. Earlier frames cannot win the fallback either.
+    let mut start = earliest.get().min(scores.len());
+    while start > 0 && threshold.verdict(scores[start - 1]) == Verdict::Quiet {
+        start -= 1;
     }
+    for (i, &score) in scores.iter().enumerate().skip(start) {
+        search.push(Frames::new(i), score, threshold.verdict(score), earliest);
+    }
+    search.best(Frames::new(scores.len()))
 }
 
-/// The middle of the longest pause that is not too early, the last of equals.
-/// A closed winner is safe against later pauses once it beats even
-/// the trailing quiet plus all frames still to come. Equality can move it.
-/// That settles a choice for a full window only. A recording that stops
-/// short can still need the whole window in one transcription.
-fn longest_pause(scores: &[Score], threshold: Threshold, earliest: usize) -> Option<usize> {
-    let is_quiet = |p| threshold.verdict(p) == Verdict::Quiet;
-    let mut best: Option<(usize, usize)> = None;
-    let mut start = 0;
-    for run in scores.chunk_by(|&a, &b| is_quiet(a) == is_quiet(b)) {
-        let len = run.len();
-        let middle = start + len / 2;
-        if is_quiet(run[0])
-            && len >= MIN_PAUSE.get()
-            && middle >= earliest
-            && best.is_none_or(|(longest, _)| len >= longest)
-        {
-            best = Some((len, middle));
+/// One search for both a growing piece and a complete slice.
+#[derive(Default)]
+pub(crate) struct CutSearch {
+    quiet: Frames,
+    longest: Option<(Frames, Frames)>,
+    least: Option<(f32, Frames)>,
+}
+
+impl CutSearch {
+    pub(crate) fn push(&mut self, at: Frames, score: Score, verdict: Verdict, earliest: Frames) {
+        if verdict == Verdict::Quiet {
+            self.quiet += Frames::ONE;
+            // The current run competes again each frame. Its midpoint
+            // can become eligible late, and the last of equal runs wins.
+            let middle = at + Frames::ONE - Frames::new(self.quiet.get().div_ceil(2));
+            if self.quiet >= MIN_PAUSE
+                && middle >= earliest
+                && self.longest.is_none_or(|(len, _)| self.quiet >= len)
+            {
+                self.longest = Some((self.quiet, middle));
+            }
+        } else {
+            self.quiet = Frames::ZERO;
         }
-        start += len;
+        // The fallback takes the first of equals, skipping failed frames.
+        if at >= earliest
+            && let Score::Heard(p) = score
+            && self
+                .least
+                .is_none_or(|(low, _)| p.get().total_cmp(&low).is_lt())
+        {
+            self.least = Some((p.get(), at + Frames::ONE));
+        }
     }
-    best.map(|(_, middle)| middle)
-}
 
-/// Just after the frame least like speech, or the end if the detector failed on
-/// all of them.
-fn least_speechlike(scores: &[Score], earliest: usize) -> usize {
-    scores
-        .iter()
-        .enumerate()
-        .skip(earliest)
-        .filter_map(|(i, &score)| match score {
-            Score::Heard(p) => Some((i, p.get())),
-            Score::Failed => None,
-        })
-        .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map_or(scores.len(), |(i, _)| i + 1)
+    pub(crate) fn best(&self, end: Frames) -> Cut {
+        Cut {
+            at: self
+                .longest
+                .map(|(_, at)| at)
+                .or_else(|| self.least.map(|(_, at)| at))
+                .unwrap_or(end),
+            in_pause: self.longest.is_some(),
+        }
+    }
 }
 
 #[cfg(test)]

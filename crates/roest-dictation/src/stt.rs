@@ -217,32 +217,38 @@ impl JobLog {
     }
 }
 
-/// Run all of `samples` through `source`, as røst would hear them, and hand
+/// Stream the recording through `source`, as røst would hear it, and hand
 /// each update to `each` until every dictation in it has ended.
 pub fn run_file(
     source: Source,
     decoders: Arc<Decoders>,
-    samples: &[f32],
+    mut reader: roest::wav::Reader,
     mut each: impl FnMut(Update),
 ) -> Result<()> {
     // A file is heard long before it is transcribed, and no update comes from
     // the end of a dictation until its text is done. The jobs of all its pieces
     // can wait meanwhile, and a piece is at least several seconds long.
-    let waiting = JOBS_WAITING + samples.len() / crate::SAMPLE_RATE;
+    let waiting = JOBS_WAITING + reader.remaining() / crate::SAMPLE_RATE;
     let (settings, mut jobs) = log_jobs(Settings::default(), waiting);
-    Dictation::run(source, decoders, settings, samples, |update| {
-        jobs.drain();
-        if let Update::Done { id, text, .. } = &update {
-            log_failures(id.get(), text);
-        }
-        each(update);
-        // Nobody reads the rest once the output is gone.
-        if crate::report::failed() {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
-    })?;
+    Dictation::run_blocks(
+        source,
+        decoders,
+        settings,
+        |out| reader.read_samples(out),
+        |update| {
+            jobs.drain();
+            if let Update::Done { id, text, .. } = &update {
+                log_failures(id.get(), text);
+            }
+            each(update);
+            // Nobody reads the rest once the output is gone.
+            if crate::report::failed() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        },
+    )?;
     jobs.finish();
     Ok(())
 }

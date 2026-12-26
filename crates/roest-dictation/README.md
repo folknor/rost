@@ -427,8 +427,8 @@ weak scores too.
 `probe-dictation` prints when each dictation starts, is cut and ends, but not what was said. Add `--show-text`
 for the text of each piece and what would be typed.
 
-These also take recordings of your own, as 16 kHz mono WAV files with 16 bits per sample. The whole recording is
-held in memory, about 230 MB for each hour.
+These also take recordings of your own, as 16 kHz mono WAV files with 16 bits per sample. Audio is read in blocks.
+The VAD probe keeps one score per frame for its summary. A file read error can come after earlier results.
 `RUST_LOG=debug rost` logs more. While røst listens, at most 256 log lines wait for a slow terminal. If more
 come, they are left out and counted.
 

@@ -72,9 +72,11 @@ impl Input {
             if let Some(clip) = Arc::get_mut(&mut self.clip) {
                 clip.append(&samples[clip.samples().len()..]);
             } else {
-                let mut clip = GrowingClip::default();
-                clip.append(samples);
-                self.clip = Arc::new(clip);
+                // At most one fork per seal. A final predicted in silence
+                // already has the right length. Keep contiguous samples for
+                // pause searches and recovery, and share the stable mel rows.
+                let extra = &samples[self.clip.samples().len()..];
+                self.clip = Arc::new(self.clip.extended(extra));
             }
         }
         Arc::clone(&self.clip)

@@ -6,11 +6,11 @@ use crate::{config, listener, report, stt};
 /// The whole file as one dictation, cut into pieces and cleaned as røst
 /// types a dictation.
 pub(crate) fn run_transcribe(path: &std::path::Path, config: &config::Config) -> Result<()> {
-    let samples = super::read_wav(path)?;
+    let reader = super::open_wav(path)?;
     let source = Source::Listener(listener::whole(config.transcribe_vad())?);
     let decoders = stt::decoders(config.stt()?, false)?;
     let mut result = Err(anyhow::anyhow!("The transcription ended without a result"));
-    stt::run_file(source, decoders, &samples, |update| match update {
+    stt::run_file(source, decoders, reader, |update| match update {
         Update::Done { text, .. } => {
             result = finish(&text, |line| report::line(format_args!("{line}")));
         }

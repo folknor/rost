@@ -66,7 +66,8 @@ normalization, as Hey Jarvis and the
 Files are read up to a limit, and only regular files, so a pipe is refused: 16 MiB for an ONNX
 model, 1 MiB for the JSON file beside a classifier. `wav::read` and `wav::parse` give at most
 512 MiB of decoded samples, a little over two hours. `wav::read_with_limit` takes a limit of your
-own. `input::read` is the same reader for files of yours.
+own. `wav::Reader` checks the container first and reads the samples in blocks.
+`input::read` reads other files up to a byte limit.
 
 The models have their own licenses. openWakeWord's pretrained words, Hey Jarvis among them, are
 under CC BY-NC-SA 4.0, which does not allow commercial use.
@@ -134,10 +135,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         vad: Silero::load("models/silero_vad.onnx".as_ref())?.stream(),
         threshold: Threshold::default(),
     };
-    let audio = roest::wav::read("recording.wav".as_ref())?;
+    let mut audio = roest::wav::Reader::open("recording.wav".as_ref())?;
     let mut result = Err("the recording is empty".to_owned());
     // It feeds the audio on a thread of its own while the closure gets the updates.
-    Dictation::run(source, decoders, Settings::default(), &audio, |update| {
+    Dictation::run_blocks(source, decoders, Settings::default(), |out| audio.read_samples(out), |update| {
         match update {
             Update::Done { text, .. } => result = Ok(text.render("[...]")),
             Update::Abandoned { reason, .. } => result = Err(format!("no text: {reason}")),

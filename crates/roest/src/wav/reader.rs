@@ -16,12 +16,62 @@ pub fn read(path: &Path) -> Result<Vec<f32>, ReadError> {
 /// Decode at most `max_samples` samples (four bytes each), up to the RIFF limit.
 /// The file must fit in a RIFF container including its eight-byte prefix.
 pub fn read_with_limit(path: &Path, max_samples: usize) -> Result<Vec<f32>, ReadError> {
+    open(path, |file, len| decode(file, len, max_samples))
+}
+
+/// A regular file checked through the last RIFF chunk before any audio is returned.
+pub struct Reader {
+    file: io::BufReader<std::fs::File>,
+    path: std::path::PathBuf,
+    remaining: usize,
+}
+
+impl Reader {
+    /// Open up to the RIFF limit, without allocating space for the recording.
+    pub fn open(path: &Path) -> Result<Self, ReadError> {
+        open(path, |mut file, len| {
+            let remaining = locate(&mut file, len, super::MAX_MONO_SAMPLES as usize)?;
+            Ok(Self {
+                file: io::BufReader::new(file),
+                path: path.to_owned(),
+                remaining,
+            })
+        })
+    }
+
+    /// Number of samples still to read from the first data chunk.
+    pub fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    /// Fill the buffer or reach the end of the data, returning the sample count.
+    /// A short file is an error. After an error discard the reader.
+    pub fn read_samples(&mut self, out: &mut [f32]) -> io::Result<usize> {
+        let count = out.len().min(self.remaining);
+        read_samples(&mut self.file, &mut out[..count]).map_err(|source| {
+            io::Error::new(
+                source.kind(),
+                ReadError::Io {
+                    path: self.path.clone(),
+                    source,
+                },
+            )
+        })?;
+        self.remaining -= count;
+        Ok(count)
+    }
+}
+
+fn open<T>(
+    path: &Path,
+    read: impl FnOnce(std::fs::File, u64) -> Result<T, Failure>,
+) -> Result<T, ReadError> {
     let io = |source| ReadError::Io {
         path: path.to_owned(),
         source,
     };
     let (file, len) = crate::input::open(path, u64::from(u32::MAX) + 8).map_err(io)?;
-    decode(file, len, max_samples).map_err(|error| match error {
+    read(file, len).map_err(|error| match error {
         Failure::Io(source) => io(source),
         Failure::Format(source) => ReadError::Wav {
             path: path.to_owned(),
@@ -58,7 +108,7 @@ impl From<WavError> for Failure {
 
 // Validate even the chunks after the first data chunk before allocating.
 // Offsets are u64 so padding and the RIFF prefix fit even on 32-bit hosts.
-fn decode(mut file: impl Read + Seek, len: u64, limit: usize) -> Result<Vec<f32>, Failure> {
+fn locate(file: &mut (impl Read + Seek), len: u64, limit: usize) -> Result<usize, Failure> {
     if len < 12 {
         return Err(WavError::NotWav.into());
     }
@@ -120,25 +170,60 @@ fn decode(mut file: impl Read + Seek, len: u64, limit: usize) -> Result<Vec<f32>
         return Err(WavError::TooLarge.into());
     }
     file.seek(SeekFrom::Start(start))?;
+    Ok(size / 2)
+}
+
+fn decode(mut file: impl Read + Seek, len: u64, limit: usize) -> Result<Vec<f32>, Failure> {
+    let count = locate(&mut file, len, limit)?;
     let mut samples = Vec::new();
     samples
-        .try_reserve_exact(size / 2)
+        .try_reserve_exact(count)
         .map_err(|_| WavError::TooLarge)?;
-    let mut block = [0; 8192];
-    let mut left = size;
-    while left > 0 {
-        let count = left.min(block.len());
-        file.read_exact(&mut block[..count])?;
-        let (pairs, _) = block[..count].as_chunks();
-        samples.extend(pairs.iter().map(|&s| from_pcm16(i16::from_le_bytes(s))));
-        left -= count;
-    }
+    samples.resize(count, 0.0);
+    read_samples(&mut file, &mut samples)?;
     Ok(samples)
+}
+
+fn read_samples(file: &mut impl Read, out: &mut [f32]) -> io::Result<()> {
+    let mut block = [0; 8192];
+    for chunk in out.chunks_mut(block.len() / 2) {
+        let bytes = &mut block[..chunk.len() * 2];
+        file.read_exact(bytes)?;
+        for (sample, &pair) in chunk.iter_mut().zip(bytes.as_chunks().0) {
+            *sample = from_pcm16(i16::from_le_bytes(pair));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_stops_at_data_and_reports_a_file_cut_short() -> io::Result<()> {
+        let folder = crate::fixtures::TestFolder::new("wav-stream")?;
+        let path = folder.path().join("input.wav");
+        let mut bytes = super::super::wav_header(4099).to_vec();
+        for i in -2049i16..=2049 {
+            bytes.extend(i.to_le_bytes());
+        }
+        bytes.extend([1; 8]);
+        std::fs::write(&path, &bytes)?;
+        let mut reader = Reader::open(&path).map_err(io::Error::other)?;
+        assert_eq!(reader.remaining(), 4099);
+        let mut out = vec![0.0; 4100];
+        assert_eq!(reader.read_samples(&mut out[..1])?, 1);
+        assert_eq!(reader.read_samples(&mut out[1..])?, 4098);
+        assert_eq!(reader.read_samples(&mut out)?, 0);
+        assert_eq!(out[..4099], parse(&bytes).map_err(io::Error::other)?);
+        let mut reader = Reader::open(&path).map_err(io::Error::other)?;
+        std::fs::File::create(&path)?;
+        assert!(
+            matches!(reader.read_samples(&mut out), Err(e) if e.kind() == io::ErrorKind::UnexpectedEof)
+        );
+        Ok(())
+    }
 
     #[test]
     fn budget_counts_decoded_samples_across_blocks() {

@@ -4,18 +4,15 @@ pub(crate) mod transcribe;
 
 pub(crate) use run::run;
 
-/// A whole recording, however long. Our own dump can fill a WAV file, and the
-/// commands that take one are run by hand to look into it. The library's
-/// default limit would refuse that after a little over two hours.
-fn read_wav(path: &std::path::Path) -> Result<Vec<f32>, roest::wav::ReadError> {
-    let samples = roest::wav::read_with_limit(path, roest::wav::MAX_MONO_SAMPLES as usize)?;
+fn open_wav(path: &std::path::Path) -> Result<roest::wav::Reader, roest::wav::ReadError> {
+    let reader = roest::wav::Reader::open(path)?;
     tracing::info!(
         path = %roest::diagnostic::path(path),
-        samples = samples.len(),
-        seconds = roest::audio::duration(samples.len()).as_secs_f32(),
-        "Loaded WAV"
+        samples = reader.remaining(),
+        seconds = roest::audio::duration(reader.remaining()).as_secs_f32(),
+        "Opened WAV"
     );
-    Ok(samples)
+    Ok(reader)
 }
 
 pub(crate) fn start(

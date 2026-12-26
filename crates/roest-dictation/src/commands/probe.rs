@@ -12,9 +12,25 @@ use crate::{CHUNK_SAMPLES, config, listener, report, stt, vad, wakeword};
 const VAD_PRINT_THRESHOLD: f32 = 0.05;
 const WAKE_PROBE_PRINT_THRESHOLD: f32 = 0.01;
 
-fn rms(samples: &[f32]) -> f64 {
-    let energy = samples.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>();
-    (energy / samples.len() as f64).sqrt()
+#[derive(Default)]
+struct Level {
+    peak: f32,
+    energy: f64,
+    count: usize,
+}
+
+impl Level {
+    fn add(&mut self, samples: &[f32]) {
+        for &sample in samples {
+            self.peak = self.peak.max(sample.abs());
+            self.energy += f64::from(sample).powi(2);
+        }
+        self.count += samples.len();
+    }
+
+    fn rms(&self) -> f64 {
+        (self.energy / self.count as f64).sqrt()
+    }
 }
 
 fn mean(values: &[f32]) -> f64 {
@@ -24,16 +40,23 @@ fn mean(values: &[f32]) -> f64 {
 pub(crate) fn run_probe_vad(path: &std::path::Path, config: &config::VadConfig) -> Result<()> {
     let silero = vad::load(config)?;
     vad::synthetic_probe(&silero)?;
-    let samples = super::read_wav(path)?;
-    let peak = samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
-    let level = if samples.is_empty() {
-        0.0
-    } else {
-        rms(&samples)
-    };
-    report::line(format_args!("Audio peak={peak:.4} rms={level:.4}"));
-    let probs = silero.probabilities(&samples)?;
-    ensure!(!probs.is_empty(), "No VAD frames in the recording");
+    let mut reader = super::open_wav(path)?;
+    let count = reader.remaining();
+    let mut stream = silero.stream();
+    let mut probs = Vec::with_capacity(count.div_ceil(CHUNK_SAMPLES));
+    let mut level = Level::default();
+    while reader.remaining() != 0 {
+        // Only the last frame can be short. Its padding is for Silero alone.
+        let mut frame = [0.0; CHUNK_SAMPLES];
+        let n = reader.read_samples(&mut frame)?;
+        level.add(&frame[..n]);
+        probs.push(stream.push(&frame)?.get());
+    }
+    report::line(format_args!(
+        "Audio peak={:.4} rms={:.4}",
+        level.peak,
+        level.rms()
+    ));
     let n = probs.len();
     let max = probs.iter().copied().fold(0.0f32, f32::max);
     let min = probs.iter().copied().fold(1.0f32, f32::min);
@@ -82,7 +105,7 @@ pub(crate) fn run_probe_wakeword(
     path: &std::path::Path,
     config: &config::WordsConfig,
 ) -> Result<()> {
-    let samples = super::read_wav(path)?;
+    let mut reader = super::open_wav(path)?;
     let mut words = wakeword::load(config)?;
     // Only it logs why an inference failed. The summary has just the counts.
     let mut diag = wakeword::WakeDiag::new(&words);
@@ -90,7 +113,10 @@ pub(crate) fn run_probe_wakeword(
     let mut stats = words.map(|_| wakeword::Stats::default());
 
     // Scores carry their own sample position, including inside a chunk.
-    for chunk in samples.chunks(CHUNK_SAMPLES) {
+    while reader.remaining() != 0 {
+        let mut frame = [0.0; CHUNK_SAMPLES];
+        let n = reader.read_samples(&mut frame)?;
+        let chunk = &frame[..n];
         words.process(chunk, |_, observation| {
             for (at, role, score) in observation.scores() {
                 let word = role.as_str();
@@ -179,12 +205,12 @@ pub(crate) fn run_probe_dictation(
     show_text: bool,
     config: &config::Config,
 ) -> Result<()> {
-    let samples = super::read_wav(path)?;
+    let reader = super::open_wav(path)?;
     // Nobody waits here to be told that the wake word can be heard.
     let (listener, _) = listener::new(&config.listen()?, || {})?;
     let decoders = stt::decoders(config.stt()?, false)?;
     let mut probe = Probe { show_text };
-    stt::run_file(Source::Listener(listener), decoders, &samples, |update| {
+    stt::run_file(Source::Listener(listener), decoders, reader, |update| {
         probe.handle(&update);
     })
 }
@@ -307,7 +333,11 @@ mod tests {
     #[test]
     fn full_scale_beyond_the_single_precision_integer_limit() {
         let values = vec![1.0; (1 << 24) + 512];
-        assert_eq!(rms(&values).to_bits(), 1.0_f64.to_bits());
+        let mut level = Level::default();
+        for chunk in values.chunks(CHUNK_SAMPLES) {
+            level.add(chunk);
+        }
+        assert_eq!(level.rms().to_bits(), 1.0_f64.to_bits());
         assert_eq!(mean(&values).to_bits(), 1.0_f64.to_bits());
     }
 }

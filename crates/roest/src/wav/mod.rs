@@ -1,10 +1,10 @@
-//! 16 kHz mono PCM-16 WAV files, read whole and written as the audio comes.
+//! 16 kHz mono PCM-16 WAV files, read whole or in blocks and written as the audio comes.
 
 mod error;
 mod reader;
 mod writer;
 pub use error::{ReadError, WavError};
-pub use reader::{parse, read, read_with_limit};
+pub use reader::{Reader, parse, read, read_with_limit};
 pub use writer::{WriteFailure, Writer};
 
 use std::fmt;

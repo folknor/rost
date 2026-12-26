@@ -150,6 +150,8 @@ impl MelSection<'_> {
     ///
     /// The zeros that the convolutions want before and after their input are not part of this:
     /// those are true zeros, not silence, and the encoder adds them.
+    /// Keep the clip scale even for a short window. Recovery can read
+    /// different windows of the same spectrogram, each with its own padding.
     pub fn copy_to(&self, out: &mut [f32]) {
         assert!(out.len().is_multiple_of(self.bins));
         let (spoken, after) = out.split_at_mut(self.rows.len().min(out.len()));
@@ -262,6 +264,10 @@ fn transform(
     Ok(peaks)
 }
 
+fn scale(x: f32, max: f32) -> f32 {
+    (x.max(max - RANGE) + 4.0) / 4.0
+}
+
 fn scaled(
     mut data: Vec<f32>,
     samples: usize,
@@ -270,17 +276,16 @@ fn scaled(
     cancel: Cancel<'_>,
 ) -> Result<Mel> {
     let floor = log_energy(0.0);
-    let scale = |x: f32| (x.max(max - RANGE) + 4.0) / 4.0;
     for rows in data.chunks_mut(BATCH_FRAMES * bins) {
         cancel.check()?;
         for x in rows {
-            *x = scale(*x);
+            *x = scale(*x, max);
         }
     }
     Ok(Mel::new(
         bins,
         Frames::whole_in(samples),
-        scale(floor),
+        scale(floor, max),
         data,
     ))
 }

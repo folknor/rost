@@ -402,3 +402,25 @@ fn the_caller_can_stop_it_at_any_point() {
         assert!(matches!(run(allowed), (_, Err(Error::Cancelled))));
     }
 }
+
+#[test]
+fn forked_clips_share_only_the_original_stable_frames() {
+    let compute = compute(1);
+    let filters = filters();
+    let read = |stream: &Spectrogram| {
+        let samples = stream.samples();
+        let section = stream
+            .section(0..samples.len(), &filters, &compute, Cancel::never())
+            .expect("section");
+        assert_eq!(section.mel, mel_of(samples));
+        section.work.reused_frames
+    };
+    let mut original = Spectrogram::default();
+    original.append(&noise(2000));
+    assert_eq!(read(&original), 0);
+    let fork = original.extended(&noise(2000));
+    original.append(&[0.0; 2000]);
+    assert_eq!(read(&fork), 12);
+    assert_eq!(read(&original), 12);
+    assert_eq!(read(&fork), 24);
+}

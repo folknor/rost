@@ -364,6 +364,37 @@ fn a_run_gives_every_update_until_it_is_told_to_stop() {
 }
 
 #[test]
+fn block_reads_keep_short_blocks_and_refuse_invalid_input() {
+    let (mut driver, updates) = driver(speech(), |job| job.answer("Hei".into()));
+    let mut lengths = [FRAME_SAMPLES, 19 * FRAME_SAMPLES, 0].into_iter();
+    driver
+        .feed_blocks(|_| Ok(lengths.next().expect("read after EOF")))
+        .expect("audio");
+    driver.end_of_input();
+    assert!(matches!((&updates).last(), Some(Update::Done { .. })));
+    driver.join();
+
+    for kind in [
+        io::ErrorKind::InvalidInput,
+        io::ErrorKind::InvalidData,
+        io::ErrorKind::UnexpectedEof,
+    ] {
+        let (mut handle, _updates) = self::driver(speech(), |job| job.failed());
+        let error = handle
+            .feed_blocks(|out| match kind {
+                io::ErrorKind::InvalidInput => {
+                    out[0] = f32::NAN;
+                    Ok(1)
+                }
+                io::ErrorKind::InvalidData => Ok(out.len() + 1),
+                _ => Err(kind.into()),
+            })
+            .expect_err("bad block");
+        assert_eq!(error.kind(), kind);
+    }
+}
+
+#[test]
 fn a_feeder_that_fails_never_leaves_the_reader_waiting() {
     {
         let (driver, updates) = driver(speech(), |job| job.failed());

@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::time::Duration;
 
 use crate::transcribe::policy::{LONGEST_CLIP, SHORTEST_CLIP};
-use crate::vad::policy::MIN_PAUSE;
+use crate::vad::policy::{CutSearch, MIN_PAUSE};
 use crate::vad::{Cut, FRAME_SAMPLES, Frames, Score, Threshold, Verdict, cut_point};
 
 /// The whole detector frames that leave the default margin of silence in
@@ -115,6 +115,7 @@ pub(crate) struct Boundary {
     threshold: Threshold,
     heard_speech: bool,
     scores: Vec<Score>,
+    summary: Summary,
     audio: Vec<f32>,
     // Absolute positions of the first retained sample and the first scored frame.
     base: usize,
@@ -133,13 +134,75 @@ enum State {
     Ended,
 }
 
+/// Facts queried on every frame. Only a cut or submit changes the
+/// coordinates or takes frames back, so replay the remainder then.
+#[derive(Default)]
+struct Summary {
+    first_speech: Option<Frames>,
+    first_sound: Option<Frames>,
+    last_sound: Frames,
+    silence: Frames,
+    // End of the latest qualifying gap and the end after trimming silence there.
+    gap: Option<(Frames, Frames)>,
+    search: CutSearch,
+    limited: Option<Cut>,
+}
+
+const LATEST: Frames = Frames::new(PIECE_FRAMES.get() - MIN_WINDOW.get());
+
+impl Summary {
+    fn push(&mut self, at: Frames, score: Score, verdict: Verdict, before: Frames) {
+        let end = at + Frames::ONE;
+        if verdict == Verdict::Speech {
+            self.first_speech.get_or_insert(at);
+        }
+        if verdict != Verdict::Quiet {
+            self.first_sound.get_or_insert(at);
+            self.last_sound = end;
+        }
+        if verdict == Verdict::Quiet && matches!(score, Score::Heard(p) if p.get() < TRACE) {
+            self.silence += Frames::ONE;
+        } else {
+            self.silence = Frames::ZERO;
+        }
+        let quiet = end - self.last_sound;
+        if quiet >= MIN_WORD_GAP || (quiet == end && before + end >= MIN_WORD_GAP) {
+            self.gap = Some((end, self.heard_until(end)));
+        }
+
+        self.search.push(at, score, verdict, MIN_PIECE_FRAMES);
+        // A pause can cross the latest cut and still win by its midpoint.
+        // Keep the shorter search only for a winner beyond that limit.
+        if end == LATEST {
+            self.limited = Some(self.search.best(end));
+        }
+    }
+
+    fn heard_until(&self, end: Frames) -> Frames {
+        end - self.silence + self.silence.min(KEPT_SILENCE)
+    }
+}
+
 impl Boundary {
+    fn rebuild(&mut self) {
+        self.summary = Summary::default();
+        for (i, &score) in self.scores.iter().enumerate() {
+            self.summary.push(
+                Frames::new(i),
+                score,
+                self.threshold.verdict(score),
+                self.quiet_before,
+            );
+        }
+    }
+
     /// Start a recording with the detector's speech threshold.
     pub(crate) fn new(threshold: Threshold) -> Self {
         Self {
             threshold,
             heard_speech: false,
             scores: Vec::new(),
+            summary: Summary::default(),
             audio: Vec::new(),
             base: 0,
             open: 0,
@@ -156,7 +219,10 @@ impl Boundary {
     /// Add one 16 kHz mono frame.
     pub(crate) fn push_frame(&mut self, frame: &[f32; FRAME_SAMPLES], score: Score) {
         self.append(frame);
-        self.heard_speech |= self.threshold.verdict(score) == Verdict::Speech;
+        let verdict = self.threshold.verdict(score);
+        self.heard_speech |= verdict == Verdict::Speech;
+        self.summary
+            .push(self.frames(), score, verdict, self.quiet_before);
         self.scores.push(score);
         self.check_alignment();
     }
@@ -242,40 +308,17 @@ impl Boundary {
                 .is_some()
     }
 
-    /// The frames right before `end` that are quiet without a trace of speech.
-    fn silence_until(&self, end: Frames) -> Frames {
-        let silent = |p: Score| {
-            self.threshold.verdict(p) == Verdict::Quiet
-                && matches!(p, Score::Heard(p) if p.get() < TRACE)
-        };
-        let frames = self.scores(Frames::ZERO..end).iter().rev();
-        Frames::new(frames.take_while(|&&p| silent(p)).count())
-    }
-
-    /// Where the transcribed part ends if the dictation has nothing after `end`.
-    fn heard_until(&self, end: Frames) -> Frames {
-        let silence = self.silence_until(end);
-        end - silence + silence.min(KEPT_SILENCE)
-    }
-
-    /// Whether it has been silent for so long that this can be the end.
     pub(crate) fn paused(&self) -> bool {
-        self.silence_until(self.frames()) >= KEPT_SILENCE
+        self.summary.silence >= KEPT_SILENCE
     }
 
     fn proposed_cut(&self) -> Cut {
-        let latest = PIECE_FRAMES - MIN_WINDOW;
-        let cut = cut_point(&self.scores, self.threshold, MIN_PIECE_FRAMES);
-        if cut.at <= latest {
-            return cut;
+        let cut = self.summary.search.best(self.frames());
+        if cut.at <= LATEST {
+            cut
+        } else {
+            self.summary.limited.expect("past the latest cut")
         }
-        // Keep the full extent of pauses when their midpoint fits. Otherwise
-        // search again among eligible frames so the next piece can stand alone.
-        cut_point(
-            self.scores(Frames::ZERO..latest),
-            self.threshold,
-            MIN_PIECE_FRAMES,
-        )
     }
 
     /// How many more frames fill the open piece, so that it is cut.
@@ -291,18 +334,18 @@ impl Boundary {
     /// for an end there is usually dropped. The cut does not move to save that work, since
     /// where it falls also decides what the next cut can choose.
     pub(crate) fn possible_end(&self, submit: bool) -> Option<Range<usize>> {
-        let before_word = || {
-            // Until something follows, the quiet before it still grows.
-            let start = submit.then(|| self.after_last_gap()).flatten();
-            start.filter(|&start| start < self.frames())
+        let at = if self.paused() {
+            self.summary.heard_until(self.frames())
+        } else if submit {
+            let (start, heard) = self.after_last_gap()?;
+            if start == self.frames() {
+                return None;
+            }
+            heard
+        } else {
+            return None;
         };
-        self.paused()
-            .then(|| self.frames())
-            .or_else(before_word)
-            .map(|end| self.heard_until(end))
-            // A noise after the wake word starts no work.
-            .filter(|&at| self.first_speech(Frames::ZERO..at).is_some())
-            .map(|at| self.open..self.sample_of(at))
+        (self.summary.first_speech? < at).then(|| self.open..self.sample_of(at))
     }
 
     /// The piece that a cut would leave if the pauses stay as they are, once the cut is near.
@@ -313,7 +356,7 @@ impl Boundary {
         let at = self.proposed_cut().at;
         // The midpoint of a growing pause moves every other frame.
         // A full piece has already been cut before we get here.
-        (self.audible(at..self.frames()) && self.audible(Frames::ZERO..at))
+        (self.summary.first_sound? < at && at < self.summary.last_sound)
             .then(|| self.open..self.sample_of(at))
     }
 
@@ -329,8 +372,8 @@ impl Boundary {
     /// In a pause, silence alone gives no new preview.
     pub(crate) fn preview(&self, previous: &Range<usize>) -> Option<Range<usize>> {
         let through = self.frame_of(previous.end.max(self.open));
-        let mut end = self.heard_until(self.frames());
-        let last_sound = end - self.silence_until(end);
+        let mut end = self.summary.heard_until(self.frames());
+        let last_sound = self.frames() - self.summary.silence;
         // Once a preview has heard a clear pause, more silence is
         // unlikely to help. Even a trace starts the clock again.
         if through >= end
@@ -368,7 +411,7 @@ impl Boundary {
             return None;
         }
         let cut = self.proposed_cut();
-        let quiet = !self.audible(Frames::ZERO..cut.at);
+        let quiet = self.summary.first_sound.is_none_or(|first| first >= cut.at);
         let quiet_before = self
             .scores(Frames::ZERO..cut.at)
             .iter()
@@ -377,6 +420,7 @@ impl Boundary {
             .count();
         self.quiet_before = Frames::new(quiet_before);
         self.scores.drain(..cut.at.get());
+        self.rebuild();
         let start = self.open;
         self.open = self.sample_of(cut.at);
         self.check_alignment();
@@ -402,8 +446,10 @@ impl Boundary {
         assert!(!self.ended(), "already finished");
         assert!(tail.len() < FRAME_SAMPLES, "tail contains a whole frame");
         // A tail alone is too short to transcribe. It only extends an audible piece.
-        let quiet = !self.audible(Frames::ZERO..self.frames());
-        let pause = self.paused().then(|| self.heard_until(self.frames()));
+        let quiet = self.summary.first_sound.is_none();
+        let pause = self
+            .paused()
+            .then(|| self.summary.heard_until(self.frames()));
         if !tail.is_empty() {
             self.append(tail);
         }
@@ -411,6 +457,7 @@ impl Boundary {
         let range = self.open..end;
         self.open = self.len();
         self.scores.clear();
+        self.rebuild();
         self.state = State::Ended;
         self.check_alignment();
         Sealed {
@@ -439,6 +486,7 @@ impl Boundary {
     pub(crate) fn remove_from(&mut self, start: usize) {
         assert_eq!(Ok(start), self.last_word(), "not the word proposed");
         self.scores.truncate(self.frame_of(start).get());
+        self.rebuild();
         self.audio.truncate(start - self.base);
         self.state = State::Trimmed;
         self.check_alignment();
@@ -458,33 +506,19 @@ impl Boundary {
     /// spoken word may look like that, and what comes before was dictated. So
     /// may a word heard long after it was said.
     fn last_word_start(&self) -> Result<Frames, NoWord> {
-        let start = self.after_last_gap().ok_or(NoWord::Pause)?;
+        let (start, _) = self.after_last_gap().ok_or(NoWord::Pause)?;
         self.first_speech(start..self.frames())
             .map(|_| start)
             .ok_or(NoWord::Speech)
     }
 
-    /// The first sound after the last quiet that can set a submit word apart, or
-    /// the end while there has been none. `None` if that is too long ago for a word.
-    fn after_last_gap(&self) -> Option<Frames> {
-        let mut start = self.frames();
-        let mut gap = Frames::ZERO;
-        for (i, &p) in self.scores.iter().enumerate().rev() {
-            if self.threshold.verdict(p) == Verdict::Quiet {
-                gap += Frames::ONE;
-            } else {
-                gap = Frames::ZERO;
-                start = Frames::new(i);
-            }
-            if gap == MIN_WORD_GAP || self.frames() - start > MAX_WORD_FRAMES {
-                break;
-            }
-        }
-        if gap == start {
-            // Quiet all the way back to the last cut.
-            gap += self.quiet_before;
-        }
-        (gap >= MIN_WORD_GAP && self.frames() - start <= MAX_WORD_FRAMES).then_some(start)
+    /// End of the last qualifying gap and the trimmed end there.
+    /// Quiet before the piece can set apart even a word at frame zero.
+    fn after_last_gap(&self) -> Option<(Frames, Frames)> {
+        let gap = self.summary.gap.or_else(|| {
+            (self.quiet_before >= MIN_WORD_GAP).then_some((Frames::ZERO, Frames::ZERO))
+        })?;
+        (self.frames() - gap.0 <= MAX_WORD_FRAMES).then_some(gap)
     }
 }
 
@@ -513,6 +547,7 @@ mod tests {
         ] {
             let mut boundary = spoken(through + 4);
             boundary.scores[through - quiet..through].fill(Score::heard(0.1));
+            boundary.rebuild();
             let end = through * FRAME_SAMPLES;
             let preview = boundary.preview(&(0..end)).expect("speech");
             assert_eq!(preview.start, if rolls { end } else { 0 });
@@ -539,6 +574,7 @@ mod tests {
         for middle in [311, 312, 313, 870, 871, 872] {
             let mut boundary = spoken(875);
             boundary.scores[middle - 1..=middle + 1].fill(Score::heard(0.1));
+            boundary.rebuild();
             let cut = boundary.proposed_cut();
             assert!((312..=871).contains(&cut.at.get()));
             if (312..=871).contains(&middle) {
@@ -559,6 +595,25 @@ mod tests {
             }
             assert_eq!(boundary.possible_cut().is_some(), frames >= 813);
             assert_eq!(boundary.cut().is_some(), frames == 875);
+        }
+    }
+
+    #[test]
+    fn a_growing_pause_can_move_the_winner_past_the_latest_cut() {
+        let mut boundary = spoken(LATEST.get() - 1);
+        for _ in 0..5 {
+            boundary.push_frame(&[0.0; FRAME_SAMPLES], Score::heard(0.0));
+            let full = cut_point(&boundary.scores, boundary.threshold, MIN_PIECE_FRAMES);
+            let expected = if full.at > LATEST {
+                cut_point(
+                    &boundary.scores[..LATEST.get()],
+                    boundary.threshold,
+                    MIN_PIECE_FRAMES,
+                )
+            } else {
+                full
+            };
+            assert_eq!(boundary.proposed_cut(), expected);
         }
     }
 
@@ -596,6 +651,7 @@ mod tests {
             boundary.scores[start - gap..start].fill(Score::heard(0.0));
             // A pause inside the word, just too short to set a new word apart.
             boundary.scores[start + 10..start + 19].fill(Score::heard(0.0));
+            boundary.rebuild();
             let cut = boundary.cut().expect("full piece");
             assert!(cut.range.end <= start * FRAME_SAMPLES);
             boundary.release_cut(Frames::ZERO);

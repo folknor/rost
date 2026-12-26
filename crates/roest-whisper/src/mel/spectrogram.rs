@@ -5,7 +5,9 @@ use crate::error::{Error, OptionError, Result};
 use crate::kernels::Compute;
 use crate::{MelWork, SAMPLES_PER_FRAME};
 
-use super::{HALF, Input, MelFilters, log_energy, scaled, stored_frames, transform};
+use super::{
+    BATCH_FRAMES, HALF, Input, Mel, MelFilters, log_energy, scale, scaled, stored_frames, transform,
+};
 
 /// An append-only recording with reusable, unscaled log-mel frames.
 /// Keep the samples for boundary frames, planning window ends and recovering missed speech.
@@ -44,21 +46,18 @@ impl Prefix {
         self.start == start && &self.filters == filters
     }
 
-    /// Appends the first `frames` to `out`, and returns the peak through the last of them.
-    fn copy_to(&self, frames: usize, out: &mut Vec<f32>) -> Option<f32> {
+    /// The requested prefix may end inside a block from a longer preview.
+    fn rows(&self, mut frames: usize) -> impl Iterator<Item = (&[f32], f32)> {
         assert!(frames <= self.frames);
-        let mut left = frames;
-        let mut peak = None;
-        for block in &self.blocks {
-            let count = left.min(block.peaks.len());
-            let Some(last) = count.checked_sub(1) else {
-                break;
-            };
-            out.extend_from_slice(&block.data[..count * self.filters.bins()]);
-            peak = Some(block.peaks[last]);
-            left -= count;
-        }
-        peak
+        self.blocks.iter().map_while(move |block| {
+            let count = frames.min(block.peaks.len());
+            frames -= count;
+            let last = count.checked_sub(1)?;
+            Some((
+                &block.data[..count * self.filters.bins()],
+                block.peaks[last],
+            ))
+        })
     }
 
     /// This prefix and the frames right after it.
@@ -81,6 +80,17 @@ impl Prefix {
 impl Spectrogram {
     pub fn append(&mut self, samples: &[f32]) {
         self.samples.extend_from_slice(samples);
+    }
+
+    pub fn extended(&self, extra: &[f32]) -> Self {
+        let mut samples = Vec::with_capacity(self.samples.len() + extra.len());
+        samples.extend_from_slice(&self.samples);
+        samples.extend_from_slice(extra);
+        // Only frames stable before the fork can belong to both branches.
+        Self {
+            samples,
+            cache: Mutex::new(self.cache().clone()),
+        }
     }
 
     pub fn samples(&self) -> &[f32] {
@@ -113,13 +123,12 @@ impl Spectrogram {
         let bins = filters.bins();
         let reused = prefix.frames.min(stable);
         let len = stored_frames(samples.len()) * bins;
-        let mut data = Vec::with_capacity(len);
         let max = prefix
-            .copy_to(reused, &mut data)
-            .unwrap_or_else(|| log_energy(0.0));
-        data.resize(len, 0.0);
-        let fresh = &mut data[reused * bins..];
-        let peaks = transform(filters, compute, samples, reused, fresh, max, cancel)?;
+            .rows(reused)
+            .last()
+            .map_or_else(|| log_energy(0.0), |(_, peak)| peak);
+        let mut fresh = vec![0.0; len - reused * bins];
+        let peaks = transform(filters, compute, samples, reused, &mut fresh, max, cancel)?;
         let work = MelWork {
             computed_frames: peaks.len(),
             reused_frames: reused,
@@ -129,7 +138,26 @@ impl Spectrogram {
             self.publish(prefix.extended(&fresh[..added * bins], &peaks[..added]));
         }
         let max = peaks.last().copied().unwrap_or(max);
-        let mel = scaled(data, samples.len(), bins, max, cancel)?;
+        let mel = if reused == 0 {
+            scaled(fresh, samples.len(), bins, max, cancel)?
+        } else {
+            // The right edge can move the peak. Now that it is known, scale
+            // cached rows directly into the result in one pass.
+            let mut data = Vec::with_capacity(len);
+            let blocks = prefix.rows(reused).map(|(rows, _)| rows);
+            for block in blocks.chain([fresh.as_slice()]) {
+                for rows in block.chunks(BATCH_FRAMES * bins) {
+                    cancel.check()?;
+                    data.extend(rows.iter().map(|&x| scale(x, max)));
+                }
+            }
+            Mel::new(
+                bins,
+                crate::Frames::whole_in(samples.len()),
+                scale(log_energy(0.0), max),
+                data,
+            )
+        };
         Ok(Input { samples, mel, work })
     }
 
