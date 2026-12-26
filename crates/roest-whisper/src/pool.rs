@@ -94,7 +94,7 @@ impl Pool {
     }
 
     /// Runs `body` on this thread, with its loops on a team that stays together. The caller can
-    /// scatter cache rows and borrow new data between loops. It holds the turn and the workers spin all
+    /// scatter cache rows and borrow new data between loops. It holds the turn and reserves the workers all
     /// that time, so code from outside the engine has to run between regions. Inside a task or another
     /// region this only calls `body`.
     ///

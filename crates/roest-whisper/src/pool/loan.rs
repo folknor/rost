@@ -57,7 +57,7 @@ use std::time::{Duration, Instant};
 
 /// How long an idle worker keeps looking for work before it sleeps. Meant to cover what the
 /// decoder does on one thread between two steps.
-const SPIN: Duration = Duration::from_millis(2);
+const SPIN: Duration = Duration::from_micros(250);
 
 /// How long it, or a caller waiting for the last worker, does so without yielding its core.
 const SPIN_HARD: Duration = Duration::from_micros(50);
@@ -84,8 +84,8 @@ impl Default for Waits {
     }
 }
 
-/// Between two phases a thread never sleeps, so this counts and reads no clock.
-const YIELD_AFTER_SPINS: usize = 4096;
+/// Keep the clock out of short phases and the search for another band to help.
+const PARK_AFTER_SPINS: usize = 4096;
 
 pub(super) type Task<'a> = dyn Fn(usize) + Sync + 'a;
 
@@ -160,21 +160,33 @@ const _: () = assert!(align_of::<Signal>() == 64 && size_of::<Signal>() == 64);
 const STOP: usize = 2;
 const FAILED: usize = 4;
 
-/// What `line` holds once it is no longer `last`, whether or not that failed.
-fn changed(line: &Signal, last: usize) -> usize {
-    let mut spins = 0;
-    loop {
-        let value = line.0.load(Ordering::Acquire);
-        if value & !FAILED != last {
-            return value;
+/// The owner publishes starts to everyone. Each worker signals only the owner.
+/// In either direction the next change needs an answer first, so a waiter
+/// cannot miss it, even when asleep. STOP lasts until the region drains.
+#[repr(align(64))]
+#[derive(Default)]
+struct Phase {
+    value: AtomicUsize,
+    sleeping: Parking,
+}
+
+impl Phase {
+    fn publish(&self, value: usize) {
+        self.value.store(value, Ordering::Release);
+        self.sleeping.wake();
+    }
+
+    fn changed(&self, last: usize) -> usize {
+        let read = || self.value.load(Ordering::Acquire);
+        for _ in 0..PARK_AFTER_SPINS {
+            let value = read();
+            if value & !FAILED != last {
+                return value;
+            }
+            std::hint::spin_loop();
         }
-        // Give a preempted peer a turn even on an oversubscribed host.
-        if spins == YIELD_AFTER_SPINS {
-            thread::yield_now();
-            spins = 0;
-        }
-        spins += 1;
-        std::hint::spin_loop();
+        self.sleeping.wait_until(|| read() & !FAILED != last);
+        read()
     }
 }
 
@@ -268,7 +280,7 @@ impl Job<'_> {
                 }
                 (self.task)(index);
                 if bands {
-                    shared.bands.0.fetch_sub(1, Ordering::Relaxed);
+                    shared.finish_bands(1);
                 }
             },
             Cut::Even(threads) => {
@@ -283,7 +295,7 @@ impl Job<'_> {
                 // This one, and those that nobody has taken or will. Another thread that fails
                 // finds `next` at the end already.
                 let left = 1 + self.count.saturating_sub(taken);
-                shared.bands.0.fetch_sub(left, Ordering::Relaxed);
+                shared.finish_bands(left);
             }
         }
         result
@@ -381,8 +393,9 @@ struct Shared {
     /// work, and orders nothing. What bands have written is acquired with the outer word, and what
     /// keeps a job alive is the word of its board.
     bands: Signal,
+    helpers: Parking,
     /// Changes when a phase starts or the region ends.
-    start: Signal,
+    start: Phase,
     /// For workers without work.
     idle: Parking,
     waits: Waits,
@@ -394,10 +407,18 @@ impl Shared {
         self.boards.get().expect("all workers are there")
     }
 
+    /// Includes bands skipped after a panic. The last one releases every helper.
+    fn finish_bands(&self, count: usize) {
+        if self.bands.0.fetch_sub(count, Ordering::Relaxed) == count {
+            self.helpers.wake();
+        }
+    }
+
     /// Works on the loops that bands have open, until no band is left. For threads of a loop of bands
     /// that have found no more of them.
     ///
-    /// It does not sleep. The end of a band is near, and until then another loop can open at any time.
+    /// A loop that closes before a sleeper sees it no longer needs help.
+    /// Each new opening wakes sleepers, as does the end of the last band.
     fn help(&self, id: usize) {
         let _task = enter(Place::Task);
         let boards = self.boards();
@@ -417,8 +438,13 @@ impl Shared {
                 spins = 0;
                 continue;
             }
-            if spins == YIELD_AFTER_SPINS {
-                thread::yield_now();
+            if spins == PARK_AFTER_SPINS {
+                self.helpers.wait_until(|| {
+                    self.bands.0.load(Ordering::Relaxed) == 0
+                        || boards
+                            .iter()
+                            .any(|board| board.word(Ordering::Relaxed).is_open())
+                });
                 spins = 0;
             }
             spins += 1;
@@ -444,13 +470,13 @@ impl Drop for Member<'_> {
 
 /// The line of a worker in a phase. It gets `value` when this is dropped.
 struct Done<'a> {
-    line: &'a Signal,
+    line: &'a Phase,
     value: usize,
 }
 
 impl Drop for Done<'_> {
     fn drop(&mut self) {
-        self.line.0.store(self.value, Ordering::Release);
+        self.line.publish(self.value);
     }
 }
 
@@ -490,7 +516,7 @@ pub(super) struct Worker {
     shared: Arc<Shared>,
     /// Its number in every region.
     id: usize,
-    done: Arc<Signal>,
+    done: Arc<Phase>,
 }
 
 impl Worker {
@@ -555,7 +581,7 @@ impl Worker {
         // Not read from `start`: the first phase can have begun already.
         let mut last = 0;
         loop {
-            let sense = changed(&shared.start, last);
+            let sense = shared.start.changed(last);
             if sense == STOP {
                 return;
             }
@@ -593,7 +619,7 @@ enum Spread {
 pub(super) struct Lender {
     shared: Arc<Shared>,
     /// One line for each worker.
-    done: Vec<Arc<Signal>>,
+    done: Vec<Arc<Phase>>,
     /// Held for the length of a loop or region: callers on different threads take turns.
     turn: Mutex<()>,
 }
@@ -608,7 +634,8 @@ impl Lender {
                 outer: Board::default(),
                 boards: OnceLock::new(),
                 bands: Signal::default(),
-                start: Signal::default(),
+                helpers: Parking::default(),
+                start: Phase::default(),
                 idle: Parking::default(),
                 waits,
                 shutdown: AtomicBool::new(false),
@@ -625,7 +652,7 @@ impl Lender {
             Bits::try_from(self.done.len()).is_ok_and(|count| count < Self::MOST),
             "too many workers"
         );
-        let done = Arc::new(Signal::default());
+        let done = Arc::new(Phase::default());
         self.done.push(Arc::clone(&done));
         Worker {
             shared: Arc::clone(&self.shared),
@@ -754,7 +781,10 @@ impl Lender {
             board,
             id,
             &Job { count, cut, task },
-            || board.open(false),
+            || {
+                board.open(false);
+                shared.helpers.wake();
+            },
             || {
                 board.shut();
                 board.drain(shared.waits);
@@ -766,8 +796,7 @@ impl Lender {
     /// Only [`Self::run`] calls this, on the thread that owns the region and outside any task.
     fn phase(&self, count: usize, task: &Task<'_>) -> thread::Result<()> {
         let shared = &*self.shared;
-        let start = &shared.start.0;
-        let last = start.load(Ordering::Relaxed);
+        let last = shared.start.value.load(Ordering::Relaxed);
         let job = Job {
             count,
             cut: Cut::Even(self.done.len() + 1),
@@ -777,13 +806,13 @@ impl Lender {
             &shared.outer,
             self.done.len(),
             &job,
-            || start.store(last ^ 1, Ordering::Release),
+            || shared.start.publish(last ^ 1),
             || {
                 // Wait for every line. The first failure must not end this early, as `any` would:
                 // the other workers can still be reading the job.
                 let mut failed = false;
                 for line in &self.done {
-                    failed |= changed(line, last) & FAILED != 0;
+                    failed |= line.changed(last) & FAILED != 0;
                 }
                 failed.then(|| shared.outer.panic.take().expect("a failed worker"))
             },
@@ -840,9 +869,9 @@ impl Lender {
         // Nothing is lent here, but the next loop would overwrite the count of workers inside if this
         // one were left before they are out, and they would take its signals for this region's.
         let armed = Abort;
-        shared.start.0.store(0, Ordering::Relaxed);
+        shared.start.value.store(0, Ordering::Relaxed);
         for line in &self.done {
-            line.0.store(0, Ordering::Relaxed);
+            line.value.store(0, Ordering::Relaxed);
         }
         shared.outer.open(true);
         shared.idle.wake();
@@ -853,7 +882,7 @@ impl Lender {
         // In this order a worker that sees the end also sees that it cannot join again. Those that
         // have not come yet stay out, and no phase has needed them.
         shared.outer.shut();
-        shared.start.0.store(STOP, Ordering::Release);
+        shared.start.publish(STOP);
         shared.outer.drain(shared.waits);
         mem::forget(armed);
         drop(task);
@@ -998,7 +1027,7 @@ mod tests {
                         lender.run(3, &|id| match id {
                             0 => std::panic::panic_any("first"),
                             1 => {
-                                let line = &lender.done[0].0;
+                                let line = &lender.done[0].value;
                                 wait_until(|| line.load(Ordering::Acquire) & FAILED != 0);
                                 // Usually long enough for the caller to go on, if it did. Nothing
                                 // can be waited for instead, since it must not happen.
@@ -1018,6 +1047,48 @@ mod tests {
                     assert_eq!(hits.into_inner(), 9);
                 });
             }
+        });
+    }
+
+    #[test]
+    fn sleeping_through_a_phase_and_region_end() {
+        with_team(2, |lender| {
+            let parked = || wait_until(|| lender.shared.start.sleeping.waiting() == 2);
+            lender.region(|| {
+                parked();
+                // The owner must be able to sleep even on a failed worker's line.
+                let failure = payload(|| {
+                    lender.run(3, &|id| {
+                        if id == 0 {
+                            wait_until(|| lender.done[0].sleeping.waiting() == 1);
+                            std::panic::panic_any("late");
+                        }
+                    });
+                });
+                assert_eq!(failure.downcast_ref::<&str>(), Some(&"late"));
+                parked();
+                lender.run(3, &|_| {});
+                parked();
+            });
+            assert_idle(lender);
+        });
+    }
+
+    #[test]
+    fn sleeping_helpers_wake_for_a_loop_and_for_a_failed_band() {
+        with_team(2, |lender| {
+            let parked = || wait_until(|| lender.shared.helpers.waiting() == 2);
+            let failure = payload(|| {
+                lender.run_bands(1, &|_| {
+                    parked();
+                    let all = barrier(3);
+                    lender.run(3, &|_| all());
+                    parked();
+                    std::panic::panic_any("last band");
+                });
+            });
+            assert_eq!(failure.downcast_ref::<&str>(), Some(&"last band"));
+            assert_idle(lender);
         });
     }
 
