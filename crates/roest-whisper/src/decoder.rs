@@ -34,6 +34,57 @@ impl std::fmt::Debug for Storage {
     }
 }
 
+impl Storage {
+    /// Normalizes the rows of the pass that are wanted, all if `want` is `None`, and scores them for
+    /// every stream. `None` if raw scores for each of them are in `logits`, or if none are wanted.
+    fn score(
+        &mut self,
+        weights: &DecoderWeights,
+        compute: &Compute,
+        inputs: &[&[u32]],
+        want: Option<&[usize]>,
+        requests: &[Selection<'_>],
+    ) -> Option<Vec<Output>> {
+        let total = inputs.iter().map(|t| t.len()).sum::<usize>();
+        let scored = want.map_or(total, |positions| positions.len() * inputs.len());
+        if scored == 0 {
+            return None;
+        }
+        let Self {
+            activations,
+            logits,
+            tiles,
+            ..
+        } = self;
+        let block = weights.layout.block(total);
+        let rows = if let Some(positions) = want {
+            let indices: Vec<_> = (0..inputs.len())
+                .flat_map(|i| positions.iter().map(move |p| i * inputs[0].len() + p))
+                .collect();
+            activations.finish_some(compute, &weights.norm, block, indices.into_iter())
+        } else {
+            activations.finish_some(compute, &weights.norm, block, 0..total)
+        };
+        let rows = Rows::dense(rows, block.state);
+        let fused = compute
+            .vector_product(&weights.embedding)
+            .and_then(|product| tiles.score(product, rows, requests));
+        if fused.is_none() {
+            let len = scored * weights.layout.dims().vocab;
+            if logits.len() < len {
+                logits.resize(len, 0.0);
+            }
+            compute.linear(
+                &weights.embedding,
+                rows,
+                &mut logits[..len],
+                Epilogue::Store,
+            );
+        }
+        fused
+    }
+}
+
 /// The decoder over one encoded window.
 ///
 /// If one of its functions panics, the decoder is either as it was or has no live text, so it never
@@ -158,21 +209,10 @@ impl<'a> Decoder<'a> {
 
     /// Finish the open steps. During prefill, score the same positions
     /// in each prompt. During generation, score all the new rows.
+    ///
+    /// The caller is asked between regions of the pool, the last time before
+    /// anything is scored. No scores or histories are visible until all are done.
     fn advance(
-        models: &mut [Self],
-        inputs: &[&[u32]],
-        want: Option<&[usize]>,
-        requests: &[Selection<'_>],
-        cancel: Cancel<'_>,
-    ) -> Result<()> {
-        // One team for the layer loop and the output projection.
-        models[0]
-            .compute
-            .pool()
-            .region(|| Self::forward(models, inputs, want, requests, cancel))
-    }
-
-    fn forward(
         models: &mut [Self],
         inputs: &[&[u32]],
         want: Option<&[usize]>,
@@ -181,7 +221,6 @@ impl<'a> Decoder<'a> {
     ) -> Result<()> {
         let weights = models[0].weights;
         let compute = models[0].compute;
-        let state = weights.layout.dims().state;
         let vocab = weights.layout.dims().vocab;
         let total = inputs.iter().map(|t| t.len()).sum::<usize>();
         // Borrow the first stream's scratch for the whole batch.
@@ -190,44 +229,19 @@ impl<'a> Decoder<'a> {
         let result = activations.forward(weights, compute, block, models, inputs, cancel);
         models[0].storage.activations = activations;
         result?;
+        cancel.check()?;
 
         let (first, rest) = models.split_first_mut().expect("at least one stream");
+        let storage = &mut *first.storage;
+        let fused = compute
+            .pool()
+            .region(|| storage.score(weights, compute, inputs, want, requests));
         let Storage {
-            activations,
             logits,
             tiles,
             rows: first_rows,
             ..
-        } = &mut *first.storage;
-        let scored = want.map_or(total, |positions| positions.len() * inputs.len());
-        let mut fused = None;
-        if scored > 0 {
-            let len = scored * vocab;
-
-            let rows = if let Some(positions) = want {
-                let indices: Vec<_> = (0..inputs.len())
-                    .flat_map(|i| positions.iter().map(move |p| i * inputs[0].len() + p))
-                    .collect();
-                activations.finish_some(compute, &weights.norm, block, indices.into_iter())
-            } else {
-                activations.finish_some(compute, &weights.norm, block, 0..total)
-            };
-            let rows = Rows::dense(rows, state);
-            fused = compute
-                .vector_product(&weights.embedding)
-                .and_then(|product| tiles.score(product, rows, requests));
-            if fused.is_none() {
-                if logits.len() < len {
-                    logits.resize(len, 0.0);
-                }
-                compute.linear(
-                    &weights.embedding,
-                    rows,
-                    &mut logits[..len],
-                    Epilogue::Store,
-                );
-            }
-        }
+        } = storage;
 
         let count = |tokens: &[u32]| want.map_or(tokens.len(), <[usize]>::len);
         if let Some(outputs) = fused {

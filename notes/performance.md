@@ -317,7 +317,8 @@ Reported by encoder, threads and live. Local changes.
 
 Reported by decoder step (high conviction on removing serialized preparation) and threads (its first rewrite).
 
-**Bottleneck.** `Decoder::advance` opens one pool region per step, so there is no thread wakeup per product. But
+**Bottleneck.** `Decoder::advance` opens two pool regions per step, one for the layers and one for the scores, so
+there is no thread wakeup per product. But
 `Region::phase` publishes a borrowed job, the caller runs the last range, and every worker must respond, even with
 an empty range. Each layer has six dense product phases and two attentions, plus a merge when heads divide
 unevenly. For small on 16 threads at 1500 positions that is 108 phases per token and 1620 acknowledgments before
@@ -721,8 +722,8 @@ Reported by live (medium alone, mainly enables the rest), always-on and threads.
 
 **Bottleneck.** Audio is copied into a message, appended by `Boundary`, which keeps every sample through `Finished`,
 and copied into growing clips by `Input::through`, which rebuilds the whole clip when it is shared. With one worker
-that fallback is rare. `Spectrogram::section` bypasses its cache on lock contention, copies the prefix, computes the
-edge and rescales a fresh vector, and `MelSection::copy_to` copies again. Without previews the clip starts cold at
+that fallback is rare. `Spectrogram::section` copies the prefix out of its shared blocks, one per request that added
+frames, computes the edge and rescales a fresh vector, and `MelSection::copy_to` copies again. Without previews the clip starts cold at
 the final. At the 300 s cap the samples alone are 19.2 MB. `feed` waits only for audio the owner has not taken, so
 inference backlog is unbounded.
 
@@ -796,14 +797,14 @@ for all decoding would be a poor bet.
 
 **Waiting.** Outside regions, workers spin, yield after 50 us and sleep only after 2 ms, about 30 worker-ms of
 possible polling per burst at 16 threads. Inside a region they yield every 4096 spins and never park, even while the
-owner allocates, runs a callback or is descheduled. Spin briefly only when dependent work is imminent, park on an
+owner allocates or is descheduled. Spin briefly only when dependent work is imminent, park on an
 explicit end or exclusion, keep a bounded warm wait between tokens, and wake only the assigned workers. Use a
 separate condition variable so callers' park tokens survive. The defect hunt adds that a yield does not guarantee that a
 lower-priority thread runs: a caller raised to real-time priority on the same CPU as its worker can wait forever for it.
 
-**Admission.** `turn` serializes a whole `Decoder::advance` but only one ordinary encoder operation, with no
-cancellation and no fairness, so a cancelled waiter can be stuck behind a long prefill. Offer priority, fair service,
-a maximum width, giving up a group at a layer, slab or token boundary, and withdrawal while waiting. For live: prompt
+**Admission.** `turn` serializes one loop, or one region of the decoder: a group of layers or the scoring. A caller
+waiting for it cannot be cancelled, and nothing is fair, so a cancelled waiter can still see others go first many
+times. Offer priority, fair service, a maximum width, and withdrawal while waiting. For live: prompt
 revocation, finals before replaceable previews, and fewer cores for background work. The engine keeps one spare
 workspace, so overlapping calls repeatedly allocate large buffers. Keep a bounded set if that becomes common.
 
@@ -812,21 +813,6 @@ boundary, save the first payload, abort and wake every waiter, count queued and 
 for quiescence. A caller panic wins. A plain barrier waiting for a failed participant hangs.
 
 **Risks.** A faster median with an occasional hung generation or delayed stop is a loss.
-
-## PERF-025 - Cancellation waits for whole projections
-
-Reported by encoder, decoder step, live and threads.
-
-`encode` checks before the convolutions and at layer starts. `EncoderState::finish` checks before and after the entire
-stacked projection, on medium 48 D-by-D products, equal to four encoder layers of linear work. `write_heads` starts
-one long task per layer and head with no check inside, 144 of them on small. The decoder checks per layer but not
-before or inside the vocabulary projection. A revoked preview can hold the only live worker throughout, which delays
-the final behind it.
-
-Check between bounded groups of projections and bands, during the convolutions, and before scoring. `Cancel` wraps a
-closure that is not `Sync` and may reenter the engine, so keep polling it on its caller, outside clip and scheduler
-locks, and publish an atomic stop to the workers. Drain started writes and never publish a partial window or
-history. Hunters describe this as bounded local work, or as part of the larger rewrites.
 
 # Always on
 

@@ -5,4 +5,4 @@ mod encoder;
 mod tests;
 pub(crate) use decoder::{add_attention, feed_forward, project};
 pub use encoder::EncoderScratch;
-pub(crate) use encoder::{audio, convolve};
+pub(crate) use encoder::{WindowContext, audio, convolve};

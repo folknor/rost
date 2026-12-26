@@ -11,14 +11,18 @@ use crate::model::{
 };
 
 /// Calls `task` with a [`Cancel`] that stops at the first question, then one that stops at the
-/// second, and so on until it gets through. Returns how often it was stopped.
+/// second, and so on until it gets through. Returns how often it was stopped. None of the questions
+/// may come from inside a pool.
 pub(crate) fn stop_everywhere(mut task: impl FnMut(Cancel<'_>) -> Result<()>) -> usize {
     use std::cell::Cell;
 
     // Leave room for multi-window tests, but bound retries if cancellation never clears.
     for stops in 0..4096 {
         let asked = Cell::new(0);
-        let stop = || asked.replace(asked.get() + 1) == stops;
+        let stop = || {
+            assert!(!crate::pool::held(), "asked while a pool was held");
+            asked.replace(asked.get() + 1) == stops
+        };
         match task(Cancel::when(&stop)) {
             Ok(()) => return stops,
             Err(Error::Cancelled) => (),

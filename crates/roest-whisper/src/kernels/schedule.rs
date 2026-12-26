@@ -18,6 +18,8 @@ pub(super) struct Schedule {
     pub norm_serial: usize,
     pub scalar_outputs: usize,
     pub ranges_per_thread: usize,
+    pub audio_columns: usize,
+    pub region_rows: usize,
 }
 
 impl Schedule {
@@ -43,6 +45,14 @@ impl Schedule {
         scalar_outputs: 256,
         // Extra ranges for workers taking tasks dynamically outside a region.
         ranges_per_thread: 4,
+        // Columns of audio keys per thread, with as many of values, in each loop that the
+        // projection is cut into: four heads of a Whisper model. For medium on 12 to 16
+        // threads that is one to two times a thread's share of an encoder expansion.
+        audio_columns: 256,
+        // Decoder rows times layers before the caller is asked again. An ordinary step stays
+        // below it with all its layers. A long prompt takes a layer at a time. With the 448
+        // positions of a Whisper model that is at most about the work of an expansion.
+        region_rows: 256,
     }
     .checked();
 
@@ -63,6 +73,8 @@ impl Schedule {
         norm_serial: 2,
         scalar_outputs: 17,
         ranges_per_thread: 1,
+        audio_columns: 1,
+        region_rows: 1,
     }
     .checked();
 
@@ -74,6 +86,7 @@ impl Schedule {
         assert!(self.encoder_blocks > 0 && self.decoder_blocks > 0 && self.float_depth > 0);
         assert!(self.norm_rows > 0 && self.norm_serial > 0);
         assert!(self.scalar_outputs > 0 && self.ranges_per_thread > 0);
+        assert!(self.audio_columns > 0 && self.region_rows > 0);
         assert!(self.value_positions > 0 && self.value_positions.is_multiple_of(LINE));
         // Full tiles use all registers. This says nothing about cache capacity.
         assert!(self.window_queries > 0 && self.window_queries.is_multiple_of(FLOAT_INPUTS));

@@ -180,6 +180,12 @@ impl Compute {
         self.schedule.product_rows
     }
 
+    /// How many decoder layers over `rows` rows go into one region of the pool. The caller can
+    /// only be asked whether to stop between regions.
+    pub(crate) fn layers_per_region(&self, rows: usize) -> usize {
+        (self.schedule.region_rows / rows).max(1)
+    }
+
     pub fn threads(&self) -> usize {
         self.pool.threads()
     }

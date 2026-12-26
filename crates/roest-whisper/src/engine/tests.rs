@@ -700,34 +700,82 @@ fn options_the_model_cannot_follow_are_refused_without_audio() {
 }
 
 #[test]
-fn a_panicking_cancel_check_releases_the_decoder_region() {
+fn a_panicking_cancel_check_leaves_the_engine_usable() {
     let engine = engine(2);
     let options = engine.prepare_options(options(FIT)).expect("options");
     let samples = sound(60);
-    let pool = engine.compute.pool();
-    let asked = || {
-        if pool.in_region() {
-            panic!("cancel check");
-        }
+    let run = |cancel: Cancel<'_>| {
+        engine
+            .transcribe(&samples, &options, cancel)
+            .expect("not cancelled")
+    };
+    let asked = Cell::new(0);
+    let count = || {
+        asked.set(asked.get() + 1);
         false
     };
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        engine.transcribe(&samples, &options, Cancel::when(&asked))
-    }));
-    let payload = result.expect_err("the decoder asked for cancellation");
-    assert_eq!(payload.downcast_ref::<&str>(), Some(&"cancel check"));
-    assert!(!pool.in_region());
-    let entered = Cell::new(false);
-    let observe = || {
-        if pool.in_region() {
-            entered.set(true);
-        }
+    let expected = run(Cancel::when(&count));
+    let questions = asked.get();
+    assert!(questions > 10, "{questions}");
+    for question in 1..=questions {
+        asked.set(0);
+        let panics = || {
+            count();
+            if asked.get() == question {
+                panic!("cancel check");
+            }
+            false
+        };
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(Cancel::when(&panics))));
+        let payload = result.expect_err("it was asked as often as before");
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"cancel check"));
+        assert_eq!(run(Cancel::never()), expected);
+    }
+}
+
+/// Each question waits for another thread to transcribe a part of the same clip on the same engine.
+#[test]
+fn the_caller_can_wait_for_another_caller_at_every_question() {
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    let engine = Arc::new(engine(2));
+    let options = engine.prepare_options(options(FIT)).expect("options");
+    let options = Arc::new(options);
+    let mut clip = GrowingClip::default();
+    clip.append(&sound(60));
+    let clip = Arc::new(clip);
+    let len = clip.samples().len();
+    let [whole, part] = [0..len, len / 4..len].map(|range| {
+        let samples = &clip.samples()[range];
+        engine
+            .transcribe(samples, &options, Cancel::never())
+            .expect("alone")
+    });
+    let asked = Cell::new(0);
+    let wait = || {
+        asked.set(asked.get() + 1);
+        let (send, done) = mpsc::sync_channel(1);
+        let (engine, clip) = (Arc::clone(&engine), Arc::clone(&clip));
+        let options = Arc::clone(&options);
+        // Not in a scope, which would wait for the thread also after a failure. Here the
+        // panic lets go of whatever the thread waits for.
+        std::thread::spawn(move || {
+            let report = engine.transcribe_range(&clip, len / 4..len, &options, Cancel::never());
+            drop(send.send(report.expect("the other caller")));
+        });
+        let report = done
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the other caller waits for something this one holds");
+        assert_eq!(report.transcript, part.transcript);
         false
     };
-    engine
-        .transcribe(&samples, &options, Cancel::when(&observe))
-        .expect("next transcription");
-    assert!(entered.get());
+    let report = engine
+        .transcribe_range(&clip, 0..len, &options, Cancel::when(&wait))
+        .expect("nobody stops it");
+    assert_eq!(report.transcript, whole.transcript);
+    assert!(asked.get() > 10, "{}", asked.get());
 }
 
 #[test]

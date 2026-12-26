@@ -1,4 +1,4 @@
-use std::sync::{Mutex, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::cancel::Cancel;
 use crate::error::{Error, OptionError, Result};
@@ -10,22 +10,72 @@ use super::{HALF, Input, MelFilters, log_energy, scaled, stored_frames, transfor
 /// An append-only recording with reusable, unscaled log-mel frames.
 /// Keep the samples for boundary frames, planning window ends and recovering missed speech.
 /// A section is a new clip, with its own reflection, silence and scale.
+///
 /// The cache holds one start offset. Alternating starts recomputes the whole section.
+/// Sections made at the same time each start from what is cached then, and can compute the same
+/// frames twice. One that adds stable frames puts them in the cache before it scales its own, in
+/// place of what is there, unless that has as many from the same start and filters already.
 #[derive(Default)]
 pub(crate) struct Spectrogram {
     samples: Vec<f32>,
-    // Only the worker preparing a section needs the cache. Appending audio
-    // never takes the lock. Changing the start changes the frame grid.
-    cache: Mutex<Option<Prefix>>,
+    // Held only to copy or exchange the pointer. Samples are never changed, so
+    // frames that are stable stay right however long someone works with them.
+    pub(super) cache: Mutex<Option<Arc<Prefix>>>,
 }
 
-struct Prefix {
+/// The frames from one start whose windows end before the audio does.
+pub(super) struct Prefix {
     start: usize,
     filters: MelFilters,
+    frames: usize,
+    /// Shared with the shorter prefixes that this one was made from.
+    blocks: Vec<Arc<Block>>,
+}
+
+struct Block {
     data: Vec<f32>,
-    /// Peak through each complete transform. A proposed cut or submit
+    /// Peak from the start of the prefix through each frame. A proposed cut or submit
     /// may need a shorter prefix than the preceding preview.
     peaks: Vec<f32>,
+}
+
+impl Prefix {
+    fn is_from(&self, start: usize, filters: &MelFilters) -> bool {
+        self.start == start && &self.filters == filters
+    }
+
+    /// Appends the first `frames` to `out`, and returns the peak through the last of them.
+    fn copy_to(&self, frames: usize, out: &mut Vec<f32>) -> Option<f32> {
+        assert!(frames <= self.frames);
+        let mut left = frames;
+        let mut peak = None;
+        for block in &self.blocks {
+            let count = left.min(block.peaks.len());
+            let Some(last) = count.checked_sub(1) else {
+                break;
+            };
+            out.extend_from_slice(&block.data[..count * self.filters.bins()]);
+            peak = Some(block.peaks[last]);
+            left -= count;
+        }
+        peak
+    }
+
+    /// This prefix and the frames right after it.
+    fn extended(&self, data: &[f32], peaks: &[f32]) -> Self {
+        let mut blocks = Vec::with_capacity(self.blocks.len() + 1);
+        blocks.extend_from_slice(&self.blocks);
+        blocks.push(Arc::new(Block {
+            data: data.to_vec(),
+            peaks: peaks.to_vec(),
+        }));
+        Self {
+            start: self.start,
+            filters: self.filters.clone(),
+            frames: self.frames + peaks.len(),
+            blocks,
+        }
+    }
 }
 
 impl Spectrogram {
@@ -51,34 +101,7 @@ impl Spectrogram {
                 samples: self.samples.len(),
             })
         })?;
-        let mut cache = match self.cache.try_lock() {
-            Ok(cache) => cache,
-            Err(TryLockError::WouldBlock) => {
-                // Even a caller re-entering from its cancellation check can read independently.
-                let mut input = Input::new(filters, compute, samples, cancel)?;
-                input.work.cache_bypassed = true;
-                return Ok(input);
-            }
-            Err(TryLockError::Poisoned(error)) => {
-                // A panic may have left peaks and data out of step. Rebuild from the samples.
-                let mut cache = error.into_inner();
-                *cache = None;
-                self.cache.clear_poison();
-                cache
-            }
-        };
-        if !cache
-            .as_ref()
-            .is_some_and(|p| p.start == range.start && &p.filters == filters)
-        {
-            *cache = Some(Prefix {
-                start: range.start,
-                filters: filters.clone(),
-                data: Vec::new(),
-                peaks: Vec::new(),
-            });
-        }
-        let prefix = cache.as_mut().expect("installed above");
+        let prefix = self.cached(range.start, filters);
         // Frame i reads through i * 160 + 199, except that frame
         // zero also reflects sample 200. All later frames need fresh
         // right padding. Depending on the end this can be three frames.
@@ -88,30 +111,61 @@ impl Spectrogram {
             0
         };
         let bins = filters.bins();
-        let reused = prefix.peaks.len().min(stable);
+        let reused = prefix.frames.min(stable);
         let len = stored_frames(samples.len()) * bins;
         let mut data = Vec::with_capacity(len);
-        data.extend_from_slice(&prefix.data[..reused * bins]);
+        let max = prefix
+            .copy_to(reused, &mut data)
+            .unwrap_or_else(|| log_energy(0.0));
         data.resize(len, 0.0);
         let fresh = &mut data[reused * bins..];
-        transform(filters, compute, samples, reused, fresh, cancel)?;
+        let peaks = transform(filters, compute, samples, reused, fresh, max, cancel)?;
         let work = MelWork {
-            computed_frames: fresh.len() / bins,
+            computed_frames: peaks.len(),
             reused_frames: reused,
-            cache_bypassed: false,
         };
-        let mut max = reused
-            .checked_sub(1)
-            .map_or_else(|| log_energy(0.0), |i| prefix.peaks[i]);
-        let (fixed, edge) = fresh.split_at((stable - reused) * bins);
-        for row in fixed.chunks_exact(bins) {
-            max = row.iter().copied().fold(max, f32::max);
-            prefix.peaks.push(max);
+        let added = stable - reused;
+        if added > 0 {
+            self.publish(prefix.extended(&fresh[..added * bins], &peaks[..added]));
         }
-        prefix.data.extend_from_slice(fixed);
-        max = edge.iter().copied().fold(max, f32::max);
-        drop(cache);
+        let max = peaks.last().copied().unwrap_or(max);
         let mel = scaled(data, samples.len(), bins, max, cancel)?;
         Ok(Input { samples, mel, work })
+    }
+
+    /// What there is to reuse from `start`, which can be nothing.
+    fn cached(&self, start: usize, filters: &MelFilters) -> Arc<Prefix> {
+        let cached = self.cache().clone();
+        cached
+            .filter(|prefix| prefix.is_from(start, filters))
+            .unwrap_or_else(|| {
+                Arc::new(Prefix {
+                    start,
+                    filters: filters.clone(),
+                    frames: 0,
+                    blocks: Vec::new(),
+                })
+            })
+    }
+
+    fn publish(&self, prefix: Prefix) {
+        let prefix = Arc::new(prefix);
+        let mut cache = self.cache();
+        let keep = cache.as_ref().is_some_and(|cached| {
+            cached.is_from(prefix.start, &prefix.filters) && cached.frames >= prefix.frames
+        });
+        let unused = if keep {
+            Some(prefix)
+        } else {
+            cache.replace(prefix)
+        };
+        drop(cache);
+        // It can be the last owner of a long list of blocks, so free it outside the lock.
+        drop(unused);
+    }
+
+    fn cache(&self) -> MutexGuard<'_, Option<Arc<Prefix>>> {
+        // Only whole prefixes are ever put there, so a poisoned lock is still good.
+        self.cache.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }

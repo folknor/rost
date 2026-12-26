@@ -100,7 +100,8 @@ them against the model once. Keep the result and use it for every clip, on the e
   limit the tokens per window.
 - `fallback` is the temperatures for the retries. `TemperatureLadder::OFF` turns them off.
 
-An `Engine` can be shared between threads. `Cancel::when` stops a transcription early.
+An `Engine` can be shared between threads. `Cancel::when` stops a transcription early. The transcription
+waits for its check, which can use the engine itself or wait for another thread that does.
 
 With options that were prepared by the same engine, a transcription can fail in these ways:
 

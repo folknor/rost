@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use super::*;
@@ -365,8 +364,7 @@ fn causal_draft_and_rewound_suffix_match_greedy_bit_for_bit() {
 #[test]
 fn the_threads_do_not_change_a_bit() {
     for (format, _) in TestWeights::WITH_TOLERANCE {
-        let run = |threads| {
-            let compute = compute(threads);
+        let run = |compute: Compute| {
             let tiny = Tiny::new(&compute, format);
             let mut slot = Storage::default();
             scores(&mut with_storage(
@@ -377,7 +375,11 @@ fn the_threads_do_not_change_a_bit() {
                 3,
             ))
         };
-        assert_eq!(run(1), run(5));
+        let expected = run(compute(1));
+        assert_eq!(run(compute(5)), expected);
+        // Nor does it matter how many regions the layers take.
+        let finely = crate::kernels::tests::finely_cut(crate::kernels::Isa::detect(), 3);
+        assert_eq!(run(finely), expected);
     }
 }
 
@@ -459,22 +461,8 @@ fn storage_that_was_used_changes_nothing() {
                     .is_err()
             );
         }
-        // A window cancelled at the end of the stacked product.
+        // A window cancelled anywhere, also at the end of the stacked product.
         let long = audio(AUDIO_CONTEXT, 32);
-        let asked = Cell::new(0);
-        let stop = || asked.replace(asked.get() + 1) == 1;
-        let (weights, cancel) = (&tiny.decoder, Cancel::when(&stop));
-        let cancelled = Decoder::new(
-            weights,
-            &compute,
-            &mut storage,
-            &long,
-            3,
-            audio_cache,
-            cancel,
-        )
-        .is_err();
-        assert!(cancelled);
         let short = audio(3, 33);
         let expected = three_beams(&mut in_format(
             &tiny,
@@ -484,17 +472,23 @@ fn storage_that_was_used_changes_nothing() {
             3,
             audio_cache,
         ));
-        assert_eq!(
-            three_beams(&mut in_format(
-                &tiny,
+        let stops = reference::stop_everywhere(|cancel| {
+            let weights = &tiny.decoder;
+            let made = Decoder::new(
+                weights,
                 &compute,
                 &mut storage,
-                &short,
+                &long,
                 3,
-                audio_cache
-            )),
-            expected
-        );
+                audio_cache,
+                cancel,
+            )
+            .map(drop);
+            let mut next = in_format(&tiny, &compute, &mut storage, &short, 3, audio_cache);
+            assert_eq!(three_beams(&mut next), expected);
+            made
+        });
+        assert!(stops >= 3, "{stops}");
     }
 }
 
@@ -509,27 +503,70 @@ fn after_a_cancel_only_a_new_prompt_works() {
     });
     assert!(made > 0);
 
-    let mut slot = Storage::default();
-    let mut decoder = with_storage(&tiny, &compute, &mut slot, &audio, 3);
-    let expected = scores(&mut decoder);
-    for prompt in [true, false] {
-        let stops = reference::stop_everywhere(|cancel| {
-            assert_eq!(scores(&mut decoder), expected);
-            let result = if prompt {
-                decoder.prefill(&[9, 9], &[1], cancel)
-            } else {
-                decoder.step(&[1, 1, 0], &[9, 8, 7], &[Selection::Raw; 3], cancel)
-            };
-            if result.is_err() {
-                let logits = catch_unwind(AssertUnwindSafe(|| decoder.logits(0).len()));
-                assert!(logits.is_err());
-                let on = catch_unwind(AssertUnwindSafe(|| step(&mut decoder, &[0], &[1])));
-                assert!(on.is_err());
-            }
-            result
-        });
-        assert!(stops > 0);
+    // All layers in one region, or each in its own.
+    let finely = crate::kernels::tests::finely_cut(compute.isa(), 2);
+    for (compute, regions) in [(&compute, 1), (&finely, reference::LAYERS)] {
+        let mut slot = Storage::default();
+        let mut decoder = with_storage(&tiny, compute, &mut slot, &audio, 3);
+        let expected = scores(&mut decoder);
+        for prompt in [true, false] {
+            let stops = reference::stop_everywhere(|cancel| {
+                assert_eq!(scores(&mut decoder), expected);
+                let result = if prompt {
+                    decoder.prefill(&[9, 9], &[1], cancel)
+                } else {
+                    decoder.step(&[1, 1, 0], &[9, 8, 7], &[Selection::Raw; 3], cancel)
+                };
+                if result.is_err() {
+                    let logits = catch_unwind(AssertUnwindSafe(|| decoder.logits(0).len()));
+                    assert!(logits.is_err());
+                    let on = catch_unwind(AssertUnwindSafe(|| step(&mut decoder, &[0], &[1])));
+                    assert!(on.is_err());
+                }
+                result
+            });
+            // Before each region of layers, and before scoring.
+            assert_eq!(stops, regions + 1);
+        }
     }
+}
+
+#[test]
+fn a_cancelled_batch_leaves_an_idle_stream_as_it_was() {
+    let compute = crate::kernels::tests::finely_cut(crate::kernels::Isa::detect(), 2);
+    let tiny = Tiny::new(&compute, TestWeights::F32);
+    let mut storage = [(); 3].map(|()| Storage::default());
+    let [left, right, alone] = &mut storage;
+    let mut models = [
+        with_storage(&tiny, &compute, left, &audio(6, 34), 2),
+        with_storage(&tiny, &compute, right, &audio(4, 35), 2),
+    ];
+    let mut alone = with_storage(&tiny, &compute, alone, &audio(4, 35), 2);
+    let prompt = [2, 4, 1];
+    prefill(&mut alone, &prompt, &[2]);
+    step(&mut alone, &[0], &[7]);
+    let expected = bits(alone.logits(0));
+    let stops = reference::stop_everywhere(|cancel| {
+        Decoder::prefill_batch(&mut models, &prompt, &[2], Cancel::never()).expect("prompt");
+        let steps = [
+            Step {
+                parents: vec![0, 0],
+                tokens: vec![5, 6],
+            },
+            Step::default(),
+        ];
+        let requests = [Selection::Raw; 2];
+        let result = Decoder::step_batch(&mut models, &steps, &requests, cancel);
+        let [busy, idle] = &mut models;
+        if result.is_err() {
+            assert!(catch_unwind(AssertUnwindSafe(|| busy.logits(0).len())).is_err());
+            assert!(catch_unwind(AssertUnwindSafe(|| step(busy, &[0], &[1]))).is_err());
+        }
+        step(idle, &[0], &[7]);
+        assert_eq!(bits(idle.logits(0)), expected);
+        result
+    });
+    assert_eq!(stops, reference::LAYERS + 1);
 }
 
 #[test]

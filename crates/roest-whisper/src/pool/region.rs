@@ -1,6 +1,7 @@
 //! One owner publishes successive phases. Each worker writes only its
-//! own completion line. The caller can scatter cache rows, check for
-//! cancellation and borrow new data between barriers.
+//! own completion line. The caller can scatter cache rows and borrow new
+//! data between barriers. It holds the turn and the workers spin all that
+//! time, so code from outside the engine has to run between regions.
 
 use super::*;
 
@@ -35,7 +36,11 @@ impl Pool {
         std::ptr::eq(OWNER.get(), self)
     }
 
-    pub(crate) fn region<R>(&self, body: impl FnOnce() -> R) -> R {
+    /// Runs `body` on this thread, with every loop of it on the same team.
+    ///
+    /// The bound is not for the threads, as `body` never leaves this one. It refuses a body that
+    /// captures a [`crate::Cancel`], whose question to the caller must not be asked in here.
+    pub(crate) fn region<R>(&self, body: impl FnOnce() -> R + Send) -> R {
         if self.workers.is_empty() || IN_TASK.get() || owned() {
             return body();
         }

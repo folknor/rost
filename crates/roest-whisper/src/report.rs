@@ -86,8 +86,6 @@ pub struct MelWork {
     pub computed_frames: usize,
     /// Taken from an earlier transcription of a growing clip, before scaling.
     pub reused_frames: usize,
-    /// Another transcription was using the cache of the growing clip, so nothing was reused.
-    pub cache_bypassed: bool,
 }
 
 /// How the chosen search for an ordinary window ended.
@@ -295,7 +293,6 @@ mod tests {
             mel: MelWork {
                 computed_frames: 7,
                 reused_frames: 9,
-                cache_bypassed: false,
             },
         };
         let expected = Work {

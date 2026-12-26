@@ -10,6 +10,15 @@ pub(crate) fn compute(isa: Isa, threads: usize) -> Compute {
     Compute::new(isa, NonZeroUsize::new(threads).expect("not zero")).expect("threads start")
 }
 
+/// With small cuts, so that even a tiny model takes several loops and regions for what
+/// is one by default.
+pub(crate) fn finely_cut(isa: Isa, threads: usize) -> Compute {
+    Compute {
+        schedule: &Schedule::SMALL,
+        ..compute(isa, threads)
+    }
+}
+
 fn assert_close(got: &[f32], expected: &[f32], tolerance: f32) {
     assert_eq!(got.len(), expected.len());
     for (i, (g, e)) in got.iter().zip(expected).enumerate() {

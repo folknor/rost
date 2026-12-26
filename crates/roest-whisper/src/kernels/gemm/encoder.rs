@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::kernels::stacked::Kv;
+use crate::{Cancel, Error, Result};
 
 /// One strip is a whole quantization block. No two tasks can own part of the
 /// same block, even when expand and contract use different weight formats.
@@ -122,31 +123,36 @@ impl Gemm<'_> {
         }
     }
 
-    /// False if any key or value is nonfinite in its destination format.
-    pub(crate) fn audio(&self, caches: &mut [AudioCache]) -> bool {
+    /// Fails if any key or value is nonfinite in its destination format, or if the caller
+    /// wants to stop. Then the caches can hold a part of the window.
+    pub(crate) fn audio(&self, caches: &mut [AudioCache], cancel: Cancel<'_>) -> Result<()> {
         match self {
             Self::Scalar(product, rows) => {
-                audio_rows(product.layer, rows.count(), caches, |first, count, out| {
+                let write = |first, count, out: &mut [f32]| {
                     product.linear(rows.slice(first, count), out, Epilogue::Store);
-                })
+                };
+                audio_rows(product.layer, rows.count(), caches, cancel, write)
             }
-            Self::Vector(product) => product.audio(caches),
+            Self::Vector(product) => product.audio(caches, cancel),
         }
     }
 }
 
 /// Plain scalar rows, or a head that shares a strip with another
-/// head. Bound the intermediate to one cache chunk per layer.
+/// head. Bound the intermediate to one cache chunk per layer. Those
+/// positions are visible as soon as they are stored.
 fn audio_rows(
     layer: &Linear,
     positions: usize,
     caches: &mut [AudioCache],
+    cancel: Cancel<'_>,
     write: impl Fn(usize, usize, &mut [f32]),
-) -> bool {
+) -> Result<()> {
     let kv = Kv(caches[0].shape().state());
     let width = kv.width() * caches.len();
     assert_eq!(layer.weight.rows(), width);
     for first in (0..positions).step_by(LINE) {
+        cancel.check()?;
         let count = LINE.min(positions - first);
         let finite = buffer::with_floats(count * width, |out| {
             write(first, count, out);
@@ -161,10 +167,10 @@ fn audio_rows(
             true
         });
         if !finite {
-            return false;
+            return Err(Error::NonFiniteAudio);
         }
     }
-    true
+    Ok(())
 }
 
 impl<'a> VectorGemm<'a> {
@@ -193,33 +199,45 @@ impl<'a> VectorGemm<'a> {
     /// One stacked product. Each task owns one head of one layer,
     /// both K and V, for the whole window. The only f32 intermediate
     /// is a strip of sums, even when the caches are bf16.
-    fn audio(&self, caches: &mut [AudioCache]) -> bool {
+    ///
+    /// It is cut into loops, with a question to the caller before each. All but the
+    /// last have the same number of tasks for every thread, so that the cuts leave few
+    /// threads without work. A head is the smallest task, however wide it is.
+    fn audio(&self, caches: &mut [AudioCache], cancel: Cancel<'_>) -> Result<()> {
         let shape = caches[0].shape();
         let state = shape.state();
         let kv = Kv(state);
         assert_eq!(self.layer.weight.rows(), kv.width() * caches.len());
         let width = shape.head_width;
         if !width.is_multiple_of(STRIP) {
-            return audio_rows(self.layer, self.count, caches, |first, count, out| {
-                let pair = match self.pair {
-                    Pair::Floats(w, x) => Pair::Floats(w, x.slice(first, count)),
-                    Pair::Blocks(w, x) => {
-                        let start = x.row_start(first);
-                        Pair::Blocks(
-                            w,
-                            BlockRows::new(&start[..count * x.per_row.count()], state),
-                        )
+            return audio_rows(
+                self.layer,
+                self.count,
+                caches,
+                cancel,
+                |first, count, out| {
+                    let pair = match self.pair {
+                        Pair::Floats(w, x) => Pair::Floats(w, x.slice(first, count)),
+                        Pair::Blocks(w, x) => {
+                            let start = x.row_start(first);
+                            Pair::Blocks(
+                                w,
+                                BlockRows::new(&start[..count * x.per_row.count()], state),
+                            )
+                        }
+                    };
+                    Self {
+                        pair,
+                        count,
+                        ..*self
                     }
-                };
-                Self {
-                    pair,
-                    count,
-                    ..*self
-                }
-                .write(out, Epilogue::Store);
-            });
+                    .write(out, Epilogue::Store);
+                },
+            );
         }
-        AudioCache::write_heads(caches, self.count, self.pool, |dst| {
+        let per_thread = (self.schedule.audio_columns / width).max(1);
+        let per_loop = per_thread * self.pool.threads();
+        AudioCache::write_heads(caches, self.count, self.pool, per_loop, cancel, |dst| {
             let (key, value) = kv.head(shape, dst.layer, dst.head);
             for (first, is_key) in [(key, true), (value, false)] {
                 for col in (0..width).step_by(STRIP) {

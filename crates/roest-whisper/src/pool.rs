@@ -103,6 +103,12 @@ thread_local! {
     static IN_TASK: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Whether this thread runs a task or owns a region, of any pool. Others may then be waiting for
+/// it, so it must not run code that could wait for them in turn.
+pub(crate) fn held() -> bool {
+    IN_TASK.get() || region::owned()
+}
+
 /// Nothing that can panic runs under the pool's own locks, so a poisoned one is still good.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -301,8 +307,8 @@ impl Pool {
     /// returned. The caller's panic wins over any worker panic. Inside a
     /// task, a nested loop runs on the current thread.
     pub fn run(&self, count: usize, task: &Task<'_>) {
-        // Between phases a callback may enter another pool whose owner is
-        // in turn calling us. Never wait for a second turn while holding one.
+        // A thread that holds the turn of one pool never waits for that of another,
+        // whose holder could be waiting for the first.
         if count <= 1
             || self.workers.is_empty()
             || IN_TASK.get()

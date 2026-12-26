@@ -1,5 +1,6 @@
 use super::super::{Isa, tests::compute};
 use super::*;
+use crate::Cancel;
 
 /// Rows of 8 values, all different.
 fn rows(count: u8) -> Vec<f32> {
@@ -223,16 +224,13 @@ fn each_destination_identifies_its_layer_head_and_roles() {
                 CacheFormat::F32,
             )
         });
-        assert!(AudioCache::write_heads(
-            &mut caches,
-            1,
-            compute.pool(),
-            |dst| {
-                let key = [[11., 12.], [21., 22.]][dst.layer][dst.head];
-                dst.write(0, 0, true, &[key; 2]);
-                dst.write(0, 0, false, &[-key; 2]);
-            }
-        ));
+        // Three heads in the first loop, one in the next.
+        AudioCache::write_heads(&mut caches, 1, compute.pool(), 3, Cancel::never(), |dst| {
+            let key = [[11., 12.], [21., 22.]][dst.layer][dst.head];
+            dst.write(0, 0, true, &[key; 2]);
+            dst.write(0, 0, false, &[-key; 2]);
+        })
+        .expect("finite");
         assert_eq!(
             read(caches[0].all(1), 0),
             [11., 11., 12., 12., -11., -11., -12., -12.]
@@ -264,10 +262,12 @@ fn audio_strips_can_start_inside_a_line_and_leave_padding() {
                 },
                 format,
             );
-            assert!(AudioCache::write_heads(
+            AudioCache::write_heads(
                 std::slice::from_mut(&mut cache),
                 COUNT,
                 compute.pool(),
+                HEADS,
+                Cancel::never(),
                 |dst| {
                     assert_eq!(dst.layer, 0);
                     let h = dst.head;
@@ -279,7 +279,8 @@ fn audio_strips_can_start_inside_a_line_and_leave_padding() {
                         }
                     }
                 },
-            ));
+            )
+            .expect("finite");
             let run = cache.all(1);
             let get = |line: usize, lane: usize| match run.source {
                 Source::Rows(_) => panic!("expected panels"),

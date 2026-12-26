@@ -181,7 +181,6 @@ fn every_section_has_its_own_edges_and_peak() {
         assert_eq!(bits(section.samples), bits(samples));
         let (got, work) = (section.mel, section.work);
         let fresh = log_mel(filters, &compute, samples, cancel).expect("fresh");
-        assert!(!work.cache_bypassed);
         assert_eq!(
             work.reused_frames + work.computed_frames,
             fresh.stored_frames().get()
@@ -253,35 +252,84 @@ fn cancelled_growth_does_not_publish_unfinished_frames() {
 }
 
 #[test]
-fn a_panicking_caller_does_not_disable_frame_reuse() {
+fn a_panicking_caller_leaves_the_frames_that_were_complete() {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     let compute = compute(2);
     let filters = filters();
     let samples = noise(4000);
+    // Whole windows that end at 2000 samples, and at 4000.
+    let (early, late) = (12, 24);
+    // At the start, before the only batch, and before scaling, when the frames are published.
+    for (question, reused) in [(0, early), (1, early), (2, late)] {
+        let mut stream = Spectrogram::default();
+        stream.append(&samples);
+        let section = |end, cancel| {
+            stream
+                .section(0..end, &filters, &compute, cancel)
+                .expect("section")
+        };
+        section(2000, Cancel::never());
+        let asked = Cell::new(0);
+        let interrupt = || {
+            assert!(stream.cache.try_lock().is_ok(), "asked under the lock");
+            assert_ne!(asked.replace(asked.get() + 1), question, "interrupt");
+            false
+        };
+        let interrupted = AssertUnwindSafe(|| section(4000, Cancel::when(&interrupt)));
+        assert!(catch_unwind(interrupted).is_err());
+        assert_eq!(asked.get(), question + 1, "it stopped at another assertion");
+        let next = section(4000, Cancel::never());
+        assert_eq!(next.mel, mel_of(&samples));
+        assert_eq!(next.work.reused_frames, reused);
+    }
+}
+
+/// The other reader works while the first is asked whether to stop, so their order is fixed.
+#[test]
+fn readers_at_the_same_time_keep_their_own_result_and_the_longest_prefix() {
+    let compute = compute(2);
+    let filters = filters();
+    let samples = noise(4000);
     let mut stream = Spectrogram::default();
     stream.append(&samples);
-    let section = |cancel| {
-        stream
-            .section(0..samples.len(), &filters, &compute, cancel)
-            .expect("section")
+    let section = |range: Range<usize>, cancel: Cancel<'_>| {
+        let found = stream
+            .section(range.clone(), &filters, &compute, cancel)
+            .expect("section");
+        assert_eq!(found.mel, mel_of(&samples[range]));
+        found.work.reused_frames
     };
-    let fresh = section(Cancel::never());
-    // The nested reader bypasses the cache only while the outer call holds it.
-    let interrupt = || {
-        if section(Cancel::never()).work.cache_bypassed {
-            panic!("interrupt while the cache is locked");
-        }
-        false
+    let during = |other: &(dyn Fn() + Sync), range| {
+        let asked = Cell::new(0);
+        let meanwhile = || {
+            // The second question comes after the first look at the cache.
+            if asked.replace(asked.get() + 1) == 1 {
+                // The scope would otherwise wait for a thread that waits for this one.
+                assert!(stream.cache.try_lock().is_ok(), "asked under the lock");
+                std::thread::scope(|scope| {
+                    scope.spawn(other);
+                });
+            }
+            false
+        };
+        section(range, Cancel::when(&meanwhile))
     };
-    assert!(catch_unwind(AssertUnwindSafe(|| section(Cancel::when(&interrupt)))).is_err());
-    let rebuilt = section(Cancel::never());
-    assert_eq!(rebuilt.mel, fresh.mel);
-    assert!(!rebuilt.work.cache_bypassed);
-    assert_eq!(rebuilt.work.reused_frames, 0);
-    let warm = section(Cancel::never());
-    assert_eq!(warm.mel, fresh.mel);
-    assert!(warm.work.reused_frames > 0);
+    let never = Cancel::never;
+
+    assert_eq!(section(0..1000, never()), 0);
+    let longer = || assert_eq!(section(0..4000, never()), 6);
+    assert_eq!(during(&longer, 0..2000), 6);
+    assert_eq!(section(0..4000, never()), 24);
+
+    // Another start takes over the cache. A reader with nothing to add does not take it back.
+    let elsewhere = || assert_eq!(section(512..4000, never()), 0);
+    assert_eq!(during(&elsewhere, 0..4000), 24);
+    assert_eq!(section(512..4000, never()), 21);
+    // With two new starts it goes to the reader that ends last.
+    let beginning = || assert_eq!(section(0..4000, never()), 0);
+    assert_eq!(during(&beginning, 1024..4000), 0);
+    assert_eq!(section(1024..4000, never()), 18);
 }
 
 #[test]

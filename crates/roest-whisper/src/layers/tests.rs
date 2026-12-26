@@ -1,4 +1,5 @@
 use super::*;
+use crate::Cancel;
 use crate::kernels::tests::*;
 use crate::kernels::*;
 use crate::model::{AudioProjection, AudioStack, FeedForward, SelfAttention};
@@ -14,6 +15,14 @@ fn norm() -> LayerNorm {
     LayerNorm {
         gain: noise(STATE, 21),
         bias: noise(STATE, 22),
+    }
+}
+
+fn uncancelled(compute: &Compute, shape: BlockShape) -> WindowContext<'_> {
+    WindowContext {
+        compute,
+        shape,
+        cancel: Cancel::never(),
     }
 }
 
@@ -52,7 +61,9 @@ fn an_overflow_in_one_hidden_unit_survives_gelu_and_quantization() {
         };
         let mut rows = [0.0; WIDTH];
         let shape = BlockShape::new(1, WIDTH);
-        EncoderScratch::default().feed_forward(&compute, &norm, shape, &layer, &mut rows);
+        EncoderScratch::default()
+            .feed_forward(uncancelled(&compute, shape), &norm, &layer, &mut rows)
+            .expect("not cancelled");
         assert!(rows.iter().all(|x| x.is_nan()));
     }
 }
@@ -272,14 +283,15 @@ fn single_tile_window_layers_match_the_decoder_operations_bit_for_bit() {
                             &mut expected,
                         );
                         let mut got = before;
-                        window.self_attention(
-                            &parallel,
-                            &norm(),
-                            block(count),
-                            &attention,
-                            &mut got,
-                            &mut cache,
-                        );
+                        window
+                            .self_attention(
+                                uncancelled(&parallel, block(count)),
+                                &norm(),
+                                &attention,
+                                &mut got,
+                                &mut cache,
+                            )
+                            .expect("not cancelled");
                         assert_eq!(cache.len(), count);
                         assert_eq!(bits(&got), bits(&expected));
 
@@ -291,7 +303,9 @@ fn single_tile_window_layers_match_the_decoder_operations_bit_for_bit() {
                             ..block(count)
                         };
                         feed_forward(&serial, &norm(), shape, &ff, &mut expected);
-                        window.feed_forward(&parallel, &norm(), shape, &ff, &mut got);
+                        window
+                            .feed_forward(uncancelled(&parallel, shape), &norm(), &ff, &mut got)
+                            .expect("not cancelled");
                         assert_eq!(bits(&got), bits(&expected));
                     }
                 }
@@ -356,14 +370,14 @@ fn stacked_audio_matches_independent_products_bit_for_bit() {
                     let mut got: Vec<_> = expected.iter().map(|_| cache()).collect();
                     let mut inputs = Inputs::default();
                     for compute in [&serial, &parallel] {
-                        assert!(audio(
+                        audio(
                             &mut inputs,
-                            compute,
+                            uncancelled(compute, block(count)),
                             &projection,
-                            block(count),
                             &rows,
                             &mut got,
-                        ));
+                        )
+                        .expect("finite");
                         for (actual, reference) in got.iter().zip(&expected) {
                             assert_eq!(actual.len(), count);
                             assert_eq!(actual.bits(), reference.bits());
@@ -403,9 +417,14 @@ fn layers_across_threads() {
                         hidden: 96,
                         ..block(count)
                     };
-                    scratch.self_attention(team, &norm(), block, &attention, &mut rows, &mut cache);
+                    let window = uncancelled(team, block);
+                    scratch
+                        .self_attention(window, &norm(), &attention, &mut rows, &mut cache)
+                        .expect("not cancelled");
                     result.extend_from_slice(&rows);
-                    scratch.feed_forward(team, &norm(), block, &ff, &mut rows);
+                    scratch
+                        .feed_forward(window, &norm(), &ff, &mut rows)
+                        .expect("not cancelled");
                     result.extend(rows);
                 }
                 let projection = AudioProjection {
@@ -417,14 +436,14 @@ fn layers_across_threads() {
                 };
                 let mut audio_cache = team.audio_cache(shape, CacheFormat::Bf16);
                 let before = noise(51 * STATE, 43);
-                assert!(audio(
+                audio(
                     &mut inputs,
-                    team,
+                    uncancelled(team, block(51)),
                     &projection,
-                    block(51),
                     &before,
                     std::slice::from_mut(&mut audio_cache),
-                ));
+                )
+                .expect("finite");
                 result.extend(audio_cache.bits().into_iter().map(f32::from_bits));
 
                 let mut text = team.text_cache(shape);

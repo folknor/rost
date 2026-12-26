@@ -33,7 +33,7 @@ relative to `crates/`. A new constant has to be added by hand.
 | `ENERGY_FLOOR` | `1e-10` | `roest-whisper/src/mel.rs` | Least energy the logarithm sees |
 | `RANGE` | `8.0` | `roest-whisper/src/mel.rs` | Powers of ten kept below the loudest point |
 | `TASK_FRAMES` | `16` | `roest-whisper/src/mel.rs` | Mel frames per task |
-| `BATCH_FRAMES` | `WINDOW_POSITIONS.frames().get()` | `roest-whisper/src/mel.rs` | Mel frames between two cancellation checks |
+| `BATCH_FRAMES` | `WINDOW_POSITIONS.frames().get()` | `roest-whisper/src/mel.rs` | Mel frames computed or scaled between two cancellation checks |
 | `BLOCK` | `32` | `roest-whisper/src/kernels/q5_0.rs` | Weights in a q5_0 block |
 | `DEFAULT.encoder_rows` | `48` | `roest-whisper/src/kernels/schedule.rs` | Rows in an encoder strip |
 | `DEFAULT.linear_rows` | `48` | `roest-whisper/src/kernels/schedule.rs` | Decoder rows that share one read of the weights |
@@ -49,6 +49,8 @@ relative to `crates/`. A new constant has to be added by hand.
 | `DEFAULT.norm_serial` | `12` | `roest-whisper/src/kernels/schedule.rs` | Most rows that one thread normalizes alone |
 | `DEFAULT.scalar_outputs` | `256` | `roest-whisper/src/kernels/schedule.rs` | Outputs at a time in the scalar kernels |
 | `DEFAULT.ranges_per_thread` | `4` | `roest-whisper/src/kernels/schedule.rs` | Ranges per thread where workers take tasks dynamically |
+| `DEFAULT.audio_columns` | `256` | `roest-whisper/src/kernels/schedule.rs` | Columns of audio keys per thread, and as many of values, projected between two cancellation checks. At least one head per thread. Sets the size of a loop, not which thread does how much |
+| `DEFAULT.region_rows` | `256` | `roest-whisper/src/kernels/schedule.rs` | Decoder rows times layers between two cancellation checks. At least one layer |
 | `POSITIONS` | `64` | `roest-whisper/src/kernels/attention/encoder.rs` | Positions per tile in a window. Part of how a result is rounded |
 | `PIECES` | `3` | `roest-whisper/src/kernels/attention/decoder.rs` | Pieces of a text longer than `WHOLE`. Part of how a result is rounded |
 | `WHOLE` | `256` | `roest-whisper/src/kernels/attention/decoder.rs` | Positions of text that are not divided. Part of how a result is rounded |
@@ -81,6 +83,16 @@ Paths in the rest of this page are relative to `crates/roest-whisper/src`.
 The kernel schedule can change without changing a bit of any result. The
 attention constants marked as part of the rounding cannot. `pool.rs` checks the
 clock after batches of 32 spins during idle waiting.
+
+The caller's cancellation check runs only while its thread holds no pool and
+no lock of the engine, so it can use the engine or wait for a thread that does.
+`cancel.rs` panics rather than ask while a pool is held. It cannot see the locks,
+so whoever takes one has to let go before the next check. A loop of the pool or a
+decoder region that has begun therefore always runs to its end. The encoder checks
+between its main products and attentions over the window, and between groups of
+heads in the projection for the decoder. A decoder pass checks before each group
+of layers and before it scores. None of this bounds the time, since another
+caller of the same pool can come in between.
 
 Omission recovery is enabled by default (`Timing::Recover` in `options.rs`).
 The rationale of its constants is in [Omissions](whisper-omissions.md). With

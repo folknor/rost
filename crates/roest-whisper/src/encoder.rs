@@ -4,7 +4,7 @@ use crate::ContextLength;
 use crate::cancel::Cancel;
 use crate::error::{Error, Result};
 use crate::kernels::{AudioCache, CacheFormat, Compute, Inputs, Rows, WindowCache};
-use crate::layers::{self, EncoderScratch};
+use crate::layers::{self, EncoderScratch, WindowContext};
 use crate::mel::MelSection;
 use crate::model::{CONV_PAD, DecoderWeights, EncoderWeights};
 
@@ -37,10 +37,24 @@ impl std::fmt::Debug for EncoderState {
 #[derive(Debug, Default)]
 pub(crate) struct Audio {
     inputs: Inputs,
-    pub layers: Vec<AudioCache>,
+    layers: Vec<AudioCache>,
+    /// Whether `layers` hold all of one window. They are written one part at a time, so after
+    /// a cancellation, an error or a panic they can mix two windows.
+    complete: bool,
+}
+
+impl Audio {
+    /// The keys and values that decoder layer `index` reads. Panics if there is no whole window.
+    pub fn layer(&self, index: usize) -> &AudioCache {
+        assert!(self.complete, "no projected window");
+        &self.layers[index]
+    }
 }
 
 impl EncoderState {
+    /// Projects the window for every decoder layer, into `audio`.
+    ///
+    /// On an error `audio` holds no window.
     pub(crate) fn finish(
         &self,
         compute: &Compute,
@@ -49,6 +63,7 @@ impl EncoderState {
         audio: &mut Audio,
         cancel: Cancel<'_>,
     ) -> Result<()> {
+        audio.complete = false;
         cancel.check()?;
         let dims = weights.layout.dims();
         let layers = dims.text_layers;
@@ -64,17 +79,21 @@ impl EncoderState {
                 .layers
                 .resize_with(layers, || compute.audio_cache(shape, format));
         }
-        if !layers::audio(
-            &mut audio.inputs,
+        let window = WindowContext {
             compute,
+            shape: weights.layout.block(length.positions().get()),
+            cancel,
+        };
+        layers::audio(
+            &mut audio.inputs,
+            window,
             &weights.audio,
-            weights.layout.block(length.positions().get()),
             &self.rows,
             &mut audio.layers,
-        ) {
-            return Err(Error::NonFiniteAudio);
-        }
-        cancel.check()
+        )?;
+        cancel.check()?;
+        audio.complete = true;
+        Ok(())
     }
 }
 
@@ -119,6 +138,8 @@ pub fn encode(
         Rows::strided(&state.frames, first),
         between_zeros(&mut state.convolved, frames, width),
     );
+    cancel.check()?;
+    // Not cut any further: even this one is less work than a feed-forward product.
     state.rows.resize(positions * width, 0.0);
     let rows = &mut state.rows;
     layers::convolve(
@@ -138,24 +159,24 @@ pub fn encode(
         state.keys_values = Some(compute.window_cache(shape));
     }
     let keys_values = state.keys_values.as_mut().expect("made above");
-    let block = weights.layout.block(positions);
+    let window = WindowContext {
+        compute,
+        shape: weights.layout.block(positions),
+        cancel,
+    };
     for layer in &weights.layers {
         cancel.check()?;
         state.scratch.self_attention(
-            compute,
+            window,
             &layer.attention_norm,
-            block,
             &layer.attention,
             rows,
             keys_values,
-        );
-        state.scratch.feed_forward(
-            compute,
-            &layer.feed_forward_norm,
-            block,
-            &layer.feed_forward,
-            rows,
-        );
+        )?;
+        cancel.check()?;
+        state
+            .scratch
+            .feed_forward(window, &layer.feed_forward_norm, &layer.feed_forward, rows)?;
     }
 
     if rows.iter().any(|x| !x.is_finite()) {
@@ -378,7 +399,103 @@ mod tests {
             assert_eq!(reference::bits(&state.rows), expected);
             result
         });
-        assert!(stops >= tiny.encoder.layers.len());
+        // Before each convolution, then in each layer before the attention's projection, the attention,
+        // its output, the expansion and the contraction.
+        assert_eq!(stops, 2 + 5 * tiny.encoder.layers.len());
+    }
+
+    /// What the decoder layers read from a projected window, as attention over it.
+    fn read(compute: &Compute, audio: &Audio, layers: usize) -> Vec<u32> {
+        let queries = reference::noise(STATE, 78);
+        let mut found = vec![0.0; STATE];
+        (0..layers)
+            .flat_map(|i| {
+                let run = audio.layer(i).all(1);
+                compute.attention(Rows::dense(&queries, STATE), &[run], &mut found);
+                reference::bits(&found)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_cancelled_projection_is_no_window() {
+        use std::cell::Cell;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        const CONTEXT: usize = 40;
+        let window = |positions, seed| EncoderState {
+            length: Some(length(positions)),
+            rows: reference::noise(positions * STATE, seed),
+            ..EncoderState::default()
+        };
+        let (before, after) = (window(CONTEXT, 79), window(35, 80));
+        for isa in Isa::all() {
+            let compute = kernels::finely_cut(isa, 2);
+            for heads in [1, 2, 4] {
+                for mixed in [false, true] {
+                    let mut tiny = Tiny::new(&compute, TestWeights::Q5_0);
+                    let weights = &mut tiny.decoder;
+                    weights.layout = crate::model::Layout::synthetic(crate::model::Dims {
+                        audio_context: CONTEXT,
+                        text_heads: heads,
+                        ..*weights.layout.dims()
+                    });
+                    if mixed {
+                        weights.audio.stacks = [kernels::quantized, kernels::floats]
+                            .map(|make| crate::model::AudioStack {
+                                layers: 1,
+                                projection: make(&compute, 2 * STATE, STATE),
+                            })
+                            .into();
+                    }
+                    let layers = weights.layout.dims().text_layers;
+                    let finish = |state: &EncoderState, audio: &mut Audio, cancel: Cancel<'_>| {
+                        state.finish(&compute, weights, CacheFormat::F32, audio, cancel)
+                    };
+                    let mut fresh = Audio::default();
+                    finish(&after, &mut fresh, Cancel::never()).expect("a window");
+                    let expected = read(&compute, &fresh, layers);
+
+                    let mut audio = Audio::default();
+                    let warm = |audio: &mut Audio| {
+                        finish(&before, audio, Cancel::never()).expect("the window before");
+                        assert_ne!(read(&compute, audio, layers), expected);
+                    };
+                    let stops = reference::stop_everywhere(|cancel| {
+                        warm(&mut audio);
+                        let result = finish(&after, &mut audio, cancel);
+                        assert_eq!(audio.complete, result.is_ok());
+                        result
+                    });
+                    assert_eq!(read(&compute, &audio, layers), expected);
+                    // First and last, and between them for each cache and each loop over two heads,
+                    // or for each slice of positions of each stack.
+                    let between = if matches!(isa, Isa::Vector(_)) && heads < 4 {
+                        let loops = if mixed { 2 } else { heads };
+                        layers + loops
+                    } else {
+                        3 * if mixed { 2 } else { 1 }
+                    };
+                    assert_eq!(stops, 2 + between, "{isa:?}, {heads} heads, mixed={mixed}");
+
+                    warm(&mut audio);
+                    let asked = Cell::new(0);
+                    let panics = || {
+                        asked.set(asked.get() + 1);
+                        assert!(asked.get() < stops, "the last question");
+                        false
+                    };
+                    let result = catch_unwind(AssertUnwindSafe(|| {
+                        finish(&after, &mut audio, Cancel::when(&panics))
+                    }));
+                    assert!(result.is_err());
+                    let layer = AssertUnwindSafe(|| audio.layer(0).len());
+                    assert!(catch_unwind(layer).is_err());
+                    finish(&after, &mut audio, Cancel::never()).expect("a window");
+                    assert_eq!(read(&compute, &audio, layers), expected);
+                }
+            }
+        }
     }
 
     #[test]

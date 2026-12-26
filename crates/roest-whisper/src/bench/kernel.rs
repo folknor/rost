@@ -3,14 +3,14 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use crate::CacheFormat;
 use crate::kernels::{
     BlockShape, CacheShape, Compute, Epilogue, Kv, LayerNorm, Linear, Matrix, MatrixError,
     Q5_0_BLOCK, Q5_0_BLOCK_BYTES, Qkv, Rows, Run, TextCache,
 };
-use crate::layers::EncoderScratch;
+use crate::layers::{EncoderScratch, WindowContext};
 use crate::model::{FeedForward, hidden_width};
 use crate::stimulus::{noise, random};
+use crate::{CacheFormat, Cancel};
 
 type Result<T> = std::result::Result<T, MatrixError>;
 
@@ -270,12 +270,22 @@ fn feed_forward_encoder(
         },
     };
     let input = noise(positions * state, 7);
+    let window = WindowContext {
+        compute,
+        shape,
+        cancel: Cancel::never(),
+    };
     let mut scratch = EncoderScratch::default();
+    let mut run = |rows: &mut [f32]| {
+        scratch
+            .feed_forward(window, &norm, &layer, rows)
+            .expect("nobody cancels");
+    };
     // The first call sizes both scratch buffers. Keep that outside the clock.
-    scratch.feed_forward(compute, &norm, shape, &layer, &mut input.clone());
+    run(&mut input.clone());
     Ok(repeat(count, input.len(), |out| {
         out.copy_from_slice(black_box(&input));
-        scratch.feed_forward(compute, &norm, shape, &layer, out);
+        run(out);
     }))
 }
 

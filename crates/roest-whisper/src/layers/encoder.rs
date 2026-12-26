@@ -3,37 +3,52 @@ use crate::kernels::{
     AudioCache, BlockShape, Compute, Epilogue, Inputs, LayerNorm, Linear, Qkv, Rows, WindowCache,
 };
 use crate::model::{AudioProjection, FeedForward, SelfAttention};
+use crate::{Cancel, Result};
+
+/// What every operation over one encoder window has in common.
+///
+/// Each asks the caller whether to stop between its own products. The products are loops of their
+/// own, so nothing of the pool is held then. After an error the rows and caches
+/// that the operation writes hold parts of a window.
+#[derive(Clone, Copy)]
+pub(crate) struct WindowContext<'a> {
+    pub compute: &'a Compute,
+    pub shape: BlockShape,
+    pub cancel: Cancel<'a>,
+}
 
 /// The final norm feeds all decoder layers. The usual single stack
 /// can consume blocks directly. For mixed stacks normalize once and
 /// reuse quantized blocks on vector paths. Scalar products quantize per stack.
-/// On false, discard the partial projection. The caches can be reused.
-#[must_use]
+/// On an error, discard the partial projection, of which some layers can be
+/// complete. The caches can be reused.
 pub(crate) fn audio(
     inputs: &mut Inputs,
-    compute: &Compute,
+    window: WindowContext<'_>,
     projection: &AudioProjection,
-    shape: BlockShape,
     rows: &[f32],
     mut caches: &mut [AudioCache],
-) -> bool {
+) -> Result<()> {
+    let WindowContext {
+        compute,
+        shape,
+        cancel,
+    } = window;
     let norm = &projection.norm;
     if let [stack] = projection.stacks.as_slice() {
         assert_eq!(stack.layers, caches.len());
         return inputs
             .normalize(compute, norm, shape, rows, &stack.projection)
-            .audio(caches);
+            .audio(caches, cancel);
     }
     let mut shared = inputs.shared(compute, norm, shape, rows);
     for stack in &projection.stacks {
         let (group, rest) = caches.split_at_mut(stack.layers);
         caches = rest;
-        if !shared.product(&stack.projection).audio(group) {
-            return false;
-        }
+        shared.product(&stack.projection).audio(group, cancel)?;
     }
     assert!(caches.is_empty());
-    true
+    Ok(())
 }
 
 /// A layer needs two inputs at once. The wider one holds QKV first, then
@@ -47,13 +62,17 @@ pub struct EncoderScratch {
 impl EncoderScratch {
     pub(crate) fn self_attention(
         &mut self,
-        compute: &Compute,
+        window: WindowContext<'_>,
         norm: &LayerNorm,
-        shape: BlockShape,
         layer: &SelfAttention,
         rows: &mut [f32],
         cache: &mut WindowCache,
-    ) {
+    ) -> Result<()> {
+        let WindowContext {
+            compute,
+            shape,
+            cancel,
+        } = window;
         let state = shape.state;
         let qkv = &layer.query_key_value;
         let x = self.narrow.normalize(compute, norm, shape, rows, qkv);
@@ -64,27 +83,34 @@ impl EncoderScratch {
             keys_values,
         } = Qkv::new(products, state);
         cache.store(compute, keys_values);
-        self.narrow
-            .attend(compute, queries, cache, &layer.out)
-            .write(rows, Epilogue::Add);
+        cancel.check()?;
+        let found = self.narrow.attend(compute, queries, cache, &layer.out);
+        cancel.check()?;
+        found.write(rows, Epilogue::Add);
+        Ok(())
     }
 
     /// Normalize the window, expand with GELU, then add the contracted
     /// activations back to `rows`.
     /// Scratch grows on demand and can be reused across layers and windows.
-    pub fn feed_forward(
+    pub(crate) fn feed_forward(
         &mut self,
-        compute: &Compute,
+        window: WindowContext<'_>,
         norm: &LayerNorm,
-        shape: BlockShape,
         layer: &FeedForward,
         rows: &mut [f32],
-    ) {
+    ) -> Result<()> {
+        let WindowContext {
+            compute,
+            shape,
+            cancel,
+        } = window;
         let FeedForward { expand, contract } = layer;
         let product = self.narrow.normalize(compute, norm, shape, rows, expand);
-        self.wide
-            .gelu(compute, &product, contract, shape)
-            .write(rows, Epilogue::Add);
+        let hidden = self.wide.gelu(compute, &product, contract, shape);
+        cancel.check()?;
+        hidden.write(rows, Epilogue::Add);
+        Ok(())
     }
 }
 

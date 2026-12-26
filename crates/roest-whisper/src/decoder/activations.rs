@@ -1,5 +1,7 @@
 //! The rows of a prompt or a decoding step.
 
+use std::ops::Range;
+
 use super::Decoder;
 use crate::beams::BeamCache;
 use crate::kernels::{BlockShape, Compute, Epilogue, LayerNorm, Rows, Run};
@@ -81,6 +83,8 @@ impl Activations {
         &mut self.rows
     }
 
+    /// Reads the tokens and takes them through every layer, asking between groups of layers
+    /// whether to stop.
     pub(super) fn forward(
         &mut self,
         weights: &DecoderWeights,
@@ -105,8 +109,31 @@ impl Activations {
                 }
             }
         }
-        for (i, layer) in weights.layers.iter().enumerate() {
+        let layers = weights.layers.len();
+        let together = compute.layers_per_region(count);
+        for first in (0..layers).step_by(together) {
+            // Nothing of the pool is held here. The histories stay open until the end of the pass.
             cancel.check()?;
+            let some = first..layers.min(first + together);
+            compute
+                .pool()
+                .region(|| self.layers(weights, compute, shape, models, inputs, some));
+        }
+        Ok(())
+    }
+
+    /// Takes the rows through the layers numbered in `some`, on one team.
+    fn layers(
+        &mut self,
+        weights: &DecoderWeights,
+        compute: &Compute,
+        shape: BlockShape,
+        models: &mut [Decoder<'_>],
+        inputs: &[&[u32]],
+        some: Range<usize>,
+    ) {
+        for i in some {
+            let layer = &weights.layers[i];
             let texts = models
                 .iter_mut()
                 .zip(inputs)
@@ -125,7 +152,7 @@ impl Activations {
                     .iter()
                     .zip(inputs)
                     .filter(|(_, tokens)| !tokens.is_empty())
-                    .map(|(model, tokens)| model.storage.cross.layers[i].all(tokens.len())),
+                    .map(|(model, tokens)| model.storage.cross.layer(i).all(tokens.len())),
             );
             self.cross_attention(
                 compute,
@@ -142,7 +169,6 @@ impl Activations {
                 &mut self.rows,
             );
         }
-        Ok(())
     }
 
     /// Each stream writes and reads only its own history.

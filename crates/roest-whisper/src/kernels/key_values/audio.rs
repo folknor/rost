@@ -1,5 +1,6 @@
 use super::*;
 use crate::pool::Pool;
+use crate::{Cancel, Error, Result};
 
 /// How a cache keeps its keys and values.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -150,31 +151,38 @@ impl AudioCache {
         write.commit();
     }
 
-    /// Give each worker one head across every chunk. No layer is visible
-    /// until all the workers have returned with finite projections.
-    #[must_use]
+    /// Give each worker one head across every chunk, and ask the caller whether to stop
+    /// between loops over `per_loop` heads. No layer is visible until all
+    /// the workers have returned with finite projections.
     pub(in crate::kernels) fn write_heads(
         caches: &mut [Self],
         count: usize,
         pool: &Pool,
+        per_loop: usize,
+        cancel: Cancel<'_>,
         project: impl Fn(&mut AudioHead<'_>) + Sync,
-    ) -> bool {
-        let mut writes: Vec<_> = caches
-            .iter_mut()
-            .map(|cache| cache.0.begin(0, count))
-            .collect();
+    ) -> Result<()> {
+        let mut writes = Vec::with_capacity(caches.len());
+        for cache in caches {
+            // The first window of a length zeroes its storage here, megabytes per layer.
+            cancel.check()?;
+            writes.push(cache.0.begin(0, count));
+        }
         let mut heads = Vec::new();
         for (layer, write) in writes.iter_mut().enumerate() {
             write.split_heads(layer, &mut heads);
         }
-        pool.for_each_chunk(&mut heads, 1, &|_, dst| project(&mut dst[0]));
+        for heads in heads.chunks_mut(per_loop) {
+            cancel.check()?;
+            pool.for_each_chunk(heads, 1, &|_, dst| project(&mut dst[0]));
+        }
         if !heads.iter().all(|head| head.finite) {
-            return false;
+            return Err(Error::NonFiniteAudio);
         }
         for write in writes {
             write.commit();
         }
-        true
+        Ok(())
     }
 }
 

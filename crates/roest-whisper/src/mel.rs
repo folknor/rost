@@ -45,7 +45,7 @@ const RANGE: f32 = 8.0;
 /// Frames that one task computes.
 const TASK_FRAMES: usize = 16;
 
-/// Frames between two questions to the caller whether to stop, one audio window.
+/// Frames computed or scaled between two questions to the caller whether to stop, one audio window.
 const BATCH_FRAMES: usize = WINDOW_POSITIONS.frames().get();
 
 /// The spectrogram of a clip, stored without the silence that fills a window up to 30 s.
@@ -202,22 +202,27 @@ pub fn log_mel(
     cancel.check()?;
     let bins = filters.bins();
     let mut data = vec![0.0; stored_frames(samples.len()) * bins];
-    transform(filters, compute, samples, 0, &mut data, cancel)?;
-    let max = data.iter().copied().fold(log_energy(0.0), f32::max);
+    let floor = log_energy(0.0);
+    let peaks = transform(filters, compute, samples, 0, &mut data, floor, cancel)?;
+    let max = peaks.last().copied().unwrap_or(floor);
     scaled(data, samples.len(), bins, max, cancel)
 }
 
+/// Computes the frames from `offset` on into `data`, before scaling. Returns the
+/// loudest value up to and including each of them, where `max` is that of the frames before.
 fn transform(
     filters: &MelFilters,
     compute: &Compute,
     samples: &[f32],
     offset: usize,
     data: &mut [f32],
+    mut max: f32,
     cancel: Cancel<'_>,
-) -> Result<()> {
+) -> Result<Vec<f32>> {
     let bins = filters.bins();
     let filters = sparse(filters);
     let spectrum = Spectrum::new();
+    let mut peaks = Vec::with_capacity(data.len() / bins);
     for (batch, rows) in data.chunks_mut(BATCH_FRAMES * bins).enumerate() {
         cancel.check()?;
         compute
@@ -231,8 +236,12 @@ fn transform(
                     }
                 }
             });
+        for row in rows.chunks_exact(bins) {
+            max = row.iter().copied().fold(max, f32::max);
+            peaks.push(max);
+        }
     }
-    Ok(())
+    Ok(peaks)
 }
 
 fn scaled(

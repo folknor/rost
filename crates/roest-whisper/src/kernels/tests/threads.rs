@@ -1,7 +1,7 @@
 //! Thread count and region scheduling may change task boundaries only.
 use super::*;
 
-pub(crate) fn independent(name: &str, run: impl Fn(&Compute) -> Vec<f32>) {
+pub(crate) fn independent(name: &str, run: impl Fn(&Compute) -> Vec<f32> + Sync) {
     for isa in Isa::all() {
         let expected = bits(&run(&compute(isa, 1)));
         let defaults = [1, 2, 3, 5, 7].map(|n| (n, false));
