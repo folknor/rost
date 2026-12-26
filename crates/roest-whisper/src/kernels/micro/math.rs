@@ -72,7 +72,7 @@ pub(in crate::kernels) fn total<S: Simd>(s: S, x: S::F) -> f32 {
 }
 
 #[inline(always)]
-fn highest_lane<S: Simd>(s: S, x: S::F) -> f32 {
+pub(in crate::kernels) fn highest_lane<S: Simd>(s: S, x: S::F) -> f32 {
     let mut all = [0.0; LANES];
     s.store(x, &mut all);
     all.iter().copied().fold(f32::NEG_INFINITY, f32::max)
@@ -145,6 +145,16 @@ pub(in crate::kernels) fn scale_scores<S: Simd>(s: S, x: &mut [f32], scale: f32)
     highest_lane(s, max)
 }
 
+/// The maxima that [`scale_scores`] has, one for each lane, of scores that are scaled already.
+#[inline(always)]
+pub(in crate::kernels) fn maximum<S: Simd>(s: S, x: &[f32]) -> S::F {
+    let mut max = s.splat(f32::NEG_INFINITY);
+    for x in x.chunks(LANES) {
+        max = s.max(max, load_part(s, x, f32::NEG_INFINITY));
+    }
+    max
+}
+
 #[inline(always)]
 pub(in crate::kernels) fn powers<S: Simd>(s: S, x: &mut [f32], max: f32, mut sum: S::F) -> S::F {
     let max = s.splat(max);
@@ -159,6 +169,12 @@ pub(in crate::kernels) fn powers<S: Simd>(s: S, x: &mut [f32], max: f32, mut sum
 #[inline(always)]
 pub(in crate::kernels) fn softmax_body<S: Simd>(s: S, x: &mut [f32], scale: f32) {
     let max = scale_scores(s, x, scale);
+    softmax_scaled(s, x, max);
+}
+
+/// The rest of [`softmax_body`], for scores that are scaled already and the largest of them.
+#[inline(always)]
+pub(in crate::kernels) fn softmax_scaled<S: Simd>(s: S, x: &mut [f32], max: f32) {
     let sum = powers(s, x, max, s.splat(0.0));
     let inverse = s.splat(1.0 / total(s, sum));
     for x in x.chunks_mut(LANES) {

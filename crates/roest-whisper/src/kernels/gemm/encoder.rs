@@ -4,7 +4,7 @@
 //! next. Each sum follows the decoder kernel's K order, including across slices.
 
 use super::*;
-use crate::kernels::AudioLayers;
+use crate::kernels::{AudioLayers, WindowBand};
 use crate::{Cancel, Result};
 
 /// One strip is a whole quantization block. No two tasks can own part of the
@@ -146,6 +146,20 @@ impl Gemm<'_> {
         }
     }
 
+    /// Writes queries, keys and values to where attention reads them, one head after another.
+    pub(crate) fn heads(&self, to: &mut WindowBand<'_>) {
+        let width = self.layer().weight.rows();
+        assert_eq!((self.count(), width), (to.count(), to.width()));
+        match self {
+            Self::Vector(product) if to.head_width().is_multiple_of(STRIP) => product.heads(to),
+            // Plain rows, or heads that share a strip.
+            _ => buffer::with_floats(self.count() * width, |rows| {
+                self.write(rows, Epilogue::Store);
+                to.write_rows(Rows::dense(rows, width));
+            }),
+        }
+    }
+
     /// Writes the window into every layer of `to`, or fails if any key or value is
     /// nonfinite in its destination format, or if the caller wants to stop.
     pub(crate) fn audio(&self, to: &mut AudioLayers<'_, '_>, cancel: Cancel<'_>) -> Result<()> {
@@ -212,6 +226,16 @@ impl<'a> VectorGemm<'a> {
                     micro::finish(self.isa, sums, bias, op, tile.row(i));
                 });
             });
+    }
+
+    fn heads(&self, to: &mut WindowBand<'_>) {
+        to.fill(self.pool, |to| {
+            self.strip(to.source(), |position, sums, bias| {
+                let mut row = [0.0; STRIP];
+                micro::finish(self.isa, sums, bias, Epilogue::Store, &mut row);
+                to.write(position, &row);
+            });
+        });
     }
 
     /// One stacked product. Each task owns one head of one layer,

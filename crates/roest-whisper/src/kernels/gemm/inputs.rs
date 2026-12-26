@@ -3,7 +3,7 @@
 //! float and quantized matrices within a layer.
 
 use super::*;
-use crate::kernels::{BlockShape, LayerNorm, WindowCache, attention};
+use crate::kernels::{BlockShape, LayerNorm, WindowHeads, attention};
 use buffer::Buffer;
 
 /// Storage for one product's inputs, reused across layers and windows.
@@ -17,11 +17,6 @@ impl Inputs {
     pub(crate) fn floats(&mut self, len: usize) -> &mut [f32] {
         self.floats.grow(len);
         buffer::unwritten(&mut self.floats[..len])
-    }
-
-    /// The first `len` floats, after something has written them.
-    pub(crate) fn written(&self, len: usize) -> &[f32] {
-        &self.floats[..len]
     }
 
     fn blocks(&mut self, Blocks(count): Blocks) -> &mut [InputBlock] {
@@ -96,17 +91,16 @@ impl Inputs {
     pub(crate) fn attend<'a>(
         &'a mut self,
         compute: &'a Compute,
-        queries: Rows<'_>,
-        source: &WindowCache,
+        window: &WindowHeads,
         next: &'a Linear,
     ) -> Gemm<'a> {
-        let state = queries.width();
-        let len = queries.count() * state;
-        let width = source.shape().head_width;
+        let state = window.state();
+        let len = window.len() * state;
+        let width = window.width();
         match compute.consumer(next) {
             Consumer::Floats(w) => {
                 let out = self.floats(len);
-                compute.window_attention(queries, source, out);
+                compute.window_attention(window, out);
                 w.with(Rows::dense(out, state))
             }
             Consumer::Blocks(w) if width.is_multiple_of(BLOCK) => {
@@ -114,8 +108,7 @@ impl Inputs {
                 attention::heads(
                     compute,
                     w.isa(),
-                    queries,
-                    source,
+                    window,
                     out,
                     Blocks::covering(width).count(),
                     |row, dst| micro::quantize(w.isa(), row, dst),
@@ -124,7 +117,7 @@ impl Inputs {
             }
             Consumer::Blocks(w) => {
                 // A block can span several unusually narrow heads.
-                compute.window_attention(queries, source, self.floats(len));
+                compute.window_attention(window, self.floats(len));
                 self.quantize(w.isa(), len);
                 w.with(&self.blocks[..Blocks::covering(len).count()], state)
             }

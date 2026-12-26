@@ -20,13 +20,15 @@ use super::q5_0::BLOCK;
 use super::simd::{LANES, Simd, entry};
 use super::{Epilogue, LayerNorm, Rows};
 pub(super) use finish::{finish, gelu_blocks};
-pub(super) use floats::{FLOAT_INPUTS, Panel, Unit, float_products, float_tile, float_tiles};
+pub(super) use floats::{
+    FLOAT_INPUTS, Panel, Unit, float_products, float_tile, float_tiles, score_tiles,
+};
 pub(super) use integers::{PACKED_INPUTS, integer_products, packed_products, quantize, unpack};
 #[cfg(any(test, feature = "bench"))]
 pub(super) use math::gelu;
 pub(super) use math::{
-    add_powers, exp, highest, layer_norm, powers, scale_scores, softmax, softmax_body, store_part,
-    total,
+    add_powers, exp, highest, highest_lane, layer_norm, maximum, powers, scale_scores, softmax,
+    softmax_body, softmax_scaled, store_part, total,
 };
 
 /// Runs `$tile`, compiled for each number of inputs in the list, for `$count` of them. In it the

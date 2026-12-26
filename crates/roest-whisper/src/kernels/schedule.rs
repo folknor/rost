@@ -1,7 +1,7 @@
 //! Cuts between independent rows, or between consecutive terms of a
 //! running sum. None may change where a sum starts or how it is rounded.
 
-use super::{Compute, buffer::LINE, micro::FLOAT_INPUTS};
+use super::{Compute, buffer::LINE, micro::FLOAT_INPUTS, window::PANEL_POSITIONS};
 
 pub(super) struct Schedule {
     pub encoder_rows: usize,
@@ -62,7 +62,7 @@ impl Schedule {
         // asked again. For a full window that makes three loops, each with the work of one expansion
         // of the whole window, counted in multiplications. The longest, at just this many positions,
         // has a fifth more.
-        loop_rows: 600,
+        loop_rows: 592,
     }
     .checked();
 
@@ -85,8 +85,8 @@ impl Schedule {
         ranges_per_thread: 1,
         audio_columns: 1,
         region_rows: 1,
-        band_rows: 2,
-        loop_rows: 10,
+        band_rows: 16,
+        loop_rows: 32,
     }
     .checked();
 
@@ -99,8 +99,8 @@ impl Schedule {
         assert!(self.norm_rows > 0 && self.norm_serial > 0);
         assert!(self.scalar_outputs > 0 && self.ranges_per_thread > 0);
         assert!(self.audio_columns > 0 && self.region_rows > 0);
-        for_blocks(self.band_rows, self.row_step);
-        for_blocks(self.loop_rows, self.row_step);
+        for_blocks(self.band_rows, PANEL_POSITIONS);
+        for_blocks(self.loop_rows, PANEL_POSITIONS);
         assert!(self.value_positions > 0 && self.value_positions.is_multiple_of(LINE));
         // Full tiles use all registers. This says nothing about cache capacity.
         assert!(self.window_queries > 0 && self.window_queries.is_multiple_of(FLOAT_INPUTS));
@@ -127,21 +127,25 @@ impl Compute {
     /// before each.
     pub(crate) fn band_loops(&self, count: usize) -> impl ExactSizeIterator<Item = usize> + use<> {
         let plan = self.schedule;
-        shares(count, count.div_ceil(plan.loop_rows), plan.row_step)
+        shares(count, count.div_ceil(plan.loop_rows))
     }
 
     /// Cuts the `count` positions of one loop into bands, at most one for each thread.
-    pub(crate) fn bands(&self, count: usize) -> impl ExactSizeIterator<Item = usize> + use<> {
+    pub(crate) fn bands(
+        &self,
+        count: usize,
+    ) -> impl ExactSizeIterator<Item = usize> + Clone + use<> {
         let plan = self.schedule;
         let bands = (count / plan.band_rows).clamp(1, self.threads());
-        shares(count, bands, plan.row_step)
+        shares(count, bands)
     }
 }
 
-/// `count` rows in `parts` parts that differ by one step at most. Only the last has a step that is not
-/// full, so that the q5_0 kernels get as many full tiles as there are. The last is also the first to
-/// get a step more than others.
-fn shares(count: usize, parts: usize, step: usize) -> impl ExactSizeIterator<Item = usize> + use<> {
+/// `count` positions in `parts` parts that differ by one panel of keys at most. Only the last has a panel
+/// that is not full, since no two threads can write one, and the q5_0 kernels get as many full tiles as
+/// there are. The last is also the first to get a panel more than others.
+fn shares(count: usize, parts: usize) -> impl ExactSizeIterator<Item = usize> + Clone + use<> {
+    let step = PANEL_POSITIONS;
     let steps = count.div_ceil(step);
     assert!(parts > 0 && parts <= steps, "a part without rows");
     let mut left = count;
@@ -187,7 +191,7 @@ mod tests {
                     assert!(bands.len() <= threads);
                     let least = bands.iter().min().expect("a band");
                     let most = bands.iter().max().expect("a band");
-                    assert!(most - least <= plan.row_step);
+                    assert!(most - least <= PANEL_POSITIONS);
                     assert!(bands.len() == 1 || *least >= plan.band_rows);
                     // Another band would have had too few rows, or no thread.
                     assert!(bands.len() == threads || most / 2 < plan.band_rows);

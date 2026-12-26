@@ -283,7 +283,7 @@ fn layers_in_bands_are_their_steps_one_by_one() {
                         hidden: 544,
                         ..block(count)
                     };
-                    let mut cache = serial.window_cache(CacheShape {
+                    let mut heads = serial.window_heads(CacheShape {
                         heads: HEADS,
                         state: STATE,
                         capacity: 601,
@@ -303,9 +303,8 @@ fn layers_in_bands_are_their_steps_one_by_one() {
                         let input = Rows::dense(&normed, STATE);
                         let qkv = &attention.query_key_value;
                         serial.linear(qkv, input, &mut products, Epilogue::Store);
-                        let qkv = Qkv::new(&products, STATE);
-                        cache.store(&serial, qkv.keys_values);
-                        serial.window_attention(qkv.queries, &cache, &mut found);
+                        heads.store(Rows::dense(&products, 3 * STATE));
+                        serial.window_attention(&heads, &mut found);
                         let input = Rows::dense(&found, STATE);
                         serial.linear(&attention.out, input, &mut expected, Epilogue::Add);
                         feed_forward(&serial, &layer.feed_forward_norm, shape, ff, &mut expected);
@@ -313,7 +312,7 @@ fn layers_in_bands_are_their_steps_one_by_one() {
                     for (team, scratch) in teams.iter().zip(&mut scratch) {
                         let mut got = before.clone();
                         scratch
-                            .layers(uncancelled(team, shape), &layers, &mut got, &mut cache)
+                            .layers(uncancelled(team, shape), &layers, &mut got, &mut heads)
                             .expect("not cancelled");
                         assert_eq!(bits(&got), bits(&expected), "{isa:?}, {count} positions");
                     }
@@ -336,7 +335,7 @@ fn single_tile_window_layers_match_the_decoder_operations_bit_for_bit() {
             for second in LAYERS {
                 let layer = encoder_layer(&serial, first, second, 101);
                 for heads in [1, 4] {
-                    let mut cache = serial.window_cache(CacheShape {
+                    let mut cache = serial.window_heads(CacheShape {
                         heads,
                         state: STATE,
                         capacity: POSITIONS,
@@ -484,7 +483,7 @@ fn layers_across_threads() {
                     state: STATE,
                     capacity: WHOLE + HISTORY + 1,
                 };
-                let mut cache = team.window_cache(shape);
+                let mut cache = team.window_heads(shape);
                 for count in [shape.capacity, POSITIONS + 1] {
                     let mut rows = noise(count * STATE, 33);
                     let block = BlockShape {

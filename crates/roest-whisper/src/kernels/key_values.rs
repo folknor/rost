@@ -164,25 +164,6 @@ impl<S: Storage> Write<'_, S> {
     }
 }
 
-impl Write<'_, Buffer> {
-    /// [`Self::append`] for the whole range at once, with a task for each chunk.
-    fn append_chunks(&mut self, compute: &Compute, rows: Rows<'_>) {
-        assert_eq!((self.next, self.end), (0, rows.count()));
-        self.reserve(rows.count());
-        let shape = self.cache.shape;
-        let chunks = &mut self.cache.data[..shape.size(self.end).0];
-        compute
-            .pool()
-            .for_each_chunk(chunks, shape.chunk().0, &|i, chunk| {
-                let first = i * shape.lanes();
-                for lane in 0..shape.lanes().min(rows.count() - first) {
-                    shape.write(chunk, lane, shape.split(rows.row(first + lane)));
-                }
-            });
-        self.next = self.end;
-    }
-}
-
 impl Cache<Buffer> {
     fn store(&mut self, first: usize, rows: Rows<'_>) {
         let mut write = self.begin(first, rows.count());
@@ -297,10 +278,6 @@ impl Shape {
     }
 }
 
-/// Encoder self-attention replaces the entire window in parallel.
-#[derive(Debug)]
-pub struct WindowCache(Cache<Buffer>);
-
 /// A decoder prefix or a complete panel shared by surviving beams.
 #[derive(Debug)]
 pub struct TextCache(Cache<Buffer>);
@@ -310,45 +287,12 @@ pub struct TextCache(Cache<Buffer>);
 pub(crate) struct StepTable(Cache<Buffer>);
 
 impl Compute {
-    /// Reserve a window for encoder self-attention.
-    pub fn window_cache(&self, request: CacheShape) -> WindowCache {
-        let shape = Shape::new(self.isa().layout(), request.heads, request.state);
-        WindowCache(Cache::new(shape, request.capacity, |n| {
-            Buffer::reserved(n.0)
-        }))
-    }
-
     /// An empty prefix for up to `capacity` positions of `state` values each.
     pub fn text_cache(&self, request: CacheShape) -> TextCache {
         let shape = Shape::new(self.isa().layout(), request.heads, request.state);
         TextCache(Cache::new(shape, request.capacity, |n| {
             Buffer::reserved(n.0)
         }))
-    }
-}
-
-impl WindowCache {
-    pub(crate) fn fits(&self, compute: &Compute, request: CacheShape) -> bool {
-        self.0.shape.fits(compute, request) && self.0.capacity >= request.capacity
-    }
-
-    pub(super) fn shape(&self) -> Shape {
-        self.0.shape
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.0.len
-    }
-
-    pub(super) fn lines(&self) -> &[Line] {
-        self.0.lines()
-    }
-
-    /// Replace the window. Each row is a key followed by its value.
-    pub fn store(&mut self, compute: &Compute, rows: Rows<'_>) {
-        let mut write = self.0.begin(0, rows.count());
-        write.append_chunks(compute, rows);
-        write.commit();
     }
 }
 

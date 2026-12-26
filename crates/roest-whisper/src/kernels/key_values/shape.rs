@@ -70,13 +70,6 @@ impl Shape {
         self.heads * self.head_width
     }
 
-    pub(in crate::kernels) fn attention_scale(self) -> f32 {
-        // Model head widths are at most a few thousand.
-        #[allow(clippy::cast_precision_loss)]
-        let head_width = self.head_width as f32;
-        1.0 / head_width.sqrt()
-    }
-
     pub(super) fn part(self) -> Elements {
         Elements(self.lanes() * (self.head_width + self.padded))
     }

@@ -62,19 +62,6 @@ impl TextCache {
     }
 }
 
-impl WindowCache {
-    pub(in crate::kernels) fn all(&self, queries: usize) -> Run<'_> {
-        assert!(self.len() > 0);
-        Run {
-            shape: &self.0.shape,
-            source: self.0.source(self.len()),
-            len: self.len(),
-            queries,
-            seen: Seen::All,
-        }
-    }
-}
-
 impl<'a> Run<'a> {
     #[cfg(any(test, feature = "bench"))]
     pub fn queries(&self) -> usize {

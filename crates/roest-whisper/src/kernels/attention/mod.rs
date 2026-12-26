@@ -1,4 +1,4 @@
-//! Scaled dot-product attention and the shared weighted sum of cache values.
+//! Scaled dot-product attention.
 
 mod decoder;
 mod encoder;
@@ -8,17 +8,17 @@ mod wide;
 use super::buffer::{self, LINE};
 use super::key_values::{Seen, Shape, Source};
 use super::micro::{
-    Panel, Unit, exp, float_tiles, powers, scale_scores, softmax_body, store_part, total,
+    Panel, Unit, exp, float_tiles, highest_lane, maximum, powers, scale_scores, score_tiles,
+    softmax_body, softmax_scaled, store_part, total,
 };
 use super::simd::{LANES, Simd, entry};
-use super::{Compute, Isa, RowLayout, Rows, Run, Schedule, VectorIsa, WindowCache};
+use super::{Compute, Isa, RowLayout, Rows, Run, Schedule, VectorIsa, WindowHeads};
 pub(super) use encoder::heads;
 
 /// Queries that go over the same keys and values together, at most.
 const ATTENTION_BLOCK: usize = Schedule::DEFAULT.decoder_queries;
 #[cfg(test)]
 pub(crate) use decoder::WHOLE;
-#[cfg(test)]
 pub(crate) use encoder::POSITIONS;
 
 /// Queries and visibility sliced together to fit the decoder's fixed arrays.
@@ -33,6 +33,7 @@ impl Compute {
     ///
     /// `queries` and `out` are `[rows][state]`. The query rows are divided among `runs` in order,
     /// and each run says which keys and values its rows look at. All of those have equally many heads.
+    #[cfg(any(test, feature = "bench"))]
     pub fn attention(&self, queries: Rows<'_>, runs: &[Run<'_>], out: &mut [f32]) {
         // A method item fixes one lifetime, but each block borrows a fresh run slice.
         #[expect(clippy::redundant_closure_for_method_calls)]
@@ -108,49 +109,10 @@ fn strips_of(
     sums[query..].iter().step_by(queries)
 }
 
-/// The sums of the values of `seen` positions, weighted with `scores`, which has `stride` of them for
-/// each query. Accumulates into `[lines of a value][queries]`.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn sum_values<S: Simd, U: Unit>(
-    s: S,
-    scores: &[f32],
-    stride: usize,
-    source: &Shape,
-    lines_of: &[U],
-    head: usize,
-    seen: usize,
-    together: usize,
-    sums: &mut [[f32; LINE]],
-) {
-    let count = scores.len() / stride;
-    for first in (0..seen).step_by(together) {
-        let some = (seen - first).min(together);
-        let whole = some / LINE;
-        // Whole chunks of the cache, then what is seen of the last one.
-        let parts = [(0, LINE, whole), (whole * LINE, some % LINE, 1)];
-        for (skip, depth, segments) in parts {
-            if depth * segments == 0 {
-                continue;
-            }
-            let at = first + skip;
-            let scores = Rows::strided(
-                &scores[at..],
-                RowLayout {
-                    count,
-                    width: depth * segments,
-                    stride,
-                },
-            );
-            for (strip, sums) in sums.chunks_exact_mut(count).enumerate() {
-                let panel = Panel {
-                    data: &lines_of[source.value_line(head, at, strip)..],
-                    depth,
-                    segments,
-                    stride: source.chunk_lines(),
-                };
-                float_tiles(s, scores, panel, sums);
-            }
-        }
-    }
+/// What the scores of a head `width` wide are multiplied by.
+fn scale_of(width: usize) -> f32 {
+    // Model head widths are at most a few thousand.
+    #[allow(clippy::cast_precision_loss)]
+    let width = width as f32;
+    1.0 / width.sqrt()
 }

@@ -330,30 +330,25 @@ fn attention_to_bf16_matches_rounded_floats() {
 
 #[test]
 fn flash_matches_scalar_across_tiles() {
-    let count = 2 * Schedule::DEFAULT.window_queries + 1;
     for (heads, width) in [(2, 64), (3, 17)] {
         let state = heads * width;
-        let q = noise(count * state, 41);
-        let queries = Rows::dense(&q, state);
         let tile = POSITIONS;
         // Include the full Whisper window as well as the moving tile boundaries.
         for len in [tile - 1, tile, tile + 1, 2 * tile, 2 * tile + 1, 1500] {
             let capacity = len + HISTORY;
-            let kv = noise(len * 2 * state, 42);
+            let qkv = noise(len * 3 * state, 42);
             let run = |isa, threads| {
                 let compute = compute(isa, threads);
-                let mut source = compute.window_cache(CacheShape {
+                let mut window = compute.window_heads(CacheShape {
                     heads,
                     state,
                     capacity,
                 });
-                source.store(
-                    &compute,
-                    Rows::dense(&vec![1e12; capacity * 2 * state], 2 * state),
-                );
-                source.store(&compute, Rows::dense(&kv, 2 * state));
-                let mut out = vec![0.; count * state];
-                compute.window_attention(queries, &source, &mut out);
+                let old = vec![1e12; capacity * 3 * state];
+                window.store(Rows::dense(&old, 3 * state));
+                window.store(Rows::dense(&qkv, 3 * state));
+                let mut out = vec![0.; len * state];
+                compute.window_attention(&window, &mut out);
                 out
             };
             let expected = run(Isa::Scalar, 1);
@@ -416,13 +411,19 @@ fn attention_keeps_finite_means_across_tiles_and_pieces() {
             let mut data = vec![[0., 0., 0., f32::MIN, large, -2e36, 1e37, 1.]; len];
             data[len - 1] = [0., 0., 120., 0., large, -2e36, -3., 7.];
             let rows = Rows::dense(data.as_flattened(), 8);
-            let mut window = serial.window_cache(shape);
-            window.store(&serial, rows);
+            let mut window = serial.window_heads(shape);
+            let with_queries: Vec<[f32; 12]> = data
+                .iter()
+                .map(|&[a, b, c, d, e, f, g, h]| [0., 0., 1., 2., a, b, c, d, e, f, g, h])
+                .collect();
+            window.store(Rows::dense(with_queries.as_flattened(), 12));
             let mut text = serial.text_cache(shape);
             text.store(0, rows);
             let run = |team: &Compute| {
                 let mut out = [0.; 8];
-                team.window_attention(queries, &window, &mut out[..4]);
+                let mut all = vec![0.; 4 * len];
+                team.window_attention(&window, &mut all);
+                out[..4].copy_from_slice(&all[4 * (len - 1)..]);
                 team.attention(queries, &[text.first(len, 1)], &mut out[4..]);
                 out
             };
@@ -543,9 +544,7 @@ fn check_after_a_longer_window(team: &Compute, heads: usize, width: usize, len: 
     };
     let count = 3.min(len);
 
-    let mut window = team.window_cache(shape);
-    window.store(team, old);
-    window.store(team, rows);
+    let mut window = team.window_heads(shape);
     let mut text = team.text_cache(shape);
     text.store(0, old);
     text.store(0, rows);
@@ -568,8 +567,17 @@ fn check_after_a_longer_window(team: &Compute, heads: usize, width: usize, len: 
         // Not a value that a kernel could leave as it is.
         let blank = || vec![-7.0; count * state];
 
-        let mut out = blank();
-        team.window_attention(queries, &window, &mut out);
+        // Every position asks, and what is left in the queries is as wrong as in the rest.
+        let with_queries = |query: f32, rows: Rows<'_>| -> Vec<f32> {
+            (0..rows.count())
+                .flat_map(|i| std::iter::repeat_n(&query, state).chain(rows.row(i)))
+                .copied()
+                .collect()
+        };
+        window.store(Rows::dense(&with_queries(old.row(0)[0], old), 3 * state));
+        window.store(Rows::dense(&with_queries(query, rows), 3 * state));
+        let mut out = vec![-7.0; len * state];
+        team.window_attention(&window, &mut out);
         assert!(near(&out, &|_| len), "window, {context}");
         for run in [
             audio[0].all(count),

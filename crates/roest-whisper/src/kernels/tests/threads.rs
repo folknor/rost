@@ -78,11 +78,12 @@ fn attention() {
     let kv = noise(2 * shape.capacity * shape.state, 95);
     let queries = Rows::dense(&data, shape.state);
     let rows = Rows::dense(&kv, 2 * shape.state);
+    let qkv = noise(3 * shape.capacity * shape.state, 96);
     independent("attention", |team| {
-        let mut result = vec![0.; data.len()];
-        let mut window = team.window_cache(shape);
-        window.store(team, rows);
-        team.window_attention(queries, &window, &mut result);
+        let mut result = vec![0.; shape.capacity * shape.state];
+        let mut window = team.window_heads(shape);
+        window.store(Rows::dense(&qkv, 3 * shape.state));
+        team.window_attention(&window, &mut result);
         let mut text = team.text_cache(shape);
         text.store(0, rows);
         let mut out = vec![0.; data.len()];

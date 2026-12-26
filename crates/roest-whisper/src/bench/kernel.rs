@@ -308,19 +308,17 @@ fn attention_text(compute: &Compute, count: u32, text: usize) -> Timed {
     attention(compute, count, &runs)
 }
 
-/// Keep cache preparation out of the timing. As in the encoder, queries
-/// are the first state-wide columns of the projected QKV rows.
+/// Queries, keys and values are in place before the timing starts, as the projection leaves them.
 fn attention_encoder(compute: &Compute, count: u32, positions: usize) -> Timed {
-    let mut source = compute.window_cache(CacheShape {
+    let mut window = compute.window_heads(CacheShape {
         heads: HEADS,
         state: STATE,
         capacity: positions,
     });
     let rows = noise(positions * Qkv::width(STATE), 2);
-    let qkv = Qkv::new(&rows, STATE);
-    source.store(compute, qkv.keys_values);
+    window.store(Rows::dense(&rows, Qkv::width(STATE)));
     repeat(count, positions * STATE, |out| {
-        compute.window_attention(black_box(qkv.queries), &source, out);
+        compute.window_attention(black_box(&window), out);
     })
 }
 

@@ -395,7 +395,7 @@ fn attention_in<S: Simd, U: Unit>(
     } else {
         lines_of
     };
-    let scale = source.attention_scale();
+    let scale = scale_of(source.head_width);
     // The last panel can have positions that are not seen. They get scores, which nothing reads.
     let lines = len.div_ceil(LINE);
     // The first strip is also where scores are made, until the sums begin.
@@ -506,6 +506,53 @@ fn score_keys<'a, S: Simd, U: Unit + 'a>(
             float_tiles(s, queries, Panel::dense(keys), tile);
             for (scores, tile) in scores[line..].iter_mut().step_by(lines).zip(&*tile) {
                 *scores = *tile;
+            }
+        }
+    }
+}
+
+/// The sums of the values of `seen` positions, weighted with `scores`, which has `stride` of them for
+/// each query. Accumulates into `[lines of a value][queries]`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn sum_values<S: Simd, U: Unit>(
+    s: S,
+    scores: &[f32],
+    stride: usize,
+    source: &Shape,
+    lines_of: &[U],
+    head: usize,
+    seen: usize,
+    together: usize,
+    sums: &mut [[f32; LINE]],
+) {
+    let count = scores.len() / stride;
+    for first in (0..seen).step_by(together) {
+        let some = (seen - first).min(together);
+        let whole = some / LINE;
+        // Whole chunks of the cache, then what is seen of the last one.
+        let parts = [(0, LINE, whole), (whole * LINE, some % LINE, 1)];
+        for (skip, depth, segments) in parts {
+            if depth * segments == 0 {
+                continue;
+            }
+            let at = first + skip;
+            let scores = Rows::strided(
+                &scores[at..],
+                RowLayout {
+                    count,
+                    width: depth * segments,
+                    stride,
+                },
+            );
+            for (strip, sums) in sums.chunks_exact_mut(count).enumerate() {
+                let panel = Panel {
+                    data: &lines_of[source.value_line(head, at, strip)..],
+                    depth,
+                    segments,
+                    stride: source.chunk_lines(),
+                };
+                float_tiles(s, scores, panel, sums);
             }
         }
     }

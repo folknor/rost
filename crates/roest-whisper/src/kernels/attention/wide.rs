@@ -11,6 +11,13 @@ entry! {
     #[cold]
     retry => retry_body(run: Run<'_>, index: usize, head: usize, query: &[f32], out: &mut [f32])
 }
+entry! {
+    /// The same for a position of an encoder window, which sees all of it.
+    #[cold]
+    retry_window => retry_window_body(
+        window: &WindowHeads, head: usize, query: &[f32], out: &mut [f32]
+    )
+}
 
 #[inline(always)]
 fn retry_body<S: Simd>(
@@ -21,7 +28,7 @@ fn retry_body<S: Simd>(
     query: &[f32],
     out: &mut [f32],
 ) {
-    let mut mean = Mean::new(run.shape);
+    let mut mean = Mean::new(query.len());
 
     let seen = run.seen(index).min(run.len);
     match run.source {
@@ -47,6 +54,25 @@ fn retry_body<S: Simd>(
 }
 
 #[inline(always)]
+fn retry_window_body<S: Simd>(
+    s: S,
+    window: &WindowHeads,
+    head: usize,
+    query: &[f32],
+    out: &mut [f32],
+) {
+    let mut mean = Mean::new(query.len());
+    for first in (0..window.len()).step_by(LINE) {
+        let tile = window.tile(head, first / POSITIONS);
+        let seen = LINE.min(window.len() - first);
+        let at = first % POSITIONS;
+        let value = |lane: usize, strip: usize| tile.strips()[strip][at + lane];
+        panel(s, query, tile.keys(at / LINE), seen, value, &mut mean);
+    }
+    mean.finish(out);
+}
+
+#[inline(always)]
 fn packed<S: Simd, U: Unit>(
     s: S,
     shape: &Shape,
@@ -56,21 +82,39 @@ fn packed<S: Simd, U: Unit>(
     seen: usize,
     mean: &mut Mean,
 ) {
-    let query = Rows::dense(query, shape.head_width);
-    let mut value = vec![0.0; shape.padded];
     for first in (0..seen).step_by(LINE) {
-        let keys = Panel::dense(&lines[shape.key_lines(head, first)]);
-        let mut dots = [[0.0; LINE]];
-        float_tile::<S, U, 1>(s, query, 0, keys, &mut dots);
-        for (lane, &dot) in dots[0].iter().take(seen - first).enumerate() {
-            for (strip, dst) in value.as_chunks_mut::<LINE>().0.iter_mut().enumerate() {
-                let line = lines[shape.value_line(head, first + lane, strip)];
-                for (dst, half) in dst.as_chunks_mut().0.iter_mut().zip(line.load(s)) {
-                    s.store(half, dst);
-                }
+        let keys = &lines[shape.key_lines(head, first)];
+        let value = |lane: usize, strip: usize| lines[shape.value_line(head, first + lane, strip)];
+        panel(s, query, keys, LINE.min(seen - first), value, mean);
+    }
+}
+
+/// The first `seen` positions of one panel of keys. `value` has a line for a position and a strip.
+#[inline(always)]
+fn panel<S: Simd, U: Unit>(
+    s: S,
+    query: &[f32],
+    keys: &[U],
+    seen: usize,
+    value_line: impl Fn(usize, usize) -> U,
+    mean: &mut Mean,
+) {
+    let mut value = vec![0.0; query.len().next_multiple_of(LINE)];
+    let mut dots = [[0.0; LINE]];
+    let query = Rows::dense(query, query.len());
+    float_tile::<S, U, 1>(s, query, 0, Panel::dense(keys), &mut dots);
+    for (lane, &dot) in dots[0].iter().take(seen).enumerate() {
+        for (strip, dst) in value.as_chunks_mut::<LINE>().0.iter_mut().enumerate() {
+            for (dst, half) in dst
+                .as_chunks_mut()
+                .0
+                .iter_mut()
+                .zip(value_line(lane, strip).load(s))
+            {
+                s.store(half, dst);
             }
-            mean.add(dot, &value);
         }
+        mean.add(dot, &value);
     }
 }
 
@@ -82,14 +126,15 @@ pub(super) struct Mean {
 }
 
 impl Mean {
-    pub(super) fn new(shape: &Shape) -> Self {
+    /// For a head `width` wide.
+    pub(super) fn new(width: usize) -> Self {
         Self {
-            scale: shape.attention_scale(),
+            scale: scale_of(width),
             // Below every finite f32 score, but finite so leading negative infinities
             // have weight zero. If no finite score follows, division still gives NaN.
             max: f64::MIN,
             total: 0.0,
-            sums: vec![0.0; shape.head_width],
+            sums: vec![0.0; width],
         }
     }
 

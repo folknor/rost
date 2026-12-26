@@ -192,9 +192,7 @@ fn views_end_with_the_chunk_of_the_last_visible_position() {
     };
     for isa in Isa::all() {
         let compute = compute(isa, 1);
-        let mut window = compute.window_cache(shape);
         let mut text = compute.text_cache(shape);
-        window.store(&compute, rows);
         text.store(0, rows);
         let size = |positions| text.shape().size(positions).0;
         for positions in [1, 16, 17, 40, 100] {
@@ -203,12 +201,9 @@ fn views_end_with_the_chunk_of_the_last_visible_position() {
         }
         let sizes = [17, 3].map(size);
         for (positions, size) in [17, 3].into_iter().zip(sizes) {
-            window.store(&compute, rows.slice(0, positions));
             text.store(0, rows.slice(0, positions));
-            assert_eq!(elements(window.all(1)), size);
             assert_eq!(elements(text.causal(0, positions)), size);
             if isa != Isa::Scalar {
-                assert_eq!(window.lines().len() * LINE, size);
                 assert_eq!(text.lines().len() * LINE, size);
             }
         }

@@ -119,3 +119,65 @@ pub(in crate::kernels) fn float_tile<S: Simd, U: Unit, const T: usize>(
 fn float_products_body<S: Simd>(s: S, inputs: Rows<'_>, panel: &[Line], sums: &mut [[f32; LINE]]) {
     float_tiles(s, inputs, Panel::dense(panel), sums);
 }
+
+/// The products of each input with one panel of keys, times `scale`. They replace the line `panel` of
+/// its scores, and its lanes of `highest` are raised to them.
+#[inline(always)]
+pub(in crate::kernels) fn score_tiles<S: Simd, const PANELS: usize>(
+    s: S,
+    inputs: Rows<'_>,
+    keys: &[Line],
+    panel: usize,
+    scale: S::F,
+    highest: &mut [S::F],
+    scores: &mut [[[f32; LINE]; PANELS]],
+) {
+    assert_eq!(
+        (highest.len(), scores.len()),
+        (inputs.count(), inputs.count())
+    );
+    in_tiles!(highest, FLOAT_INPUTS, [1 2 3 4 5 6], |T, first, highest| {
+        let inputs = inputs.slice(first, T);
+        score_tile::<S, PANELS, T>(s, inputs, keys, panel, scale, highest, &mut scores[first..]);
+    });
+}
+
+/// [`float_tile`] for sums that begin and end here, so that they never leave the registers.
+#[inline(always)]
+fn score_tile<S: Simd, const PANELS: usize, const T: usize>(
+    s: S,
+    inputs: Rows<'_>,
+    keys: &[Line],
+    panel: usize,
+    scale: S::F,
+    highest: &mut [S::F],
+    scores: &mut [[[f32; LINE]; PANELS]],
+) {
+    assert_eq!(keys.len(), inputs.width());
+    let highest = highest
+        .first_chunk_mut::<T>()
+        .expect("maxima for each input");
+    let scores = scores
+        .first_chunk_mut::<T>()
+        .expect("scores for each input");
+    let input: [_; T] = std::array::from_fn(|t| inputs.row(t).as_ptr());
+    let mut low = [s.splat(0.0); T];
+    let mut high = low;
+    for (k, line) in keys.iter().enumerate() {
+        let [a, b] = line.load(s);
+        for t in 0..T {
+            // SAFETY: there are as many lines as an input has values.
+            let x = s.splat(unsafe { *input[t].add(k) });
+            low[t] = s.mul_add(x, a, low[t]);
+            high[t] = s.mul_add(x, b, high[t]);
+        }
+    }
+    for t in 0..T {
+        // Not part of the last addition, which would round differently.
+        let (a, b) = (s.mul(low[t], scale), s.mul(high[t], scale));
+        highest[t] = s.max(s.max(highest[t], a), b);
+        let (halves, _) = scores[t][panel].as_chunks_mut();
+        s.store(a, &mut halves[0]);
+        s.store(b, &mut halves[1]);
+    }
+}

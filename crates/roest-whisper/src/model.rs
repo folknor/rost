@@ -45,7 +45,7 @@ impl Layout {
         ]
     }
 
-    pub(crate) fn window_cache(&self) -> CacheShape {
+    pub(crate) fn window_heads(&self) -> CacheShape {
         CacheShape {
             heads: self.0.audio_heads,
             state: self.0.state,
@@ -304,7 +304,7 @@ mod tests {
         }
         .validate()
         .expect("valid");
-        let window = layout.window_cache();
+        let window = layout.window_heads();
         let text = layout.text_cache();
         let audio = layout.audio_cache();
         assert_eq!((window.heads, window.capacity), (12, 1500));

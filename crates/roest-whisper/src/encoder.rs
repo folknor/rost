@@ -3,7 +3,7 @@
 use crate::ContextLength;
 use crate::cancel::Cancel;
 use crate::error::{Error, Result};
-use crate::kernels::{AudioCache, CacheFormat, Compute, Inputs, Rows, WindowCache, unwritten};
+use crate::kernels::{AudioCache, CacheFormat, Compute, Inputs, Rows, WindowHeads, unwritten};
 use crate::layers::{self, EncoderScratch, WindowContext};
 use crate::mel::MelSection;
 use crate::model::{CONV_PAD, Network};
@@ -20,8 +20,9 @@ pub struct Storage {
     /// Residual stream, one row per audio position.
     rows: Vec<f32>,
     scratch: EncoderScratch,
-    /// The keys and values of one layer at a time, with room for the model's whole audio context.
-    keys_values: Option<WindowCache>,
+    /// The queries, keys and values of one layer at a time, with room for the model's whole audio
+    /// context.
+    heads: Option<WindowHeads>,
 }
 
 impl std::fmt::Debug for Storage {
@@ -170,7 +171,7 @@ pub fn encode<'m, 's>(
         convolved,
         rows,
         scratch,
-        keys_values,
+        heads,
     } = storage;
     let [first, second] = layout.convolutions(length);
     let count = first.count;
@@ -194,19 +195,18 @@ pub fn encode<'m, 's>(
         *x += position;
     }
 
-    let shape = layout.window_cache();
-    let fits = |cache: &WindowCache| cache.fits(compute, shape);
-    if !keys_values.as_ref().is_some_and(fits) {
+    let shape = layout.window_heads();
+    if !heads.as_ref().is_some_and(|h| h.fits(compute, shape)) {
         // Reserved, not touched: only what windows write is ever initialized.
-        *keys_values = Some(compute.window_cache(shape));
+        *heads = Some(compute.window_heads(shape));
     }
-    let keys_values = keys_values.as_mut().expect("made above");
+    let heads = heads.as_mut().expect("made above");
     let window = WindowContext {
         compute,
         shape: layout.block(positions),
         cancel,
     };
-    scratch.layers(window, &weights.layers, rows, keys_values)?;
+    scratch.layers(window, &weights.layers, rows, heads)?;
 
     if rows.iter().any(|x| !x.is_finite()) {
         return Err(Error::NonFiniteAudio);
@@ -411,10 +411,15 @@ mod tests {
     /// Also one that is cut into two loops of bands, and stopped with only the first of them done.
     #[test]
     fn a_window_after_a_cancelled_one_is_as_if_that_had_never_been() {
+        const CONTEXT: usize = 40;
         let fine = || kernels::finely_cut(Isa::detect(), 2);
-        for (compute, stopped, loops) in [(compute(2), 4, 1), (fine(), AUDIO_CONTEXT, 2)] {
-            let tiny = Tiny::new(&compute, TestWeights::F32);
-            let lengths = [6, AUDIO_CONTEXT];
+        for (compute, stopped, loops) in [(compute(2), 4, 1), (fine(), CONTEXT, 2)] {
+            let mut tiny = Tiny::new(&compute, TestWeights::F32);
+            // Enough for two loops, which have at least a panel of keys each.
+            tiny.network
+                .change_dims(|dims| dims.audio_context = CONTEXT);
+            tiny.network.encoder.positions = reference::noise(CONTEXT * STATE, 81);
+            let lengths = [6, CONTEXT];
             let expected = lengths.map(|length| {
                 reference::bits(encoded(&tiny, &compute, 0, length, &mut Storage::default()).rows)
             });
@@ -432,9 +437,9 @@ mod tests {
                     result
                 });
                 // Before each convolution and each loop of the first projection, then in each layer before
-                // its keys and values are stored, before the attention and before each loop after it.
+                // the attention and before each loop after it.
                 let layers = tiny.network.encoder.layers.len();
-                assert_eq!(stops, 2 + loops + layers * (2 + loops));
+                assert_eq!(stops, 2 + loops + layers * (1 + loops));
             }
         }
     }

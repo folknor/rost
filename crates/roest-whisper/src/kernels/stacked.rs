@@ -30,7 +30,7 @@ const _: () = {
 };
 
 /// Self-attention projects all three matrices at once. The two views
-/// retain the product's row stride so the encoder can use them in place.
+/// retain the product's row stride.
 pub struct Qkv<'a> {
     pub queries: Rows<'a>,
     pub keys_values: Rows<'a>,

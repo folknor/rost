@@ -16,7 +16,9 @@
 //! Between two attentions each encoder position goes through the products on its own. A task there
 //! owns a band of positions and takes it through all of them, so that few of the intermediates have to
 //! go from one core to another. Its loops, over strips of a matrix, are open to threads that find no
-//! more bands. The convolutions and the projection of the audio for the decoder are one product each.
+//! more bands. The last of them writes queries, keys and values where attention reads them, one head
+//! after another, if the heads fit its strips. In attention a task owns a head of a block of
+//! positions. The convolutions and the projection of the audio for the decoder are one product each.
 //! There a task of the vector kernels owns a strip of the matrix for the whole window, unless the
 //! heads of the decoder are too narrow for that.
 //! The decoder usually has only a few input rows. Its threads divide each
@@ -50,11 +52,12 @@ mod simd;
 mod stacked;
 #[cfg(test)]
 pub(crate) mod tests;
+mod window;
 
 #[cfg(test)]
 pub(crate) use attention::{POSITIONS, WHOLE};
 pub use isa::{Isa, VectorIsa};
-pub use key_values::{AudioCache, CacheFormat, CacheShape, Run, TextCache, WindowCache};
+pub use key_values::{AudioCache, CacheFormat, CacheShape, Run, TextCache};
 pub(crate) use key_values::{AudioLayers, AudioWrite};
 pub use matrix::{Matrix, MatrixError};
 pub(crate) use q5_0::nonfinite_scale;
@@ -63,6 +66,7 @@ pub use rows::{RowLayout, Rows};
 use schedule::Schedule;
 pub use stacked::Qkv;
 use std::num::NonZeroUsize;
+pub use window::WindowHeads;
 
 pub(crate) use buffer::{unwritten, with_floats};
 pub(crate) use gemm::Inputs;
@@ -71,6 +75,7 @@ pub(crate) use log_sum::{LogMass, Mass};
 #[cfg(feature = "bench")]
 pub(crate) use stacked::Kv;
 pub(crate) use stacked::Projection;
+pub(crate) use window::{WindowBand, WindowWrite};
 
 use crate::error::Result;
 use crate::pool::Pool;
