@@ -102,7 +102,7 @@ impl<'a> Rules<'a> {
     }
 
     /// A suffix starts at or before the end token. All indexing into
-    /// that tile is relative to its first vocabulary id.
+    /// that unit is relative to its first vocabulary id.
     pub(super) fn end_token(&self, first: usize) -> usize {
         index(self.vocab.special().end_of_text) - first
     }
@@ -120,7 +120,7 @@ impl<'a> Rules<'a> {
         self.timestamps(0) + latest.map_or(0, |time| time.get() + 1)
     }
 
-    /// Last product tile, or the whole raw row for sampling and prefill.
+    /// Masks the last unit, and splits it where the timestamps begin.
     pub(super) fn mask_suffix<'scores>(
         &self,
         first: usize,
@@ -142,26 +142,24 @@ impl<'a> Rules<'a> {
     }
 
     /// Keep one clip-ending timestamp. It is later than every timestamp on the live
-    /// path, so all choices add a new token to the entropy tail. Keep EOT separately
+    /// path, so all choices add a new token to the entropy tail. EOT stays apart
     /// until search can judge its unchanged tail.
-    /// Returns the number of distinct endings still competing for beam slots.
-    pub fn merge_endings(&self, offset: usize, scores: &mut [f32], progress: &Progress) -> usize {
-        let clip_end = self.window.first_clip_end().get();
-        let first = (self.timestamps(offset) + clip_end).min(scores.len());
-        let end = self.end_token(offset);
-        let eot = usize::from(scores[end].is_finite());
+    /// Returns whether there is one, which then competes for a beam slot of its own.
+    pub fn merge_clip_ends(&self, offset: usize, scores: &mut [f32], progress: &Progress) -> bool {
         // An initial timestamp never stops the text. After an opening only words or EOT fit.
         if matches!(progress.last, Last::Nothing | Last::Opening) {
-            return eot;
+            return false;
         }
+        let clip_end = self.window.first_clip_end().get();
+        let first = (self.timestamps(offset) + clip_end).min(scores.len());
         let endings = first..scores.len();
         let Some(best) = endings.reduce(|a, b| if scores[b] > scores[a] { b } else { a }) else {
-            return eot;
+            return false;
         };
         let kept = scores[best];
         scores[first..].fill(f32::NEG_INFINITY);
         scores[best] = kept;
-        usize::from(kept.is_finite()) + eot
+        kept.is_finite()
     }
 }
 

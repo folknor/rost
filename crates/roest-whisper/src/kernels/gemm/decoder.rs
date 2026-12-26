@@ -46,10 +46,6 @@ impl VectorProduct<'_> {
         self.pool
     }
 
-    pub(crate) fn rows(self) -> usize {
-        self.layer.weight.rows()
-    }
-
     pub(crate) fn reductions(self) -> VectorIsa {
         self.isa
     }
@@ -80,8 +76,9 @@ impl VectorProduct<'_> {
         });
     }
 
-    /// Reuse the normal product kernels, but let the search consume fixed
-    /// vocabulary ranges as each finishes. Quantize the input only once.
+    /// Reuse the normal product kernels, but let whoever asks consume parts of the
+    /// vocabulary as each finishes, with something of its own for each thread's
+    /// share. Quantize the input only once.
     pub(crate) fn logits<T: Send>(
         self,
         input: Rows<'_>,

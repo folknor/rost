@@ -10,12 +10,12 @@
 
 use std::borrow::Cow;
 
-use super::Plan;
+use super::{Plan, Window};
 use crate::error::Result;
 use crate::kernels::Isa;
 use crate::token_model::scoring::{Last, Progress, RankRequest, Rules, index};
-use crate::token_model::{InvalidScores, Ranked, Row, Scored, Selection};
-use crate::vocab::Token;
+use crate::token_model::{Answer, InvalidScores, Ranked, Row, Selection};
+use crate::vocab::{Token, Vocab};
 use crate::{BeamWidth, StopReason};
 
 /// The last tokens of a text, where repetition is looked for. A text of 32 counted tokens or fewer
@@ -110,8 +110,8 @@ impl Choice {
         }
     }
 
-    /// What to ask of the scores after a text that has come this far. [`Self::pick`] takes the answer.
-    fn selection<'r>(&self, rules: &'r Rules<'_>, progress: Progress) -> Selection<'r> {
+    /// What to ask about the scores after a text that has come this far. [`Self::pick`] takes the answer.
+    pub fn selection<'r>(&self, rules: &'r Rules<'_>, progress: Progress) -> Selection<'r> {
         match *self {
             Self::Likeliest(beam) => Selection::Rank(RankRequest {
                 rules,
@@ -122,46 +122,31 @@ impl Choice {
         }
     }
 
-    /// The tokens to go on with, from the answer to [`Self::selection`]. The likeliest are also found
-    /// in raw scores: a prompt gives nothing else, and neither does the scalar decoder.
+    /// The tokens to go on with, from the answer to [`Self::selection`].
     fn pick<'s>(
         &mut self,
         search: &Search<'_>,
         progress: Progress,
-        scored: Scored<'s>,
+        answer: &'s Answer,
         buffer: &mut Vec<f32>,
     ) -> std::result::Result<Cow<'s, Ranked>, InvalidScores> {
-        let isa = search.reductions;
-        buffer.clear();
-        match self.selection(&search.rules, progress) {
-            Selection::Rank(request) => match scored {
-                Scored::Ranked(Ok(ranked)) => Ok(Cow::Borrowed(ranked)),
-                Scored::Ranked(Err(error)) => Err(*error),
-                Scored::Raw(scores) => {
-                    buffer.extend_from_slice(scores);
-                    request.raw(isa, buffer).map(Cow::Owned)
-                }
-            },
-            Selection::Raw => {
-                buffer.extend_from_slice(scored.raw());
+        match self {
+            Self::Likeliest(_) => answer.ranked().map(Cow::Borrowed),
+            Self::Draw {
+                temperature,
+                random,
+                ..
+            } => {
+                let isa = search.reductions;
+                buffer.clear();
+                buffer.extend_from_slice(answer.raw());
                 let distribution = search.rules.restrict(isa, buffer, &progress)?;
-                let token = self.draw(isa, buffer)?;
+                let token = draw(isa, buffer, *temperature, random)?;
                 Ok(Cow::Owned(Ranked {
                     total: distribution.total,
                     best: vec![(buffer[index(token)], token)],
                 }))
             }
-        }
-    }
-
-    fn draw(&mut self, isa: Isa, scores: &[f32]) -> std::result::Result<u32, InvalidScores> {
-        match self {
-            Self::Draw {
-                temperature,
-                random,
-                ..
-            } => draw(isa, scores, *temperature, random),
-            Self::Likeliest(_) => unreachable!("the likeliest are ranked"),
         }
     }
 }
@@ -243,13 +228,18 @@ impl Attempt {
         }
     }
 
-    /// Takes the scores of each live text, in their order. Appends to `rows` only the texts that need
+    /// Whether it is a retry that has not drawn yet. All of those draw from the same scores.
+    pub fn starts_over(&self) -> bool {
+        self.depth == 0 && matches!(self.choice, Choice::Draw { .. })
+    }
+
+    /// Takes the answer for each live text, in their order. Appends to `rows` only the texts that need
     /// another pass, each with what this attempt will ask of its scores. A sampling attempt never
     /// competes with its neighbours.
     pub fn pick<'s, 'r>(
         &mut self,
         search: &'r Search<'_>,
-        scored: impl Fn(usize) -> Scored<'s>,
+        answer: impl Fn(usize) -> &'s Answer,
         buffer: &mut Vec<f32>,
         rows: &mut Vec<Row<'r>>,
     ) -> Result<Option<Text>> {
@@ -261,7 +251,7 @@ impl Attempt {
         for (parent, text) in self.live.iter().enumerate() {
             let picked = self
                 .choice
-                .pick(search, text.progress, scored(parent), buffer);
+                .pick(search, text.progress, answer(parent), buffer);
             let ranked = picked.map_err(|_| {
                 self.choice
                     .failure(search.rules.window.start, self.depth, self.row + parent)
@@ -334,7 +324,15 @@ impl Attempt {
     }
 }
 
-impl Search<'_> {
+impl<'a> Search<'a> {
+    pub fn new(reductions: Isa, vocab: &'a Vocab, window: Window, plan: &'a Plan) -> Self {
+        Self {
+            reductions,
+            rules: Rules::new(vocab, window, plan.timestamps, plan.suppress_non_speech),
+            plan,
+        }
+    }
+
     /// Count a pair of equivalent endings just once towards stopping the beam.
     /// Both have the same length for ranking, but only the timestamp counts
     /// towards entropy. Prefer a non-loop, then the earlier entry in score order.
@@ -519,7 +517,7 @@ mod tests {
     use crate::kernels::tests::compute;
     use crate::kernels::{Linear, Rows};
     use crate::token_model::Window;
-    use crate::token_model::scoring::{Output, Tiles};
+    use crate::token_model::scoring::{Question, Tiles};
     use crate::vocab::{SpecialTokens, Vocab};
     use crate::{Frames, Language, Positions, TranscribeOptions};
 
@@ -546,8 +544,9 @@ mod tests {
                 scores[1..=4].fill(offset);
                 let mut attempt = Attempt::new(Choice::Likeliest(BeamWidth::GREEDY));
                 attempt.live[0].sum = -10.0;
-                let scored = |_| Scored::Raw(&scores);
-                let result = attempt.pick(&search, scored, &mut Vec::new(), &mut Vec::new());
+                let selection = attempt.choice.selection(&search.rules, Progress::default());
+                let answer = selection.whole(reductions, &scores);
+                let result = attempt.pick(&search, |_| &answer, &mut Vec::new(), &mut Vec::new());
                 assert!(result.expect("valid").is_none());
                 assert!((attempt.live[0].sum + 10.0 + 4.0_f64.ln()).abs() < 1e-12);
             }
@@ -555,7 +554,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_and_tiled_beams_match_an_exhaustive_step_past_three_stops() {
+    fn whole_and_tiled_beams_match_an_exhaustive_step_past_three_stops() {
         let size = 51865;
         let special = SpecialTokens::for_vocab_size(size).expect("vocab");
         let vocab = Vocab::scripted(Vec::new(), special);
@@ -569,7 +568,7 @@ mod tests {
         options.beam = beam;
         let plan = Plan::new(&vocab, options, 448).expect("plan");
         // All finite tokens are legal, in descending score order. Token 1 completes a
-        // repetition. All five word candidates share a prefix tile.
+        // repetition. All five word candidates share a unit.
         let ids = [
             special.end_of_text,
             special.timestamp_begin + 46,
@@ -590,7 +589,7 @@ mod tests {
                 rules: Rules::new(&vocab, window, true, false),
                 plan: &plan,
             };
-            let run = |ranked: Option<&std::result::Result<Ranked, InvalidScores>>| {
+            let run = |answer: &Answer| {
                 let mut attempt = Attempt::new(Choice::Likeliest(beam));
                 attempt.live.clear();
                 for first in 6..10 {
@@ -610,46 +609,40 @@ mod tests {
                     attempt.live.push(path);
                 }
                 attempt.depth = TAIL + 2;
-                let scored = |_| ranked.map_or(Scored::Raw(&scores), Scored::Ranked);
                 let mut rows = Vec::new();
-                let result = attempt.pick(&search, scored, &mut Vec::new(), &mut rows);
+                let result = attempt.pick(&search, |_| answer, &mut Vec::new(), &mut rows);
                 assert!(result.expect("scores").is_none());
                 assert_eq!(attempt.ended.len(), 3);
                 rows.iter()
                     .map(|row| (row.parent, row.token))
                     .unzip::<_, _, Vec<_>, Vec<_>>()
             };
-            let exhaustive = Ok(Ranked {
+            let exhaustive = Answer::Ranked(Ok(Ranked {
                 total: reductions.log_mass(&scores),
                 best: best.clone(),
-            });
-            let expected = run(Some(&exhaustive));
+            }));
+            let expected = run(&exhaustive);
             assert_eq!(expected, (vec![0; 4], vec![2, 3, 4, 5]));
-            assert_eq!(run(None), expected);
-            if let Isa::Vector(_) = reductions {
-                let c = compute(reductions, 1);
-                let layer = Linear {
-                    weight: c.matrix_f32(size, 1, &vec![0.; size]).expect("matrix"),
-                    bias: Some(scores.clone()),
-                };
-                let request = Selection::Rank(RankRequest {
-                    rules: &search.rules,
-                    progress: Progress {
-                        last: Last::Words,
-                        time: Positions::new(20),
-                        finished: Some(Positions::new(20)),
-                    },
-                    beam,
-                });
-                let product = c.vector_product(&layer).expect("vector kernel");
-                let answers = Tiles::default()
-                    .score(product, Rows::dense(&[1.], 1), &[request], &mut [])
-                    .expect("rank");
-                let Output::Ranked(answer) = &answers[0] else {
-                    panic!("expected ranked scores");
-                };
-                assert_eq!(run(Some(answer)), expected);
-            }
+            let selection = Selection::Rank(RankRequest {
+                rules: &search.rules,
+                progress: Progress {
+                    last: Last::Words,
+                    time: Positions::new(20),
+                    finished: Some(Positions::new(20)),
+                },
+                beam,
+            });
+            assert_eq!(run(&selection.whole(reductions, &scores)), expected);
+            let c = compute(reductions, 1);
+            let layer = Linear {
+                weight: c.matrix_f32(size, 1, &vec![0.; size]).expect("matrix"),
+                bias: Some(scores.clone()),
+            };
+            let question = Question { row: 0, selection };
+            let input = Rows::dense(&[1.], 1);
+            let mut tiles = Tiles::default();
+            let answers = tiles.score(&c, &layer, input, &[question], Vec::new());
+            assert_eq!(run(&answers[0]), expected);
         }
     }
 

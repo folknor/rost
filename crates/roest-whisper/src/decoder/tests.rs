@@ -7,7 +7,7 @@ use crate::reference::{
     self, AUDIO_CONTEXT, STATE, TEXT_CONTEXT, TestWeights, Tiny, VOCAB, bits, compute,
 };
 use crate::token_model::scoring::{Last, Progress, RankRequest, Rules};
-use crate::token_model::{Row, Window};
+use crate::token_model::{Row, Selection, Want, Window};
 use crate::vocab::{SpecialTokens, Vocab};
 use crate::{BeamWidth, Frames, Positions};
 
@@ -15,7 +15,7 @@ const F32: crate::kernels::CacheFormat = crate::kernels::CacheFormat::F32;
 
 impl Decoder<'_> {
     fn logits(&self, row: usize) -> &[f32] {
-        self.scores(row).raw()
+        self.answer(row).raw()
     }
 }
 
@@ -63,7 +63,17 @@ fn raw_rows(parents: &[usize], tokens: &[u32]) -> Feed<'static> {
     Feed::Rows(rows.collect())
 }
 
+/// Raw scores after these positions of a prompt.
+fn raw_after(positions: &[usize]) -> Vec<Want<'static>> {
+    let want = |&position| Want {
+        position,
+        selection: Selection::Raw,
+    };
+    positions.iter().map(want).collect()
+}
+
 fn prefill(decoder: &mut Decoder<'_>, tokens: &[u32], want: &[usize]) {
+    let want = &raw_after(want);
     decoder
         .run(Feed::Prompt { tokens, want }, Cancel::never())
         .expect("not cancelled");
@@ -195,10 +205,10 @@ fn check_answers(model: &Decoder<'_>, rows: &[Row<'_>], alone: &mut Decoder<'_>)
     let (parents, tokens): (Vec<_>, Vec<_>) = rows.iter().map(|r| (r.parent, r.token)).unzip();
     step(alone, &parents, &tokens);
     for (i, row) in rows.iter().enumerate() {
-        let mut raw = alone.logits(i).to_vec();
-        match (row.selection, model.scores(i)) {
-            (Selection::Rank(rank), Scored::Ranked(answer)) => {
-                let expected = rank.raw(isa, &mut raw).expect("raw");
+        let raw = alone.logits(i);
+        match (row.selection, model.answer(i)) {
+            (Selection::Rank(rank), Answer::Ranked(answer)) => {
+                let expected = rank.whole(isa, raw).expect("whole");
                 let got = answer.as_ref().expect("ranked");
                 assert_eq!(expected.total.to_bits(), got.total.to_bits(), "row {i}");
                 let bits = |ranked: &crate::token_model::Ranked| -> Vec<_> {
@@ -206,11 +216,10 @@ fn check_answers(model: &Decoder<'_>, rows: &[Row<'_>], alone: &mut Decoder<'_>)
                 };
                 assert_eq!(bits(&expected), bits(got), "row {i}");
             }
-            (selection, Scored::Raw(scores)) => {
-                assert!(matches!(selection, Selection::Raw) || isa == Isa::Scalar);
-                assert_eq!(bits(scores), bits(&raw), "row {i}");
+            (Selection::Raw, Answer::Raw(scores)) => {
+                assert_eq!(bits(scores), bits(raw), "row {i}");
             }
-            (Selection::Raw, Scored::Ranked(_)) => panic!("row {i} was asked for raw"),
+            _ => panic!("another kind of answer for row {i}"),
         }
     }
 }
@@ -265,6 +274,7 @@ fn windows_in_one_pass_get_the_answers_they_would_get_alone() {
         vec![],
     ];
     let (prompt, want) = ([2, 4, 1], [2, 0, 2]);
+    let asked = raw_after(&want);
     let audios = [audio(4, 60), audio(9, 61), audio(6, 62)];
     for isa in Isa::all() {
         let compute = crate::kernels::tests::compute(isa, 3);
@@ -281,7 +291,7 @@ fn windows_in_one_pass_get_the_answers_they_would_get_alone() {
             let (batch, alone) = models.split_at_mut(3);
             let prompts = order.map(|_| Feed::Prompt {
                 tokens: &prompt,
-                want: &want,
+                want: &asked,
             });
             together(&mut *batch, prompts, Cancel::never()).expect("prompt");
             for (model, window) in batch.iter().zip(order) {
@@ -327,6 +337,7 @@ fn prompts_and_steps_share_a_pass() {
         vec![row(7, Selection::Raw)],
     ];
     let (unscored, scored, start) = ([5, 6], [4, 7, 9], [2, 4, 1]);
+    let asked = raw_after(&[2, 0, 2]);
     let feed = |window: usize| match window {
         0 => Feed::Prompt {
             tokens: &unscored,
@@ -334,7 +345,7 @@ fn prompts_and_steps_share_a_pass() {
         },
         1 => Feed::Prompt {
             tokens: &scored,
-            want: &[2, 0, 2],
+            want: &asked,
         },
         _ => Feed::Rows(steps[window - 2].clone()),
     };
@@ -449,9 +460,10 @@ fn a_pass_leaves_an_idle_window_as_it_was() {
 
 /// A row of scores to the bit, of either kind.
 fn answer(model: &Decoder<'_>, row: usize) -> Vec<u64> {
-    match model.scores(row) {
-        Scored::Raw(scores) => bits(scores).into_iter().map(u64::from).collect(),
-        Scored::Ranked(ranked) => {
+    match model.answer(row) {
+        Answer::NoSpeech(_) => unreachable!("nobody asks"),
+        Answer::Raw(scores) => bits(scores).into_iter().map(u64::from).collect(),
+        Answer::Ranked(ranked) => {
             let ranked = ranked.as_ref().expect("ranked");
             let (unit, relative) = ranked.total.to_bits();
             let best = ranked.best.iter().flat_map(|b| [b.0.to_bits(), b.1]);
@@ -494,6 +506,64 @@ fn one_window_can_mix_ranked_and_raw_rows() {
     }
 }
 
+/// Which window lends its buffers changes, and so does which one ends its answers with a rewind. No
+/// allocation may move from one window to another, or one of them would gather more and more.
+#[test]
+fn raw_scores_use_the_allocations_of_their_own_window() {
+    let vocab = small_vocab(20);
+    let rules = rules(&vocab, 4);
+    let rank = Selection::Rank(RankRequest {
+        rules: &rules,
+        progress: Progress::default(),
+        beam: BeamWidth::GREEDY,
+    });
+    let rows = |selections: &[Selection<'static>]| -> Vec<Row<'static>> {
+        let row = |&selection| Row {
+            parent: 0,
+            token: 5,
+            selection,
+        };
+        selections.iter().map(row).collect()
+    };
+    let ranked = Row {
+        parent: 0,
+        token: 6,
+        selection: rank,
+    };
+    for isa in Isa::all() {
+        let compute = crate::kernels::tests::compute(isa, 2);
+        let tiny = Tiny::new(&compute, TestWeights::F32);
+        let mut storage = [Storage::default(), Storage::default()];
+        let mut models = storage
+            .each_mut()
+            .map(|slot| with_storage(&tiny, &compute, slot, &audio(4, 44), 3));
+        let mut known = None;
+        for round in 0..12 {
+            for model in &mut models {
+                prefill(model, &[2, 4], &[1, 0]);
+            }
+            let feeds = match round % 3 {
+                0 => [vec![ranked], rows(&[Selection::Raw; 2])],
+                1 => [rows(&[Selection::Raw]), vec![ranked]],
+                _ => [vec![], rows(&[Selection::Raw; 2])],
+            };
+            together(&mut models, feeds.map(Feed::Rows), Cancel::never()).expect("a step");
+            models[round % 2].rewind(2);
+            let held = models.each_ref().map(|model| {
+                let raw = model.answers.iter().filter_map(|answer| match answer {
+                    Answer::Raw(scores) => Some(scores),
+                    _ => None,
+                });
+                let mut places: Vec<_> = raw.chain(&*model.spare).map(Vec::as_ptr).collect();
+                places.sort_unstable();
+                places
+            });
+            assert!(held.iter().all(|places| places.len() == 2), "{isa:?}");
+            assert_eq!(known.get_or_insert_with(|| held.clone()), &held, "{isa:?}");
+        }
+    }
+}
+
 /// One window starts over while the texts of the other branch.
 #[test]
 fn a_cancelled_batch_leaves_no_window_with_a_text() {
@@ -506,13 +576,14 @@ fn a_cancelled_batch_leaves_no_window_with_a_text() {
         with_storage(&tiny, &compute, right, &audio(4, 39), 2),
     ];
     let mut expected = None;
+    let asked = raw_after(&[1]);
     let stops = reference::stop_everywhere(|cancel| {
         for model in &mut models {
             prefill(model, &[2, 4, 1], &[2]);
         }
         let prompt = Feed::Prompt {
             tokens: &[5, 6],
-            want: &[1],
+            want: &asked,
         };
         let result = together(&mut models, [prompt, raw_rows(&[0, 0], &[7, 8])], cancel);
         if result.is_err() {
@@ -569,9 +640,10 @@ fn a_bad_window_in_a_batch_changes_none() {
         }])
     };
     let raw = Selection::Raw;
+    let asked = raw_after(&[3]);
     let outside = Feed::Prompt {
         tokens: &prompt,
-        want: &[3],
+        want: &asked,
     };
     // The first has cancelled its last pass and the second never had a prompt. Both look as if they
     // had a text.
@@ -655,9 +727,10 @@ fn independent_streams_match_alone_even_when_one_restarts_or_stops() {
                 ]
             });
             let prompt = [2, 4, 1];
+            let asked = raw_after(&[2, 0]);
             let prompts = [(); 2].map(|()| Feed::Prompt {
                 tokens: &prompt,
-                want: &[2, 0],
+                want: &asked,
             });
             together(&mut models, prompts, cancel).expect("prompt");
             for (batch, single) in models.iter().zip(&mut alone) {
@@ -891,11 +964,12 @@ fn after_a_cancel_only_a_new_prompt_works() {
     });
     assert!(made > 0);
 
+    let asked = raw_after(&[1]);
     let feed = |prompt: bool| {
         if prompt {
             Feed::Prompt {
                 tokens: &[9, 9],
-                want: &[1],
+                want: &asked,
             }
         } else {
             raw_rows(&[1, 1, 0], &[9, 8, 7])
@@ -936,7 +1010,7 @@ fn after_a_cancel_only_a_new_prompt_works() {
 
 fn only_a_prompt_works(decoder: &mut Decoder<'_>) -> bool {
     let scores = catch_unwind(AssertUnwindSafe(|| {
-        matches!(decoder.scores(0), Scored::Raw(_))
+        matches!(decoder.answer(0), Answer::Raw(_))
     }));
     let step = catch_unwind(AssertUnwindSafe(|| step(decoder, &[0], &[1])));
     let rewind = catch_unwind(AssertUnwindSafe(|| decoder.rewind(1)));

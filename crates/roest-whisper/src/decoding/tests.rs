@@ -3,10 +3,11 @@ use std::num::NonZeroUsize;
 
 use super::plan::prompt;
 use super::*;
+use crate::kernels::Isa;
 use crate::language::Language;
 use crate::options::{AverageLogProb, PreviewOptions, Prompt, TemperatureLadder, Timing};
-use crate::token_model::scoring::{Last, Progress};
-use crate::token_model::{Feed, Ranked, Row, Scored, Selection};
+use crate::token_model::scoring::{Last, Progress, Rules, index};
+use crate::token_model::{Answer, Feed, Row, Selection, Want};
 use crate::vocab::SpecialTokens;
 use crate::{Frames, Positions};
 
@@ -75,8 +76,9 @@ struct Scripted<F> {
     prompts: Vec<Vec<u32>>,
     widest: usize,
     steps: usize,
-    /// For each row of each step, how many texts it ranks for and what its text ends with. `None` if
-    /// it wants raw scores.
+    /// What each prompt asked, see [`asked`].
+    opened: Vec<Vec<Option<(u8, Last)>>>,
+    /// What each row of each step asked.
     asked: Vec<Vec<Option<(u8, Last)>>>,
     capacity: usize,
 }
@@ -92,6 +94,7 @@ impl<F: Fn(&[u32]) -> Vec<(u32, f32)>> Scripted<F> {
             prompts: Vec::new(),
             widest: 0,
             steps: 0,
+            opened: Vec::new(),
             asked: Vec::new(),
             capacity: 5,
         }
@@ -107,7 +110,7 @@ impl<F: Fn(&[u32]) -> Vec<(u32, f32)>> Scripted<F> {
 
     /// The prompt ends with the last token that is neither text nor a time. What comes after it is a
     /// draft.
-    fn read(&mut self, tokens: &[u32], want: &[usize]) {
+    fn read(&mut self, tokens: &[u32], want: &[Want<'_>]) {
         assert!(!tokens.is_empty() && tokens.len() <= self.context);
         let special =
             |&id: &u32| (SPECIAL.start_of_transcript..SPECIAL.timestamp_begin).contains(&id);
@@ -117,21 +120,26 @@ impl<F: Fn(&[u32]) -> Vec<(u32, f32)>> Scripted<F> {
         self.live = vec![draft.to_vec()];
         self.answers = want
             .iter()
-            .map(|&at| {
-                Answer::Raw(if at >= len - 1 {
-                    Self::scores(&(self.script)(&tokens[len..=at]))
-                } else {
+            .map(|want| {
+                let at = want.position;
+                // The start of the transcript can also be the last position.
+                let scores = if let Selection::NoSpeech(_) = want.selection {
                     assert_eq!(tokens[at], SPECIAL.start_of_transcript);
                     Self::scores(&[
                         (SPECIAL.no_speech, self.no_speech),
                         (A, 1.0 - self.no_speech),
                     ])
-                })
+                } else {
+                    Self::scores(&(self.script)(&tokens[len..=at]))
+                };
+                want.selection.whole(Isa::detect(), &scores)
             })
             .collect();
+        self.opened
+            .push(want.iter().map(|w| asked(&w.selection)).collect());
     }
 
-    /// Answers a rank request with ranks, under the rules and the progress that the row came with.
+    /// Answers under the rules and the progress that each row came with.
     fn step(&mut self, rows: &[Row<'_>]) {
         assert!((1..=5).contains(&rows.len()));
         let prompt = self.prompts.last().expect("a prompt").len();
@@ -144,26 +152,24 @@ impl<F: Fn(&[u32]) -> Vec<(u32, f32)>> Scripted<F> {
             .iter()
             .zip(&self.live)
             .map(|(row, text)| {
-                let mut scores = Self::scores(&(self.script)(text));
-                match row.selection {
-                    Selection::Raw => Answer::Raw(scores),
-                    Selection::Rank(rank) => Answer::Ranked(rank.raw(Isa::detect(), &mut scores)),
-                }
+                let scores = Self::scores(&(self.script)(text));
+                row.selection.whole(Isa::detect(), &scores)
             })
             .collect();
-        let asked = rows.iter().map(|row| match row.selection {
-            Selection::Raw => None,
-            Selection::Rank(rank) => Some((rank.beam.get(), rank.progress.last)),
-        });
-        self.asked.push(asked.collect());
+        self.asked
+            .push(rows.iter().map(|row| asked(&row.selection)).collect());
         self.widest = self.widest.max(rows.len());
         self.steps += 1;
     }
 }
 
-enum Answer {
-    Raw(Vec<f32>),
-    Ranked(std::result::Result<Ranked, InvalidScores>),
+/// How many texts a question ranks for and what its text ends with. `None` for raw scores and for the
+/// question whether anyone speaks.
+fn asked(selection: &Selection<'_>) -> Option<(u8, Last)> {
+    match selection {
+        Selection::Rank(rank) => Some((rank.beam.get(), rank.progress.last)),
+        Selection::Raw | Selection::NoSpeech(_) => None,
+    }
 }
 
 impl<F: Fn(&[u32]) -> Vec<(u32, f32)>> TokenModel for Scripted<F> {
@@ -194,11 +200,8 @@ impl<F: Fn(&[u32]) -> Vec<(u32, f32)>> TokenModel for Scripted<F> {
         self.answers.clear();
     }
 
-    fn scores(&self, row: usize) -> Scored<'_> {
-        match &self.answers[row] {
-            Answer::Raw(scores) => Scored::Raw(scores),
-            Answer::Ranked(ranked) => Scored::Ranked(ranked),
-        }
+    fn answer(&self, i: usize) -> &Answer {
+        &self.answers[i]
     }
 }
 
@@ -712,7 +715,7 @@ fn an_ending_that_finishes_the_segment_stays_next_to_one_that_does_not() {
         progress.push(SPECIAL.classify(token));
     }
     let mut scores = Scripted::<fn(&[u32]) -> Vec<(u32, f32)>>::scores(&script(&said));
-    rules.merge_endings(0, &mut scores, &progress);
+    assert!(rules.merge_clip_ends(0, &mut scores, &progress));
     assert!(scores[index(END)].is_finite() && scores[index(t(92))].is_finite());
     assert!(!scores[index(t(94))].is_finite());
 }
@@ -774,7 +777,8 @@ fn small_scores_in_one_lane_keep_silence_below_threshold() {
     for at in [2, 2 + 8 * 6250, 3] {
         scores.swap(2, at);
         for isa in Isa::all() {
-            let got = probability(isa, &scores, token).expect("valid");
+            let got = Selection::NoSpeech(&special).whole(isa, &scores);
+            let got = got.no_speech().expect("valid");
             assert!(got < 0.6 && (f64::from(got) - expected).abs() < 1e-7);
         }
         scores.swap(2, at);
@@ -783,9 +787,15 @@ fn small_scores_in_one_lane_keep_silence_below_threshold() {
 
 #[test]
 fn tied_no_speech_is_half_at_any_offset() {
+    let special = SpecialTokens {
+        end_of_text: 0,
+        no_speech: 1,
+        ..SPECIAL
+    };
     for isa in Isa::all() {
         for offset in [0.0, 16_777_216.0, f32::MAX, f32::MIN] {
-            let got = probability(isa, &[offset; 2], 1).expect("valid");
+            let got = Selection::NoSpeech(&special).whole(isa, &[offset; 2]);
+            let got = got.no_speech().expect("valid");
             assert_eq!(got.to_bits(), 0.5_f32.to_bits());
         }
     }
@@ -890,13 +900,14 @@ fn a_sampling_error_keeps_its_attempt_when_the_row_changes() {
     opts.fallback = ladder(vec![0.5, 0.5]);
     opts.thresholds.avg_logprob = AverageLogProb::ALWAYS_SUSPECT;
     // The initial search and first draw end after A. The second draw continues
-    // from row one, then encounters bad scores in the only row left.
+    // from row one, then encounters bad scores in the only row left. The prompt runs the
+    // script twice: for the first token of the search and for that of the draws.
     let calls = Cell::new(0);
     let mut model = Scripted::new(|text| {
         calls.set(calls.get() + 1);
         match text {
             [] => vec![(A, 1.0)],
-            [A] if calls.get() == 4 => vec![(B, 1.0)],
+            [A] if calls.get() == 5 => vec![(B, 1.0)],
             [A] => vec![(END, 1.0)],
             _ => vec![(C, f32::NAN)],
         }
@@ -966,6 +977,8 @@ fn each_row_asks_for_what_its_text_needs_next() {
     decode(&mut model, &options(), whole());
     let ends = [Last::Words, Last::Closing, Last::Opening, Last::Words];
     assert_eq!(model.asked, ends.map(|last| vec![rank(1, last)]));
+    // Whether anyone speaks, and the first token. Without retries nothing needs raw scores.
+    assert_eq!(model.opened, [[None, rank(1, Last::Nothing)]]);
 
     let mut model = Scripted::new(says(&[A]));
     decode(&mut model, &beam(3), whole());
@@ -985,6 +998,7 @@ fn each_row_asks_for_what_its_text_needs_next() {
     };
     let cancel = Cancel::when(&question);
     decode_window(&mut model, &vocab(), &opts, whole(), cancel).expect("decode");
+    assert_eq!(model.opened, [[None, rank(1, Last::Nothing), None]]);
     assert_eq!(model.asked, [vec![rank(1, Last::Words)], vec![None, None]]);
     // Once for the prompt and each step, and once for each token that an attempt picks.
     assert_eq!(asked.get(), 3 + 2 * 3);
@@ -1062,6 +1076,11 @@ fn draft_verification_uses_the_greedy_rules_and_stops_at_the_first_mismatch() {
         assert_eq!(result, expected);
         assert_eq!(model.prompts.len(), 1);
         assert_eq!(model.steps, steps);
+        // Each token of the draft is ranked in advance.
+        let kept = draft.iter().take_while(|&&id| SPECIAL.is_text(id)).count();
+        let after = vec![Some((1, Last::Words)); kept];
+        let opened = [&[None, Some((1, Last::Nothing))][..], &after].concat();
+        assert_eq!(model.opened, [opened]);
     }
     // One question for the prompt, and one for each token and the end. There is no seventh.
     for limit in 0..=6 {
@@ -1157,6 +1176,17 @@ fn an_error_after_a_draft_names_the_row_of_the_text() {
             })
         ));
     }
+}
+
+/// What the model says after words that the search does not take is of no interest.
+#[test]
+fn an_error_in_a_draft_that_is_left_does_not_count() {
+    let script = |text: &[u32]| match text {
+        [A, C, ..] => vec![(D, f32::NAN)],
+        _ => says(&[A, B, C])(text),
+    };
+    let decoded = check_draft(script, &options(), &[A, C, D], 1);
+    assert_eq!(decoded.tokens, [A, B, C, END]);
 }
 
 #[test]

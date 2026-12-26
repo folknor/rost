@@ -3,27 +3,11 @@
 pub(crate) mod scoring;
 mod window;
 
-pub use scoring::{InvalidScores, Ranked, Selection};
+pub use scoring::{Answer, InvalidScores, Ranked, Selection};
 pub use window::Window;
 
 use crate::cancel::Cancel;
 use crate::error::Result;
-
-/// The answer to one [`Selection`]. A rank request can also be answered with raw scores, for
-/// whoever asked to rank. A raw request is never answered with ranks.
-pub enum Scored<'a> {
-    Raw(&'a [f32]),
-    Ranked(&'a std::result::Result<Ranked, InvalidScores>),
-}
-
-impl<'a> Scored<'a> {
-    pub(crate) fn raw(self) -> &'a [f32] {
-        match self {
-            Self::Raw(scores) => scores,
-            Self::Ranked(_) => unreachable!("raw scores requested"),
-        }
-    }
-}
 
 /// A new text: live text `parent` followed by `token`, and what is asked about what comes next.
 #[derive(Clone, Copy)]
@@ -33,19 +17,26 @@ pub struct Row<'a> {
     pub selection: Selection<'a>,
 }
 
+/// What is asked about the token after one position of a prompt.
+#[derive(Clone, Copy)]
+pub struct Want<'a> {
+    pub position: usize,
+    pub selection: Selection<'a>,
+}
+
 /// What one window has for a pass of the model.
 pub enum Feed<'a> {
     /// Forgets every text and starts a single one. The audio stays, so decoding a window again needs
     /// no new encoding.
     ///
-    /// Row `i` of the scores is raw, for what follows position `want[i]` of the prompt. The positions
-    /// can come in any order and repeat.
+    /// Answer `i` is to `want[i]`. The positions can come in any order, and several questions can be
+    /// about the same one.
     Prompt {
         tokens: &'a [u32],
-        want: &'a [usize],
+        want: &'a [Want<'a>],
     },
-    /// Replaces the live texts with these. A parent can be used several times, or not at all. Row
-    /// `i` of the scores answers the request of row `i` here.
+    /// Replaces the live texts with these. A parent can be used several times, or not at all. Answer
+    /// `i` is to what row `i` here asks.
     ///
     /// A window that is finished has none, and a batch leaves it alone.
     Rows(Vec<Row<'a>>),
@@ -72,7 +63,7 @@ impl<'a> Feed<'a> {
         }
     }
 
-    /// How many rows of scores it asks for.
+    /// How many questions it has.
     pub fn requests(&self) -> usize {
         match self {
             Self::Prompt { want, .. } => want.len(),
@@ -80,10 +71,10 @@ impl<'a> Feed<'a> {
         }
     }
 
-    /// Request `i`, and the token whose successor it is about.
+    /// Question `i`, and the token whose successor it is about.
     pub fn request(&self, i: usize) -> (usize, Selection<'a>) {
         match self {
-            Self::Prompt { want, .. } => (want[i], Selection::Raw),
+            Self::Prompt { want, .. } => (want[i].position, want[i].selection),
             Self::Rows(rows) => (i, rows[i].selection),
         }
     }
@@ -136,7 +127,7 @@ pub trait TokenModel {
     /// The most texts that can be live.
     fn max_beams(&self) -> usize;
 
-    /// Takes a prompt or one more token per text through the model, and scores what was asked for.
+    /// Takes a prompt or one more token per text through the model, and answers what was asked.
     ///
     /// Panics, and changes nothing, if there is no token or one that the model does not know, if a
     /// prompt is longer than [`Self::context_limit`] or a wanted position outside it. For
@@ -145,11 +136,11 @@ pub trait TokenModel {
     fn run(&mut self, feed: Feed<'_>, cancel: Cancel<'_>) -> Result<()>;
 
     /// Keep the first `len` tokens of the last prompt as one live text,
-    /// discarding later positions, forks and logits. Requires a completed
+    /// discarding later positions, forks and answers. Requires a completed
     /// prompt and no interruption since. Each rewind permanently shortens
     /// the retained prompt until the next one.
     fn rewind(&mut self, len: usize);
 
-    /// Row `row` of the scores that the last pass of this window asked for.
-    fn scores(&self, row: usize) -> Scored<'_>;
+    /// The answer to question `i` of the last pass of this window, of the kind that was asked for.
+    fn answer(&self, i: usize) -> &Answer;
 }

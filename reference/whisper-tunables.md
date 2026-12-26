@@ -35,7 +35,7 @@ relative to `crates/`. A new constant has to be added by hand.
 | `TASK_FRAMES` | `16` | `roest-whisper/src/mel.rs` | Mel frames per task |
 | `BATCH_FRAMES` | `WINDOW_POSITIONS.frames().get()` | `roest-whisper/src/mel.rs` | Mel frames computed or scaled between two cancellation checks |
 | `BLOCK` | `32` | `roest-whisper/src/kernels/q5_0.rs` | Weights in a q5_0 block |
-| `DEFAULT.encoder_rows` | `48` | `roest-whisper/src/kernels/schedule.rs` | Rows in an encoder strip |
+| `DEFAULT.encoder_rows` | `48` | `roest-whisper/src/kernels/schedule.rs` | Encoder positions that one thread steps through together for each slice of the inputs of a product |
 | `DEFAULT.linear_rows` | `48` | `roest-whisper/src/kernels/schedule.rs` | Decoder rows that share one read of the weights |
 | `DEFAULT.encoder_blocks` | `16` | `roest-whisper/src/kernels/schedule.rs` | q5_0 blocks at a time in the encoder |
 | `DEFAULT.decoder_blocks` | `32` | `roest-whisper/src/kernels/schedule.rs` | q5_0 blocks at a time in the decoder |
@@ -50,17 +50,19 @@ relative to `crates/`. A new constant has to be added by hand.
 | `DEFAULT.scalar_outputs` | `256` | `roest-whisper/src/kernels/schedule.rs` | Outputs at a time in the scalar kernels |
 | `DEFAULT.ranges_per_thread` | `4` | `roest-whisper/src/kernels/schedule.rs` | Ranges per thread where workers take tasks dynamically |
 | `DEFAULT.audio_columns` | `256` | `roest-whisper/src/kernels/schedule.rs` | Columns of audio keys per thread, and as many of values, projected between two cancellation checks. At least one head per thread. Sets the size of a loop, not which thread does how much |
+| `DEFAULT.band_rows` | `32` | `roest-whisper/src/kernels/schedule.rs` | Fewest encoder positions in a band, unless the loop has fewer. Each band reads and unpacks all weights of its products |
+| `DEFAULT.loop_rows` | `600` | `roest-whisper/src/kernels/schedule.rs` | Most encoder positions that go through the products between two attentions before the next cancellation check, 12 seconds |
 | `DEFAULT.region_rows` | `256` | `roest-whisper/src/kernels/schedule.rs` | Decoder rows times layers between two cancellation checks. At least one layer |
 | `POSITIONS` | `64` | `roest-whisper/src/kernels/attention/encoder.rs` | Positions per tile in a window. Part of how a result is rounded |
 | `PIECES` | `3` | `roest-whisper/src/kernels/attention/decoder.rs` | Pieces of a text longer than `WHOLE`. Part of how a result is rounded |
 | `WHOLE` | `256` | `roest-whisper/src/kernels/attention/decoder.rs` | Positions of text that are not divided. Part of how a result is rounded |
 | `SPIN` | `Duration::from_millis(2)` | `roest-whisper/src/pool/loan.rs` | Idle time before a worker sleeps |
 | `SPIN_HARD` | `Duration::from_micros(50)` | `roest-whisper/src/pool/loan.rs` | Spinning before yielding or waiting on a condition variable |
-| `YIELD_AFTER_SPINS` | `4096` | `roest-whisper/src/pool/loan.rs` | Spins before yielding to a peer within a region |
+| `YIELD_AFTER_SPINS` | `4096` | `roest-whisper/src/pool/loan.rs` | Spins before yielding to a peer within a region, or while looking for a band to help with |
 | `TAIL` | `32` | `roest-whisper/src/decoding/search.rs` | Last tokens searched for repetition |
 | `LONGEST_PHRASE` | `8` | `roest-whisper/src/decoding/search.rs` | Longest repeated phrase in tokens that stops a text |
 | `DRAFT_TOKENS` | `32` | `roest-whisper/src/decoding/draft.rs` | Candidate tokens verified per pass |
-| `WORDS` | `1024` | `roest-whisper/src/token_model/scoring/tiles.rs` | Vocabulary scores per tile |
+| `WORDS` | `256` | `roest-whisper/src/token_model/scoring/units.rs` | Vocabulary scores that are summed as one unit, before the last |
 | `LATEST_FIRST` | `Positions::covering(Frames::from_secs(1))` | `roest-whisper/src/token_model/scoring/rules.rs` | Latest first timestamp, only if the first generated token is a timestamp |
 | `TOO_SHORT` | `Frames::new(10)` | `roest-whisper/src/token_model/window.rs` | Stop when no more than this is left of the clip. A fixed context can decode as few as two frames while more remain |
 | `DEFAULT.below` | `Frames::from_secs(1)` | `roest-whisper/src/engine/windows.rs` | A last window shorter than this is avoided |
@@ -81,16 +83,25 @@ relative to `crates/`. A new constant has to be added by hand.
 Paths in the rest of this page are relative to `crates/roest-whisper/src`.
 
 The kernel schedule can change without changing a bit of any result. The
-attention constants marked as part of the rounding cannot. `pool/loan.rs` checks
-the clock after batches of 32 spins during idle waiting.
+attention constants marked as part of the rounding cannot. Neither can
+`WORDS`: the total that scores are held against is a sum over units of the
+vocabulary, each with a maximum of its own, so that no result depends on which
+thread had which units. That goes for every text and for the probability of
+silence. What a temperature draws from is a softmax over the whole row.
+The last unit has all timestamps and is never cut, since rounding could turn
+around whether a word or a timestamp follows. `pool/loan.rs` checks the clock
+after batches of 32 spins during idle waiting.
 
 The caller's cancellation check runs only while its thread holds no pool and
 no lock of the engine, so it can use the engine or wait for a thread that does.
 `cancel.rs` panics rather than ask while a pool is held. It cannot see the locks,
 so whoever takes one has to let go before the next check. A loop of the pool or a
 decoder region that has begun therefore always runs to its end. The encoder checks
-between its main products and attentions over the window, and between groups of
-heads in the projection for the decoder. A decoder pass checks before each group
+before each convolution, before it stores the keys and values of a layer, before each
+attention, and before each loop of at most `loop_rows` positions through the products
+that lead to the first attention or follow one. Between two attentions those have at most a
+fifth more multiplications than the expansion of a full window.
+In the projection for the decoder it checks between groups of heads. A decoder pass checks before each group
 of layers and before it scores. None of this bounds the time, since another
 caller of the same pool can come in between.
 

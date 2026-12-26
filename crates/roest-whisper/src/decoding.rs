@@ -11,18 +11,18 @@ mod tests;
 use crate::Frames;
 use crate::cancel::Cancel;
 use crate::error::Result;
-use crate::kernels::Isa;
 use crate::report::WindowSegment;
 use crate::token_model::TokenModel;
 pub use crate::token_model::Window;
-use crate::token_model::scoring::{InvalidScores, Rules, index};
 use crate::vocab::Vocab;
 #[cfg(test)]
 use crate::{Error, TranscribeOptions};
 use batch::Session;
 pub(crate) use batch::{PairError, decode_pair};
 pub(crate) use draft::Draft;
+use draft::Opening;
 pub(crate) use plan::Plan;
+use search::Search;
 #[cfg(test)]
 pub(crate) use segments::cut;
 
@@ -101,8 +101,10 @@ pub(crate) fn decode_one<M: TokenModel + ?Sized>(
     draft: &Draft,
     cancel: Cancel<'_>,
 ) -> Result<DecodedWindow> {
-    let speculation = draft.open(model, plan, cancel)?;
-    let mut session = Session::new(model, vocab, plan, window, speculation)?;
+    let search = Search::new(model.reductions(), vocab, window, plan);
+    let draft = draft.fit(plan);
+    model.run(Opening::new(&search, draft).feed(), cancel)?;
+    let mut session = Session::new(model, search, draft)?;
     loop {
         let step = session.next(cancel)?;
         if step.is_idle() {
@@ -111,14 +113,4 @@ pub(crate) fn decode_one<M: TokenModel + ?Sized>(
         step.run(cancel)?;
     }
     session.finish()
-}
-
-/// The probability of `token`, out of all tokens.
-fn probability(isa: Isa, scores: &[f32], token: u32) -> std::result::Result<f32, InvalidScores> {
-    let total = isa.log_mass(scores);
-    if total.is_finite() {
-        Ok(total.probability(scores[index(token)]))
-    } else {
-        Err(InvalidScores)
-    }
 }

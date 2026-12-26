@@ -7,10 +7,10 @@ use crate::beams::{BeamCache, BeamStorage, Step};
 use crate::cancel::Cancel;
 use crate::encoder::{Audio, AudioStorage, Encoded};
 use crate::error::Result;
-use crate::kernels::{BlockShape, CacheFormat, Compute, Epilogue, Rows, unwritten};
+use crate::kernels::{BlockShape, CacheFormat, Compute, Rows};
 use crate::model::Network;
-use crate::token_model::scoring::{Output, Tiles};
-use crate::token_model::{Feed, Scored, Selection, Submission, TokenModel};
+use crate::token_model::scoring::{Question, Tiles};
+use crate::token_model::{Answer, Feed, Submission, TokenModel};
 use activations::Activations;
 use pass::Pass;
 
@@ -26,9 +26,8 @@ pub struct Storage {
     /// The keys and values of the text.
     text: BeamStorage,
     scratch: Scratch,
-    /// The scores of each row that is [`Output::Raw`], in the place with its number. The other places
-    /// hold whatever was there before, as does what lies after them.
-    logits: Vec<f32>,
+    /// Allocations of raw scores that nobody reads any more, for the next ones.
+    spare: Vec<Vec<f32>>,
 }
 
 impl std::fmt::Debug for Storage {
@@ -45,18 +44,16 @@ struct Scratch {
 }
 
 impl Scratch {
-    /// Answers each request from the row of the pass that `wanted` has for it. The raw ones are then
-    /// in `logits`, each in the place with the number of its request.
+    /// Answers the questions about the rows of the pass that `wanted` lists, the raw ones in `raw`.
     fn score(
         &mut self,
         network: &Network,
         compute: &Compute,
         block: BlockShape,
         wanted: &[usize],
-        requests: &[Selection<'_>],
-        logits: &mut Vec<f32>,
-    ) -> Vec<Output> {
-        assert_eq!(wanted.len(), requests.len());
+        questions: &[Question<'_>],
+        raw: Vec<Vec<f32>>,
+    ) -> Vec<Answer> {
         if wanted.is_empty() {
             return Vec::new();
         }
@@ -66,25 +63,23 @@ impl Scratch {
             .activations
             .finish_some(compute, &weights.norm, block, rows);
         let rows = Rows::dense(rows, block.state);
-        let len = wanted.len() * network.layout().dims().vocab;
-        if logits.len() < len {
-            logits.resize(len, 0.0);
-        }
-        let logits = unwritten(&mut logits[..len]);
-        if let Some(product) = compute.vector_product(&weights.embedding)
-            && let Some(outputs) = self.tiles.score(product, rows, requests, logits)
-        {
-            return outputs;
-        }
-        compute.linear(&weights.embedding, rows, logits, Epilogue::Store);
-        requests.iter().map(|_| Output::Raw).collect()
+        let layer = &weights.embedding;
+        self.tiles.score(compute, layer, rows, questions, raw)
     }
+}
+
+/// Ends the use of `answers`, and keeps the allocations of raw ones in `spare`.
+fn recycle(answers: &mut Vec<Answer>, spare: &mut Vec<Vec<f32>>) {
+    spare.extend(answers.drain(..).filter_map(|answer| match answer {
+        Answer::Raw(scores) => Some(scores),
+        _ => None,
+    }));
 }
 
 /// The decoder over one encoded window.
 ///
 /// If one of its functions panics, the decoder is either as it was or has no live text, so it never
-/// gives scores for a text it has only half worked through.
+/// gives answers about a text it has only half worked through.
 pub struct Decoder<'a> {
     network: &'a Network,
     compute: &'a Compute,
@@ -93,9 +88,10 @@ pub struct Decoder<'a> {
     audio: Audio<'a>,
     text: BeamCache<'a>,
     /// The answers to the last pass of this window, if that got to its end.
-    answers: Vec<Output>,
-    /// The raw scores among them, as [`Storage`] describes.
-    logits: &'a mut Vec<f32>,
+    answers: Vec<Answer>,
+    /// As [`Storage`] describes. Raw answers come from here and return here, whoever lends the
+    /// scratch of a pass, so there are never more of them than this window once asked for together.
+    spare: &'a mut Vec<Vec<f32>>,
     scratch: &'a mut Scratch,
 }
 
@@ -118,7 +114,7 @@ impl<'a> Decoder<'a> {
             cross,
             text,
             scratch,
-            logits,
+            spare,
         } = storage;
         let layout = network.layout();
         let layers = layout.dims().text_layers;
@@ -129,15 +125,15 @@ impl<'a> Decoder<'a> {
             audio: window.project(audio_cache, cross, cancel)?,
             text,
             answers: Vec::new(),
-            logits,
+            spare,
             scratch,
         })
     }
 
-    /// One pass for several windows. Each has its own audio cache, live texts and scores, and gets the
+    /// One pass for several windows. Each has its own audio cache, live texts and answers, and gets the
     /// same as it would alone. Only the products span windows.
     ///
-    /// A window that is idle is left alone: it keeps its texts and its scores, whatever becomes of the
+    /// A window that is idle is left alone: it keeps its texts and its answers, whatever becomes of the
     /// pass. The others are all checked before any of them changes.
     ///
     /// Panics if every window is idle, if they do not share a [`Network`] and [`Compute`], and as
@@ -165,8 +161,8 @@ impl<'a> Decoder<'a> {
                     tokens.len()
                 );
                 assert!(
-                    want.iter().all(|&i| i < tokens.len()),
-                    "scores wanted after the prompt"
+                    want.iter().all(|want| want.position < tokens.len()),
+                    "a question after the prompt"
                 );
             }
             Feed::Rows(rows) => {
@@ -212,17 +208,11 @@ impl TokenModel for Decoder<'_> {
 
     fn rewind(&mut self, len: usize) {
         self.text.rewind(len);
-        self.answers.clear();
+        recycle(&mut self.answers, self.spare);
     }
 
-    fn scores(&self, row: usize) -> Scored<'_> {
-        match &self.answers[row] {
-            Output::Ranked(ranked) => Scored::Ranked(ranked),
-            Output::Raw => {
-                let vocab = self.network.layout().dims().vocab;
-                Scored::Raw(&self.logits[row * vocab..][..vocab])
-            }
-        }
+    fn answer(&self, i: usize) -> &Answer {
+        &self.answers[i]
     }
 }
 

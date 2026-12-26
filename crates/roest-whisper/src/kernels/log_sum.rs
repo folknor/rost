@@ -1,7 +1,19 @@
-//! The logarithm of a sum of exponentials, over a row that may lie in several pieces.
+//! The logarithm of a sum of exponentials. A caller that only sees a piece of a row at a time takes
+//! the [`Mass`] of each piece, and adds those up.
 
 use super::simd::LANES;
-use super::{Isa, VectorIsa, micro};
+use super::{Isa, micro};
+
+/// The weight of some scores. It is one part of a sum, so where a row is cut into parts is part of
+/// how the sum is rounded, and has to follow from the row alone.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Mass {
+    /// The highest score. Negative infinity if nothing is a number or all of it is masked, which the
+    /// sum tells apart.
+    pub(crate) max: f32,
+    /// `e^(x - origin(max))` over all of them. Not a number if one of them is not, or is infinite.
+    sum: f64,
+}
 
 /// Keep the correction separate. Even in f64, adding ln(2) to a large enough
 /// common score would make two tied tokens each appear certain.
@@ -11,7 +23,29 @@ pub(crate) struct LogMass {
     relative: f64,
 }
 
+impl From<Mass> for LogMass {
+    fn from(mass: Mass) -> Self {
+        Self {
+            unit: origin(mass.max),
+            relative: mass.sum.ln(),
+        }
+    }
+}
+
 impl LogMass {
+    /// Adds the parts up in their order. Nothing here is rounded to `f32`: each part comes with one
+    /// rounding of its powers, and moving it to the common origin adds none that counts.
+    pub(crate) fn of(parts: impl Iterator<Item = Mass> + Clone) -> Self {
+        let max = parts
+            .clone()
+            .fold(f32::NEG_INFINITY, |max, part| max.max(part.max));
+        let to = f64::from(origin(max));
+        let sum = parts
+            .map(|part| part.sum * (f64::from(origin(part.max)) - to).exp())
+            .sum();
+        Self::from(Mass { max, sum })
+    }
+
     pub(crate) fn is_finite(self) -> bool {
         self.relative.is_finite()
     }
@@ -53,67 +87,37 @@ impl Isa {
         (f64::from(mass.unit) + mass.relative) as f32
     }
 
-    /// Negative infinity contributes nothing. NaN and positive infinity invalidate the sum.
+    /// The mass of a row that is not cut.
     pub(crate) fn log_mass(self, x: &[f32]) -> LogMass {
-        let max = match self {
-            Self::Scalar => x.iter().copied().fold(f32::NEG_INFINITY, f32::max),
-            Self::Vector(isa) => micro::highest(isa, x),
-        };
-        self.log_sum(max, [x])
+        self.mass(x).into()
     }
 
-    /// [`Self::log_mass`] of `parts` joined in order, to the bit, without joining them. See
-    /// [`VectorIsa::log_sum`] for what it needs of `max` and the parts.
-    pub(crate) fn log_sum<'a>(
-        self,
-        max: f32,
-        parts: impl IntoIterator<Item = &'a [f32]>,
-    ) -> LogMass {
+    /// Negative infinity contributes nothing. NaN and positive infinity invalidate the sum.
+    pub(crate) fn mass(self, x: &[f32]) -> Mass {
         match self {
             Self::Scalar => {
-                let unit = log_sum_unit(max);
-                let scores = parts.into_iter().flatten();
-                let sum = scores.map(|&x| f64::from((x - unit).exp())).sum::<f64>();
-                LogMass {
-                    unit,
-                    relative: sum.ln(),
+                let max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let unit = origin(max);
+                let sum = x.iter().map(|&x| f64::from((x - unit).exp())).sum();
+                Mass { max, sum }
+            }
+            Self::Vector(isa) => {
+                let max = micro::highest(isa, x);
+                let mut lanes = [0.0; LANES];
+                micro::add_powers(isa, x, origin(max), &mut lanes);
+                Mass {
+                    max,
+                    sum: lanes.iter().sum(),
                 }
             }
-            Self::Vector(isa) => isa.log_sum(max, parts),
-        }
-    }
-}
-
-impl VectorIsa {
-    /// [`Isa::log_mass`] of `parts` joined in order, to the bit, without joining them.
-    ///
-    /// `max` is the highest of all their scores. A lower one is an error, since the exponential is
-    /// only right up to 0. Every part but the last must fill whole vectors, so that each score is
-    /// added in the lane it has in the joined row.
-    pub(crate) fn log_sum<'a>(
-        self,
-        max: f32,
-        parts: impl IntoIterator<Item = &'a [f32]>,
-    ) -> LogMass {
-        let unit = log_sum_unit(max);
-        let mut lanes = [0.0; LANES];
-        let mut whole = true;
-        for part in parts {
-            assert!(whole, "only the last part may end inside a vector");
-            whole = part.len().is_multiple_of(LANES);
-            micro::add_powers(self, part, unit, &mut lanes);
-        }
-        LogMass {
-            unit,
-            relative: lanes.iter().sum::<f64>().ln(),
         }
     }
 }
 
 /// Use a finite origin even for a fully masked row. Its sum is zero,
 /// while a row of NaNs still propagates NaN through the exponentials.
-fn log_sum_unit(max: f32) -> f32 {
+fn origin(max: f32) -> f32 {
     // Adding zero makes a negative zero positive. Which of the two a maximum returns depends on the
-    // order it saw them in, and so on how a row was cut.
+    // order it saw them in.
     max.max(f32::MIN) + 0.0
 }

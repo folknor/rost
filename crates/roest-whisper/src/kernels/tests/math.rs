@@ -117,8 +117,10 @@ fn masked_scores_at_the_end_do_not_change_a_log_sum() {
     }
 }
 
+/// Cutting a row changes the rounding, by no more than the exponential is off anyway, and the same cut
+/// always gives the same bits.
 #[test]
-fn a_log_sum_does_not_depend_on_how_the_row_is_cut() {
+fn a_log_sum_of_parts_is_close_to_that_of_the_row() {
     let even = noise(4099, 22);
     // Maxima far apart, with the highest in the middle or in the last part.
     let mut middle = even.clone();
@@ -126,33 +128,48 @@ fn a_log_sum_does_not_depend_on_how_the_row_is_cut() {
     middle[3000..].iter_mut().for_each(|x| *x -= 30.0);
     let mut end = even.clone();
     end[4097] = 12.0;
+    // Some parts have nothing in them.
+    let mut masked = even.clone();
+    masked[..2050].fill(f32::NEG_INFINITY);
     // Either zero can come out as the highest of these.
     let mut zeros: Vec<f32> = even.iter().map(|x| x.abs() - 5.0).collect();
     (zeros[1023], zeros[1024]) = (-0.0, 0.0);
-    let rows = [&even, &middle, &end, &zeros];
+    let rows = [&even, &middle, &end, &masked, &zeros];
     for (isa, x) in Isa::all().flat_map(|isa| rows.map(|x| (isa, x))) {
         let max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let expected = isa.log_mass(x);
-        let scalar = Isa::Scalar.log_mass(x);
-        assert!((expected.relative_to(max) - scalar.relative_to(max)).abs() < 1e-5);
-        // The other zero, or the same number again.
-        for max in [max, if max == 0.0 { -max } else { max }] {
-            for size in [8, 1024, 1032, 4096, 5000] {
-                assert_eq!(
-                    isa.log_sum(max, x.chunks(size)).to_bits(),
-                    expected.to_bits()
-                );
-            }
+        let exact = x.iter().map(|&x| (f64::from(x) - f64::from(max)).exp());
+        let exact = exact.sum::<f64>().ln();
+        assert_eq!(
+            LogMass::of([isa.mass(x)].into_iter()).to_bits(),
+            isa.log_mass(x).to_bits()
+        );
+        for size in [1, 8, 256, 1000, 5000] {
+            let sum = LogMass::of(x.chunks(size).map(|x| isa.mass(x)));
+            assert!(
+                (sum.relative_to(max) - exact).abs() < 1e-6,
+                "{isa:?}, {size}"
+            );
         }
     }
 }
 
 #[test]
-fn a_part_that_shifts_the_lanes_of_the_next_is_refused() {
-    for isa in vector_levels() {
-        let sum = |parts: [&[f32]; 2]| std::panic::catch_unwind(|| isa.log_sum(0.0, parts));
-        assert!(sum([&[0.0; 8], &[0.0; 9]]).is_ok());
-        assert!(sum([&[0.0; 9], &[0.0; 8]]).is_err());
+fn parts_keep_ties_extremes_and_what_is_no_number() {
+    let none = f32::NEG_INFINITY;
+    for isa in Isa::all() {
+        let of = |parts: &[&[f32]]| LogMass::of(parts.iter().map(|x| isa.mass(x)));
+        for offset in [0.0, 1e8, f32::MAX, f32::MIN] {
+            let sum = of(&[&[none; 9], &[offset], &[], &[offset, none], &[offset; 2]]);
+            assert!((sum.log_probability(offset) + 4.0_f64.ln()).abs() < 1e-15);
+        }
+        let apart = of(&[&[f32::MIN], &[f32::MAX]]);
+        assert_eq!(apart.relative_to(f32::MAX).to_bits(), 0f64.to_bits());
+        assert!(!of(&[&[none; 3], &[none]]).is_finite());
+        for bad in [f32::NAN, f32::INFINITY] {
+            for parts in [[&[bad; 3][..], &[1.0]], [&[1.0], &[none, bad]]] {
+                assert!(!of(&parts).is_finite());
+            }
+        }
     }
 }
 

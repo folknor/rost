@@ -2,13 +2,12 @@
 //! Only the model passes are shared. Temperatures of one window start
 //! together and use the same cache layout as branching beams.
 
-use super::draft::Speculation;
-use super::plan::PromptRow;
+use super::draft::{Opening, Speculation};
 use super::search::{Attempt, Choice, Random, Search, Text};
-use super::{DecodedWindow, Plan, Rules, Window, probability, segments};
+use super::{DecodedWindow, Plan, Window, segments};
 use crate::decoder::Decoder;
 use crate::report::WindowSegment;
-use crate::token_model::{Feed, Row, Scored, Submission, TokenModel};
+use crate::token_model::{Answer, Feed, Row, Submission, TokenModel};
 use crate::{Cancel, Frames, Result, vocab::Vocab};
 
 /// A shared model pass can be cancelled before either half has scores.
@@ -27,20 +26,18 @@ pub(crate) fn decode_pair(
     plan: &Plan,
     cancel: Cancel<'_>,
 ) -> Result<[DecodedWindow; 2], PairError> {
-    let want = plan.prompt.wanted();
-    let prompt = || Feed::Prompt {
-        tokens: &plan.prompt.tokens,
-        want: &want,
-    };
-    let prompts = [
-        Submission::new(&mut *left, prompt()),
-        Submission::new(&mut *right, prompt()),
-    ];
-    Decoder::run_batch(prompts, cancel).map_err(PairError::Shared)?;
-    let undrafted = Speculation::default;
-    let mut left = Session::new(left, vocab, plan, *first, undrafted()).map_err(PairError::Left)?;
-    let mut right =
-        Session::new(right, vocab, plan, *second, undrafted()).map_err(PairError::Right)?;
+    let [one, other] =
+        [*first, *second].map(|window| Search::new(left.reductions(), vocab, window, plan));
+    {
+        let openings = [&one, &other].map(|search| Opening::new(search, &[]));
+        let prompts = [
+            Submission::new(&mut *left, openings[0].feed()),
+            Submission::new(&mut *right, openings[1].feed()),
+        ];
+        Decoder::run_batch(prompts, cancel).map_err(PairError::Shared)?;
+    }
+    let mut left = Session::new(left, one, &[]).map_err(PairError::Left)?;
+    let mut right = Session::new(right, other, &[]).map_err(PairError::Right)?;
     loop {
         let steps = [
             left.next(cancel).map_err(PairError::Left)?,
@@ -67,33 +64,22 @@ pub(super) struct Session<'a, M: ?Sized> {
 }
 
 impl<'a, M: TokenModel + ?Sized> Session<'a, M> {
-    /// `model` has just read the prompt of `plan`, with the draft of `speculation` after it.
-    pub fn new(
-        model: &'a mut M,
-        vocab: &'a Vocab,
-        plan: &'a Plan,
-        window: Window,
-        speculation: Speculation<'a>,
-    ) -> Result<Self> {
+    /// `model` has just answered the [`Opening`] of `search` with `draft`.
+    pub fn new(model: &'a mut M, search: Search<'a>, draft: &'a [u32]) -> Result<Self> {
+        let plan = search.plan;
+        let window = search.rules.window;
         assert!(window.longest_advance() > Frames::ZERO);
         debug_assert!(model.max_beams() >= plan.capacity());
-        let reductions = model.reductions();
-        let silence = model.scores(PromptRow::NoSpeech.index()).raw();
-        let no_speech_prob =
-            probability(reductions, silence, vocab.special().no_speech).map_err(|_| {
-                crate::Error::NoSpeechScores {
-                    window_start: window.start,
-                }
-            })?;
-        let first = model.scores(PromptRow::Next.index()).raw().to_vec();
+        let silence = model.answer(Opening::NO_SPEECH).no_speech();
+        let no_speech_prob = silence.map_err(|_| crate::Error::NoSpeechScores {
+            window_start: window.start,
+        })?;
+        let first =
+            Opening::first_scores(plan, draft).map(|i| Answer::Raw(model.answer(i).raw().to_vec()));
         Ok(Self {
             model,
-            search: Search {
-                reductions,
-                rules: Rules::new(vocab, window, plan.timestamps, plan.suppress_non_speech),
-                plan,
-            },
-            speculation,
+            search,
+            speculation: Speculation::new(plan, draft),
             attempts: Attempts {
                 no_speech_prob,
                 first,
@@ -105,7 +91,7 @@ impl<'a, M: TokenModel + ?Sized> Session<'a, M> {
         })
     }
 
-    /// Reads the scores of the last pass and goes on as far as it can without another. What it returns
+    /// Reads the answers of the last pass and goes on as far as it can without another. What it returns
     /// is what it needs next, and it is idle once the search is over.
     pub fn next(&mut self, cancel: Cancel<'_>) -> Result<Submission<'_, M>> {
         let Self {
@@ -135,9 +121,9 @@ impl<'a, M: TokenModel + ?Sized> Session<'a, M> {
 /// The first search of a window, and the retries at higher temperatures.
 struct Attempts {
     no_speech_prob: f32,
-    // First-token scores survive the first attempt, just like the
-    // prompt rows in the cache. No more no-speech checks are needed.
-    first: Vec<f32>,
+    // First-token scores for the retries, if there can be any. They survive the first
+    // attempt, just like the prompt rows in the cache.
+    first: Option<Answer>,
     /// Scores to work on, kept for its allocation.
     buffer: Vec<f32>,
     active: Vec<Attempt>,
@@ -166,15 +152,14 @@ impl Attempts {
             let mut attempts = std::mem::take(&mut self.active).into_iter();
             while let Some(mut attempt) = attempts.next() {
                 cancel.check()?;
-                let (starts, row) = (attempt.depth == 0, attempt.row);
-                let scored = |parent| {
-                    if starts {
-                        Scored::Raw(&self.first)
-                    } else {
-                        model.scores(speculation.row().unwrap_or(row + parent))
-                    }
+                let first = self.first.as_ref().filter(|_| attempt.starts_over());
+                let row = attempt.row;
+                let answer = |parent| {
+                    first.unwrap_or_else(|| {
+                        model.answer(speculation.answer().unwrap_or(row + parent))
+                    })
                 };
-                match attempt.pick(search, scored, &mut self.buffer, &mut rows) {
+                match attempt.pick(search, answer, &mut self.buffer, &mut rows) {
                     Ok(None) => self.active.push(attempt),
                     Ok(Some(text)) => {
                         let last = attempts.len() == 0

@@ -13,7 +13,12 @@
 //!
 //! # How work spreads over threads
 //!
-//! In the encoder a task owns a strip of a matrix for the whole window.
+//! Between two attentions each encoder position goes through the products on its own. A task there
+//! owns a band of positions and takes it through all of them, so that few of the intermediates have to
+//! go from one core to another. Its loops, over strips of a matrix, are open to threads that find no
+//! more bands. The convolutions and the projection of the audio for the decoder are one product each.
+//! There a task of the vector kernels owns a strip of the matrix for the whole window, unless the
+//! heads of the decoder are too narrow for that.
 //! The decoder usually has only a few input rows. Its threads divide each
 //! product by weight rows and attention by heads and position ranges. With a long prompt the
 //! threads take separate blocks of input rows through several operations,
@@ -62,8 +67,7 @@ use std::num::NonZeroUsize;
 pub(crate) use buffer::{unwritten, with_floats};
 pub(crate) use gemm::Inputs;
 pub(crate) use key_values::StepTable;
-pub(crate) use log_sum::LogMass;
-pub(crate) use matrix::VectorProduct;
+pub(crate) use log_sum::{LogMass, Mass};
 #[cfg(feature = "bench")]
 pub(crate) use stacked::Kv;
 pub(crate) use stacked::Projection;
