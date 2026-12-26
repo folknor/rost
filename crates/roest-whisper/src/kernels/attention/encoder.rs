@@ -84,6 +84,10 @@ fn flash_body<S: Simd>(
     assert!(count <= QUERIES);
     sums.fill([0.0; LINE]);
     let mut maxima = [f32::NEG_INFINITY; QUERIES];
+    // Resuming old queries in a growing preview would need the maxima,
+    // totals and unnormalized sums at a whole tile boundary. Only the
+    // first layer could use them, for less than 1% of preview time in
+    // the measurements under "Growing previews" in reference/performance.md.
     // Keep the eight running sums in the same position order as softmax.
     let mut totals = [s.splat(0.0); QUERIES];
     // The last panel has lanes after the window that hold anything. They get scores like the others, but

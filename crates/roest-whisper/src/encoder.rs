@@ -1,5 +1,8 @@
 //! The audio encoder.
 
+mod prefix;
+pub(crate) use prefix::Prefix;
+
 use crate::ContextLength;
 use crate::cancel::Cancel;
 use crate::error::{Error, Result};
@@ -139,6 +142,7 @@ impl<'m> Encoded<'m, '_> {
 
 /// Runs the encoder layers over the first `length` of `mel`, in `storage`.
 /// The final norm and stacked projection run when the decoder takes this window.
+/// A preview can keep the convolution prefix across calls on the same engine.
 ///
 /// Each of the two convolutions sees one row of zeros before and after its input. For the first
 /// that input is the frames of `length` from [`MelSection::copy_to`], for the second the first's
@@ -152,6 +156,7 @@ pub fn encode<'m, 's>(
     mel: MelSection<'_>,
     length: ContextLength,
     storage: &'s mut Storage,
+    prefix: Option<&mut Prefix>,
     cancel: Cancel<'_>,
 ) -> Result<Encoded<'m, 's>> {
     let positions = length.positions().get();
@@ -179,13 +184,17 @@ pub fn encode<'m, 's>(
     mel.copy_to(input);
     let short = convolution_length(input, bins, length);
     let [first, second] = layout.convolutions(short);
+    let input = &input[..first.count * bins];
+    let kept = prefix.as_ref().map_or(0, |p| p.matching(input, bins));
+    // The first new second-layer row reads from first-layer row 2p-1.
+    let skip = (2 * kept).saturating_sub(1);
     // The right pad has to move with the edge, even when silence is nonzero.
     frames[(first.count + CONV_PAD) * bins..][..CONV_PAD * bins].fill(0.0);
     layers::convolve(
         compute,
         &weights.conv1,
-        Rows::strided(frames, first),
-        between_zeros(convolved, first.count, width),
+        Rows::strided(frames, first).slice(skip, first.count - skip),
+        &mut between_zeros(convolved, first.count, width)[skip * width..],
     );
     cancel.check()?;
     rows.grow(positions * width);
@@ -193,9 +202,13 @@ pub fn encode<'m, 's>(
     layers::convolve(
         compute,
         &weights.conv2,
-        Rows::strided(convolved, second),
-        unwritten(&mut rows[..second.count * width]),
+        Rows::strided(convolved, second).slice(kept, second.count - kept),
+        unwritten(&mut rows[kept * width..second.count * width]),
     );
+    if let Some(prefix) = prefix {
+        let input = &frames[bins..][..first.count * bins];
+        prefix.finish(input, &mut rows[..second.count * width], kept * width);
+    }
     add_positions(
         compute,
         rows,
@@ -327,6 +340,7 @@ mod tests {
             mel().after(Frames::new(first)),
             length(positions),
             storage,
+            None,
             Cancel::never(),
         )
         .expect("not cancelled");
@@ -378,7 +392,8 @@ mod tests {
             let mut frames = vec![0.0; (first.count + 2) * BINS];
             let mut convolved = vec![0.0; (first.count + 2) * STATE];
             let mut expected = vec![0.0; second.count * STATE];
-            for end in (0..=first.count).rev() {
+            let mut prefix = Prefix::default();
+            for end in (0..=first.count).rev().chain(0..=first.count) {
                 let mel = Mel::new(
                     BINS,
                     Frames::new(end),
@@ -402,20 +417,23 @@ mod tests {
                 for (x, p) in expected.iter_mut().zip(&weights.positions) {
                     *x += p;
                 }
-                let got = encode(
-                    network,
-                    &compute,
-                    input,
-                    length,
-                    &mut storage,
-                    Cancel::never(),
-                )
-                .expect("a window");
-                assert_eq!(
-                    reference::bits(got.rows),
-                    reference::bits(&expected),
-                    "{isa:?} {end}"
-                );
+                for reuse in [None, Some(&mut prefix)] {
+                    let got = encode(
+                        network,
+                        &compute,
+                        input,
+                        length,
+                        &mut storage,
+                        reuse,
+                        Cancel::never(),
+                    )
+                    .expect("a window");
+                    assert_eq!(
+                        reference::bits(got.rows),
+                        reference::bits(&expected),
+                        "{isa:?} {end}"
+                    );
+                }
             }
         }
     }
@@ -464,6 +482,7 @@ mod tests {
                 mel().after(Frames::new(0)),
                 length(AUDIO_CONTEXT),
                 &mut storage,
+                None,
                 cancel,
             );
             assert!(matches!(result, Err(Error::NonFiniteAudio)));
@@ -554,22 +573,35 @@ mod tests {
                 reference::bits(encoded(&tiny, &compute, 0, length, &mut Storage::default()).rows)
             });
             let mut storage = Storage::default();
-            for (next, expected) in lengths.into_iter().zip(&expected) {
-                let stops = reference::stop_everywhere(|cancel| {
-                    let mel = mel();
-                    let mel = mel.after(Frames::new(3));
-                    let length = length(stopped);
-                    let window = &mut storage;
-                    let result =
-                        encode(&tiny.network, &compute, mel, length, window, cancel).map(drop);
-                    let after = encoded(&tiny, &compute, 0, next, &mut storage);
-                    assert_eq!(&reference::bits(after.rows), expected);
-                    result
-                });
-                // Before each convolution and each loop of the first projection, then in each layer before
-                // the attention and before each loop after it.
-                let layers = tiny.network.encoder.layers.len();
-                assert_eq!(stops, 2 + loops + layers * (1 + loops));
+            for mut prefix in [None, Some(Prefix::default())] {
+                for (next, expected) in lengths.into_iter().zip(&expected) {
+                    let stops = reference::stop_everywhere(|cancel| {
+                        let mel = mel();
+                        let mut preview = |input, positions, cancel| {
+                            encode(
+                                &tiny.network,
+                                &compute,
+                                input,
+                                length(positions),
+                                &mut storage,
+                                prefix.as_mut(),
+                                cancel,
+                            )
+                            .map(|window| reference::bits(window.rows))
+                        };
+                        let result =
+                            preview(mel.section(Frames::ZERO..Frames::new(7)), stopped, cancel)
+                                .map(drop);
+                        let after =
+                            preview(mel.after(Frames::ZERO), next, Cancel::never()).expect("retry");
+                        assert_eq!(&after, expected);
+                        result
+                    });
+                    // Before each convolution and each loop of the first projection, then in each layer before
+                    // the attention and before each loop after it.
+                    let layers = tiny.network.encoder.layers.len();
+                    assert_eq!(stops, 2 + loops + layers * (1 + loops));
+                }
             }
         }
     }

@@ -89,6 +89,10 @@ impl EncoderScratch {
         let Some(first) = layers.first() else {
             return Ok(());
         };
+        // Saving these projections across previews would take three more rows
+        // per position, with head offsets that move as the window grows. This
+        // whole product took under 2% of the audio path in live replays.
+        // See "Growing previews" in reference/performance.md.
         let mut to = heads.begin(count);
         in_bands(window, bands, rows, Some(&mut to), |band, to| {
             band.project(compute, first, to.expect("room for the queries"));

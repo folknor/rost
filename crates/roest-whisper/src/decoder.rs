@@ -22,6 +22,8 @@ use pass::Pass;
 #[derive(Default)]
 pub struct Storage {
     /// The keys and values of the audio, per layer, with room for the model's whole audio context.
+    /// Keep these across retries of one search. Growing previews change the
+    /// input to attention, so a new search needs the projection again.
     cross: AudioStorage,
     /// The keys and values of the text.
     text: BeamStorage,

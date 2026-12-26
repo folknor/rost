@@ -155,6 +155,50 @@ On `npsc-long.wav` small missed two fewer words and medium missed one more. Keep
 A word below 1% can win when the leader splits over many timestamps, even when either result
 passes the retry checks.
 
+## Growing previews
+
+On plantasjen, Ryzen 5900X, 27 December 2026, 12 threads, AVX2, nb-whisper q5_0.
+A temporary probe in `rost-bench live` compared the scaled mel bits including silence
+and the position count with the last completed projection, even if decoding was then
+cancelled. One real-time replay each of npsc-short, npsc-window and npsc-long with
+previews on, margin 100 and agreement wait 8. No two consecutive projections matched
+in 1,704 with small or 565 with medium. Five on each model were for beam searches.
+The driver already keeps a predicted final when its range is confirmed.
+There is little reason here to keep a second copy of the final result or to carry
+projected audio across searches. Replaying the same fixed clip in a benchmark would
+give a very different impression.
+
+For greedy searches the common prefix covered 250,472 of 429,099 positions with small
+and 72,695 of 136,607 with medium, counting through the last position whose five
+input frames agreed, before shortening constant silence. A preview now keeps the
+second convolution of its first window in the engine workspace. Only positions inside
+both shortened inputs can come from there. A change to the peak that alters even one
+scaled bin stops reuse at the first position that could see it. Finals skip this cache.
+
+The first projection of queries, keys and values took 0.80 of 46.25 s with small
+and 0.40 of 47.97 s with medium, from the start of encoding through decoder setup
+for these greedy searches. Only a fraction of that could be saved. Keeping three more
+vectors per position would also mean moving them as the spacing between heads changes.
+
+On the same machine a temporary `brokkr test` compared two growing clips on one
+engine, alternating which went first. Each used its own draft and spectrogram.
+Each round took npsc-window in sections of up to 10 s, requesting a preview every
+320 ms from the start of each section, 78 calls per arm. The two arms differed
+only in whether the convolution prefix was enabled. All 468 pairs of reports agreed.
+
+Median totals over three rounds. The convolution times include finding the constant
+suffix, matching and saving the prefix when enabled, and adding positions.
+
+| Model | Convolutions without / with (ms) | Whole previews without / with (s) | First attention without (ms) |
+|---|---|---|---|
+| small | 105.5 / 35.3 | 5.188 / 5.096 | 41.1 |
+| medium | 154.4 / 45.4 | 14.172 / 14.008 | 50.1 |
+
+Whole previews took 10 to 117 ms less per round on small and 39 to 164 ms less
+on medium. The first attention alone took under 1% of preview time. Only the
+old queries against whole unchanged tiles could skip work there. Keeping their
+partial sums and softmax state looks too costly for that share.
+
 ## Block attention in previews
 
 On plantasjen, 27 December 2026, a temporary engine test under `brokkr test` ran

@@ -37,7 +37,7 @@ impl<'a> FirstWindow<'a> {
         let mel = mel.after(Frames::ZERO);
         let capacity = self.beam.get().into();
         self.engine
-            .stream(decoder, audio, mel, self.length, capacity, cancel)?;
+            .stream(decoder, audio, (mel, self.length), None, capacity, cancel)?;
         Ok(())
     }
 }

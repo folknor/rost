@@ -120,6 +120,7 @@ fn with_fresh_state(engine: &Engine, samples: &[f32], options: &TranscribeOption
                 mel.section(window.start..window.start + window.longest_advance()),
                 window.length,
                 &mut audio,
+                None,
                 cancel,
             )?;
             let mut storage = decoder::Storage::default();
@@ -438,6 +439,7 @@ fn a_failed_encode_identifies_the_longer_half_on_either_side() {
             decoder,
             right,
             audio,
+            ..
         } = &mut workspace;
         let result = pass.pair(
             [decoder, right],
@@ -490,6 +492,7 @@ fn paired_windows_match_standalone_with_and_without_retries() {
                     decoder,
                     right,
                     audio,
+                    ..
                 } = &mut workspace;
                 let pair = pass
                     .pair([decoder, right], audio, parts.clone(), |_, _| true)
@@ -497,7 +500,13 @@ fn paired_windows_match_standalone_with_and_without_retries() {
                 for (text, part) in pair.into_iter().zip(&parts) {
                     let window = Window::new(part.start, FIT, part.end - part.start);
                     let mut stream = pass
-                        .stream(decoder, audio, mel.section(part.clone()), window.length)
+                        .stream(
+                            decoder,
+                            audio,
+                            mel.section(part.clone()),
+                            window.length,
+                            None,
+                        )
                         .expect("stream");
                     let single = decoding::decode_one(
                         &mut stream,

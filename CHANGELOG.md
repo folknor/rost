@@ -11,6 +11,8 @@ The three crates share one version. Before 1.0 the API can change in any release
 
 ### roest-whisper
 
+- Growing previews reuse convolution rows whose scaled inputs agree bit for bit.
+  Attention still sees the whole window. Finals skip the preview cache.
 - Retries at different temperatures share decoder rows until they choose different tokens.
   Each retry keeps its own sequence of random draws.
 - `GrowingClip::extended` keeps stable spectrogram rows when extending a clip still in use.

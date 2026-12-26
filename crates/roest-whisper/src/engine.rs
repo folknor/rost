@@ -64,7 +64,8 @@ pub struct EngineOptions {
 /// take turns, and [`Priority`](crate::Priority) says who goes first.
 /// Each concurrent transcription needs its own workspace, which can take hundreds of megabytes.
 /// The engine keeps at most one idle workspace so that successive calls can reuse its buffers,
-/// even after cancellation.
+/// even after cancellation. A workspace can also keep one preview's scaled mel input and
+/// convolution output, each bounded by the model's audio context.
 pub struct Engine {
     identity: Arc<()>,
     model: Model,

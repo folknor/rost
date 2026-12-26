@@ -86,34 +86,6 @@ window shape, independently of worker count, cache warmth and preview history.
   and emitting q5_0 input blocks directly after merging a head. Keep the reduction order independent
   of the neighbours and the worker count.
 
-## PERF-006 - Finished encodings are thrown away even when the input is identical
-
-Reported by encoder, live and search. Exact, bounded reuse.
-
-**Bottleneck.** `Engine::spare` reuses allocations only. `Decoder::new` starts without texts and
-runs `Encoded::project` into `Storage.cross`, so projected audio is bound to one search. The draft is checked
-only after the encoding is paid for.
-
-**Redesign.** Split immutable projected audio from the per-search text cache, activations and scores, so a fresh
-search can start on a completed encoding. Key by engine identity, exact scaled mel section with padding, position
-count, weights and cache format. Encoder would compare the actual mel bits rather than a hash or length. Move or
-borrow the caches, reset all text state, keep one bounded last result, and publish when the audio is complete even if
-decoding is then revoked. Prompts and beam widths can share it. Different margins, planned cuts and full-context
-retries generally cannot. For identical final requests, search would cache the complete result first, checking exact
-range and options and honoring cancellation on hits. Never promote greedy text to a beam final.
-
-*Growing input, exact.* Conv2 position p depends on mel frames 2p-2 through 2p+2, with zeros at both convolution
-borders. Positions whose dependency cones, clamp and indices match can keep their initial residual and first
-normalized QKV. A new peak can change the clamp and the silence fill everywhere. Old queries can even resume from a
-saved prefix of whole 64-key tiles, which encoder ranks low. Decoder K/V cannot carry over growing audio.
-
-**Payoff.** A hit saves the whole audio path. Hits are limited today by rolling starts, trailing audio and clips
-replaced while busy, so measure real matches first. The growing-input part is at most 6.625 of 171.625 linear units
-on small.
-
-**Risks.** Reusing an old deep prefix in a final would make it depend on preview history. Partly written generations
-must stay invisible.
-
 ## PERF-007 - Remaining local encoder work
 
 Reported by encoder, threads and live.

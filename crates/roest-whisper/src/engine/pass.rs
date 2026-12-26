@@ -12,11 +12,12 @@ use crate::error::Result;
 use crate::mel::{Input, MelSection};
 use crate::{ContextLength, Frames};
 
-/// The allocations of a transcription, for the next one to use again. Nothing can be read from them:
-/// a window comes from [`encode`] and a decoder from [`Decoder::new`], which only return what is whole.
+/// Never shared between engines. Only the preview prefix survives as data.
+/// A whole window comes from [`encode`] and a decoder from [`Decoder::new`].
 #[derive(Default)]
 pub(super) struct Workspace {
     pub audio: encoder::Storage,
+    pub prefix: encoder::Prefix,
     pub decoder: decoder::Storage,
     /// For the second of two parts decoded side by side.
     pub right: decoder::Storage,
@@ -29,17 +30,21 @@ impl Engine {
         &'a self,
         storage: &'a mut decoder::Storage,
         audio: &mut encoder::Storage,
-        mel: MelSection<'_>,
-        length: ContextLength,
+        (mel, length): (MelSection<'_>, ContextLength),
+        prefix: Option<&mut encoder::Prefix>,
         capacity: usize,
         cancel: Cancel<'_>,
     ) -> Result<Decoder<'a>> {
+        // A confirmed prediction already keeps its final search in the driver.
+        // In live replays no consecutive searches had identical padded mel
+        // inputs. See "Growing previews" in reference/performance.md.
         let window = encode(
             &self.model.network,
             &self.compute,
             mel,
             length,
             audio,
+            prefix,
             cancel,
         )?;
         Decoder::new(&window, storage, capacity, self.audio_cache, cancel)
@@ -66,6 +71,7 @@ impl Pass<'_> {
         let vocab = &self.engine.model.vocab;
         let Workspace {
             audio,
+            prefix,
             decoder,
             right,
         } = workspace;
@@ -73,11 +79,12 @@ impl Pass<'_> {
         // silence, keeping the same scale as the other windows of the clip.
         let end = window.start + window.longest_advance();
         let mel = self.input.mel.section(window.start..end);
-        // A preview rechecks its draft over a fresh encoding. Even with the same
+        // A preview can reuse convolutions while checking its draft. Even with the same
         // scaled mel prefix, new keys change old rows from the first attention on.
         // Limiting their future context to reuse them lost words on growing
         // dialect clips. See "Block attention in previews" in reference/performance.md.
-        let mut stream = self.stream(decoder, audio, mel, window.length)?;
+        let prefix = draft.is_some().then_some(prefix);
+        let mut stream = self.stream(decoder, audio, mel, window.length, prefix)?;
         let hint = draft.as_deref().cloned().unwrap_or_default();
         let mut decoded = decode_one(&mut stream, vocab, self.plan, window, &hint, self.cancel)?;
         if let Some(draft) = draft {
@@ -105,12 +112,13 @@ impl Pass<'_> {
         audio: &mut encoder::Storage,
         mel: MelSection<'_>,
         length: ContextLength,
+        prefix: Option<&mut encoder::Prefix>,
     ) -> Result<Decoder<'a>> {
         self.engine.stream(
             storage,
             audio,
-            mel,
-            length,
+            (mel, length),
+            prefix,
             self.plan.capacity(),
             self.cancel,
         )
@@ -130,10 +138,10 @@ impl Pass<'_> {
         let [first, second] = parts.map(|part| self.input.mel.section(part));
         let [left, right] = storage;
         let left = self
-            .stream(left, audio, first, windows[0].length)
+            .stream(left, audio, first, windows[0].length, None)
             .map_err(PairStop::Left)?;
         let right = self
-            .stream(right, audio, second, windows[1].length)
+            .stream(right, audio, second, windows[1].length, None)
             .map_err(PairStop::Right)?;
         let mut halves = [(left, windows[0]), (right, windows[1])];
         let vocab = &self.engine.model.vocab;
