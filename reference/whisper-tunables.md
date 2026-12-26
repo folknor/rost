@@ -4,24 +4,88 @@ Both short-tail planning and recovery choose the quietest qualifying 200 ms
 in their search range, earliest on ties. A quieter centre that fails the
 activity check on either side leaves other centres eligible.
 
-Paths in the table are relative to `crates/roest-whisper/src`.
+## Constants
 
-| Setting | Default or limit | Source |
-|---|---|---|
-| Fallback quality thresholds | Average log probability -1.0, no-speech probability 0.6, tail entropy 2.4 nats | `options.rs` and `options/thresholds.rs`, `Thresholds::default` |
-| Fallback temperatures | 0.2, 0.4, 0.6, 0.8, 1.0 | `options.rs`, `DEFAULT_FALLBACK_TEMPERATURES` |
-| Beam width and fallback batch | 8 each, independent of each other: a wider beam never starts more retries together. Longer temperature ladders span multiple batches | `options.rs`, `BeamWidth::MAX` and `FALLBACK_BATCH_CAP` |
-| Memory for a model's weights | 8 GiB on 64-bit systems, just under 2 GiB on 32-bit ones, checked against the sizes in the header. Counted as if every weight were expanded to `f32`, whatever the file or `WeightFormat` says, plus what packing the largest stack needs | `loader/plan.rs`, `LIMIT` |
-| Kernel schedule | Blocks, tiles and tasks that can change without changing a bit of any result | `kernels/schedule.rs`, `Schedule::DEFAULT` |
-| Attention rounding | Position tiles of 64 in a window, and three pieces beyond 256 positions of text. These are part of how a result is rounded | `kernels/attention/encoder.rs`, `POSITIONS`, and `kernels/attention/decoder.rs`, `PIECES` and `WHOLE` |
-| Search repetition | Last 32 tokens, repeated phrases up to 8 tokens | `decoding/search.rs`, `TAIL` and `LONGEST_PHRASE` |
-| Latest first timestamp | 50 encoder positions (1 s) only if the first generated token is a timestamp | `token_model/scoring/rules.rs`, `LATEST_FIRST` |
-| Minimum remainder | Stop when the clip has 10 frames or fewer left. A fixed context can decode as few as two frames while more remain | `token_model/window.rs`, `TOO_SHORT` |
-| Draft verification | Up to 32 candidate tokens per pass | `decoding/draft.rs`, `DRAFT_TOKENS` |
-| Omission recovery | Enabled by default. The selection constants and their rationale are in [Omissions](whisper-omissions.md) | `options.rs`, `Timing::Recover`, and `engine/recovery.rs` |
-| Short last window | With `Timing::Recover` and no fixed context, a window that would leave 11 to 99 frames ends at a pause 20 to 26 s in, if there is one. See [Omissions](whisper-omissions.md) | `engine/windows.rs`, `TailPolicy`, and `engine/pause.rs` |
-| Mel scheduling | 16 frames per task, 3000 per batch | `mel.rs`, `TASK_FRAMES` and `BATCH_FRAMES` |
-| Pool waits | 2 ms idle spin before sleep, 50 us before yielding or waiting on a condition variable, 4096 spins before yielding to a peer within a region | `pool.rs`, `SPIN` and `SPIN_HARD`, and `pool/region.rs`, `YIELD_AFTER_SPINS` |
+A test that `brokkr check` runs compares every row with the code, so a value is
+given exactly as the code writes it. It does not see the numbers elsewhere on
+this page. `DEFAULT.x` is the field `x` of the constant `DEFAULT`. Sources are
+relative to `crates/`. A new constant has to be added by hand.
+
+| Constant | Value | Source | What it sets |
+|---|---|---|---|
+| `SAMPLE_RATE` | `16_000` | `roest-whisper/src/lib.rs` | Samples per second of the input |
+| `SAMPLES_PER_FRAME` | `160` | `roest-whisper/src/lib.rs` | Samples per mel frame, 10 ms |
+| `FRAMES_PER_POSITION` | `2` | `roest-whisper/src/lib.rs` | Mel frames per encoder position |
+| `WINDOW_POSITIONS` | `Positions::covering(Frames::from_secs(30))` | `roest-whisper/src/lib.rs` | The full window |
+| `MAX_LETTERS_PER_SECOND` | `20` | `roest-whisper/src/lib.rs` | Alphanumeric characters per second of audio that count as plausible speech |
+| `DEFAULT_AVG_LOGPROB` | `-1.0` | `roest-whisper/src/options.rs` | Fallback below this average log probability |
+| `DEFAULT_NO_SPEECH_PROB` | `0.6` | `roest-whisper/src/options.rs` | Above this no-speech probability, a low average alone causes no fallback |
+| `DEFAULT_ENTROPY` | `2.4` | `roest-whisper/src/options.rs` | Entropy of the tail in nats, below which a text is a loop |
+| `DEFAULT_FALLBACK_TEMPERATURES` | `[0.2, 0.4, 0.6, 0.8, 1.0]` | `roest-whisper/src/options.rs` | Temperatures of the retries, in order |
+| `FALLBACK_BATCH_CAP` | `8` | `roest-whisper/src/options.rs` | Retries decoded together. A longer ladder takes several batches |
+| `MAX` | `Self(8)` | `roest-whisper/src/options.rs` | Widest beam. A wider beam never starts more retries together |
+| `LIMIT` | `if usize::BITS >= 64 { 8_u64 << 30 } else { (1_u64 << (usize::BITS - 1)) - 1 }` | `roest-whisper/src/loader/plan.rs` | Bytes for a model's weights, checked against the sizes in the header. Counted as if every weight were expanded to `f32`, whatever the file or `WeightFormat` says, plus what packing the largest stack needs |
+| `VERSION_FACTOR` | `1000` | `roest-whisper/src/loader/file.rs` | Splits the header's type number into quantization version and type |
+| `QUANTIZATION_VERSION` | `2` | `roest-whisper/src/loader/file.rs` | The only version of q5_0 that loads |
+| `LONGEST_PIECE` | `1024` | `roest-whisper/src/loader/file.rs` | Bytes in a vocabulary piece |
+| `LONGEST_NAME` | `256` | `roest-whisper/src/loader/file.rs` | Bytes in a tensor name |
+| `FFT_SIZE` | `400` | `roest-whisper/src/mel.rs` | Samples that one mel frame sees |
+| `ENERGY_FLOOR` | `1e-10` | `roest-whisper/src/mel.rs` | Least energy the logarithm sees |
+| `RANGE` | `8.0` | `roest-whisper/src/mel.rs` | Powers of ten kept below the loudest point |
+| `TASK_FRAMES` | `16` | `roest-whisper/src/mel.rs` | Mel frames per task |
+| `BATCH_FRAMES` | `WINDOW_POSITIONS.frames().get()` | `roest-whisper/src/mel.rs` | Mel frames between two cancellation checks |
+| `BLOCK` | `32` | `roest-whisper/src/kernels/q5_0.rs` | Weights in a q5_0 block |
+| `DEFAULT.encoder_rows` | `48` | `roest-whisper/src/kernels/schedule.rs` | Rows in an encoder strip |
+| `DEFAULT.linear_rows` | `48` | `roest-whisper/src/kernels/schedule.rs` | Decoder rows that share one read of the weights |
+| `DEFAULT.encoder_blocks` | `16` | `roest-whisper/src/kernels/schedule.rs` | q5_0 blocks at a time in the encoder |
+| `DEFAULT.decoder_blocks` | `32` | `roest-whisper/src/kernels/schedule.rs` | q5_0 blocks at a time in the decoder |
+| `DEFAULT.float_depth` | `256` | `roest-whisper/src/kernels/schedule.rs` | Columns of a float panel |
+| `DEFAULT.window_queries` | `24` | `roest-whisper/src/kernels/schedule.rs` | Queries in a tile of encoder attention |
+| `DEFAULT.decoder_queries` | `24` | `roest-whisper/src/kernels/schedule.rs` | Queries in a tile of decoder attention |
+| `DEFAULT.value_positions` | `4 * LINE` | `roest-whisper/src/kernels/schedule.rs` | Values visited for all queries before moving on, four cache lines |
+| `DEFAULT.product_rows` | `12` | `roest-whisper/src/kernels/schedule.rs` | Rows of a product with intermediate values |
+| `DEFAULT.row_step` | `4` | `roest-whisper/src/kernels/schedule.rs` | Blocks of rows that threads share are multiples of this |
+| `DEFAULT.norm_rows` | `4` | `roest-whisper/src/kernels/schedule.rs` | Rows per normalization task |
+| `DEFAULT.norm_serial` | `12` | `roest-whisper/src/kernels/schedule.rs` | Most rows that one thread normalizes alone |
+| `DEFAULT.scalar_outputs` | `256` | `roest-whisper/src/kernels/schedule.rs` | Outputs at a time in the scalar kernels |
+| `DEFAULT.ranges_per_thread` | `4` | `roest-whisper/src/kernels/schedule.rs` | Ranges per thread where workers take tasks dynamically |
+| `POSITIONS` | `64` | `roest-whisper/src/kernels/attention/encoder.rs` | Positions per tile in a window. Part of how a result is rounded |
+| `PIECES` | `3` | `roest-whisper/src/kernels/attention/decoder.rs` | Pieces of a text longer than `WHOLE`. Part of how a result is rounded |
+| `WHOLE` | `256` | `roest-whisper/src/kernels/attention/decoder.rs` | Positions of text that are not divided. Part of how a result is rounded |
+| `SPIN` | `Duration::from_millis(2)` | `roest-whisper/src/pool.rs` | Idle time before a worker sleeps |
+| `SPIN_HARD` | `Duration::from_micros(50)` | `roest-whisper/src/pool.rs` | Spinning before yielding or waiting on a condition variable |
+| `YIELD_AFTER_SPINS` | `4096` | `roest-whisper/src/pool/region.rs` | Spins before yielding to a peer within a region |
+| `TAIL` | `32` | `roest-whisper/src/decoding/search.rs` | Last tokens searched for repetition |
+| `LONGEST_PHRASE` | `8` | `roest-whisper/src/decoding/search.rs` | Longest repeated phrase in tokens that stops a text |
+| `DRAFT_TOKENS` | `32` | `roest-whisper/src/decoding/draft.rs` | Candidate tokens verified per pass |
+| `WORDS` | `1024` | `roest-whisper/src/token_model/scoring/tiles.rs` | Vocabulary scores per tile |
+| `LATEST_FIRST` | `Positions::covering(Frames::from_secs(1))` | `roest-whisper/src/token_model/scoring/rules.rs` | Latest first timestamp, only if the first generated token is a timestamp |
+| `TOO_SHORT` | `Frames::new(10)` | `roest-whisper/src/token_model/window.rs` | Stop when no more than this is left of the clip. A fixed context can decode as few as two frames while more remain |
+| `DEFAULT.below` | `Frames::from_secs(1)` | `roest-whisper/src/engine/windows.rs` | A last window shorter than this is avoided |
+| `PAUSE_HALF_WIDTH` | `FRAMES_PER_SECOND / 10` | `roest-whisper/src/engine/pause.rs` | Half of the pause looked for, in frames: 100 ms |
+| `MIN_ACTIVITY_CONTRAST` | `16.0` | `roest-whisper/src/engine/pause.rs` | Ratio of loud to quiet power above which sound counts as activity |
+| `MAX_ACTIVITY_ATTENUATION` | `100.0` | `roest-whisper/src/engine/pause.rs` | How many times weaker than the loud frames of the whole stretch activity can be, in power |
+| `MIN_PAUSE_ATTENUATION` | `10.0` | `roest-whisper/src/engine/pause.rs` | How many times weaker than the loud frames a pause must be, in power: 10 dB |
+| `GAP` | `Frames::from_secs(3)` | `roest-whisper/src/engine/recovery.rs` | Sound after the last words that suggests missed speech |
+| `SHORTEST_WINDOW` | `Frames::from_secs(9)` | `roest-whisper/src/engine/recovery.rs` | Shortest window that is tried again |
+| `TIMING_SLACK` | `Frames::from_secs(1)` | `roest-whisper/src/engine/recovery.rs` | Distance from the last words at which activity counts |
+| `MIN_LOGPROB` | `-0.5` | `roest-whisper/src/engine/recovery.rs` | Least average log probability of the last segment of each half |
+| `MIN_ADDED_WORDS` | `3` | `roest-whisper/src/engine/recovery.rs` | Words a replacement must add |
+| `MAX_MISSING_WORDS` | `2` | `roest-whisper/src/engine/recovery.rs` | Old words a replacement may lose. It must also keep at least half of them |
+| `REPEATED_WORD_SPAN` | `8` | `roest-whisper/src/engine/recovery.rs` | Words in a passage whose repetition refuses a replacement |
+
+## Rules
+
+Paths in the rest of this page are relative to `crates/roest-whisper/src`.
+
+The kernel schedule can change without changing a bit of any result. The
+attention constants marked as part of the rounding cannot. `pool.rs` checks the
+clock after batches of 32 spins during idle waiting.
+
+Omission recovery is enabled by default (`Timing::Recover` in `options.rs`).
+The rationale of its constants is in [Omissions](whisper-omissions.md). With
+`Timing::Recover` and no fixed context, a window that would leave 11 to 99
+frames ends at a pause 20 to 26 s in, if there is one (`engine/windows.rs`).
 
 The engine prepares a plan for one model in `decoding/plan.rs`. It
 reserves enough rows for the wider of the initial beam and the fallback
@@ -30,10 +94,28 @@ output reaches the model and caller limits together, the report gives
 the model context limit. A draft only needs scores up to this output.
 
 The search checks for periodic tokens to stop decoding early. Recovery looks
-for any two disjoint copies of an eight-word passage before accepting a
-replacement. The app's final text filter collapses consecutive runs of three
-or more identical groups of three to ten whitespace-delimited words. Those
-checks operate at different stages and count different units. The app and
-recovery share `transcript::fits_speech_rate`, with a ceiling of 20
-alphanumeric characters per second of audio (`MAX_LETTERS_PER_SECOND` in
-`lib.rs`).
+for any two disjoint copies of a passage before accepting a replacement. The
+app's final text filter collapses consecutive runs of identical groups of
+whitespace-delimited words. Those checks operate at different stages and count
+different units. The app and recovery share `transcript::fits_speech_rate`.
+
+`decoding/search.rs` orders beam extensions by descending cumulative log
+probability. Completed candidates prefer a non-loop, then higher mean log
+probability for word-bearing text or total log probability otherwise. The
+first equal candidate wins.
+
+`decoding/batch.rs` assigns retries by ladder index. `Random::for_attempt` in
+`decoding/search.rs` starts SplitMix64 at seed zero and skips one full text
+context of draws per preceding index. Changing batch boundaries preserves each
+retry's stream.
+
+## Execution choices
+
+`engine.rs` exposes five load settings through `EngineOptions`.
+
+| Choice | Default and alternatives |
+|---|---|
+| Kernel level | Highest supported of scalar, AVX (also SSSE3 and SSE4.1) and AVX2 (also FMA). An unsupported explicit level fails at load. See `cpu.rs`. |
+| Threads | One per physical core when known, otherwise one per logical CPU, including the caller. Linux respects affinity and available parallelism. |
+| Encoder and decoder weights | Choose independently in `loader.rs`. Stored format widens f16. Expanding to f32 also bypasses q5_0 activation quantization and can change the result. |
+| Cross-attention cache | `kernels/key_values/audio.rs` defaults to f32. Bf16 rounds keys and values even on scalar kernels, where they still occupy f32 storage. |

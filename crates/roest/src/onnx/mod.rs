@@ -96,3 +96,22 @@ impl Budget {
         Ok(())
     }
 }
+
+#[cfg(test)]
+pub(crate) fn low_byte(value: u64) -> u8 {
+    value.to_le_bytes()[0]
+}
+
+#[cfg(test)]
+pub(crate) fn field(number: u64, content: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for mut value in [number << 3 | 2, content.len() as u64] {
+        while value > 127 {
+            bytes.push(low_byte(value) | 0x80);
+            value /= 128;
+        }
+        bytes.push(low_byte(value));
+    }
+    bytes.extend(content);
+    bytes
+}

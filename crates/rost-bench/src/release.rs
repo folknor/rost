@@ -1,6 +1,7 @@
 //! What has to agree before a release and that no compiler checks: the workflows, the versions in the
-//! manifests and those in the readmes. It is here because this crate is never published and always has
-//! the repository around it. Cargo itself checks the packages when it builds them.
+//! manifests and those in the readmes, and the values in the lists of tunables. It is here because this
+//! crate is never published and always has the repository around it. Cargo itself checks the packages
+//! when it builds them.
 
 use std::path::{Path, PathBuf};
 
@@ -195,6 +196,72 @@ fn each_library_feature_has_a_module_and_a_readme_row() {
             readme.contains(&format!("| `{feature}` |")),
             "{feature} in README"
         );
+    }
+}
+
+fn without_spaces(text: &str) -> String {
+    text.split_whitespace().collect()
+}
+
+/// The value of the constant `name` as `source` writes it, without white space. `A.b` is the field
+/// `b` in the value of `A`. `None` if there is no such constant, or more than one.
+fn declared(source: &str, name: &str) -> Option<String> {
+    let (constant, field) = match name.split_once('.') {
+        Some((constant, field)) => (constant, Some(field)),
+        None => (name, None),
+    };
+    let code: Vec<_> = source
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with("//"))
+        .collect();
+    let code = code.join("\n");
+    let marker = format!("const {constant}:");
+    let (_, declaration) = code.split_once(&marker)?;
+    if declaration.contains(&marker) {
+        return None;
+    }
+    // The type comes first, and an array's has a semicolon of its own.
+    let (_, value) = declaration.split_once('=')?;
+    let (value, _) = value.split_once(';')?;
+    let value = match field {
+        Some(field) => value
+            .lines()
+            .find_map(|line| line.strip_prefix(field)?.strip_prefix(':'))?
+            .trim_end_matches(','),
+        None => value,
+    };
+    Some(without_spaces(value))
+}
+
+/// Whether a constant is missing from the lists, only a reader can tell.
+#[test]
+fn the_lists_of_tunables_have_the_values_in_the_code() {
+    for document in ["reference/tunables.md", "reference/whisper-tunables.md"] {
+        let text = read(document);
+        let rows: Vec<_> = text
+            .lines()
+            .skip_while(|line| !line.starts_with("| Constant |"))
+            .skip(2)
+            .take_while(|line| line.starts_with('|'))
+            .collect();
+        assert!(!rows.is_empty(), "{document} has no table of constants");
+        for row in rows {
+            let cells: Vec<_> = row
+                .trim_matches('|')
+                .split('|')
+                .map(|cell| cell.trim().trim_matches('`'))
+                .collect();
+            let [name, value, source, _] = cells[..] else {
+                panic!("{document}: not four cells: {row}");
+            };
+            let found = declared(&read(format!("crates/{source}")), name);
+            assert_eq!(
+                found,
+                Some(without_spaces(value)),
+                "{document}: {name} in {source}"
+            );
+        }
     }
 }
 

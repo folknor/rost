@@ -347,18 +347,7 @@ impl<'a> Attribute<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn field(number: u8, content: &[u8]) -> Vec<u8> {
-        let mut bytes = vec![number << 3 | 2];
-        let mut len = content.len();
-        while len > 127 {
-            bytes.push(u8::try_from(len % 128).expect("small") | 0x80);
-            len /= 128;
-        }
-        bytes.push(u8::try_from(len).expect("small"));
-        bytes.extend(content);
-        bytes
-    }
+    use crate::onnx::field;
 
     #[test]
     fn unknown_fields_are_skipped_only_with_legal_numbers() {

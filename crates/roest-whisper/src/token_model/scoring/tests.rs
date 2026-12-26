@@ -3,14 +3,12 @@ use crate::kernels::{Compute, Epilogue, Linear, Rows};
 use crate::token_model::Window;
 use crate::vocab::{SpecialTokens, Vocab};
 use crate::{ContextLength, Frames, Positions};
-use std::num::NonZeroUsize;
 
 #[test]
 fn tiles_match_raw_probabilities_and_ties_including_mixed_draws() {
     for isa in Isa::all().filter(|isa| matches!(isa, Isa::Vector(_))) {
         for threads in [1, 6] {
-            let compute =
-                Compute::new(isa, NonZeroUsize::new(threads).expect("threads")).expect("pool");
+            let compute = crate::kernels::tests::compute(isa, threads);
             for size in [51864, 51865, 51866] {
                 compare(&compute, size);
             }

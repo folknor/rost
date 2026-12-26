@@ -472,6 +472,23 @@ impl Drop for Pool {
 mod tests {
     use super::*;
 
+    fn wait_until(ready: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready() {
+            assert!(Instant::now() < deadline, "pool failed to make progress");
+            thread::yield_now();
+        }
+    }
+
+    // Each instance is used for one round only.
+    fn barrier(parties: usize) -> impl Fn() + Sync {
+        let arrived = AtomicUsize::new(0);
+        move || {
+            arrived.fetch_add(1, Ordering::AcqRel);
+            wait_until(|| arrived.load(Ordering::Acquire) == parties);
+        }
+    }
+
     fn pool(threads: usize) -> Pool {
         Pool::new(NonZeroUsize::new(threads).expect("not zero")).expect("threads start")
     }
@@ -525,12 +542,10 @@ mod tests {
             check(&pool, 100);
             // Wait until all three workers sleep, then see that each of them takes part again:
             // the tasks below only end once four threads are in one.
-            while pool.shared.sleepers.load(Ordering::SeqCst) < 3 {
-                thread::yield_now();
-            }
-            let barrier = std::sync::Barrier::new(4);
+            wait_until(|| pool.shared.sleepers.load(Ordering::SeqCst) == 3);
+            let barrier = barrier(4);
             pool.run(4, &|_| {
-                barrier.wait();
+                barrier();
             });
         }
     }
@@ -551,23 +566,29 @@ mod tests {
     }
 
     #[test]
-    fn a_caller_waits_for_a_slow_worker_and_keeps_its_own_wakeups() {
+    fn a_caller_waits_for_a_worker_to_leave_and_keeps_its_own_wakeups() {
         let pool = pool(2);
         let caller = thread::current().id();
         let done = AtomicBool::new(false);
-        let barrier = std::sync::Barrier::new(2);
+        let barrier = barrier(2);
         thread::current().unpark();
         pool.run(2, &|_| {
-            barrier.wait();
+            barrier();
             if thread::current().id() != caller {
+                // Keep the worker inside until the caller starts waiting for it, and then past
+                // the time it spins. If it is slower than this, the test only checks less.
+                wait_until(|| !pool.shared.word(Ordering::Acquire).is_open());
                 thread::sleep(Duration::from_millis(20));
                 done.store(true, Ordering::Relaxed);
             }
         });
         assert!(done.load(Ordering::Relaxed));
+        // Returns at once unless the wakeup from before the loop is gone. Only then does it take
+        // the whole limit, which is far longer than a busy machine delays a thread.
+        let limit = Duration::from_secs(10);
         let before = Instant::now();
-        thread::park_timeout(Duration::from_secs(5));
-        assert!(before.elapsed() < Duration::from_secs(4));
+        thread::park_timeout(limit);
+        assert!(before.elapsed() < limit, "the pool took the wakeup");
     }
 
     #[test]
@@ -580,10 +601,10 @@ mod tests {
         }
         let pool = pool(4);
         for _ in 0..50 {
-            let barrier = std::sync::Barrier::new(4);
+            let barrier = barrier(4);
             let result = catch_unwind(AssertUnwindSafe(|| {
                 pool.run(4, &|_| {
-                    barrier.wait();
+                    barrier();
                     std::panic::panic_any(Bomb);
                 });
             }));
@@ -598,17 +619,15 @@ mod tests {
     fn the_callers_panic_wins_even_when_the_worker_panics_first() {
         let pool = pool(2);
         let caller = thread::current().id();
-        let barrier = std::sync::Barrier::new(2);
+        let barrier = barrier(2);
         let result = catch_unwind(AssertUnwindSafe(|| {
             pool.run(2, &|_| {
-                barrier.wait();
+                barrier();
                 if thread::current().id() != caller {
                     panic!("worker");
                 }
                 // The worker records its panic before leaving the loop.
-                while pool.shared.word(Ordering::Acquire).inside() != 0 {
-                    thread::yield_now();
-                }
+                wait_until(|| pool.shared.word(Ordering::Acquire).inside() == 0);
                 panic!("caller");
             });
         }));
@@ -621,11 +640,11 @@ mod tests {
     fn region_owners_run_each_others_loops_inline() {
         let a = pool(2);
         let b = pool(2);
-        let ready = std::sync::Barrier::new(2);
+        let ready = barrier(2);
         let run = |outer: &Pool, inner: &Pool| {
             outer.region(|| {
                 let here = thread::current().id();
-                ready.wait();
+                ready();
                 inner.region(|| {
                     let mut data = [0; 2];
                     inner.for_each_chunk(&mut data, 1, &|i, chunk| {

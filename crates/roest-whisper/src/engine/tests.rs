@@ -602,17 +602,15 @@ fn a_clip_remembers_the_last_completed_preview_of_one_start_and_engine() {
         assert_eq!(words(&first, 0), kept);
     }
     let short = prepare(&first, AudioContext::Fixed(20.try_into().expect("length")));
-    let mut stops = 0;
-    loop {
-        let asked = Cell::new(0);
-        let stop = || asked.replace(asked.get() + 1) == stops;
-        if let Ok(report) = first.preview(&clip, all.clone(), &short, Cancel::when(&stop)) {
+    crate::reference::stop_everywhere(|cancel| {
+        let result = first.preview(&clip, all.clone(), &short, cancel);
+        if let Ok(report) = &result {
             assert!(report.windows.len() > 1);
-            break;
+            return Ok(());
         }
         assert_eq!(words(&first, 0), kept);
-        stops += 1;
-    }
+        result.map(drop)
+    });
 
     // A preview from elsewhere takes their place.
     first
@@ -647,18 +645,15 @@ fn the_caller_can_stop_it_at_any_point() {
     let fresh = resume();
     assert!(!fresh.windows.is_empty());
     let options = engine.prepare_options(options(fixed())).expect("options");
-    let mut stops = 0;
-    loop {
-        let asked = Cell::new(0);
-        let stop = || asked.replace(asked.get() + 1) == stops;
-        match engine.transcribe(&samples, &options, Cancel::when(&stop)) {
-            Ok(_) => break,
-            Err(error) => assert!(matches!(error, Error::Cancelled)),
+    let stops = crate::reference::stop_everywhere(|cancel| {
+        let result = engine.transcribe(&samples, &options, cancel);
+        if result.is_ok() {
+            return Ok(());
         }
         assert!(engine.spare.try_lock().expect("unlocked").is_some());
-        assert_eq!(resume(), fresh, "after cancellation at check {stops}");
-        stops += 1;
-    }
+        assert_eq!(resume(), fresh, "after cancellation");
+        result.map(drop)
+    });
     // Three windows with at least two layers each.
     assert!(stops > 6, "{stops}");
 }

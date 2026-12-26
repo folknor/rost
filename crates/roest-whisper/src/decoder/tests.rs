@@ -2,7 +2,6 @@ use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use super::*;
-use crate::error::Error;
 use crate::reference::{
     self, AUDIO_CONTEXT, STATE, TEXT_CONTEXT, TestWeights, Tiny, VOCAB, bits, compute,
 };
@@ -499,27 +498,12 @@ fn storage_that_was_used_changes_nothing() {
     }
 }
 
-/// Calls `task` with a [`Cancel`] that stops at the first question, then one that stops at the
-/// second, and so on until it gets through. Returns how often it was stopped.
-fn stop_everywhere(mut task: impl FnMut(Cancel<'_>) -> Result<()>) -> usize {
-    let mut stops = 0;
-    loop {
-        let asked = Cell::new(0);
-        let stop = || asked.replace(asked.get() + 1) == stops;
-        match task(Cancel::when(&stop)) {
-            Ok(()) => return stops,
-            Err(error) => assert!(matches!(error, Error::Cancelled)),
-        }
-        stops += 1;
-    }
-}
-
 #[test]
 fn after_a_cancel_only_a_new_prompt_works() {
     let compute = compute(2);
     let tiny = Tiny::new(&compute, TestWeights::F32);
     let audio = audio(6, 27);
-    let made = stop_everywhere(|cancel| {
+    let made = reference::stop_everywhere(|cancel| {
         let mut slot = Storage::default();
         Decoder::new(&tiny.decoder, &compute, &mut slot, &audio, 2, F32, cancel).map(drop)
     });
@@ -529,7 +513,7 @@ fn after_a_cancel_only_a_new_prompt_works() {
     let mut decoder = with_storage(&tiny, &compute, &mut slot, &audio, 3);
     let expected = scores(&mut decoder);
     for prompt in [true, false] {
-        let stops = stop_everywhere(|cancel| {
+        let stops = reference::stop_everywhere(|cancel| {
             assert_eq!(scores(&mut decoder), expected);
             let result = if prompt {
                 decoder.prefill(&[9, 9], &[1], cancel)

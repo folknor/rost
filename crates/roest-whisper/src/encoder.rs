@@ -172,8 +172,6 @@ fn between_zeros(buffer: &mut Vec<f32>, count: usize, width: usize) -> &mut [f32
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
-
     use super::*;
     use crate::kernels::{Isa, tests as kernels};
     use crate::reference::{self, AUDIO_CONTEXT, BINS, STATE, TestWeights, Tiny, compute};
@@ -357,11 +355,7 @@ mod tests {
         let mut state = EncoderState::default();
         encoded(&tiny, &compute, 0, 6, &mut state);
         let expected = reference::bits(&state.rows);
-        let mut stops = 0;
-        loop {
-            let asked = Cell::new(0);
-            let stop = || asked.replace(asked.get() + 1) == stops;
-            let cancel = Cancel::when(&stop);
+        let stops = reference::stop_everywhere(|cancel| {
             let result = encode(
                 &tiny.encoder,
                 &compute,
@@ -371,14 +365,13 @@ mod tests {
                 cancel,
             );
             if result.is_ok() {
-                break;
+                return Ok(());
             }
-            assert!(matches!(result, Err(Error::Cancelled)));
             assert_eq!(state.length, None);
             encoded(&tiny, &compute, 0, 6, &mut state);
             assert_eq!(reference::bits(&state.rows), expected);
-            stops += 1;
-        }
+            result
+        });
         assert!(stops >= tiny.encoder.layers.len());
     }
 

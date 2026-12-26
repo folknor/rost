@@ -2,11 +2,31 @@
 //! plainly as possible, in `f64`, without caches or batches. It unpacks its
 //! own weights and builds its own input rows, so that a fault in the engine's cannot hide in both.
 
+use crate::cancel::Cancel;
+use crate::error::{Error, Result};
 use crate::kernels::{Compute, Isa, LayerNorm, Linear, Q5_0_BLOCK, Q5_0_BLOCK_BYTES};
 use crate::model::{
     AudioProjection, CrossAttention, DecoderLayer, DecoderWeights, EncoderLayer, EncoderWeights,
     FeedForward, SelfAttention,
 };
+
+/// Calls `task` with a [`Cancel`] that stops at the first question, then one that stops at the
+/// second, and so on until it gets through. Returns how often it was stopped.
+pub(crate) fn stop_everywhere(mut task: impl FnMut(Cancel<'_>) -> Result<()>) -> usize {
+    use std::cell::Cell;
+
+    // Leave room for multi-window tests, but bound retries if cancellation never clears.
+    for stops in 0..4096 {
+        let asked = Cell::new(0);
+        let stop = || asked.replace(asked.get() + 1) == stops;
+        match task(Cancel::when(&stop)) {
+            Ok(()) => return stops,
+            Err(Error::Cancelled) => (),
+            Err(error) => panic!("unexpected error at check {stops}: {error}"),
+        }
+    }
+    panic!("still cancelling after 4096 attempts");
+}
 
 pub const BINS: usize = 32;
 pub const STATE: usize = 64;

@@ -288,7 +288,10 @@ fn a_feeder_that_fails_never_leaves_the_reader_waiting() {
             .expect_err("no thread");
         assert!(error.to_string().contains("feeding"), "{error}");
         assert!(error.to_string().contains("no threads left"), "{error}");
-        assert!(updates.recv().is_none());
+        assert!(matches!(
+            updates.recv_timeout(Duration::from_secs(5)),
+            Err(RecvTimeoutError::Disconnected)
+        ));
     }
     // Speech is under way, so the reader has a dictation to wait for.
     let (driver, updates) = driver(speech(), |job| job.failed());

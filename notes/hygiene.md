@@ -26,24 +26,6 @@ holding a lock across an await. Nothing there catches `expect`, `.ok()` on a sen
 arithmetic, printing in the libraries, or text in a `Debug`. The text rules match selected spellings, so aliases, `super` paths
 and new files can pass.
 
-# One value, more than one owner
-
-## HYG-004 - Nobody can list the tunables
-
-All scopes. `reference/tunables.md` and `reference/whisper-tunables.md` are the index, but leave out:
-
-- Engine: kernel tile and block sizes, weight, cache and instruction choices, retry stream, search order, most recovery
-  settings, loader limits, the spin batch of 32.
-- Live: feed chunk and waiting, capture queue.
-- Listening: server discovery and version, every sound server limit and buffer, first-audio and idle limits, reopen wait, sample headroom,
-  attempt and fault limits, quiet margin, clip grouping, warm-up.
-- Program: diagnostic window, probe cutoffs, synthetic probe, playback limits, fallback screen width.
-- Bench: anything beyond `bench.toml`. Experiments in `B/cli.rs`, `B/score/run.rs` and `B/windows.rs` have no list.
-
-The kernel schedule, the loader's budget, the microphone retry, the preview constants and the log and dump queues have since been added. Separate format facts, resource limits and quality choices.
-*Hold it with* a test that compares names and values in the tables to the code, or generates them. No check can tell whether a new literal is a
-policy or a rationale still holds.
-
 # Policies made up at each site
 
 ## HYG-037 - A bad sample means something different at each stage
@@ -115,14 +97,3 @@ Nobody logs them today: ordinary logs have counts and lengths only, and `WindowR
 Redact `Debug` and log allowed fields. *Hold it with* a marker text through success, failure and cancel, searched for in all output.
 
 # Tests, benchmark and shipping
-
-## HYG-063 - Tests that depend on time, luck or the desk
-
-Threads, live, search. The program's tests are done. What remains: pool tests in `W/pool.rs` wait without a limit or judge by milliseconds, cancel sweeps such as
-`a_cancelled_window_is_no_window` in `W/encoder.rs` loop until success, and the tests of the live driver and the search have not been looked through. Use barriers and bounded waits.
-brokkr already stops a test after 20 s.
-
-## HYG-064 - Test helpers copied, and an oracle that shares code
-
-Encoder, decoder step, files. What remains: `W/beams.rs` and `W/token_model/scoring/tests.rs` build their own `Compute`, protobuf `field` writers stand in both `R/onnx/graph.rs` and
-`R/vad/file.rs`, and nobody has checked whether synthetic scores are repeated.

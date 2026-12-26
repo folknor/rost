@@ -319,10 +319,8 @@ impl<'a> Branches<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroUsize;
-
     use super::*;
-    use crate::kernels::Isa;
+    use crate::reference::compute;
 
     const LAYERS: usize = 2;
 
@@ -336,7 +334,7 @@ mod tests {
 
     impl Checked {
         fn new(max_beams: usize, prompt: &[u8]) -> Self {
-            let compute = Compute::new(Isa::detect(), NonZeroUsize::MIN).expect("no threads");
+            let compute = compute(1);
             let mut cache = compute.beam_cache(
                 max_beams,
                 LAYERS,

@@ -46,27 +46,10 @@ fn blank(name: &str, tensor: &Tensor<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::onnx::Model;
+    use crate::onnx::{Model, field, low_byte};
     use crate::vad::FRAME_SAMPLES;
     use crate::vad::network::State;
     use crate::vad::silero::FileFingerprint;
-
-    fn low_byte(value: u64) -> u8 {
-        value.to_le_bytes()[0]
-    }
-
-    fn field(number: u64, content: &[u8]) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        for mut value in [number << 3 | 2, content.len() as u64] {
-            while value > 127 {
-                bytes.push(low_byte(value) | 0x80);
-                value /= 128;
-            }
-            bytes.push(low_byte(value));
-        }
-        bytes.extend(content);
-        bytes
-    }
 
     /// Only as much of a graph as the reader looks at: the weights, and one node that stands for
     /// how they are used.
