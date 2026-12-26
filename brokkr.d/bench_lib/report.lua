@@ -71,7 +71,8 @@ function M.decode(stdout, family, older)
     if report.mode ~= nil then
         local modes = { ["isolated-kernel"] = true, ["fixed-context-beam-rows"] = true,
             ["fixed-context"] = true, ["fixed-context-fresh-state"] = true,
-            ["whole-previews"] = true, ["whole-finals"] = true, ["one-wake-word"] = true }
+            ["whole-previews"] = true, ["whole-finals"] = true, ["one-wake-word"] = true,
+            ["speech-detector"] = true }
         if not modes[report.mode] then fail("invalid measurement mode") end
         record.mode = report.mode
         if type(report.rustflags) ~= "string" then fail("invalid compiler flags") end

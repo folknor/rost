@@ -3,6 +3,7 @@ return {
     versions = {
         kernel = 2,
         speech = 3,
+        vad = 1,
         wake = 1,
     },
     encode = {
@@ -84,6 +85,16 @@ return {
         threads_requested = true,
         threads_used = false,
         work = false,
+    },
+    vad = {
+        best_pass_us = true,
+        count = true,
+        frames = true,
+        load_us = true,
+        output = true,
+        report_schema = true,
+        samples = true,
+        vad_us = true,
     },
     wake = {
         embeddings = true,
