@@ -6,7 +6,7 @@ use std::ops::{Deref, DerefMut};
 use std::thread::LocalKey;
 
 use super::gemm::{Blocks, InputBlock};
-use super::matrix::{Group, MatrixError};
+use super::matrix::{Group, GroupPair, MatrixError};
 use super::simd::LANES;
 
 /// Values side by side in a panel, of weights or of positions. Two vectors of floats, which are a
@@ -201,6 +201,16 @@ impl Scratch for InputBlock {
     }
 }
 
+impl Scratch for GroupPair {
+    #[cfg(test)]
+    fn stale(i: usize) -> Self {
+        Self {
+            scales: std::array::from_fn(|side| Group::stale(i + side).scales),
+            weights: [[[23; _]; _]; _],
+        }
+    }
+}
+
 impl Scratch for Group {
     #[cfg(test)]
     fn stale(i: usize) -> Self {
@@ -231,6 +241,7 @@ pub(crate) fn unwritten<T: Scratch>(values: &mut [T]) -> &mut [T] {
 thread_local! {
     static LINES: Free<Line> = const { RefCell::new(Vec::new()) };
     static INPUTS: Free<InputBlock> = const { RefCell::new(Vec::new()) };
+    static PAIRS: Free<GroupPair> = const { RefCell::new(Vec::new()) };
     static GROUPS: Free<Group> = const { RefCell::new(Vec::new()) };
 }
 
@@ -263,6 +274,11 @@ pub fn with_floats<R>(len: usize, task: impl FnOnce(&mut [f32]) -> R) -> R {
 /// The same for quantized activations.
 pub fn with_inputs<R>(len: Blocks, task: impl FnOnce(&mut [InputBlock]) -> R) -> R {
     reuse(&INPUTS, len.count(), task)
+}
+
+/// Paired groups for encoder strips.
+pub fn with_pairs<R>(len: usize, task: impl FnOnce(&mut [GroupPair]) -> R) -> R {
+    reuse(&PAIRS, len, task)
 }
 
 /// The same for unpacked weights.

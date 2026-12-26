@@ -354,28 +354,71 @@ fn integers(
     input: BlockRows<'_>,
     sums: &mut [[f32; GROUP]],
 ) {
-    let blocks_per_row = input.per_row.count();
-    let count = input.data.len() / blocks_per_row;
-    let panels = weights.len() / blocks_per_row;
-    // Keeping the model packed saves a third of the weight traffic and space.
-    // Unlike unpacking for each block of a few rows, this costs one unpack for each band.
-    buffer::with_groups(panels * schedule.encoder_blocks, |scratch| {
-        for k in (0..blocks_per_row).step_by(schedule.encoder_blocks) {
-            let depth = schedule.encoder_blocks.min(blocks_per_row - k);
-            let groups = &mut scratch[..panels * depth];
-            for (w, g) in weights
-                .chunks_exact(blocks_per_row)
-                .zip(groups.chunks_exact_mut(depth))
+    let panels = weights.len() / input.per_row.count();
+    // On AVX2 share each activation broadcast across two groups. An odd
+    // panel count occurs only in a partial strip. Keep the single-group
+    // kernel there and on AVX, where each byte dot takes two halves.
+    if matches!(isa, VectorIsa::Avx2(_)) && panels.is_multiple_of(2) {
+        buffer::with_pairs(panels / 2 * schedule.encoder_blocks, |scratch| {
+            integer_panels::<2, _>(
+                schedule,
+                weights,
+                input,
+                sums,
+                scratch,
+                |[a, b], dst| micro::unpack_pair(isa, a, b, dst),
+                |start, x, groups, [a, b]| micro::paired(isa, start, x, groups, a, b),
+            );
+        });
+    } else {
+        buffer::with_groups(panels * schedule.encoder_blocks, |scratch| {
+            integer_panels::<1, _>(
+                schedule,
+                weights,
+                input,
+                sums,
+                scratch,
+                |[w], dst| micro::unpack(isa, w, dst),
+                |start, x, groups, [y]| micro::integer_products(isa, start, x, groups, y),
+            );
+        });
+    }
+}
+
+/// A scratch element covers one K block in N adjacent panels. Keep sums
+/// panel-major for the same gather regardless of the tile shape.
+fn integer_panels<const N: usize, G>(
+    schedule: &Schedule,
+    weights: &[Packed],
+    input: BlockRows<'_>,
+    sums: &mut [[f32; GROUP]],
+    scratch: &mut [G],
+    unpack: impl Fn([&[Packed]; N], &mut [G]),
+    multiply: impl Fn(bool, BlockRows<'_>, &[G], [&mut [[f32; GROUP]]; N]),
+) {
+    let blocks = input.per_row.count();
+    let count = input.data.len() / blocks;
+    let sets = weights.len() / (N * blocks);
+    for k in (0..blocks).step_by(schedule.encoder_blocks) {
+        let depth = schedule.encoder_blocks.min(blocks - k);
+        let groups = &mut scratch[..sets * depth];
+        for (w, dst) in weights
+            .chunks_exact(N * blocks)
+            .zip(groups.chunks_exact_mut(depth))
+        {
+            unpack(std::array::from_fn(|p| &w[p * blocks + k..][..depth]), dst);
+        }
+        for i in (0..count).step_by(schedule.encoder_rows) {
+            let n = schedule.encoder_rows.min(count - i);
+            let x = input.starting_at(i, Blocks(k));
+            for (g, y) in groups
+                .chunks_exact(depth)
+                .zip(sums.chunks_exact_mut(N * count))
             {
-                micro::unpack(isa, &w[k..][..depth], g);
-            }
-            for i in (0..count).step_by(schedule.encoder_rows) {
-                let n = schedule.encoder_rows.min(count - i);
-                let x = input.starting_at(i, Blocks(k));
-                for (g, y) in groups.chunks_exact(depth).zip(sums.chunks_exact_mut(count)) {
-                    micro::integer_products(isa, k == 0, x, g, &mut y[i..][..n]);
-                }
+                let mut panels = y.chunks_exact_mut(count);
+                let rows = std::array::from_fn(|_| &mut panels.next().expect("N panels")[i..][..n]);
+                multiply(k == 0, x, g, rows);
             }
         }
-    });
+    }
 }

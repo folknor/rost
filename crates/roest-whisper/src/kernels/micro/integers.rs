@@ -1,4 +1,5 @@
 use super::*;
+use crate::kernels::matrix::GroupPair;
 use crate::kernels::q5_0::{QUAD, activation_scales};
 
 use super::math::size_of;
@@ -213,4 +214,92 @@ pub(super) fn quantize_body<S: Simd>(s: S, row: &[f32], out: &mut [InputBlock]) 
         // q5_0 checks the bounds of both narrow sums, including this correction.
         out.correction = correction;
     }
+}
+
+entry! {
+    /// Interleave adjacent output groups directly in the order that paired reads them.
+    unpack_pair => unpack_pair_body(left: &[Packed], right: &[Packed], dst: &mut [GroupPair])
+}
+
+#[inline(always)]
+fn unpack_pair_body<S: Simd>(s: S, left: &[Packed], right: &[Packed], dst: &mut [GroupPair]) {
+    for ((a, b), out) in left.iter().zip(right).zip(dst) {
+        for (side, p) in [a, b].into_iter().enumerate() {
+            s.store(s.load_f16_scales(&p.scales), &mut out.scales[side]);
+            quads(
+                s,
+                p,
+                #[inline(always)]
+                |q, x| {
+                    s.store_bytes(x, &mut out.weights[q][side]);
+                },
+            );
+        }
+    }
+}
+
+entry! {
+    /// Two positions by two groups. Broadcast each input quad once for both groups.
+    paired => paired_body(start: bool, inputs: BlockRows<'_>, groups: &[GroupPair], a: &mut [[f32; GROUP]], b: &mut [[f32; GROUP]])
+}
+
+#[inline(always)]
+fn paired_body<S: Simd>(
+    s: S,
+    start: bool,
+    inputs: BlockRows<'_>,
+    groups: &[GroupPair],
+    a: &mut [[f32; GROUP]],
+    b: &mut [[f32; GROUP]],
+) {
+    // With all eight quads visible LLVM spills the operands of the dots
+    // to the stack. Hide the loop count once per panel, leaving two quads
+    // together. See reference/performance.md for the cost on Zen 3.
+    const PAIRS: usize = BLOCK / QUAD / 2;
+    let pairs = std::hint::black_box(PAIRS);
+    assert!(pairs <= PAIRS);
+    assert_eq!(a.len(), b.len());
+    in_tiles!(a, 2, [1 2], |T, first, rest| {
+        let left = rest.first_chunk_mut::<T>().expect("a sum for each input");
+        let right = b[first..].first_chunk_mut::<T>().expect("a sum for each input");
+        let mut input = [inputs.row_start(first); T];
+        let mut low = [s.splat(0.0); T];
+        let mut high = low;
+        for t in 0..T {
+            input[t] = &inputs.row_start(first + t)[..groups.len()];
+            if !start {
+                low[t] = s.load(&left[t]);
+                high[t] = s.load(&right[t]);
+            }
+        }
+        for (k, group) in groups.iter().enumerate() {
+            let mut lo = [s.integers(0); T];
+            for t in 0..T {
+                lo[t] = s.integers(input[t][k].correction);
+            }
+            let mut hi = lo;
+            for j in 0..pairs {
+                for q in [2 * j, 2 * j + 1] {
+                    let w = s.bytes(&group.weights[q][0]);
+                    let h = s.bytes(&group.weights[q][1]);
+                    for t in 0..T {
+                        let x = s.repeat(input[t][k].values[q]);
+                        lo[t] = s.add_16(lo[t], s.dot_pairs(w, x));
+                        hi[t] = s.add_16(hi[t], s.dot_pairs(h, x));
+                    }
+                }
+            }
+            for t in 0..T {
+                let scale = s.splat(input[t][k].scale);
+                let l = s.mul(s.load(&group.scales[0]), scale);
+                let r = s.mul(s.load(&group.scales[1]), scale);
+                low[t] = s.mul_add(s.to_floats(s.widen(lo[t])), l, low[t]);
+                high[t] = s.mul_add(s.to_floats(s.widen(hi[t])), r, high[t]);
+            }
+        }
+        for t in 0..T {
+            s.store(low[t], &mut left[t]);
+            s.store(high[t], &mut right[t]);
+        }
+    });
 }

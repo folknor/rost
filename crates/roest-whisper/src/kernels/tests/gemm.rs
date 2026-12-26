@@ -308,6 +308,27 @@ fn every_kernel_quantizes_activations_alike() {
     }
 }
 
+#[test]
+fn partial_encoder_strips_match_the_decoder_across_group_pairs() {
+    // Cross a K cut and finish with an unpaired position. The last strip
+    // has one to four groups and its last group can be partially filled.
+    let cols = (Schedule::SMALL.encoder_blocks + 1) * Q5_0_BLOCK;
+    let data = noise(3 * cols, 31);
+    let input = Rows::dense(&data, cols);
+    for isa in vectors() {
+        let team = finely_cut(isa, 2);
+        for tail in 1..=Q5_0_BLOCK {
+            let rows = Q5_0_BLOCK + tail;
+            let layer = quantized(&team, rows, cols);
+            let mut expected = vec![0.0; 3 * rows];
+            let mut got = expected.clone();
+            team.linear(&layer, input, &mut expected, Epilogue::Store);
+            team.window_linear(&layer, input, &mut got, Epilogue::Store);
+            assert_eq!(bits(&got), bits(&expected), "{isa:?}, tail {tail}");
+        }
+    }
+}
+
 /// Contrast the two executors directly, including the tails of position,
 /// weight and K tiles and the overlapping stride of the second convolution.
 #[test]

@@ -23,7 +23,9 @@ pub(super) use finish::{finish, gelu_blocks};
 pub(super) use floats::{
     FLOAT_INPUTS, Panel, Unit, float_products, float_tile, float_tiles, score_tiles,
 };
-pub(super) use integers::{PACKED_INPUTS, integer_products, packed_products, quantize, unpack};
+pub(super) use integers::{
+    PACKED_INPUTS, integer_products, packed_products, paired, quantize, unpack, unpack_pair,
+};
 #[cfg(any(test, feature = "bench"))]
 pub(super) use math::gelu;
 pub(super) use math::{

@@ -105,7 +105,20 @@ pub(super) struct Group {
     pub weights: [[u8; QUAD * GROUP]; BLOCK / QUAD],
 }
 
+/// Two adjacent groups with each quad together for a shared activation broadcast.
+#[derive(Clone, Default)]
+#[repr(C, align(64))]
+pub(super) struct GroupPair {
+    pub scales: [[f32; GROUP]; 2],
+    pub weights: [[[u8; QUAD * GROUP]; 2]; BLOCK / QUAD],
+}
+
+const _: () = assert!(size_of::<GroupPair>() == 2 * size_of::<Group>());
+
 /// Eight file blocks, transposed without expanding even the binary16 scales.
+/// Keep even the AVX2 encoder packed. Resident groups cost 64% more space
+/// for only 2 to 4% less encoder time on a 5900X with medium. Expanding
+/// to f32 roughly doubled feed-forward time (reference/performance.md).
 /// Alignment above 16 would pad each 176-byte group back to 192 bytes.
 #[derive(Clone, Debug, Default)]
 #[repr(C, align(16))]
