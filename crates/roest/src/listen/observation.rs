@@ -1,4 +1,4 @@
-use super::{DictationId, Dropped, Error, Kept, Role, Score};
+use super::{DictationId, Dropped, Error, Kept, Role, Score, SubmitWord};
 use crate::Probability;
 use crate::audio::StreamPosition;
 use crate::vad::FrameError;
@@ -62,6 +62,12 @@ pub enum Observation<'a> {
     /// No pause was available so the cut may go through a word.
     ForcedCut {
         id: DictationId,
+    },
+    /// Right before the [`Self::RecordingEnded`] of a recording that a submit
+    /// word ended.
+    SubmitWord {
+        id: DictationId,
+        word: SubmitWord,
     },
     RecordingEnded {
         id: DictationId,

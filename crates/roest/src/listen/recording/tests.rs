@@ -131,6 +131,116 @@ fn the_submit_word_can_be_all_there_is() {
     assert_eq!(left_of(&[(QUIET, 5), (SPEECH, 30)]), Some(5));
 }
 
+/// The end of a recording by a submit word, with a scripted check, and the
+/// audio checked, from the quiet before what may go.
+fn submitted(
+    recording: &mut Recording,
+    tail: &[f32],
+    verdict: Result<(), WordKept>,
+) -> (SubmitWord, Option<(Vec<f32>, usize)>) {
+    let submit = Heard {
+        submit: true,
+        ..Heard::default()
+    };
+    let mut checked = None;
+    let outcome = recording.command(submit, tail, |said| {
+        checked = Some((said.audio.clone(), said.start));
+        verdict
+    });
+    let word = recording.submit_word().expect("submitted");
+    let removed = matches!(word, SubmitWord::Removed { .. });
+    assert_eq!(outcome, Some(Ok(Kept::SubmitWord { removed })));
+    (word, checked)
+}
+
+#[test]
+fn the_same_scores_lose_a_lone_word_and_keep_a_dictated_one() {
+    // With the pause in one piece, and with a cut in the middle of it. The run
+    // is all that was said, or follows something.
+    let early = vec![SPEECH; 40];
+    let later = [vec![SPEECH; 50], vec![QUIET; 10], vec![SPEECH; 30]].concat();
+    let mut across = vec![SPEECH; PIECE_FRAMES + 10];
+    across[PIECE_FRAMES - 30..PIECE_FRAMES - 20].fill(QUIET);
+    // Six quiet frames before it are heard too, if there are any. The first
+    // of them is on the other side of the cut.
+    for (scores, start, open, lead_in) in [
+        (early, 0, 0, 0),
+        (later, 60, 0, 6),
+        (across, PIECE_FRAMES - 20, PIECE_FRAMES - 25, 6),
+    ] {
+        let start = start * FRAME_SAMPLES;
+        let end = scores.len() * FRAME_SAMPLES + 7;
+        let tail = [scores.len() as f32; 7];
+        for verdict in [
+            Ok(()),
+            Err(WordKept::HeardWithoutBeginning),
+            Err(WordKept::CheckFailed),
+        ] {
+            let mut recording = recording();
+            feed(&mut recording, &scores);
+            assert_eq!(recording.boundary.open(), open * FRAME_SAMPLES);
+            let (word, checked) = submitted(&mut recording, &tail, verdict);
+            // The check hears all that would go, with the unfinished frame.
+            let (audio, said) = checked.expect("a check");
+            assert_eq!(said, lead_in * FRAME_SAMPLES);
+            let expected: Vec<_> = (start - said..end)
+                .map(|i| (i / FRAME_SAMPLES) as f32)
+                .collect();
+            assert!(audio == expected);
+            let left = recording.boundary.audio().len();
+            match verdict {
+                Ok(()) => {
+                    assert_eq!(word, SubmitWord::Removed { start, end });
+                    assert_eq!(left, start);
+                }
+                Err(why) => {
+                    assert_eq!(word, SubmitWord::Kept(why));
+                    assert_eq!(left, scores.len() * FRAME_SAMPLES);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_check_can_only_refuse_what_the_pauses_propose() {
+    for (scores, why) in [
+        (vec![SPEECH; 63], WordKept::NoPause),
+        (
+            [vec![SPEECH; 50], vec![QUIET; 9], vec![SPEECH; 30]].concat(),
+            WordKept::NoPause,
+        ),
+        // Heard long after it was said, or too soft for the VAD.
+        (
+            [vec![SPEECH; 20], vec![QUIET; 10]].concat(),
+            WordKept::NoSpeech,
+        ),
+        (vec![QUIET; 20], WordKept::NoSpeech),
+    ] {
+        let mut recording = recording();
+        feed(&mut recording, &scores);
+        let (word, checked) = submitted(&mut recording, &[], Ok(()));
+        assert_eq!(word, SubmitWord::Kept(why));
+        assert!(checked.is_none());
+        assert_eq!(
+            recording.boundary.audio().len(),
+            scores.len() * FRAME_SAMPLES
+        );
+    }
+
+    // Cancel wins, and nothing is checked.
+    let mut recording = recording();
+    feed(&mut recording, &[SPEECH; 30]);
+    let both = Heard {
+        submit: true,
+        cancel: true,
+        ..Heard::default()
+    };
+    let outcome = recording.command(both, &[], |_| panic!("checked"));
+    assert_eq!(outcome, Some(Err(Dropped::CancelWord)));
+    assert_eq!(recording.submit_word(), None);
+}
+
 #[test]
 fn a_pause_that_was_cut_in_two_still_counts() {
     let word_after = |pause: usize| {

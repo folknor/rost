@@ -14,11 +14,13 @@ const RECEPTIVE_FIELD: usize = 76;
 const FIRST_ROWS: usize = INITIAL_MEL_FRAMES_TO_SKIP + RECEPTIVE_FIELD;
 const _: () = assert!(INITIAL_MEL_FRAMES_TO_SKIP < FRAMES && FIRST_ROWS.is_multiple_of(FRAMES));
 
+#[derive(Clone)]
 pub(super) struct Encoder {
     layers: Vec<Layer>,
     first_hop: bool,
 }
 
+#[derive(Clone)]
 enum Layer {
     Conv(Convolution),
     Pool(Pool),
@@ -128,6 +130,7 @@ impl Encoder {
 
 /// A row holds all mel positions at one time, channels innermost.
 /// Zero padding on the mel axis makes each horizontal kernel contiguous.
+#[derive(Clone)]
 struct Convolution {
     bias: Vec<f32>,
     weights: Vec<f32>,
@@ -206,6 +209,7 @@ impl Convolution {
 }
 
 /// Halve the mel axis. Three of the five pools also halve time.
+#[derive(Clone)]
 struct Pool {
     channels: usize,
     pair: bool,

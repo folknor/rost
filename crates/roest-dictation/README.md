@@ -313,10 +313,15 @@ again until reset. This can leave submit or cancel unavailable.
 If two of the words use the same model, røst logs a warning. It does not start if submit and cancel do, since
 cancel wins and every dictation would be thrown away.
 
-Pause briefly, about a third of a second, before the submit word. røst then leaves it out of the text. Without
-a pause it cannot tell where the word begins. If everything since the last pause is longer than two seconds it
-types the word too. If it is shorter, røst takes all of it for the submit word and leaves it out, so always
-pause after something short.
+Pause briefly, about a third of a second, before the submit word. That helps røst leave it out of the text. røst
+listens again to what was said since the last pause, if that is at most about two seconds. It leaves all of that out
+only if it hears the submit word there, and no longer hears it without the beginning. If it does, something else may
+have been said first. Then, and whenever røst cannot tell, everything stays and the submit word may be typed too.
+
+That check can be wrong. Something very short right before the word, such as a "ja", can go with it. At worst about
+two seconds go, which can be a whole short dictation. So always pause after something short. It has only been tried
+on recordings of one person saying "Hey Jarvis". Long phrases, or words that sound like themselves without their
+beginning, may be typed more often. The log says what was left out, or why the word stays.
 
 ### End of speech
 

@@ -1,5 +1,7 @@
 use crate::audio::StreamPosition;
 use crate::listen::{Classification, Role, Roles, WordObservation, Words};
+#[cfg(feature = "live")]
+use crate::listen::{WordKept, recording::LastSaid};
 use crate::wake::{Detector, FrontEnd, Score, Word};
 
 /// Which words were newly heard in a chunk of audio.
@@ -38,6 +40,8 @@ impl WakeWords {
                 words: words.by_role().map(|_, word| word.map(Detector::new)),
                 classifications: Vec::new(),
                 pending_reset: false,
+                #[cfg(feature = "live")]
+                after_submit: None,
             },
             fed: StreamPosition::START,
         }
@@ -98,6 +102,10 @@ pub(super) struct Detectors {
     words: Roles<Option<Detector>>,
     classifications: Vec<Classification>,
     pending_reset: bool,
+    /// Samples of the last call after the embedding that the submit word was
+    /// heard in, if it was. The front end can have moved on or failed since.
+    #[cfg(feature = "live")]
+    after_submit: Option<usize>,
 }
 
 impl Detectors {
@@ -145,6 +153,10 @@ impl Detectors {
             observe(start, WordObservation::Reset);
         }
         let mut heard = Heard::default();
+        #[cfg(feature = "live")]
+        {
+            self.after_submit = None;
+        }
         let mut offset = 0;
         while offset < audio.len() {
             let (used, result) = self.front_end.next_hop(&audio[offset..]);
@@ -155,7 +167,13 @@ impl Detectors {
             let classifications = match result {
                 Ok(embedding) => {
                     if let Some(embedding) = embedding {
+                        #[cfg(feature = "live")]
+                        let before = heard.submit;
                         self.classify(end, &embedding, &mut heard);
+                        #[cfg(feature = "live")]
+                        if heard.submit && !before {
+                            self.after_submit = Some(audio.len() - offset);
+                        }
                     }
                     Ok(self.classifications.as_slice())
                 }
@@ -175,6 +193,18 @@ impl Detectors {
             );
         }
         heard
+    }
+
+    /// Whether the submit word heard in the last call is all there is in what
+    /// was last said, which ends with the audio of that call.
+    #[cfg(feature = "live")]
+    pub(super) fn submit_alone(&mut self, said: &LastSaid) -> Result<(), WordKept> {
+        let (Some(after), Some(submit)) = (self.after_submit, &mut self.words.submit) else {
+            return Err(WordKept::CheckFailed);
+        };
+        // The classifier had not seen those samples when it heard the word.
+        let through = said.audio.len().saturating_sub(after);
+        super::masked::word_alone(&self.front_end, submit, &said.audio[..through], said.start)
     }
 }
 
@@ -268,6 +298,36 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[cfg(feature = "live")]
+    #[test]
+    #[ignore = "requires the openWakeWord v0.5.1 files"]
+    fn a_submit_word_is_checked_up_to_where_it_was_heard() {
+        let (words, first) = jarvis();
+        let mut detectors = words.detectors;
+        detectors.words.submit = detectors.words.wake.take();
+        // The bad sample comes after the word in the same call.
+        let mut audio = vec![0.0; first + 10];
+        audio.push(f32::NAN);
+        assert!(
+            detectors
+                .hear(&audio, StreamPosition::new(0) + audio.len(), |_, _| {})
+                .submit
+        );
+        assert_eq!(detectors.after_submit, Some(audio.len() - first));
+        let said = LastSaid {
+            audio: audio[first - 20 * crate::vad::FRAME_SAMPLES..].to_vec(),
+            start: 0,
+        };
+        // Everything reaches this threshold, so the word is also heard without its beginning.
+        assert_eq!(
+            detectors.submit_alone(&said),
+            Err(WordKept::HeardWithoutBeginning)
+        );
+        // Nothing was heard in the next call.
+        detectors.hear(&[0.0], StreamPosition::new(0) + audio.len() + 1, |_, _| {});
+        assert_eq!(detectors.submit_alone(&said), Err(WordKept::CheckFailed));
     }
 
     #[test]

@@ -14,6 +14,7 @@ const QUIET: Score = Score::heard(0.1);
 #[derive(Default)]
 struct Log {
     starts: Vec<u64>,
+    ids: Vec<DictationId>,
     kept_samples: Vec<usize>,
     ends: Vec<(u64, Result<Kept, Dropped>)>,
 }
@@ -23,6 +24,7 @@ impl RecordingHook for Log {
 
     fn started(&mut self, id: DictationId) -> DictationId {
         self.starts.push(id.get());
+        self.ids.push(id);
         id
     }
 
@@ -158,6 +160,7 @@ struct LastWord {
     word: Heard,
     samples: usize,
     expected: usize,
+    alone: Result<(), WordKept>,
 }
 
 impl FrameSource for LastWord {
@@ -189,17 +192,36 @@ impl FrameSource for LastWord {
         (self.words(frame, at, observe), SPEECH)
     }
 
+    fn submit_alone(&mut self, said: &LastSaid) -> Result<(), WordKept> {
+        // Before the reset, and with all the audio there was.
+        assert_eq!((self.samples, said.start), (self.expected, 0));
+        self.alone
+    }
+
     fn reset(&mut self) {
         assert_eq!(self.samples, self.expected);
+        // No word can be checked any more.
+        self.expected = 0;
     }
 }
 
 fn last_word(wake_at: Option<usize>, word: Heard, samples: usize, reason: Lost) -> Log {
+    last_word_checked(wake_at, word, samples, reason, Ok(()))
+}
+
+fn last_word_checked(
+    wake_at: Option<usize>,
+    word: Heard,
+    samples: usize,
+    reason: Lost,
+    alone: Result<(), WordKept>,
+) -> Log {
     let source = LastWord {
         wake_at,
         word,
         samples: 0,
         expected: samples,
+        alone,
     };
     let listener = Listener::from_source(Mode::Wake(endpoint()), source, true);
     let mut listening = Listening::new(listener);
@@ -240,14 +262,64 @@ fn submit_in_the_tail_keeps_the_tail_only_if_the_word_stays() {
     // Short speech can be the entire word. Long uninterrupted speech stays.
     // One embedding after RISE there is more than a submit word may remove.
     let long = RISE + crate::wake::HOP;
-    for (wake, samples, removed, kept) in [
-        (JUST_BEFORE_RISE, RISE, true, 0),
-        (FRAME_SAMPLES, long, false, long - FRAME_SAMPLES),
+    let short = RISE - JUST_BEFORE_RISE.next_multiple_of(FRAME_SAMPLES);
+    let dictated = Err(WordKept::HeardWithoutBeginning);
+    for (wake, samples, alone, removed, kept) in [
+        (JUST_BEFORE_RISE, RISE, Ok(()), true, 0),
+        (JUST_BEFORE_RISE, RISE, dictated, false, short),
+        (FRAME_SAMPLES, long, Ok(()), false, long - FRAME_SAMPLES),
     ] {
-        let log = last_word(Some(wake), submit, samples, Lost::EndOfInput);
+        let log = last_word_checked(Some(wake), submit, samples, Lost::EndOfInput, alone);
         assert_eq!(log.ends, [(1, Ok(Kept::SubmitWord { removed }))]);
         assert_eq!(log.kept_samples, [kept]);
     }
+}
+
+#[test]
+fn a_submit_word_is_reported_between_the_reset_and_the_end() {
+    use std::sync::{Arc, Mutex};
+
+    let source = LastWord {
+        wake_at: Some(JUST_BEFORE_RISE),
+        word: Heard {
+            submit: true,
+            ..Heard::default()
+        },
+        samples: 0,
+        expected: RISE,
+        alone: Ok(()),
+    };
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let listener = Listener::from_source(Mode::Wake(endpoint()), source, true).with_observer(
+        move |at, observation| {
+            sink.lock()
+                .expect("seen")
+                .push(format!("{at} {observation:?}"));
+        },
+    );
+    let mut listening = Listening::new(listener);
+    let mut log = Log::default();
+    listening.process(&vec![0.5; RISE], &mut log);
+    listening.lost(Lost::EndOfInput, &mut log);
+
+    let end = RISE - JUST_BEFORE_RISE.next_multiple_of(FRAME_SAMPLES);
+    let last = |text: &str| format!("{RISE} {text}");
+    let seen = seen.lock().expect("seen");
+    assert_eq!(
+        seen[1..],
+        [
+            last("Words(Reset)"),
+            last(&format!(
+                "SubmitWord {{ id: {id:?}, word: Removed {{ start: 0, end: {end} }} }}",
+                id = log.ids[0]
+            )),
+            last(&format!(
+                "RecordingEnded {{ id: {:?}, outcome: Ok(SubmitWord {{ removed: true }}) }}",
+                log.ids[0]
+            )),
+        ]
+    );
 }
 
 #[test]

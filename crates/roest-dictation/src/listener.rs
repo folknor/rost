@@ -2,8 +2,8 @@
 //! observes in the log.
 
 use anyhow::{Context, Result};
-use roest::audio::StreamPosition;
-use roest::listen::{Dropped, Kept, Observation, Role, WordObservation};
+use roest::audio::{StreamPosition, duration};
+use roest::listen::{Dropped, Kept, Observation, Role, SubmitWord, WordObservation};
 use tracing::{info, warn};
 
 pub use roest::listen::Listener;
@@ -124,16 +124,7 @@ impl ListenerDiag {
                     "No pause to cut the dictation in, so a word may be damaged"
                 );
             }
-            Observation::RecordingEnded {
-                id,
-                outcome: Ok(Kept::SubmitWord { removed: false }),
-            } => {
-                info!(
-                    dictation_id = id.get(),
-                    "No clear pause before the submit word, so it may be typed too"
-                );
-                self.recording_ended(id.get());
-            }
+            Observation::SubmitWord { id, word } => submit_word(id.get(), word),
             Observation::RecordingEnded { id, .. } => self.recording_ended(id.get()),
             Observation::Words(observation) => {
                 if let Some(words) = &mut self.words
@@ -163,6 +154,23 @@ impl ListenerDiag {
                 "Speech detection failed in parts of the recording"
             );
         }
+    }
+}
+
+/// Say what a submit word took with it, since that is not in the text, or why it is.
+fn submit_word(dictation_id: u64, word: SubmitWord) {
+    match word {
+        SubmitWord::Removed { start, end } => info!(
+            dictation_id,
+            from_s = duration(start).as_secs_f32(),
+            to_s = duration(end).as_secs_f32(),
+            "The end of the recording was taken for the submit word and left out"
+        ),
+        SubmitWord::Kept(why) => info!(
+            dictation_id,
+            %why,
+            "The submit word stays in the recording, so it may be typed too"
+        ),
     }
 }
 

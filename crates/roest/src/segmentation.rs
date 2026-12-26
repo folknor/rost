@@ -48,10 +48,19 @@ const _: () = {
 /// said before it. A phrase like "Hey Jarvis" can have a pause of 260ms inside.
 const MIN_WORD_GAP: Frames = Frames::floor(Duration::from_millis(320));
 
-/// Maximum post-pause audio we are willing to discard as a submit word.
-/// Classifier windows depend on the model, and a score rise does not locate
-/// the start of the word. This two-second limit protects dictated speech.
+/// Most post-pause audio, in whole frames, that is even proposed as a submit
+/// word. A score rise does not say where the word began, so this bounds what
+/// can be lost if the listener's check takes dictated speech for the word.
 const MAX_WORD_FRAMES: Frames = Frames::floor(Duration::from_secs(2));
+
+/// Why the pauses in a recording do not set a submit word apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoWord {
+    /// None close enough to the end.
+    Pause,
+    /// There is a pause, but no clear speech after it.
+    Speech,
+}
 
 /// A piece cut off a recording, or its last piece.
 pub(crate) struct Sealed {
@@ -217,7 +226,7 @@ impl Boundary {
     /// Only speculate on an end already in the audio. Ordinary trailing
     /// silence is part of the final, so predicting its length is unsafe.
     pub(crate) fn candidate(&self, submit: bool) -> Option<Range<usize>> {
-        let word = if submit { self.last_word_start() } else { None };
+        let word = submit.then(|| self.last_word_start().ok()).flatten();
         let at = word.or_else(|| {
             if self.frames() < PIECE_FRAMES - CUT_HEAD_START {
                 return None;
@@ -313,23 +322,38 @@ impl Boundary {
         }
     }
 
-    /// Remove a short submit word after a clear pause. Keep the audio and
-    /// return false if the word is uncertain or would cross a previous cut.
-    /// On success no new samples can follow, even in the final partial frame.
-    pub(crate) fn remove_last_word(&mut self) -> bool {
-        let Some(start) = self.last_word_start() else {
-            return false;
-        };
-        self.scores.truncate(start.get());
-        self.audio.truncate(self.sample_of(start));
-        self.state = State::Trimmed;
-        self.check_alignment();
-        true
+    /// Where a submit word that ends here can have begun, in samples: the
+    /// first sound after the last clear pause. Something else may have been said
+    /// between that and the word. The frames before it, back through a pause
+    /// that a cut has divided, are quiet.
+    pub(crate) fn last_word(&self) -> Result<usize, NoWord> {
+        self.last_word_start().map(|start| self.sample_of(start))
     }
 
-    /// `None` also if there is no speech after the last clear pause. A softly
-    /// spoken word may look like that, and what comes before was dictated.
-    fn last_word_start(&self) -> Option<Frames> {
+    /// Remove a submit word, from where [`Self::last_word`] says it began. No
+    /// new samples can follow, even in the final partial frame.
+    pub(crate) fn remove_from(&mut self, start: usize) {
+        assert_eq!(Ok(start), self.last_word(), "not the word proposed");
+        self.scores.truncate(self.frame_of(start).get());
+        self.audio.truncate(start);
+        self.state = State::Trimmed;
+        self.check_alignment();
+    }
+
+    /// Remove the word if the pauses alone set one apart.
+    #[cfg(test)]
+    pub(crate) fn remove_last_word(&mut self) -> bool {
+        let word = self.last_word();
+        if let Ok(start) = word {
+            self.remove_from(start);
+        }
+        word.is_ok()
+    }
+
+    /// Fail also if there is no speech after the last clear pause. A softly
+    /// spoken word may look like that, and what comes before was dictated. So
+    /// may a word heard long after it was said.
+    fn last_word_start(&self) -> Result<Frames, NoWord> {
         let mut start = self.frames();
         let mut gap = Frames::ZERO;
         for (i, &p) in self.scores.iter().enumerate().rev() {
@@ -339,7 +363,7 @@ impl Boundary {
                 gap = Frames::ZERO;
                 start = Frames::new(i);
             }
-            if gap == MIN_WORD_GAP {
+            if gap == MIN_WORD_GAP || self.frames() - start > MAX_WORD_FRAMES {
                 break;
             }
         }
@@ -347,9 +371,12 @@ impl Boundary {
             // Quiet all the way back to the last cut.
             gap += self.quiet_before;
         }
-        let short_enough = self.frames() - start <= MAX_WORD_FRAMES;
-        (gap >= MIN_WORD_GAP && short_enough && self.first_speech(start..self.frames()).is_some())
-            .then_some(start)
+        if gap < MIN_WORD_GAP || self.frames() - start > MAX_WORD_FRAMES {
+            return Err(NoWord::Pause);
+        }
+        self.first_speech(start..self.frames())
+            .map(|_| start)
+            .ok_or(NoWord::Speech)
     }
 }
 

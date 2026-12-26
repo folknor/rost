@@ -1,9 +1,10 @@
 use crate::audio::StreamPosition;
 
-use super::recording::{Progress, Recording};
+use super::recording::{LastSaid, Progress, Recording};
 use super::words::Detectors;
 use super::{
-    DictationId, Dropped, Heard, Kept, Lost, Observation, Role, WakeWords, WordObservation,
+    DictationId, Dropped, Heard, Kept, Lost, Observation, Role, WakeWords, WordKept,
+    WordObservation,
 };
 use crate::segmentation::{Boundary, Seal, Sealed};
 use crate::vad::{EndpointOptions, FRAME_SAMPLES, FrameBuffer, Score, Stream, Threshold};
@@ -46,6 +47,11 @@ trait FrameSource: Send {
         recording: Option<DictationId>,
         observe: &mut Observer,
     ) -> (Heard, Score);
+
+    /// Whether the submit word just heard is alone in what was last said,
+    /// which ends with the audio it was heard in.
+    fn submit_alone(&mut self, said: &LastSaid) -> Result<(), WordKept>;
+
     fn reset(&mut self) {}
 }
 
@@ -81,6 +87,12 @@ impl FrameSource for Models {
         let result = self.vad.push(frame);
         observe(at, Observation::Vad { id, result });
         (heard, result.map_or(Score::Failed, Score::Heard))
+    }
+
+    fn submit_alone(&mut self, said: &LastSaid) -> Result<(), WordKept> {
+        self.words
+            .as_mut()
+            .map_or(Err(WordKept::CheckFailed), |words| words.submit_alone(said))
     }
 
     /// Only the words, which hear all audio. The wake word resets the VAD.
@@ -184,6 +196,11 @@ impl Listener {
 
 #[cfg(test)]
 impl<F: FnMut() -> (Heard, Score) + Send> FrameSource for F {
+    // There is no sound in these scripts, so only the pauses decide.
+    fn submit_alone(&mut self, _: &LastSaid) -> Result<(), WordKept> {
+        Ok(())
+    }
+
     // These scripts supply one result per whole frame only.
     fn words(&mut self, _: &[f32], _: StreamPosition, _: &mut Observer) -> Heard {
         Heard::default()
@@ -303,7 +320,9 @@ impl<T> Listening<T> {
             }
             return;
         };
-        match active.recording.push(frame, score, heard) {
+        let source = &mut self.listener.source;
+        let alone = |said: &LastSaid| source.submit_alone(said);
+        match active.recording.advance(frame, score, heard, alone) {
             Progress::Continued(cut) => {
                 if cut.as_ref().is_some_and(|piece| piece.kind == Seal::Forced) {
                     (self.listener.observer)(at, Observation::ForcedCut { id: active.id });
@@ -325,19 +344,23 @@ impl<T> Listening<T> {
         let whole = matches!(self.listener.mode, Mode::Whole(_));
         let partial = std::mem::take(&mut self.partial);
         let tail = partial.tail();
-        let mut heard = Heard::default();
+        let mut command = None;
         if !whole {
             if !tail.is_empty() {
-                heard =
-                    self.listener
-                        .source
-                        .words(tail, self.position, &mut *self.listener.observer);
+                let at = self.position;
+                let source = &mut self.listener.source;
+                let heard = source.words(tail, at, &mut *self.listener.observer);
+                // Before the reset, while the words know where one was heard.
+                command = self.active.as_mut().and_then(|active| {
+                    let alone = |said: &LastSaid| source.submit_alone(said);
+                    active.recording.command(heard, tail, alone)
+                });
             }
             self.listener.source.reset();
             (self.listener.observer)(self.position, Observation::Words(WordObservation::Reset));
         }
-        if let Some(mut active) = self.active.take() {
-            let outcome = if let Some(command) = active.recording.command(heard) {
+        if let Some(active) = self.active.take() {
+            let outcome = if let Some(command) = command {
                 command
             } else if whole || active.recording.qualified() {
                 Ok(Kept::AudioLost(reason))
@@ -356,6 +379,15 @@ impl<T> Listening<T> {
         outcome: Result<Kept, Dropped>,
         hook: &mut impl RecordingHook<State = T>,
     ) {
+        if let Some(word) = active.recording.submit_word() {
+            (self.listener.observer)(
+                at,
+                Observation::SubmitWord {
+                    id: active.id,
+                    word,
+                },
+            );
+        }
         (self.listener.observer)(
             at,
             Observation::RecordingEnded {

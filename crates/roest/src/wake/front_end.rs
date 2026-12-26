@@ -12,6 +12,7 @@ pub const ENCODER_FILE: &str = "embedding_model.onnx";
 /// Feed normalized 16 kHz mono audio. The first embedding needs
 /// [`Self::FIRST_EMBEDDING_SAMPLES`] samples, then one arrives every [`HOP`]
 /// samples. No synthetic audio is used to fill the first window.
+#[derive(Clone)]
 pub struct FrontEnd {
     mel: Mel,
     encoder: Encoder,

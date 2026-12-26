@@ -116,6 +116,13 @@ impl Detector {
         Ok(Some(Score { confidence, rose }))
     }
 
+    /// Score embeddings that are not the next of the stream, and leave the
+    /// stream's own window and state as they are.
+    #[cfg(feature = "live")]
+    pub(crate) fn score_apart(&mut self, window: &[Embedding]) -> Result<Probability> {
+        self.word.classifier.score(window)
+    }
+
     /// Discard the embeddings after an inference error. A word already at
     /// or above threshold must score below it before it can rise again. So a
     /// word that is really repeated is missed if the dip between fell entirely

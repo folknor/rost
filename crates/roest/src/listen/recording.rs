@@ -1,13 +1,27 @@
 //! The listener's recording. Only the listener built with live needs the
 //! transcription window. Standalone word detection has no engine dependency.
 
-use crate::listen::{Dropped, Heard, Kept};
-use crate::segmentation::{Boundary, Sealed};
-use crate::vad::{End, EndpointOptions, Endpointer, FRAME_SAMPLES, Score, Threshold};
+use crate::listen::{Dropped, Heard, Kept, SubmitWord, WordKept};
+use crate::segmentation::{Boundary, NoWord, Sealed};
+use crate::vad::{End, EndpointOptions, Endpointer, FRAME_SAMPLES, Frames, Score, Threshold};
+
+/// Quiet frames before a possible submit word that are checked with it, for
+/// a beginning too soft for the VAD.
+const WORD_LEAD_IN: Frames = Frames::new(6);
 
 pub(crate) struct Recording {
     boundary: Boundary,
     endpointer: Option<Endpointer>,
+    submit_word: Option<SubmitWord>,
+}
+
+/// The end of a recording that a submit word ended, for a check of whether
+/// anything but the word is in what would go.
+pub(super) struct LastSaid {
+    /// What would go, after the quiet just before it.
+    pub audio: Vec<f32>,
+    /// Where in the audio that begins.
+    pub start: usize,
 }
 
 pub(crate) enum Progress {
@@ -20,6 +34,7 @@ impl Recording {
         Self {
             boundary: Boundary::new(options.threshold),
             endpointer: Some(Endpointer::new(options)),
+            submit_word: None,
         }
     }
 
@@ -27,6 +42,7 @@ impl Recording {
         Self {
             boundary: Boundary::new(threshold),
             endpointer: None,
+            submit_word: None,
         }
     }
 
@@ -39,32 +55,87 @@ impl Recording {
         self.endpointer.as_ref().is_some_and(Endpointer::qualified)
     }
 
+    /// What the submit word that ended this recording took with it.
+    pub(super) fn submit_word(&self) -> Option<SubmitWord> {
+        self.submit_word
+    }
+
     /// Cancel wins even when both words rise on the same embedding. Submit
     /// asks for whatever was said, so it keeps speech of any length. If there
     /// was none, the piece is quiet and has no text.
-    pub(super) fn command(&mut self, heard: Heard) -> Option<Result<Kept, Dropped>> {
+    ///
+    /// To submit is one decision and to remove audio another. The pauses only
+    /// propose where the word began, since speech right before it looks the
+    /// same. `alone` listens to the audio, up to the end of `tail`, and can only
+    /// refuse. In doubt the word stays, since a word too many does less harm
+    /// than losing what was dictated.
+    pub(super) fn command(
+        &mut self,
+        heard: Heard,
+        tail: &[f32],
+        alone: impl FnOnce(&LastSaid) -> Result<(), WordKept>,
+    ) -> Option<Result<Kept, Dropped>> {
         if heard.cancel {
-            Some(Err(Dropped::CancelWord))
-        } else if heard.submit {
-            Some(Ok(Kept::SubmitWord {
-                removed: self.boundary.remove_last_word(),
-            }))
-        } else {
-            None
+            return Some(Err(Dropped::CancelWord));
         }
+        if !heard.submit {
+            return None;
+        }
+        let word = match self.remove_word(tail, alone) {
+            Ok(word) => word,
+            Err(why) => SubmitWord::Kept(why),
+        };
+        self.submit_word = Some(word);
+        Some(Ok(Kept::SubmitWord {
+            removed: matches!(word, SubmitWord::Removed { .. }),
+        }))
     }
 
-    /// Decide the fate of this frame before sealing a full piece. A word
-    /// wins over the endpoint, even on the frame that fills the piece.
+    fn remove_word(
+        &mut self,
+        tail: &[f32],
+        alone: impl FnOnce(&LastSaid) -> Result<(), WordKept>,
+    ) -> Result<SubmitWord, WordKept> {
+        let start = self.boundary.last_word().map_err(|why| match why {
+            NoWord::Pause => WordKept::NoPause,
+            NoWord::Speech => WordKept::NoSpeech,
+        })?;
+        let audio = self.boundary.audio();
+        let end = audio.len() + tail.len();
+        // The start of a recording counts as a pause, with nothing before it.
+        // A cut leaves its audio, which can be listened to but not removed.
+        let lead_in = WORD_LEAD_IN.min(Frames::whole_in(start)).samples();
+        alone(&LastSaid {
+            audio: [&audio[start - lead_in..], tail].concat(),
+            start: lead_in,
+        })?;
+        self.boundary.remove_from(start);
+        Ok(SubmitWord::Removed { start, end })
+    }
+
+    /// Take a submit word that the pauses set apart to be alone.
+    #[cfg(test)]
     pub(crate) fn push(
         &mut self,
         frame: &[f32; FRAME_SAMPLES],
         score: Score,
         heard: Heard,
     ) -> Progress {
+        self.advance(frame, score, heard, |_| Ok(()))
+    }
+
+    /// Decide the fate of this frame before sealing a full piece. A word
+    /// wins over the endpoint, even on the frame that fills the piece.
+    pub(super) fn advance(
+        &mut self,
+        frame: &[f32; FRAME_SAMPLES],
+        score: Score,
+        heard: Heard,
+        alone: impl FnOnce(&LastSaid) -> Result<(), WordKept>,
+    ) -> Progress {
         self.boundary.push_frame(frame, score);
         let end = self.endpointer.as_mut().and_then(|e| e.push(score));
-        if let Some(command) = self.command(heard) {
+        if let Some(command) = self.command(heard, &[], alone) {
             return Progress::Ended(command);
         }
         let outcome = match end {
