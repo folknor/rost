@@ -392,9 +392,12 @@ fn the_caller_can_stop_it_at_any_point() {
         (asked.get(), result)
     };
     let (questions, result) = run(usize::MAX);
-    // Once at the start, then before each of three batches, computed first and scaled later.
+    // Once at the start and before each batch of transforms and of scaling.
     assert!(result.is_ok());
-    assert_eq!(questions, 7);
+    assert_eq!(
+        questions,
+        1 + 2 * stored_frames(samples.len()).div_ceil(BATCH_FRAMES)
+    );
     for allowed in 0..questions {
         assert!(matches!(run(allowed), (_, Err(Error::Cancelled))));
     }

@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::sync::Arc;
 
 use crate::error::MelFilterError;
@@ -9,6 +10,7 @@ use super::FREQUENCIES;
 pub struct MelFilters {
     bins: usize,
     weights: Arc<[f32]>,
+    spans: Arc<[Range<usize>]>,
 }
 
 impl PartialEq for MelFilters {
@@ -41,8 +43,20 @@ impl MelFilters {
         {
             return Err(MelFilterError::Weight { index, weight });
         }
+        // Find the nonzero spans once. Even a two-frame edge needs every bin.
+        let spans = weights
+            .as_chunks::<FREQUENCIES>()
+            .0
+            .iter()
+            .map(|row| {
+                let first = row.iter().position(|&w| w > 0.0).unwrap_or(0);
+                let end = row.iter().rposition(|&w| w > 0.0).map_or(0, |i| i + 1);
+                first..end
+            })
+            .collect();
         Ok(Self {
             bins,
+            spans,
             weights: weights.into(),
         })
     }
@@ -80,13 +94,10 @@ pub(super) fn sparse(filters: &MelFilters) -> Vec<Filter<'_>> {
         .as_chunks::<FREQUENCIES>()
         .0
         .iter()
-        .map(|weights| {
-            let first = weights.iter().position(|&w| w > 0.0).unwrap_or(0);
-            let end = weights.iter().rposition(|&w| w > 0.0).map_or(0, |i| i + 1);
-            Filter {
-                first,
-                weights: &weights[first..end],
-            }
+        .zip(filters.spans.iter())
+        .map(|(weights, span)| Filter {
+            first: span.start,
+            weights: &weights[span.clone()],
         })
         .collect()
 }

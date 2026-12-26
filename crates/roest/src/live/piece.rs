@@ -1,7 +1,8 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use super::inputs::Inputs;
+use roest_whisper::GrowingClip;
+
 use super::job::{Job, JobInfo, Pending, Request};
 use crate::transcribe::PieceText;
 
@@ -14,9 +15,10 @@ pub(super) struct Piece {
 
 enum State {
     Wanted,
+    Frozen(Arc<GrowingClip>),
     Running(Pending),
     /// The cut confirmed a prediction while the search was running.
-    Confirmed(Pending),
+    Confirmed(Pending, Arc<GrowingClip>),
     Done(PieceText),
 }
 
@@ -30,11 +32,12 @@ impl Piece {
 
     /// A prediction gets one search. On failure it stays done until the
     /// cut, then gets the same final attempt as a piece we never predicted.
-    pub fn confirm(mut self) -> Self {
+    pub fn confirm(mut self, clip: impl FnOnce() -> Arc<GrowingClip>) -> Self {
         self.state = match self.state {
-            State::Running(pending) => State::Confirmed(pending),
-            State::Done(PieceText::Failed(_)) => State::Wanted,
-            other => other,
+            State::Running(pending) => State::Confirmed(pending, clip()),
+            State::Wanted | State::Done(PieceText::Failed(_)) => State::Frozen(clip()),
+            done @ State::Done(_) => done,
+            State::Confirmed(..) | State::Frozen(_) => unreachable!("already sealed"),
         };
         self
     }
@@ -50,19 +53,30 @@ impl Piece {
         }
     }
 
-    pub fn job(&mut self, about: JobInfo, inputs: &mut Inputs, audio: &[f32]) -> Option<Job> {
-        if !self.wanted() {
+    pub fn job(&mut self, about: JobInfo) -> Option<Job> {
+        let State::Frozen(clip) = &self.state else {
             return None;
-        }
-        let clip = inputs.piece(audio, &self.range);
+        };
+        Some(self.start(about, Arc::clone(clip)))
+    }
+
+    pub fn predict(
+        &mut self,
+        about: JobInfo,
+        clip: impl FnOnce() -> Arc<GrowingClip>,
+    ) -> Option<Job> {
+        self.wanted().then(|| self.start(about, clip()))
+    }
+
+    fn start(&mut self, about: JobInfo, clip: Arc<GrowingClip>) -> Job {
         let (pending, request) = Request::new(about, self.range.clone(), clip);
         self.state = State::Running(pending);
-        Some(Job::Final(request))
+        Job::Final(request)
     }
 
     pub fn matches(&self, request: &Request) -> bool {
         match &self.state {
-            State::Running(pending) | State::Confirmed(pending) => pending.matches(request),
+            State::Running(pending) | State::Confirmed(pending, _) => pending.matches(request),
             _ => false,
         }
     }
@@ -72,9 +86,12 @@ impl Piece {
     /// that was asked for as a prediction gets the attempt that [`Self::confirm`] promises.
     pub fn complete(&mut self, text: Result<String, Arc<roest_whisper::Error>>) {
         let next = match &mut self.state {
-            State::Confirmed(pending) => {
+            State::Confirmed(pending, clip) => {
                 pending.complete();
-                text.map_or(State::Wanted, |text| State::Done(PieceText::Text(text)))
+                text.map_or_else(
+                    |_| State::Frozen(Arc::clone(clip)),
+                    |text| State::Done(PieceText::Text(text)),
+                )
             }
             State::Running(pending) => {
                 pending.complete();

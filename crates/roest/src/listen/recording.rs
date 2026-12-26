@@ -50,6 +50,10 @@ impl Recording {
         &self.boundary
     }
 
+    pub(super) fn release_cut(&mut self) {
+        self.boundary.release_cut(WORD_LEAD_IN);
+    }
+
     /// Enough speech to keep a dictation after a wake word when nobody asked for it to be kept.
     pub(crate) fn qualified(&self) -> bool {
         self.endpointer.as_ref().is_some_and(Endpointer::qualified)
@@ -105,13 +109,13 @@ impl Recording {
             NoWord::Pause => WordKept::NoPause,
             NoWord::Speech => WordKept::NoSpeech,
         })?;
-        let audio = self.boundary.audio();
-        let end = audio.len() + tail.len();
+        let through = self.boundary.len();
+        let end = through + tail.len();
         // The start of a recording counts as a pause, with nothing before it.
         // A cut leaves its audio, which can be listened to but not removed.
         let lead_in = WORD_LEAD_IN.min(Frames::whole_in(start)).samples();
         alone(&LastSaid {
-            audio: [&audio[start - lead_in..], tail].concat(),
+            audio: [self.boundary.samples(start - lead_in..through), tail].concat(),
             start: lead_in,
         })?;
         self.boundary.remove_from(start);

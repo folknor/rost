@@ -100,13 +100,13 @@ impl Script {
     fn end(&mut self) {
         let piece = self.recording.seal_rest(self.partial.tail());
         self.partial.clear();
-        self.text.end(piece);
+        self.text.end(self.recording.boundary(), piece);
     }
 
     fn job(&mut self) -> Option<Job> {
         let boundary = self.recording.boundary();
         self.text
-            .certain_job(boundary)
+            .certain_job()
             .or_else(|| self.text.guess(boundary))
     }
 

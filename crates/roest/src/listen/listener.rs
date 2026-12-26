@@ -336,6 +336,7 @@ impl<T> Listening<T> {
                 if cut.as_ref().is_some_and(|piece| piece.kind == Seal::Forced) {
                     (self.listener.observer)(at, Observation::ForcedCut { id: active.id });
                 }
+                let sealed = cut.is_some();
                 hook.continued(
                     active.id,
                     &mut active.state,
@@ -343,6 +344,9 @@ impl<T> Listening<T> {
                     cut,
                     active.recording.silence_left(),
                 );
+                if sealed {
+                    active.recording.release_cut();
+                }
                 self.active = Some(active);
             }
             Progress::Ended(outcome) => self.end(active, at, &[], outcome, hook),

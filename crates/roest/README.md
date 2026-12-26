@@ -251,13 +251,15 @@ What to know when you build on it:
 - `Dictation::start` waits for both threads to start. An error names the thread and gives the
   system's reason.
 - `push` never blocks, so you can call it from the thread that records. Up to 30 seconds can
-  wait, counting each nonempty chunk as at least 20 ms.
+  wait in the mailbox, counting each nonempty chunk as at least 20 ms. Once 30 seconds
+  of sealed pieces await transcription, `push` also reports overflow and `feed` waits.
+  This counts at least 20 ms per finished dictation. Already accepted audio still goes through.
 - Every dictation that starts ends once, with `Done` or `Abandoned`. The next one can start while
   the text of the last is still being made, and final texts come in the order the dictations ended.
 - Read the updates at any pace. The driver does not wait until one is read, and a dictation is never
   lost because its updates were not. `Text` is always the whole text so far. If you have not read one
   before the next of the same dictation comes, you only get the newer one. All other updates wait for
-  you, so drop the `Updates` if you stop reading for good.
+  you. Dropping `Updates` stops the driver and cancels outstanding work.
 - To time the updates, use `Updates::recv_sent`, which also gives the time when the driver sent each. The
   time when you read one says more about your reader. How long a recording was is in `Update::Ended`.
 - `Done` also has the text last shown before the end. The final text can differ from it, since it

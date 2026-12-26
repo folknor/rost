@@ -93,7 +93,7 @@ impl TextState {
         silence_left: Option<Frames>,
     ) {
         if let Some(piece) = cut {
-            self.seal(piece);
+            self.seal(boundary, piece);
         }
         let paused = boundary.paused();
         // In a pause the speaker gets to see the last words first, if no preview has
@@ -142,7 +142,7 @@ impl TextState {
     // would choose other words. On npsc-long at beam 5, small had 16
     // word errors either way and medium had 15 whole, 17 in pieces.
     // One clip cannot justify changing the cut or stitching the texts.
-    fn seal(&mut self, Sealed { range, kind }: Sealed) {
+    fn seal(&mut self, boundary: &Boundary, Sealed { range, kind }: Sealed) {
         self.preview = Preview::default();
         self.preview_owed = false;
         self.pause_owed = false;
@@ -154,10 +154,15 @@ impl TextState {
             .predictions
             .drain(..)
             .find(|piece| piece.range == range);
+        let mut inputs = std::mem::take(&mut self.inputs);
         if kind == Seal::Quiet {
             return;
         }
-        let piece = predicted.map_or_else(|| Piece::new(range), Piece::confirm);
+        // Freeze exactly what a final or a retry may need before the listener
+        // releases the cut. A successful prediction needs no audio at all.
+        let piece = predicted
+            .unwrap_or_else(|| Piece::new(range.clone()))
+            .confirm(|| inputs.piece(boundary, &range));
         self.pieces.push(piece);
         // A prediction can have its result already.
         self.resolve();
@@ -193,8 +198,8 @@ impl TextState {
 
     /// The recording ended with `piece`. Nothing is shown from here on but
     /// the final text.
-    pub fn end(&mut self, piece: Sealed) {
-        self.seal(piece);
+    pub fn end(&mut self, boundary: &Boundary, piece: Sealed) {
+        self.seal(boundary, piece);
     }
 
     fn about(&self, piece: usize, phase: Phase) -> JobInfo {
@@ -205,12 +210,20 @@ impl TextState {
         }
     }
 
+    /// Sealed audio still awaiting its final, including the job on the worker.
+    pub fn waiting(&self) -> usize {
+        self.pieces[self.resolved..]
+            .iter()
+            .map(|p| p.range.len())
+            .sum()
+    }
+
     /// The final of a piece that has been cut. No later audio changes what it covers.
-    pub fn certain_job(&mut self, boundary: &Boundary) -> Option<Job> {
+    pub fn certain_job(&mut self) -> Option<Job> {
         // A quiet cut leaves no piece, so this is the index in the final text.
         (self.resolved..self.pieces.len()).find_map(|index| {
             let about = self.about(index, Phase::Final);
-            self.pieces[index].job(about, &mut self.inputs, boundary.audio())
+            self.pieces[index].job(about)
         })
     }
 
@@ -234,7 +247,7 @@ impl TextState {
         let about = self.about(self.pieces.len(), Phase::Speculative);
         for range in &self.proposed {
             if let Some(piece) = self.predictions.iter_mut().find(|p| p.range == *range)
-                && let Some(job) = piece.job(about, &mut self.inputs, boundary.audio())
+                && let Some(job) = piece.predict(about, || self.inputs.piece(boundary, range))
             {
                 self.preview_owed = true;
                 return Some(job);

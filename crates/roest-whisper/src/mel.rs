@@ -13,6 +13,7 @@ mod filters;
 mod spectrogram;
 
 use std::ops::Range;
+use std::sync::LazyLock;
 
 pub use filters::MelFilters;
 pub(crate) use spectrogram::Spectrogram;
@@ -23,7 +24,7 @@ use filters::sparse;
 use crate::cancel::Cancel;
 use crate::error::Result;
 use crate::kernels::Compute;
-use crate::{Frames, MelWork, SAMPLES_PER_FRAME, WINDOW_POSITIONS};
+use crate::{Frames, MelWork, SAMPLES_PER_FRAME};
 
 /// Samples in the window of one mel frame.
 pub const FFT_SIZE: usize = 400;
@@ -45,8 +46,11 @@ const RANGE: f32 = 8.0;
 /// Frames that one task computes.
 const TASK_FRAMES: usize = 16;
 
-/// Frames computed or scaled between two questions to the caller whether to stop, one audio window.
-const BATCH_FRAMES: usize = WINDOW_POSITIONS.frames().get();
+/// Frames computed or scaled between two questions to the caller whether to stop.
+const BATCH_FRAMES: usize = 1024;
+
+/// Roots and window coefficients depend only on the fixed transform size.
+static SPECTRUM: LazyLock<Spectrum> = LazyLock::new(Spectrum::new);
 
 /// The spectrogram of a clip, stored without the silence that fills a window up to 30 s.
 ///
@@ -221,24 +225,38 @@ fn transform(
 ) -> Result<Vec<f32>> {
     let bins = filters.bins();
     let filters = sparse(filters);
-    let spectrum = Spectrum::new();
-    let mut peaks = Vec::with_capacity(data.len() / bins);
+    let spectrum = &*SPECTRUM;
+    let mut peaks = vec![0.0; data.len() / bins];
     for (batch, rows) in data.chunks_mut(BATCH_FRAMES * bins).enumerate() {
         cancel.check()?;
-        compute
-            .pool()
-            .for_each_chunk(rows, TASK_FRAMES * bins, &|task, rows| {
-                let first = offset + batch * BATCH_FRAMES + task * TASK_FRAMES;
-                for (i, row) in rows.chunks_exact_mut(bins).enumerate() {
-                    let power = spectrum.power(&window_of(samples, first + i));
-                    for (out, filter) in row.iter_mut().zip(&filters) {
-                        *out = log_energy(filter.energy(&power));
-                    }
+        let base = batch * BATCH_FRAMES;
+        let local = &mut peaks[base..base + rows.len() / bins];
+        let fill = |first: usize, rows: &mut [f32], peaks: &mut [f32]| {
+            for (i, (row, peak)) in rows.chunks_exact_mut(bins).zip(peaks).enumerate() {
+                let power = spectrum.power(&window_of(samples, offset + base + first + i));
+                for (out, filter) in row.iter_mut().zip(&filters) {
+                    *out = log_energy(filter.energy(&power));
                 }
+                *peak = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            }
+        };
+        if local.len() <= 2 * TASK_FRAMES {
+            fill(0, rows, local);
+        } else {
+            let mut tasks: Vec<_> = rows
+                .chunks_mut(TASK_FRAMES * bins)
+                .zip(local.chunks_mut(TASK_FRAMES))
+                .collect();
+            compute.pool().for_each_chunk(&mut tasks, 1, &|task, pair| {
+                let (rows, peaks) = &mut pair[0];
+                fill(task * TASK_FRAMES, rows, peaks);
             });
-        for row in rows.chunks_exact(bins) {
-            max = row.iter().copied().fold(max, f32::max);
-            peaks.push(max);
+        }
+        // Only the prefix maximum crosses task boundaries. Keep one per frame
+        // since a shorter request may stop anywhere inside a task.
+        for peak in local {
+            max = max.max(*peak);
+            *peak = max;
         }
     }
     Ok(peaks)

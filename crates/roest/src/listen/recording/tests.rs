@@ -179,6 +179,11 @@ fn the_same_scores_lose_a_lone_word_and_keep_a_dictated_one() {
             let mut recording = recording();
             feed(&mut recording, &scores);
             assert_eq!(recording.boundary.open(), open * FRAME_SAMPLES);
+            recording.release_cut();
+            assert_eq!(
+                recording.boundary.audio().len(),
+                (scores.len() - open.saturating_sub(WORD_LEAD_IN.get())) * FRAME_SAMPLES
+            );
             let (word, checked) = submitted(&mut recording, &tail, verdict);
             // The check hears all that would go, with the unfinished frame.
             let (audio, said) = checked.expect("a check");
@@ -187,7 +192,7 @@ fn the_same_scores_lose_a_lone_word_and_keep_a_dictated_one() {
                 .map(|i| (i / FRAME_SAMPLES) as f32)
                 .collect();
             assert!(audio == expected);
-            let left = recording.boundary.audio().len();
+            let left = recording.boundary.len();
             match verdict {
                 Ok(()) => {
                     assert_eq!(word, SubmitWord::Removed { start, end });

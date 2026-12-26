@@ -1,7 +1,7 @@
 //! Piece boundaries shared by the listener's recording and the live text.
 //!
-//! Only the open piece has scores. Audio stays available for outstanding
-//! jobs, so all ranges given to the text count samples from the very start.
+//! Only the open piece has scores. Samples before it can be released once
+//! the text has taken its cut. Ranges always count from the recording start.
 
 use std::ops::Range;
 use std::time::Duration;
@@ -113,7 +113,8 @@ pub(crate) struct Boundary {
     heard_speech: bool,
     scores: Vec<Score>,
     audio: Vec<f32>,
-    // Start of the scored frames in audio, in samples. Live keeps the prefix for pending jobs.
+    // Absolute positions of the first retained sample and the first scored frame.
+    base: usize,
     open: usize,
     state: State,
     // Quiet immediately before this piece. The recording starts after a long pause.
@@ -137,6 +138,7 @@ impl Boundary {
             heard_speech: false,
             scores: Vec::new(),
             audio: Vec::new(),
+            base: 0,
             open: 0,
             state: State::Recording,
             quiet_before: MIN_WORD_GAP,
@@ -171,9 +173,25 @@ impl Boundary {
     }
 
     fn check_alignment(&self) {
-        debug_assert_eq!(self.audio.len() - self.open, self.frames().samples());
+        debug_assert_eq!(self.len() - self.open, self.frames().samples());
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.base + self.audio.len()
+    }
+
+    pub(crate) fn samples(&self, range: Range<usize>) -> &[f32] {
+        &self.audio[range.start - self.base..range.end - self.base]
+    }
+
+    /// After a cut only a submit check can listen behind the open piece.
+    pub(crate) fn release_cut(&mut self, lookback: Frames) {
+        let keep = self.open.saturating_sub(lookback.samples());
+        self.audio.drain(..keep - self.base);
+        self.base = keep;
+    }
+
+    #[cfg(test)]
     pub(crate) fn audio(&self) -> &[f32] {
         &self.audio
     }
@@ -373,9 +391,9 @@ impl Boundary {
         if !tail.is_empty() {
             self.append(tail);
         }
-        let end = pause.map_or(self.audio.len(), |end| self.sample_of(end));
+        let end = pause.map_or(self.len(), |end| self.sample_of(end));
         let range = self.open..end;
-        self.open = self.audio.len();
+        self.open = self.len();
         self.scores.clear();
         self.state = State::Ended;
         self.check_alignment();
@@ -398,7 +416,7 @@ impl Boundary {
     pub(crate) fn remove_from(&mut self, start: usize) {
         assert_eq!(Ok(start), self.last_word(), "not the word proposed");
         self.scores.truncate(self.frame_of(start).get());
-        self.audio.truncate(start);
+        self.audio.truncate(start - self.base);
         self.state = State::Trimmed;
         self.check_alignment();
     }

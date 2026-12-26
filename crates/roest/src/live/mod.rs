@@ -8,7 +8,7 @@
 //!
 //! Read the updates at any pace. The driver never waits for one to be read, and a slow reader
 //! misses only texts that a newer one of the same dictation has replaced. All else waits for it,
-//! so a reader that has stopped for good should drop its [`Updates`].
+//! until it drops its [`Updates`], which stops the driver.
 //!
 //! [`Update::Ended`] means recording has stopped. Every dictation that starts ends exactly once,
 //! with [`Update::Done`] or [`Update::Abandoned`]. `Done` gives the

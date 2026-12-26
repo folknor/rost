@@ -58,7 +58,7 @@ impl ByHand {
 
     fn with(control: Arc<Control>, listener: Listener) -> Self {
         let (mailbox, messages) = mpsc::sync_channel(MAILBOX);
-        let (outbox, updates) = outbox();
+        let (outbox, updates) = outbox(Arc::clone(&control));
         let (notify, room) = mpsc::sync_channel(1);
         control.attach(mailbox.clone(), notify.clone());
         let queued = Arc::new(AtomicUsize::new(0));
@@ -599,6 +599,41 @@ fn stalled_owner_has_room_for_every_gap_and_the_end() {
 }
 
 #[test]
+fn sealed_audio_limits_input_until_the_worker_catches_up() {
+    let mut run = ByHand::new(speech());
+    run.owner.live = LiveListener::new(speech(), None);
+    let (jobs, work) = mpsc::sync_channel(1);
+    // Each loss leaves a finished dictation. Nobody takes the first job yet.
+    for _ in 0..2 {
+        run.push(501, &jobs);
+        run.handle.lost();
+        run.handle_all(&jobs);
+    }
+    assert_eq!(run.handle.queued.load(Ordering::SeqCst), 0);
+    assert_eq!(run.owner.live.waiting(MIN_CHARGE), 1000 * FRAME_SAMPLES);
+    assert_eq!(run.handle.push(&[0.0]), Err(PushError::Overflow));
+    // Forget any earlier wake. A reply alone must wake a blocked feeder.
+    assert_eq!(run.handle.room.get_mut().expect("room").try_recv(), Ok(()));
+    run.handle
+        .control
+        .complete(reply(work.try_recv().expect("waiting final").failed()));
+    run.handle_all(&jobs);
+    assert_eq!(run.handle.room.get_mut().expect("room").try_recv(), Ok(()));
+    assert_eq!(run.owner.live.waiting(MIN_CHARGE), 500 * FRAME_SAMPLES);
+    assert_eq!(run.handle.feed(&[0.0]), Ok(1));
+}
+
+#[test]
+fn dropping_the_only_reader_stops_a_running_driver() {
+    let (mut driver, updates) = driver(speech(), |job| job.failed());
+    driver.push(&[0.0; FRAME_SAMPLES]).expect("wake");
+    assert!(matches!(updates.recv(), Some(Update::Started { .. })));
+    drop(updates);
+    assert_eq!(driver.push(&[0.0]), Err(PushError::Stopped));
+    driver.join();
+}
+
+#[test]
 fn file_feed_counts_the_short_last_chunk() {
     let (mut driver, updates) = driver(speech(), |job| job.failed());
     let samples = vec![0.0; AUDIO_BUDGET + 1];
@@ -1013,6 +1048,7 @@ fn a_join_ends_the_input_and_keeps_what_was_said() {
     idle.push(&[]).expect("running");
     idle.join();
     assert!(drain(&updates).is_empty());
+    drop(updates);
     assert!(!stop.stopped());
 
     let (mut driver, updates) = driver(speech(), |job| job.answer("Hei".into()));

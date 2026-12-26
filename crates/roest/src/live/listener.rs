@@ -35,22 +35,12 @@ pub enum ListenerEvent {
 /// A dictation whose recording has ended, and whose text may still be coming.
 pub struct Finished {
     pub dictation_id: DictationId,
-    boundary: Boundary,
     text: TextState,
 }
 
 impl Finished {
-    fn new(dictation_id: DictationId, boundary: Boundary, text: TextState) -> Self {
-        debug_assert!(boundary.ended());
-        Self {
-            dictation_id,
-            boundary,
-            text,
-        }
-    }
-
     fn job(&mut self) -> Option<Job> {
-        self.text.certain_job(&self.boundary)
+        self.text.certain_job()
     }
 
     /// No more pieces come, so the text is final once all have theirs.
@@ -128,13 +118,27 @@ impl LiveListener {
         Some((id, text.changed(boundary)?))
     }
 
+    /// Even an empty ending waiting behind another takes space in the queue.
+    pub fn waiting(&mut self, minimum: usize) -> usize {
+        let active = self
+            .listener
+            .recording_mut()
+            .map_or(0, |(text, _)| text.waiting());
+        active
+            + self
+                .sessions
+                .finished
+                .iter()
+                .map(|f| f.text.waiting().max(minimum))
+                .sum::<usize>()
+    }
+
     /// The next final that is needed whatever is said next.
     pub fn certain_job(&mut self) -> Option<Job> {
         if let Some(job) = self.sessions.finished.iter_mut().find_map(Finished::job) {
             return Some(job);
         }
-        let (text, boundary) = self.listener.recording_mut()?;
-        text.certain_job(boundary)
+        self.listener.recording_mut()?.0.certain_job()
     }
 
     /// The next job of any kind.
@@ -220,9 +224,12 @@ impl<F: FnMut(ListenerEvent)> RecordingHook for Driver<'_, F> {
         reason: Kept,
         length: Duration,
     ) {
-        text.end(rest);
+        text.end(&boundary, rest);
         (self.handle)(ListenerEvent::Finished { id, reason, length });
-        let finished = Finished::new(id, boundary, text);
+        let finished = Finished {
+            dictation_id: id,
+            text,
+        };
         self.sessions.finished.push_back(finished);
     }
 

@@ -15,8 +15,9 @@ pub(super) struct Inputs {
 }
 
 impl Inputs {
-    pub fn piece(&mut self, audio: &[f32], range: &Range<usize>) -> Arc<GrowingClip> {
-        self.piece.through(audio, range)
+    pub fn piece(&mut self, boundary: &Boundary, range: &Range<usize>) -> Arc<GrowingClip> {
+        self.piece
+            .through(boundary.samples(range.clone()), range.start)
     }
 
     pub fn preview(&mut self, boundary: &Boundary, range: &Range<usize>) -> Arc<GrowingClip> {
@@ -27,7 +28,7 @@ impl Inputs {
         } else {
             &mut self.tail
         };
-        input.through(boundary.audio(), range)
+        input.through(boundary.samples(range.clone()), range.start)
     }
 }
 
@@ -38,10 +39,9 @@ struct Input {
 }
 
 impl Input {
-    fn through(&mut self, audio: &[f32], range: &Range<usize>) -> Arc<GrowingClip> {
-        let samples = &audio[range.clone()];
-        if self.start != range.start {
-            self.start = range.start;
+    fn through(&mut self, samples: &[f32], start: usize) -> Arc<GrowingClip> {
+        if self.start != start {
+            self.start = start;
             self.clip = Arc::default();
         }
         // Each recording has its own Inputs. Boundary forbids appending
@@ -77,7 +77,7 @@ mod tests {
         boundary.push_frame(&[1.0; FRAME_SAMPLES], Score::heard(0.9));
         let mut inputs = Inputs::default();
         let whole = 0..boundary.audio().len();
-        let piece = inputs.piece(boundary.audio(), &whole);
+        let piece = inputs.piece(&boundary, &whole);
         let skipped = boundary.preview(&(0..0)).expect("preview after silence");
         assert_eq!(skipped.start, 490 * FRAME_SAMPLES);
         let tail = inputs.preview(&boundary, &skipped);
@@ -96,7 +96,7 @@ mod tests {
         for frame in 0..6 * 60 * SAMPLE_RATE / FRAME_SAMPLES {
             boundary.push_frame(&[1.0; FRAME_SAMPLES], Score::heard(0.9));
             if let Some(cut) = boundary.cut() {
-                inputs.piece(boundary.audio(), &cut.range);
+                inputs.piece(&boundary, &cut.range);
                 previous = 0..0;
             }
             if frame % 32 == 0
@@ -123,7 +123,7 @@ mod tests {
         let preview = inputs.preview(&boundary, &(0..boundary.audio().len()));
         assert!(boundary.remove_last_word());
         let range = boundary.finish(&[]).range;
-        let clip = inputs.piece(boundary.audio(), &range);
+        let clip = inputs.piece(&boundary, &range);
         assert!(Arc::ptr_eq(&preview, &clip));
         assert_eq!(range, 0..30 * FRAME_SAMPLES);
         assert_eq!(&clip.samples()[..range.len()], boundary.audio());
@@ -134,16 +134,16 @@ mod tests {
     fn requests_share_a_growing_clip_without_changing_an_outstanding_job() {
         let audio: Vec<f32> = (0..80u8).map(f32::from).collect();
         let mut input = Input::default();
-        let first = input.through(&audio, &(5..30));
+        let first = input.through(&audio[5..30], 5);
         let ptr = Arc::as_ptr(&first);
         drop(first);
-        let next = input.through(&audio, &(5..60));
+        let next = input.through(&audio[5..60], 5);
         assert_eq!(Arc::as_ptr(&next), ptr);
-        let cut = input.through(&audio, &(5..40));
+        let cut = input.through(&audio[5..40], 5);
         assert!(Arc::ptr_eq(&next, &cut));
-        let longer = input.through(&audio, &(5..80));
+        let longer = input.through(&audio[5..80], 5);
         assert_eq!(next.samples(), &audio[5..60]);
         assert_eq!(longer.samples(), &audio[5..]);
-        assert_eq!(input.through(&audio, &(20..30)).samples(), &audio[20..30]);
+        assert_eq!(input.through(&audio[20..30], 20).samples(), &audio[20..30]);
     }
 }

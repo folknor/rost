@@ -137,6 +137,26 @@ impl Script {
     }
 }
 
+#[test]
+fn many_cuts_leave_only_the_open_piece_and_the_submit_lookback() {
+    let mut script = Script::new();
+    script.wake();
+    for _ in 0..4 {
+        script.feed(&[SPEECH; PIECE_FRAMES]);
+        let (_, boundary) = script.live.listener.recording_mut().expect("recording");
+        assert_eq!(boundary.len(), script.frames * FRAME_SAMPLES);
+        assert!(boundary.audio().len() <= (PIECE_FRAMES + 6) * FRAME_SAMPLES);
+        assert_eq!(
+            script.live.waiting(1),
+            script.piece_events().last().expect("cut").end
+        );
+    }
+    script.lost(7);
+    script.run_all();
+    assert!(script.live.pop_finished().is_some());
+    assert_eq!(script.live.waiting(1), 0);
+}
+
 enum Ending {
     /// The submit word is heard in the last frame.
     Submit,

@@ -5,11 +5,11 @@ use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::Update;
+use super::{Control, Update};
 
-pub fn outbox() -> (Outbox, Updates) {
+pub fn outbox(control: Arc<Control>) -> (Outbox, Updates) {
     let shared = Arc::new(Shared::default());
-    (Outbox(Arc::clone(&shared)), Updates(shared))
+    (Outbox(Arc::clone(&shared)), Updates(shared, control))
 }
 
 /// Never full, and never the reason to lose a dictation. A reader that falls behind misses texts
@@ -25,7 +25,9 @@ pub struct Outbox(Arc<Shared>);
 ///
 /// Each update has the time when it was sent, which [`Self::recv_sent`] gives. Time them by
 /// that and not by when they are read, which can be much later.
-pub struct Updates(Arc<Shared>);
+///
+/// Dropping this receiver stops a driver that is still running.
+pub struct Updates(Arc<Shared>, Arc<Control>);
 
 #[derive(Default)]
 struct Shared {
@@ -168,7 +170,12 @@ impl Drop for Updates {
         queue.hung_up = true;
         queue.text = None;
         let unread = std::mem::take(&mut queue.updates);
+        let running = !queue.closed;
         drop(queue);
+        // The owner takes the decision lock before the queue lock.
+        if running {
+            self.1.stop();
+        }
         drop(unread);
     }
 }
@@ -214,7 +221,7 @@ mod tests {
 
     #[test]
     fn a_late_reader_misses_only_texts_that_were_replaced() {
-        let (outbox, updates) = outbox();
+        let (outbox, updates) = outbox(Arc::default());
         let first = DictationId::first();
         let second = DictationId::first();
         outbox.send(Update::Started { id: first });
@@ -266,7 +273,7 @@ mod tests {
                 }
             }
         };
-        let (outbox, updates) = outbox();
+        let (outbox, updates) = outbox(Arc::default());
         let id = DictationId::first();
         outbox.send(text(id, "a"));
         let replacing = tick();
@@ -289,7 +296,7 @@ mod tests {
 
     #[test]
     fn what_waits_is_read_before_the_end_which_wakes_every_reader() {
-        let (sender, updates) = outbox();
+        let (sender, updates) = outbox(Arc::default());
         let id = DictationId::first();
         assert_eq!(updates.try_recv().err(), Some(TryRecvError::Empty));
         assert_eq!(
@@ -320,7 +327,7 @@ mod tests {
             Some(RecvTimeoutError::Disconnected)
         );
 
-        let (sender, updates) = outbox();
+        let (sender, updates) = outbox(Arc::default());
         sender.send(ended(id));
         drop(updates);
         sender.send(Update::Abandoned {

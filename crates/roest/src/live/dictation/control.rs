@@ -33,7 +33,7 @@ impl StopHandle {
     }
 
     /// Whether the driver was told to stop: by a handle, by dropping the
-    /// [`Dictation`](super::Dictation), by `Break` in [`Dictation::run`](super::Dictation::run),
+    /// [`Dictation`](super::Dictation) or its updates, by `Break` in [`Dictation::run`](super::Dictation::run),
     /// or by a panic of one of its threads. Stays false when the driver ends by itself after the
     /// end of the input. True as soon as someone asks, when an update can still be on its way.
     /// Only once [`Self::stop`] has returned is none sent any more, other than `Abandoned`.
@@ -46,6 +46,8 @@ impl StopHandle {
 pub struct Control {
     /// Set before `decisions` is locked, so that whoever only looks at it sees it at once.
     stopped: AtomicBool,
+    /// Only the owner changes this, once per message after settling jobs.
+    pub backed_up: AtomicBool,
     decisions: Mutex<Decisions>,
 }
 

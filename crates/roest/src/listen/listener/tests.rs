@@ -49,7 +49,7 @@ impl RecordingHook for Log {
     ) {
         assert_eq!(state, id);
         self.lengths.push(length);
-        self.kept_samples.push(boundary.audio().len());
+        self.kept_samples.push(boundary.len());
         self.ends.push((id.get(), Ok(reason)));
     }
 

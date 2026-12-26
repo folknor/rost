@@ -56,7 +56,7 @@ use crate::vad::{FRAME_SAMPLES, Frames, Stream, Threshold};
 pub use self::control::StopHandle;
 pub use self::outbox::Updates;
 
-/// Audio waiting in the mailbox before [`Dictation::push`] refuses more: 30 s.
+/// Admission limit for the mailbox and separately for sealed audio waiting for text.
 const AUDIO_BUDGET: usize = 30 * SAMPLE_RATE;
 
 // Charge at least 20 ms per allocation, even for a single sample.
@@ -386,7 +386,7 @@ impl Dictation {
     ) -> io::Result<(Self, Updates)> {
         let (mailbox, messages) = mpsc::sync_channel(MAILBOX);
         let (ready, started) = mpsc::sync_channel(1);
-        let (outbox, updates) = outbox();
+        let (outbox, updates) = outbox(Arc::clone(&settings.control));
         let queued = Arc::new(AtomicUsize::new(0));
         let (notify, room) = mpsc::sync_channel(1);
         let control = Arc::clone(&settings.control);
@@ -519,7 +519,10 @@ impl Dictation {
     /// waiting, it is refused, and the dictation going on ends as if the
     /// audio had been interrupted there. With [`Source::Whole`], this ends
     /// the only dictation if it has started. The queue holds 30 seconds,
-    /// counting each nonempty chunk as at least 20 ms.
+    /// counting each nonempty chunk as at least 20 ms. The same limit
+    /// separately stops admission when sealed pieces await transcription,
+    /// counting at least 20 ms per finished dictation. Already accepted
+    /// audio still goes through, so the pieces can exceed that limit.
     ///
     /// The audio ends in the same way at a sample that is not audio, see
     /// [`PushError::NotAudio`]. What comes before it is taken if there is room
@@ -553,7 +556,7 @@ impl Dictation {
         }
     }
 
-    /// Wait for room and return the number of samples accepted into the
+    /// Wait for room in both queues and return the number of samples accepted into the
     /// mailbox, a shorter prefix if the driver stopped. The updates wait
     /// meanwhile. [`Self::run`] reads them while it feeds.
     ///
@@ -597,7 +600,9 @@ impl Dictation {
 
     /// Nothing always fits.
     fn fits(&self, samples: usize) -> bool {
-        samples == 0 || self.queued.load(Ordering::SeqCst) + audio_charge(samples) <= AUDIO_BUDGET
+        samples == 0
+            || (!self.control.backed_up.load(Ordering::SeqCst)
+                && self.queued.load(Ordering::SeqCst) + audio_charge(samples) <= AUDIO_BUDGET)
     }
 
     /// Count `samples` as waiting and send them. An empty message would divide two gaps that are
@@ -827,7 +832,15 @@ impl Owner {
             // Before looking, or what comes in between would wake nobody.
             Message::Look => self.control.look_received(),
         }
-        self.settle(jobs, LiveListener::job)
+        self.settle(jobs, LiveListener::job)?;
+        // The open piece can always reach its cut. Once enough sealed audio
+        // waits, refuse new input but finish everything already accepted.
+        // Cancels and worker replies wake us even when the feeder is asleep.
+        let full = self.live.waiting(MIN_CHARGE) >= AUDIO_BUDGET;
+        if self.control.backed_up.swap(full, Ordering::SeqCst) && !full {
+            self.notify.try_send(()).ok();
+        }
+        ControlFlow::Continue(())
     }
 
     /// At most one whole frame at a time, so that neither a stop, a cancel nor
