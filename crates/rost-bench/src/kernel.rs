@@ -230,9 +230,11 @@ mod tests {
     fn every_count_in_bench_toml_is_one_a_kernel_takes() {
         let config: toml::Table =
             toml::from_str(include_str!("../../../brokkr.d/bench.toml")).expect("bench config");
-        for (kernel, entry) in config["data"]["kernels"].as_table().expect("kernels") {
-            let count = entry["count"].to_string();
-            assert_eq!(parse(kernel, "scalar", &count).count.to_string(), count);
+        for table in ["kernels", "kernel_briefs"] {
+            for (kernel, entry) in config["data"][table].as_table().expect("kernels") {
+                let count = entry["count"].to_string();
+                assert_eq!(parse(kernel, "scalar", &count).count.to_string(), count);
+            }
         }
     }
 

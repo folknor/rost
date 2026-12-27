@@ -196,9 +196,13 @@ mod tests {
                 choices
                     .map(|choice| choice.as_str().expect("a choice").to_owned())
                     .collect()
-            } else if param.get("from").and_then(toml::Value::as_str) == Some("data.kernels") {
+            } else if let Some(table @ ("kernels" | "kernel_briefs")) = param
+                .get("from")
+                .and_then(toml::Value::as_str)
+                .and_then(|from| from.strip_prefix("data."))
+            {
                 // The key itself is passed on. Of other tables it is what the key stands for.
-                let kernels = config["data"]["kernels"].as_table().expect("kernels");
+                let kernels = config["data"][table].as_table().expect("kernels");
                 kernels.keys().cloned().collect()
             } else {
                 continue;
@@ -221,8 +225,14 @@ mod tests {
         let config = bench_config();
         let cli = crate::Cli::command();
         for (name, bench) in config["bench"].as_table().expect("benches") {
-            let command = cli.find_subcommand(name).expect("a command");
-            let taken: BTreeMap<String, Vec<String>> = command
+            // Some benches run the command of another, with less work or without whisper.cpp.
+            let (command, ours_only) = match name.as_str() {
+                "transcribe-rost" => ("transcribe", true),
+                "kernel-brief" => ("kernel", false),
+                name => (name, false),
+            };
+            let command = cli.find_subcommand(command).expect("a command");
+            let mut taken: BTreeMap<String, Vec<String>> = command
                 .get_arguments()
                 .filter(|arg| arg.get_action().takes_values())
                 .filter_map(|arg| {
@@ -234,6 +244,10 @@ mod tests {
                     (!values.is_empty()).then_some((flag, values))
                 })
                 .collect();
+            if ours_only {
+                let engines = taken.get_mut("engine").expect("engines");
+                engines.retain(|engine| engine != "whisper.cpp");
+            }
             assert_eq!(offered(&config, bench), taken, "{name}");
         }
     }

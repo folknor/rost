@@ -187,6 +187,23 @@ params.prompt = { from = "data.prompts", default = "none", help = "text the mode
 commit = "2d3ec00"
 features = []
 
+# The same program and script without whisper.cpp, whose C++ takes most of a build. For comparing our
+# own commits, options and models, above all on a slow machine. Runs of the two benches are not compared
+# with each other, since the builds differ.
+#
+#   brokkr bench --rounds 1 --commit OLD --commit NEW transcribe-rost --recording npsc-window-brief
+[bench.transcribe-rost]
+uses = ["speech", "window"]
+script_file = "transcribe.lua"
+description = "Load a speech-to-text model and transcribe a recording many times, built without whisper.cpp"
+version = 1
+target = "rost-bench"
+profile = "release"
+params.engine = { choices = ["rost"], default = "rost", help = "the engine to run" }
+params.fallback = { choices = ["on", "off"], default = "on", help = "on: decode a bad window again at higher temperatures, as røst does" }
+params.context = { choices = ["fit", "full", "fit-then-full"], default = "fit", help = "the audio context of a window" }
+params.prompt = { from = "data.prompts", default = "none", help = "text the model reads first. Stored in the clear with the run" }
+
 # The engine from a recording to the moment it could decode the first token of the first window: the
 # spectrogram, the encoder, and the audio's keys and values for every decoder layer. Nothing is
 # decoded. The record names encoder_weights and decoder_weights. The latter governs the audio
@@ -341,6 +358,18 @@ params.kernel = { from = "data.kernels", required = true, help = "the kernel" }
 params.isa = { choices = ["scalar", "avx", "avx2"], required = true, help = "instructions to compute with; fails on a CPU without them" }
 params.threads = { integer = "u16", min = 1, default = "1", help = "threads to compute with" }
 
+# The same kernels with a fifteenth of the repeats, for a slow machine or for choosing between many
+# variants. A difference of a few percent needs more rounds here, or the bench above.
+[bench.kernel-brief]
+script_file = "kernel.lua"
+description = "Repeat one kernel of the engine, a fifteenth as often"
+version = 1
+target = "rost-bench"
+profile = "release"
+params.kernel = { from = "data.kernel_briefs", required = true, help = "the kernel" }
+params.isa = { choices = ["scalar", "avx", "avx2"], required = true, help = "instructions to compute with; fails on a CPU without them" }
+params.threads = { integer = "u16", min = 1, default = "1", help = "threads to compute with" }
+
 # Keep these paths and xxHash values in sync with models.tsv, which pins the sources and SHA-256.
 [data.models.nb-whisper-small-q5_0]
 file = "models/stt/nb-whisper-small-q5_0.bin"
@@ -404,6 +433,29 @@ file = "brokkr.d/speech/npsc-long.wav"
 xxhash = "711b3ea0aa78fde27f783a50a0f73bc9"
 passes = { transcribe = 36, encode = 155, live = 1, wake = 240, vad = 1400 }
 
+# The same files with fewer passes, for machines several times slower than bygg. `brief` takes about a
+# minute or less there with small. `once` is for an engine or a model that needs most of a minute for a
+# single pass.
+[data.recordings.window-brief]
+file = "brokkr.d/speech/window.wav"
+xxhash = "857aa2452572d0bbd18f437c307938ff"
+passes = { transcribe = 10, encode = 20, live = 1, wake = 40, vad = 240 }
+
+[data.recordings.npsc-short-brief]
+file = "brokkr.d/speech/npsc-short.wav"
+xxhash = "5bdd313aa0e1dd6647e24732412b4b0a"
+passes = { transcribe = 40, encode = 80, live = 2, wake = 250, vad = 1500 }
+
+[data.recordings.npsc-window-brief]
+file = "brokkr.d/speech/npsc-window.wav"
+xxhash = "77a6ba32b6cc8213bbb6f385be2a30aa"
+passes = { transcribe = 10, encode = 20, live = 1, wake = 43, vad = 260 }
+
+[data.recordings.npsc-window-once]
+file = "brokkr.d/speech/npsc-window.wav"
+xxhash = "77a6ba32b6cc8213bbb6f385be2a30aa"
+passes = { transcribe = 1, encode = 1, live = 1, wake = 1, vad = 1 }
+
 # Text the model reads before the speech. All of it is stored in the clear with every run, so no
 # real word list belongs here. `words` is a made-up list of names and words to listen for,
 # close to the longest prompt the model takes.
@@ -450,3 +502,31 @@ layer-norm = { count = 400000 }
 gelu = { count = 44000000 }
 softmax = { count = 2500000 }
 log-sum-exp = { count = 4200000 }
+
+# For kernel-brief: the kernels above, each about a fifteenth as often.
+[data.kernel_briefs]
+expand-q5_0 = { count = 166 }
+expand-f32 = { count = 86 }
+feed-forward-encoder-q5_0 = { count = 100 }
+feed-forward-encoder-f32 = { count = 43 }
+logits-q5_0 = { count = 2666 }
+logits-f32 = { count = 1066 }
+logits-one-q5_0 = { count = 6666 }
+attention-encoder = { count = 66 }
+attention-encoder-v2 = { count = 66 }
+attention-text = { count = 266666 }
+attention-text-long = { count = 28000 }
+attention-prefill = { count = 2133 }
+attention-audio = { count = 16666 }
+attention-audio-small-beam1-f32 = { count = 2666 }
+attention-audio-small-beam1-bf16 = { count = 2666 }
+attention-audio-small-beam5-f32 = { count = 1333 }
+attention-audio-small-beam5-bf16 = { count = 1333 }
+attention-audio-medium-beam1-f32 = { count = 533 }
+attention-audio-medium-beam1-bf16 = { count = 533 }
+attention-audio-medium-beam5-f32 = { count = 400 }
+attention-audio-medium-beam5-bf16 = { count = 400 }
+layer-norm = { count = 26666 }
+gelu = { count = 2933333 }
+softmax = { count = 166666 }
+log-sum-exp = { count = 280000 }
