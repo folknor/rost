@@ -56,8 +56,6 @@ in the code and remove it here.
   word, and see in the log what was removed and why. The check that listens again was tried on seven recordings of one
   person only, the same ones its values were chosen on.
 - **A real terminal.** `brokkr run live` with a long dictation, a narrow window and a resize. Ctrl+C once and twice while typing.
-- **Before 0.2.0:** run the release workflow, which has new steps that have never run on GitHub, and put the date in the
-  changelog.
 - **A verified SHA-256 of `20170110-095504.wav`** from NPSC 1.1, to pin in `brokkr.d/speech/npsc.sh`. The script now
   asks for one, since nothing else shows that the source is the right recording.
 - **Two compiler bugs on bygg**, rust-lang/rust 165204 and 164295, can hit any project. Drop this when the
