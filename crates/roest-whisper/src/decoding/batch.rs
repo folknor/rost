@@ -193,6 +193,8 @@ impl Attempts {
             let mut attempts = std::mem::take(&mut self.active).into_iter();
             while let Some(mut attempt) = attempts.next() {
                 cancel.check()?;
+                #[cfg(feature = "bench")]
+                crate::bench::stage("search");
                 let first = self.first.as_ref().filter(|_| attempt.starts_over());
                 let row = attempt.row;
                 let answer = |parent| {

@@ -40,6 +40,8 @@ enum AudioData {
     Floats(Buffer),
     Rounded(Buffer),
     Panels(Vec<Planes<Line>>),
+    #[cfg(feature = "bench")]
+    Adjacent(Vec<Planes<Adjacent>>),
     Bf16(Vec<Planes<Bf16Line>>),
 }
 
@@ -47,6 +49,8 @@ impl AudioData {
     fn format(&self) -> CacheFormat {
         match self {
             Self::Floats(_) | Self::Panels(_) => CacheFormat::F32,
+            #[cfg(feature = "bench")]
+            Self::Adjacent(_) => CacheFormat::Bf16,
             Self::Rounded(_) | Self::Bf16(_) => CacheFormat::Bf16,
         }
     }
@@ -54,6 +58,8 @@ impl AudioData {
 
 enum Destination<'a> {
     Floats(&'a mut Planes<Line>),
+    #[cfg(feature = "bench")]
+    Adjacent(&'a mut Planes<Adjacent>),
     Bf16(&'a mut Planes<Bf16Line>),
 }
 
@@ -61,6 +67,8 @@ impl Destination<'_> {
     fn grow(&mut self, shape: Shape, positions: usize) {
         match self {
             Self::Floats(p) => p.grow(shape, positions),
+            #[cfg(feature = "bench")]
+            Self::Adjacent(p) => p.grow(shape, positions),
             Self::Bf16(p) => p.grow(shape, positions),
         }
     }
@@ -68,6 +76,8 @@ impl Destination<'_> {
     fn row(&mut self, shape: Shape, position: usize, col: usize, key: bool, row: &[f32]) {
         match self {
             Self::Floats(p) => p.row(shape, position, col, key, row),
+            #[cfg(feature = "bench")]
+            Self::Adjacent(p) => p.row(shape, position, col, key, row),
             Self::Bf16(p) => p.row(shape, position, col, key, row),
         }
     }
@@ -82,6 +92,8 @@ impl Storage for AudioData {
                 return Head::Rounded(&mut data[at..][..shape.part().0]).pair(shape, 0, key, value);
             }
             Self::Panels(data) => Destination::Floats(&mut data[head]),
+            #[cfg(feature = "bench")]
+            Self::Adjacent(data) => Destination::Adjacent(&mut data[head]),
             Self::Bf16(data) => Destination::Bf16(&mut data[head]),
         };
         dst.row(shape, position, 0, true, key);
@@ -92,6 +104,8 @@ impl Storage for AudioData {
         match self {
             Self::Floats(data) | Self::Rounded(data) => data.initialize(shape, positions),
             Self::Panels(data) => data.iter_mut().for_each(|p| p.grow(shape, positions)),
+            #[cfg(feature = "bench")]
+            Self::Adjacent(data) => data.iter_mut().for_each(|p| p.grow(shape, positions)),
             Self::Bf16(data) => data.iter_mut().for_each(|p| p.grow(shape, positions)),
         }
     }
@@ -101,6 +115,8 @@ impl Storage for AudioData {
         match self {
             Self::Floats(data) | Self::Rounded(data) => Elements(data.len()),
             Self::Panels(data) => Elements(data.iter().map(Planes::initialized).sum()),
+            #[cfg(feature = "bench")]
+            Self::Adjacent(data) => Elements(data.iter().map(Planes::initialized).sum()),
             Self::Bf16(data) => Elements(data.iter().map(Planes::initialized).sum()),
         }
     }
@@ -119,6 +135,14 @@ impl Compute {
                         .map(|_| Planes::new(shape, request.capacity))
                         .collect(),
                 ),
+                #[cfg(feature = "bench")]
+                (CacheFormat::Bf16, Layout::Panels) if self.experiment.adjacent => {
+                    AudioData::Adjacent(
+                        (0..shape.heads)
+                            .map(|_| Planes::new(shape, request.capacity))
+                            .collect(),
+                    )
+                }
                 (CacheFormat::Bf16, Layout::Panels) => AudioData::Bf16(
                     (0..shape.heads)
                         .map(|_| Planes::new(shape, request.capacity))
@@ -159,6 +183,13 @@ impl AudioCache {
     }
 
     pub(crate) fn fits(&self, compute: &Compute, request: CacheShape, format: CacheFormat) -> bool {
+        #[cfg(feature = "bench")]
+        if format == CacheFormat::Bf16
+            && self.shape().layout == Layout::Panels
+            && matches!(self.0.data, AudioData::Adjacent(_)) != compute.experiment.adjacent
+        {
+            return false;
+        }
         self.0.shape.fits(compute, request)
             && self.0.capacity >= request.capacity
             && self.0.data.format() == format
@@ -184,6 +215,8 @@ impl AudioCache {
                 Source::floats(shape, data, self.len())
             }
             AudioData::Panels(data) => Source::Audio(Heads::new(data, shape, self.len())),
+            #[cfg(feature = "bench")]
+            AudioData::Adjacent(data) => Source::Adjacent(Heads::new(data, shape, self.len())),
             AudioData::Bf16(data) => Source::Bf16(Heads::new(data, shape, self.len())),
         }
     }
@@ -294,6 +327,8 @@ impl AudioLayers<'_, '_> {
         }
         for heads in heads.chunks_mut(per_loop) {
             cancel.check()?;
+            #[cfg(feature = "bench")]
+            crate::bench::stage("audio projection");
             pool.for_each_chunk(heads, 1, &|_, dst| dst[0].fill(&project));
         }
         if !heads.iter().all(|head| head.finite) {
@@ -328,6 +363,12 @@ impl Write<'_, AudioData> {
             AudioData::Panels(data) => data
                 .iter_mut()
                 .map(Destination::Floats)
+                .enumerate()
+                .for_each(&mut push),
+            #[cfg(feature = "bench")]
+            AudioData::Adjacent(data) => data
+                .iter_mut()
+                .map(Destination::Adjacent)
                 .enumerate()
                 .for_each(&mut push),
             AudioData::Bf16(data) => data
@@ -407,6 +448,10 @@ impl<const N: usize> AudioStrip<'_, '_, N> {
             let first = position - lane;
             match &mut head.dst {
                 Destination::Floats(p) => p.tile(head.shape, first, self.col, self.key, &self.rows),
+                #[cfg(feature = "bench")]
+                Destination::Adjacent(p) => {
+                    p.tile(head.shape, first, self.col, self.key, &self.rows);
+                }
                 Destination::Bf16(p) => p.tile(head.shape, first, self.col, self.key, &self.rows),
             }
         }

@@ -77,6 +77,8 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+#[doc(hidden)]
+pub mod bench;
 mod dictation;
 mod inputs;
 mod job;

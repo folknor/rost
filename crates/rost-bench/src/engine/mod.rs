@@ -13,6 +13,7 @@ pub struct Run<'a> {
 }
 
 pub struct Outcome {
+    pub traces: Vec<roest_whisper::bench::Trace>,
     pub load: Duration,
     /// Each from a fresh state to the finished text.
     pub passes: Vec<Duration>,

@@ -92,6 +92,15 @@ impl<'a> Run<'a> {
                         view.strip(col / LINE)[position].0[col % LINE]
                     }
                 }
+                #[cfg(feature = "bench")]
+                Source::Adjacent(data) => {
+                    let view = data.head(head);
+                    f32::from(if key {
+                        view.keys(position - slot.lane)[col].get(slot.lane)
+                    } else {
+                        view.strip(col / LINE)[position].get(col % LINE)
+                    })
+                }
                 Source::Bf16(data) => {
                     let view = data.head(head);
                     f32::from(if key {

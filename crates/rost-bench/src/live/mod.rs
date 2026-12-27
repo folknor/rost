@@ -84,6 +84,7 @@ struct Replay {
     busy: Duration,
     /// The same on the clock, where jobs take longer by the slowdown.
     busy_on_clock: ClockTime,
+    last_job: ClockTime,
     work: roest_whisper::Work,
     jobs: usize,
     cancelled: usize,
@@ -243,7 +244,12 @@ fn report(path: &Path, replay: &Replay) -> Result<()> {
         seconds(median(&mut ages)),
         seconds(max(&ages)),
         (replay.done - replay.length).seconds(),
-        100.0 * replay.busy_on_clock.seconds() / replay.done.max(replay.length).seconds(),
+        100.0 * replay.busy_on_clock.seconds()
+            / replay
+                .done
+                .max(replay.length)
+                .max(replay.last_job)
+                .seconds(),
         replay.pieces,
         replay.withdrawals(),
     )

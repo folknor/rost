@@ -179,8 +179,18 @@ On x86_64 the engine picks the best kernels that the CPU has every instruction f
 
 Other architectures, ARM among them, run the plain Rust kernels, which have no hand-written vector code.
 
-As an example, 27 seconds of speech took 3.2 seconds on a Xeon E5-1650 with 6 threads, nb-whisper-small q5_0
-and a beam of 5. That is a single measurement.
+It is made to be useful on old machines too, and is tested on a six-core Xeon E5-1650 from 2012 (Sandy
+Bridge: AVX, but no AVX2, FMA or F16C). Seconds there for 25 seconds of Norwegian speech, model loading
+included:
+
+| Model | roest-whisper | whisper.cpp 1.8.3 with OpenBLAS |
+|---|---|---|
+| nb-whisper-small q5_0 | 2.8 | 14.1 to 14.3 |
+| nb-whisper-medium q5_0 | 8.2 to 8.3 | 37.9 to 38.2 |
+
+Both used 6 threads, a beam of 5, temperature retries and the same fitted audio context, and wrote the same
+text. This is one recording on one machine, run twice with each engine on 27 December 2026. On other CPUs the
+difference can be another.
 
 By default the engine uses one thread per physical core on Linux, and one per logical CPU where it cannot
 tell. Linux uses the loading thread's affinity mask and caps the count at the parallelism

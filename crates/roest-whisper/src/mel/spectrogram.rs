@@ -105,6 +105,8 @@ impl Spectrogram {
         cancel: Cancel<'_>,
     ) -> Result<Input<'_>> {
         cancel.check()?;
+        #[cfg(feature = "bench")]
+        crate::bench::stage("spectrogram request");
         let samples = self.samples.get(range.clone()).ok_or_else(|| {
             Error::Options(OptionError::ClipRange {
                 range: range.clone(),
@@ -148,6 +150,8 @@ impl Spectrogram {
             for block in blocks.chain([fresh.as_slice()]) {
                 for rows in block.chunks(BATCH_FRAMES * bins) {
                     cancel.check()?;
+                    #[cfg(feature = "bench")]
+                    crate::bench::stage("spectrogram rows");
                     data.extend(rows.iter().map(|&x| scale(x, max)));
                 }
             }

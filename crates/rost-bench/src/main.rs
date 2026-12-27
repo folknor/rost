@@ -12,6 +12,7 @@
 mod cli;
 mod corpus;
 mod digest;
+mod driver;
 mod encode;
 mod engine;
 mod kernel;
@@ -42,12 +43,14 @@ enum Command {
     Score(score::Args),
     /// Load a model once and transcribe a recording several times
     Transcribe(transcribe::Args),
-    /// Load a model once and make it ready for the first token of a recording several times
+    /// Prepare a recording for decoding, or study prompt and spectrogram costs
     Encode(encode::Args),
     /// Repeat one kernel on made-up input
     Kernel(kernel::Args),
     /// Replay recordings as if spoken now, and time the text shown while speaking
     Live(live::Args),
+    /// Replay a speech plan at real time and measure backlog and predicted finals
+    Driver(driver::Args),
     /// Look for speech in a recording several times
     Vad(vad::Args),
     /// Listen for one wake word through a recording several times
@@ -65,6 +68,7 @@ fn main() -> Result<()> {
         Command::Encode(args) => encode::run(&args),
         Command::Kernel(args) => kernel::run(&args),
         Command::Live(args) => live::run(&args),
+        Command::Driver(args) => driver::run(&args),
         Command::Vad(args) => vad::run(&args),
         Command::Wake(args) => wake::run(&args),
         Command::Windows(args) => windows::run(&args),
@@ -153,12 +157,21 @@ mod tests {
                 .get_arguments()
                 .filter(|arg| arg.get_action().takes_values())
             {
-                // Harnesses from before the flag are not given it, and always had previews.
-                if (bench.get_name(), arg.get_id().as_str()) == ("live", "previews") {
+                // Existing scripts omit the experiment flags on old harnesses. Previews
+                // were always on before the live flag. The studies opt in explicitly.
+                if matches!(
+                    (bench.get_name(), arg.get_id().as_str()),
+                    ("live", "previews")
+                        | ("encode" | "transcribe" | "kernel", "experiment")
+                        | ("encode" | "transcribe", "isa")
+                        | ("encode", "prefill" | "spectrogram")
+                ) {
                     continue;
                 }
                 assert!(
                     arg.is_required_set()
+                        // Only synthetic prompts may omit the recording.
+                        || (bench.get_name(), arg.get_id().as_str()) == ("encode", "recording")
                         || (bench.get_name() == "transcribe"
                             && matches!(
                                 arg.get_id().as_str(),

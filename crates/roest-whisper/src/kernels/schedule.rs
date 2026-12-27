@@ -144,7 +144,19 @@ impl Compute {
     ) -> impl ExactSizeIterator<Item = usize> + Clone + use<> {
         let plan = self.schedule;
         let bands = (count / plan.band_rows).clamp(1, self.threads());
+        #[cfg(feature = "bench")]
+        let bands = self.experiment.bands.map_or(bands, |n| {
+            n.clamp(1, self.threads())
+                .min(count.div_ceil(PANEL_POSITIONS))
+        });
         shares(count, bands)
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) fn partition(&self, count: usize) -> Vec<Vec<usize>> {
+        self.band_loops(count)
+            .map(|n| self.bands(n).collect())
+            .collect()
     }
 }
 
@@ -204,6 +216,20 @@ mod tests {
                     assert!(bands.len() == threads || most / 2 < plan.band_rows);
                 }
             }
+        }
+    }
+}
+
+#[cfg(feature = "bench")]
+#[test]
+fn six_threads_get_distinct_partitions() {
+    let mut team = crate::kernels::tests::compute(crate::kernels::Isa::Scalar, 6);
+    for n in [1, 2, 3, 6] {
+        team.experiment.bands = (n != 6).then_some(n);
+        for count in [1372, 1500] {
+            let loops = team.partition(count);
+            assert!(loops.iter().all(|parts| parts.len() == n));
+            assert_eq!(loops.iter().flatten().sum::<usize>(), count);
         }
     }
 }

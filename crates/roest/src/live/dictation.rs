@@ -223,6 +223,10 @@ pub enum Diagnostic {
         job: JobInfo,
         /// In samples, from the start of the recording.
         range: Range<usize>,
+        /// Identifies this request even when its range is requested again.
+        serial: usize,
+        /// When the worker started its stopwatch.
+        started: std::time::Instant,
         took: Duration,
         outcome: JobOutcome,
     },
@@ -231,6 +235,8 @@ pub enum Diagnostic {
 /// What the driver is told beside the source and the decoders. Each is for one
 /// driver: start from the default and set the fields.
 pub struct Settings {
+    #[doc(hidden)]
+    pub bench: super::bench::Bench,
     control: Arc<Control>,
     /// Gets diagnostics while there is room. Those that find none are
     /// counted by [`Dictation::diagnostics_dropped`].
@@ -243,6 +249,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            bench: Default::default(),
             control: Arc::default(),
             diagnostics: None,
             notes: |_, _| {},
@@ -317,6 +324,7 @@ fn report(channel: &Option<SyncSender<Diagnostic>>, dropped: &AtomicUsize, event
 
 /// The handle that takes audio.
 pub struct Dictation {
+    mailbox_peak: usize,
     mailbox: SyncSender<Message>,
     queued: Arc<AtomicUsize>,
     // Only feed receives, through &mut self. Keep the handle Sync.
@@ -384,6 +392,7 @@ impl Dictation {
         builder: fn(&str) -> io::Result<Builder>,
         decode: impl FnMut(Job) -> Reply + Send + 'static,
     ) -> io::Result<(Self, Updates)> {
+        let live = live.with_bench(settings.bench);
         let (mailbox, messages) = mpsc::sync_channel(MAILBOX);
         let (ready, started) = mpsc::sync_channel(1);
         let (outbox, updates) = outbox(Arc::clone(&settings.control));
@@ -417,6 +426,7 @@ impl Dictation {
         };
         Ok((
             Self {
+                mailbox_peak: 0,
                 mailbox,
                 queued,
                 room: Mutex::new(room),
@@ -673,7 +683,8 @@ impl Dictation {
             return Ok(());
         }
         let charge = audio_charge(samples.len());
-        self.queued.fetch_add(charge, Ordering::SeqCst);
+        let before = self.queued.fetch_add(charge, Ordering::SeqCst);
+        self.mailbox_peak = self.mailbox_peak.max(before + charge);
         if !send(&self.mailbox, Message::Audio(samples)) {
             self.queued.fetch_sub(charge, Ordering::SeqCst);
             return Err(PushError::Stopped);
@@ -721,6 +732,11 @@ impl Dictation {
     /// another driver, or one that is over.
     pub fn cancel(&self, id: DictationId) {
         self.control.cancel(id);
+    }
+
+    #[doc(hidden)]
+    pub fn mailbox_peak(&self) -> usize {
+        self.mailbox_peak
     }
 
     /// Diagnostics that found no room.

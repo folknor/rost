@@ -1110,3 +1110,29 @@ fn paired_prefill_matches_direct_products_and_continues_both_histories() {
         }
     }
 }
+
+#[cfg(feature = "bench")]
+#[test]
+fn independent_prefill_matches_strips() {
+    let Ok(isa) = Isa::new(crate::KernelLevel::Avx) else {
+        return;
+    };
+    for (format, _) in TestWeights::WITH_TOLERANCE {
+        let run = |blocks, threads| {
+            let mut team = crate::kernels::tests::compute(isa, threads);
+            team.experiment.blocks = blocks;
+            let mut tiny = Tiny::new(&team, format);
+            extend_context(&mut tiny, 193, 17);
+            let mut storage = Storage::default();
+            let mut decoder = with_storage(&tiny, &team, &mut storage, &audio(11, 21), 1);
+            let tokens: Vec<_> = (0..40).cycle().take(192).collect();
+            [36, 37, 97, 192].map(|n| {
+                prefill(&mut decoder, &tokens[..n], &[n - 1]);
+                bits(decoder.logits(0))
+            })
+        };
+        let expected = run(false, 1);
+        assert_eq!(run(true, 3), expected);
+        assert_eq!(run(false, 3), expected);
+    }
+}

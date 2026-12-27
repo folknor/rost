@@ -94,7 +94,11 @@ impl<'m> Encoded<'m, '_> {
         storage: &'a mut AudioStorage,
         cancel: Cancel<'_>,
     ) -> Result<Audio<'a>> {
+        #[cfg(feature = "bench")]
+        let start = crate::bench::clock();
         cancel.check()?;
+        #[cfg(feature = "bench")]
+        crate::bench::stage("audio normalization");
         let Self {
             network,
             compute,
@@ -106,7 +110,8 @@ impl<'m> Encoded<'m, '_> {
         let count = layout.dims().text_layers;
         let shape = layout.audio_cache();
         let fits = |c: &AudioCache| c.fits(compute, shape, format);
-        if layers.len() != count || !layers.iter().all(fits) {
+        let cold = layers.len() != count || !layers.iter().all(fits);
+        if cold {
             layers.clear();
             layers.resize_with(count, || compute.audio_cache(shape, format));
         }
@@ -119,12 +124,16 @@ impl<'m> Encoded<'m, '_> {
         let mut write = AudioCache::begin(layers, positions);
         layers::audio(inputs, window, &network.decoder.audio, rows, &mut write)?;
         cancel.check()?;
+        #[cfg(feature = "bench")]
+        crate::bench::stage("audio publish");
         write.publish();
+        #[cfg(feature = "bench")]
+        crate::bench::projection(cold, start);
         Ok(Audio(layers))
     }
 
     /// A window that no encoder made. The rows are for as many positions as there are.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "bench"))]
     pub(crate) fn of_rows<'t>(
         network: &'m Network,
         compute: &'m Compute,
@@ -160,6 +169,8 @@ pub fn encode<'m, 's>(
     cancel: Cancel<'_>,
 ) -> Result<Encoded<'m, 's>> {
     let positions = length.positions().get();
+    #[cfg(feature = "bench")]
+    crate::bench::window(compute, positions);
     let layout = network.layout();
     let weights = &network.encoder;
     let dims = layout.dims();
@@ -172,6 +183,8 @@ pub fn encode<'m, 's>(
     );
     assert_eq!(mel.bins(), bins, "mel bins");
     cancel.check()?;
+    #[cfg(feature = "bench")]
+    crate::bench::stage("first convolution");
 
     let Storage {
         frames,
@@ -197,6 +210,8 @@ pub fn encode<'m, 's>(
         &mut between_zeros(convolved, first.count, width)[skip * width..],
     );
     cancel.check()?;
+    #[cfg(feature = "bench")]
+    crate::bench::stage("second convolution");
     rows.grow(positions * width);
     let rows = &mut rows[..positions * width];
     layers::convolve(

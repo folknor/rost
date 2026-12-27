@@ -1,5 +1,5 @@
 //! Shared engine settings for the speech benchmarks. Timed commands receive
-//! their parameters from bench.toml. Only standalone scoring has CLI defaults.
+//! their parameters from bench.toml. Experiments are optional so older harnesses can still run.
 
 use clap::ValueEnum;
 use roest::transcribe::policy;
@@ -143,6 +143,93 @@ pub fn report_job_retry(job: roest::live::JobInfo, note: roest::transcribe::Note
     }
 }
 
+#[derive(Clone, Copy, clap::Args, Default, PartialEq, Eq)]
+pub struct Kernels {
+    /// Override CPU detection, including score reductions
+    #[arg(long, value_parser = crate::kernel::level())]
+    pub isa: Option<roest_whisper::KernelLevel>,
+    /// Comma-separated AVX experiments. Choose four or bytes, scratch16,
+    /// scratch8, scratch4x16, scratch8x8 or permanent, band1, band2 or band3.
+    /// Also accepts adjacent (bf16), blocks (prompts), measure and trace (transcription gaps).
+    #[arg(long, default_value = "default")]
+    pub experiment: bench::Experiment,
+}
+
+pub fn validate(
+    level: roest_whisper::KernelLevel,
+    experiment: bench::Experiment,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        experiment == bench::Experiment::default() || level == roest_whisper::KernelLevel::Avx,
+        "use --isa avx for Sandy Bridge experiments"
+    );
+    Ok(())
+}
+
+impl Kernels {
+    pub fn load(
+        self,
+        path: &std::path::Path,
+        options: &roest_whisper::EngineOptions,
+    ) -> anyhow::Result<Engine> {
+        validate(
+            self.isa.unwrap_or_else(roest_whisper::KernelLevel::detect),
+            self.experiment,
+        )?;
+        anyhow::ensure!(
+            !self.experiment.adjacent || options.audio_cache == CacheFormat::Bf16,
+            "adjacent needs --audio-cache bf16"
+        );
+        anyhow::ensure!(
+            self.experiment.encoder == bench::EncoderPanel::Standard
+                || options.encoder_weights == WeightFormat::AsStored,
+            "choose --encoder-weights as-stored for encoder experiments"
+        );
+        Ok(self.experiment.load(
+            path,
+            &roest_whisper::EngineOptions {
+                level: self.isa,
+                ..*options
+            },
+        )?)
+    }
+}
+
+/// Keep the established reports unchanged for ordinary runs.
+pub fn print(
+    mode: &str,
+    report: &impl serde::Serialize,
+    experiment: bench::Experiment,
+    traces: &[bench::Trace],
+) -> anyhow::Result<()> {
+    if experiment == bench::Experiment::default() {
+        return crate::report::print(mode, report);
+    }
+    let mut report = serde_json::to_value(report)?;
+    let calls: Vec<_> = traces
+        .iter()
+        .map(|trace| {
+            let projections: Vec<_> = trace
+                .projections
+                .iter()
+                .map(|&(cold, time)| {
+                    let us = crate::report::micros(time);
+                    serde_json::json!({"cold": cold, "us": us})
+                })
+                .collect();
+            serde_json::json!({
+                "bands":trace.bands,
+                "projections":projections,
+                "checks":trace.checks,
+                "max_gap_us":crate::report::micros(trace.longest),
+                "stage":trace.stage,
+            })
+        })
+        .collect();
+    report["sandy"] = serde_json::json!({"settings":experiment.to_string(),"calls":calls});
+    crate::report::print(mode, &report)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -229,6 +316,7 @@ mod tests {
             let (command, ours_only) = match name.as_str() {
                 "transcribe-rost" => ("transcribe", true),
                 "kernel-brief" => ("kernel", false),
+                "prefill" | "spectrogram" => ("encode", false),
                 name => (name, false),
             };
             let command = cli.find_subcommand(command).expect("a command");
@@ -244,6 +332,21 @@ mod tests {
                     (!values.is_empty()).then_some((flag, values))
                 })
                 .collect();
+            // Only the kernel benches offer --isa. The speech scripts set it for experiments.
+            if matches!(command.get_name(), "encode" | "transcribe") {
+                taken.remove("isa");
+            }
+            if command.get_name() == "encode" {
+                // The script selects the study. Neither switch is a bench parameter.
+                taken.remove("prefill");
+                taken.remove("spectrogram");
+            }
+            // These studies fix all three choices in their scripts.
+            if matches!(name.as_str(), "prefill" | "spectrogram") {
+                for flag in ["context", "encoder-weights", "audio-cache"] {
+                    taken.remove(flag);
+                }
+            }
             if ours_only {
                 let engines = taken.get_mut("engine").expect("engines");
                 engines.retain(|engine| engine != "whisper.cpp");

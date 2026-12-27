@@ -35,6 +35,8 @@ fn retry_body<S: Simd>(
         Source::Rows(_) => panic!("incompatible cache layout"),
         Source::Floats(lines) => packed(s, run.shape, lines, head, query, seen, &mut mean),
         Source::Audio(heads) => audio(s, heads.head(head), query, seen, &mut mean),
+        #[cfg(feature = "bench")]
+        Source::Adjacent(heads) => audio(s, heads.head(head), query, seen, &mut mean),
         Source::Bf16(heads) => audio(s, heads.head(head), query, seen, &mut mean),
     }
     if let Seen::Branches(branches) = run.seen {

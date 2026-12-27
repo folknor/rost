@@ -286,6 +286,23 @@ pub fn with_groups<R>(len: usize, task: impl FnOnce(&mut [Group]) -> R) -> R {
     reuse(&GROUPS, len, task)
 }
 
+#[cfg(feature = "bench")]
+pub(super) fn with_lines<R>(count: usize, task: impl FnOnce(&mut [Line]) -> R) -> R {
+    reuse(&LINES, count, task)
+}
+
+#[cfg(feature = "bench")]
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Adjacent(pub [u16; LINE]);
+
+#[cfg(all(feature = "bench", test))]
+impl Adjacent {
+    pub fn get(&self, i: usize) -> Bf16 {
+        Bf16(self.0[i])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

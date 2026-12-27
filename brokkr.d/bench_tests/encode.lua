@@ -66,3 +66,32 @@ test("the minimum, mel timings, context and settings must agree with the request
         assert(r.outcome == "failed", field)
     end
 end)
+
+test("an encoder experiment records only checked bands and projection measurements", function()
+    local result = report(1)
+    result.build = "rost-whisper, Avx"
+    local call = { bands = { { { 720, 727 } } }, projections = { { cold = true, us = 42 } },
+        checks = 0, stage = "", max_gap_us = 0, extra = "private" }
+    result.sandy = { settings = "scratch16,band2", calls = { call } }
+    local function check()
+        return run { bench = "encode", params = { "--recording", "npsc-window-once",
+            "--experiment", "scratch16+band2" }, calls = { { stdout = json.encode(result) } } }
+    end
+    local r = check()
+    assert(r.outcome == "completed", r.reason)
+    local argv = table.concat(r.calls[1].argv, " ")
+    assert(argv:find("--isa avx", 1, true) and argv:find("--experiment scratch16,band2", 1, true))
+    local stored = r.record.sandy.calls[1]
+    assert(stored.extra == nil and stored.bands[1][1][2] == 727 and stored.projections[1].us == 42)
+    for key, value in pairs({ bands = { { { "private" } } }, checks = -1, stage = "private",
+        projections = { { cold = 0, us = 1 } }, max_gap_us = "42" }) do
+        local saved = call[key]
+        call[key] = value
+        assert(check().outcome == "failed", key)
+        call[key] = saved
+    end
+    result.sandy.settings = "scratch8"
+    assert(check().outcome == "failed")
+    result.sandy = nil
+    assert(check().outcome == "failed")
+end)

@@ -5,6 +5,8 @@
 
 mod audio;
 mod planes;
+#[cfg(feature = "bench")]
+use super::buffer::Adjacent;
 pub(super) use planes::View;
 use planes::{Heads, Planes};
 mod run;
@@ -357,6 +359,8 @@ pub(super) enum Source<'a> {
     Rows(&'a [f32]),
     Floats(&'a [Line]),
     Audio(Heads<'a, Line>),
+    #[cfg(feature = "bench")]
+    Adjacent(Heads<'a, Adjacent>),
     Bf16(Heads<'a, Bf16Line>),
 }
 

@@ -14,7 +14,7 @@ end
 function bench(params)
     local inputs = { params.model.file, params.recording.file }
     local passes = params.recording.passes.encode
-    local r = binary_with({ warm = inputs, measured = true }, "encode", {
+    local flags = {
         model = params.model.file,
         recording = params.recording.file,
         beam = params.beam,
@@ -24,7 +24,9 @@ function bench(params)
         margin = params.margin,
         ["encoder-weights"] = params["encoder-weights"],
         ["audio-cache"] = params["audio-cache"],
-    }):ok()
+    }
+    fields.experiment(params, flags)
+    local r = binary_with({ warm = inputs, measured = true }, "encode", flags):ok()
     local report = fields.decode(r.stdout, "speech")
     fields.speech(report, params, "encode")
 end

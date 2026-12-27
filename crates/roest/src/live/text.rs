@@ -1,6 +1,7 @@
 use std::ops::Range;
 
 use super::Snapshot;
+use super::bench::{Bench, Event};
 use super::inputs::Inputs;
 use super::job::{Job, JobInfo, Phase, Reply};
 use super::piece::Piece;
@@ -13,6 +14,8 @@ use crate::vad::Frames;
 /// The text of one recording, read from a [`Boundary`] that the listener
 /// feeds and cuts.
 pub(super) struct TextState {
+    bench: Bench,
+    pause_change: Option<usize>,
     id: DictationId,
     inputs: Inputs,
     pieces: Vec<Piece>,
@@ -51,6 +54,8 @@ pub(super) struct TextState {
 impl TextState {
     pub fn new(id: DictationId, submit: bool, preview_wait: Option<Frames>) -> Self {
         Self {
+            bench: Bench::default(),
+            pause_change: None,
             id,
             inputs: Inputs::default(),
             pieces: Vec::new(),
@@ -68,6 +73,11 @@ impl TextState {
             shown: None,
             changed: false,
         }
+    }
+
+    pub fn with_bench(mut self, bench: Bench) -> Self {
+        self.bench = bench;
+        self
     }
 
     #[cfg(test)]
@@ -99,6 +109,12 @@ impl TextState {
             self.seal(boundary, piece);
         }
         let paused = boundary.paused();
+        if paused != self.paused {
+            self.bench.send(Event::Pause {
+                through: boundary.len(),
+                paused,
+            });
+        }
         // In a pause the speaker gets to see the last words first, if no preview has
         // heard them yet. A slow worker that is several windows behind shows one of
         // them and leaves the rest to the final, which may be what is waited for.
@@ -115,6 +131,8 @@ impl TextState {
             // A search for a cut may have finished before this pause.
             self.show_pause();
         }
+        // A cut prediction can still replace the preview if it matches the pause.
+        let end = end.filter(|_| !self.bench.disable_ends);
         let cut = boundary.possible_cut();
         // A cut that is near comes unless the recording ends, while most of what follows a
         // short gap is not the submit word.
@@ -154,6 +172,7 @@ impl TextState {
             && let Some(PieceText::Text(text)) = piece.result()
         {
             self.preview.pause(range.clone(), text);
+            self.pause_change = piece.tracked.as_ref().map(|t| t.serial);
         }
     }
 
@@ -180,24 +199,28 @@ impl TextState {
             .drain(..)
             .find(|piece| piece.range == range);
         let mut inputs = self.inputs.seal(boundary);
-        if kind == Seal::Quiet {
-            return;
+        if kind != Seal::Quiet {
+            // Freeze exactly what a final or a retry may need before the listener
+            // releases the cut. A successful prediction needs no audio at all.
+            let piece = predicted
+                .unwrap_or_else(|| Piece::new(range.clone()))
+                .confirm(|| inputs.piece(boundary, &range));
+            self.pieces.push(piece);
+            // A prediction can have its result already.
+            self.resolve();
         }
-        // Freeze exactly what a final or a retry may need before the listener
-        // releases the cut. A successful prediction needs no audio at all.
-        let piece = predicted
-            .unwrap_or_else(|| Piece::new(range.clone()))
-            .confirm(|| inputs.piece(boundary, &range));
-        self.pieces.push(piece);
-        // A prediction can have its result already.
-        self.resolve();
+        self.bench.send(Event::Seal {
+            through: range.end,
+            waiting: self.waiting(),
+            last: boundary.ended(),
+        });
     }
 
     /// Go on over the pieces that have got their result. Independent of the
     /// display: a recording that has ended is never shown again, and still
     /// has to know when its last result is there.
     fn resolve(&mut self) {
-        while let Some(piece) = self.pieces.get(self.resolved)
+        while let Some(piece) = self.pieces.get_mut(self.resolved)
             && let Some(result) = piece.result()
         {
             // Put together anew once per piece, not once per view.
@@ -215,6 +238,9 @@ impl TextState {
                     let gap = committed.committed.len();
                     committed.gaps = committed.gaps.iter().copied().chain([gap]).collect();
                 }
+            }
+            if let Some(request) = piece.tracked.take() {
+                request.commit();
             }
             self.resolved += 1;
             self.changed = true;
@@ -248,7 +274,7 @@ impl TextState {
         // A quiet cut leaves no piece, so this is the index in the final text.
         (self.resolved..self.pieces.len()).find_map(|index| {
             let about = self.about(index, Phase::Final);
-            self.pieces[index].job(about)
+            self.pieces[index].job(about, &self.bench)
         })
     }
 
@@ -272,7 +298,8 @@ impl TextState {
         let about = self.about(self.pieces.len(), Phase::Speculative);
         for range in &self.proposed {
             if let Some(piece) = self.predictions.iter_mut().find(|p| p.range == *range)
-                && let Some(job) = piece.predict(about, || self.inputs.piece(boundary, range))
+                && let Some(job) =
+                    piece.predict(about, &self.bench, || self.inputs.piece(boundary, range))
             {
                 self.preview_owed = true;
                 return Some(job);
@@ -333,6 +360,7 @@ impl TextState {
     /// what was last shown.
     pub fn changed(&mut self, boundary: &Boundary) -> Option<Snapshot> {
         debug_assert!(!boundary.ended());
+        let pause_change = self.pause_change.take();
         // Uncertain frames and detector failures warrant a final even
         // when no frame has yet qualified the recording for display. What
         // has changed until then is shown with the first speech.
@@ -350,6 +378,9 @@ impl TextState {
         let view = self.view(boundary)?;
         if !view.changed_from(self.shown.as_ref()) {
             return None;
+        }
+        if let Some(serial) = pause_change {
+            self.bench.send(Event::Shown(serial));
         }
         self.shown = Some(view.clone());
         Some(view)

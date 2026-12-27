@@ -14,6 +14,7 @@ use crate::transcribe::{Cleaned, Note, preview_text};
 
 pub struct Completion {
     pub reply: Reply,
+    pub started: Instant,
     pub took: Duration,
 }
 
@@ -29,6 +30,8 @@ impl Completion {
             Err(error) => JobOutcome::Failed(Arc::clone(error)),
         };
         Diagnostic::Job {
+            serial: request.serial,
+            started: self.started,
             job: request.about,
             range: request.range.clone(),
             took: self.took,
@@ -50,6 +53,7 @@ pub fn work(mut decode: impl FnMut(Job) -> Reply, jobs: &Receiver<Job>, control:
         let reply = decode(job);
         control.complete(Completion {
             reply,
+            started,
             took: started.elapsed(),
         });
     }

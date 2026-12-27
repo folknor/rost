@@ -992,3 +992,87 @@ fn the_norwegian_model_loads_large() {
         ],
     );
 }
+
+#[cfg(feature = "bench")]
+#[test]
+fn encoder_and_audio_projection_match_permanent_weights() {
+    use crate::bench::EncoderPanel;
+    use crate::encoder::{AudioStorage, Storage, encode};
+    use crate::kernels::{CacheFormat, Isa, tests::compute as team};
+    use crate::mel::Mel;
+    use crate::{Cancel, Frames, KernelLevel};
+    let Ok(isa) = Isa::new(KernelLevel::Avx) else {
+        return;
+    };
+    let bytes = sample_model();
+    let mel = Mel::new(
+        BINS,
+        Frames::new(193),
+        -1.0,
+        crate::stimulus::noise(193 * BINS, 23),
+    );
+    let run = |tile, bands, threads| {
+        let mut compute = team(isa, threads);
+        compute.experiment.encoder = tile;
+        compute.experiment.bands = bands;
+        let model = read(
+            Cursor::new(&bytes),
+            Path::new("sample"),
+            &compute,
+            AsStored,
+            AsStored,
+        )
+        .expect("model");
+        let network = &model.network;
+        assert!(network.decoder.embedding.weight.is_quantized());
+        assert!(
+            network.decoder.layers[0]
+                .feed_forward
+                .expand
+                .weight
+                .is_quantized()
+        );
+        let compact = tile != EncoderPanel::Permanent;
+        assert_eq!(
+            network.encoder.layers[0]
+                .feed_forward
+                .expand
+                .weight
+                .is_quantized(),
+            compact
+        );
+        assert_eq!(
+            network.decoder.audio.stacks[0]
+                .projection
+                .weight
+                .is_quantized(),
+            compact
+        );
+        let mut storage = Storage::default();
+        let cancel = Cancel::never();
+        let encoded = encode(
+            network,
+            &compute,
+            mel.after(Frames::ZERO),
+            103usize.try_into().expect("context"),
+            &mut storage,
+            None,
+            cancel,
+        )
+        .expect("encoded");
+        let mut audio = AudioStorage::default();
+        let projected = encoded
+            .project(CacheFormat::F32, &mut audio, cancel)
+            .expect("projected");
+        projected.layer(0).bits()
+    };
+    let expected = run(EncoderPanel::Permanent, None, 1);
+    for (tile, bands) in [
+        (EncoderPanel::Scratch16, Some(1)),
+        (EncoderPanel::Scratch8, Some(2)),
+        (EncoderPanel::Scratch4x16, Some(3)),
+        (EncoderPanel::Scratch8x8, None),
+    ] {
+        assert_eq!(run(tile, bands, 6), expected);
+    }
+}

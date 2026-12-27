@@ -26,6 +26,20 @@ macro_rules! floats {
     () => {
         type F = __m256;
 
+        #[cfg(feature = "bench")]
+        #[inline(always)]
+        fn adjacent(self, x: &[u16; 16]) -> [Self::F; 2] {
+            let zero = cpu!(_mm_setzero_si128());
+            let mut result = [self.splat(0.0); 2];
+            for (dst, half) in result.iter_mut().zip(x.as_chunks::<8>().0) {
+                let words = cpu!(_mm_loadu_si128(half.as_ptr().cast()));
+                let low = cpu!(_mm_unpacklo_epi16(zero, words));
+                let high = cpu!(_mm_unpackhi_epi16(zero, words));
+                *dst = cpu!(_mm256_castsi256_ps(self.join(low, high)));
+            }
+            result
+        }
+
         #[inline(always)]
         fn splat(self, x: f32) -> __m256 {
             cpu!(_mm256_set1_ps(x))
@@ -418,4 +432,137 @@ impl Simd for Avx2 {
     fn to_floats(self, x: __m256i) -> __m256 {
         cpu!(_mm256_cvtepi32_ps(x))
     }
+}
+
+#[cfg(feature = "bench")]
+use super::{Compact, Decoded, InputBlock};
+
+#[cfg(feature = "bench")]
+macro_rules! four_body {
+    ($name:ident, $panel:ty, $scales:ident, $dot:ident) => {
+        #[inline(always)]
+        pub(super) fn $name<S: Simd<F = __m256>>(
+            s: S,
+            inputs: &[InputBlock],
+            panel: &[$panel],
+            sums: &mut [[f32; LANES]],
+        ) {
+            // Specialize the row count before traversing the K blocks.
+            macro_rules! tile {
+                ($n:literal, $first:expr) => {{
+                    let rows: [&[InputBlock]; $n] = std::array::from_fn(|t| {
+                        &inputs[($first + t) * panel.len()..][..panel.len()]
+                    });
+                    let mut totals = [s.splat(0.0); $n];
+                    for (k, g) in panel.iter().enumerate() {
+                        let lo = $dot(s, &rows, k, &g.planes[0]);
+                        let hi = $dot(s, &rows, k, &g.planes[1]);
+                        let scales = s.$scales(&g.scales);
+                        for t in 0..$n {
+                            let joined = cpu!(_mm256_insertf128_si256::<1>(
+                                _mm256_castsi128_si256(lo[t]),
+                                hi[t]
+                            ));
+                            let exact = cpu!(_mm256_cvtepi32_ps(joined));
+                            let scale = s.mul(scales, s.splat(rows[t][k].scale));
+                            totals[t] = s.add(s.mul(exact, scale), totals[t]);
+                        }
+                    }
+                    for t in 0..$n {
+                        s.store(totals[t], &mut sums[$first + t]);
+                    }
+                }};
+            }
+            let mut first = 0;
+            while first < sums.len() {
+                match sums.len() - first {
+                    1 => tile!(1, first),
+                    2 => tile!(2, first),
+                    3 => tile!(3, first),
+                    4 => tile!(4, first),
+                    _ => tile!(5, first),
+                }
+                first += 5;
+            }
+        }
+    };
+}
+
+#[cfg(feature = "bench")]
+four_body!(compact_body, Compact, load_f16_scales, compact_dot);
+#[cfg(feature = "bench")]
+four_body!(decoded_body, Decoded, load, decoded_dot);
+
+// The correction starts both sums at -16 times their own 16 inputs.
+// Replacing each coefficient in turn keeps |sum| <= 16 * 16 * 127 = 32512.
+// The unsigned pair dot itself is at most 2 * 31 * 127 in magnitude.
+#[cfg(feature = "bench")]
+#[inline(always)]
+fn four_dot<S: Simd, const T: usize>(
+    _s: S,
+    rows: &[&[InputBlock]; T],
+    k: usize,
+    mut quads: impl FnMut(usize) -> __m128i,
+) -> [__m128i; T] {
+    let mut narrow = [cpu!(_mm_setzero_si128()); T];
+    for t in 0..T {
+        narrow[t] = cpu!(_mm_set1_epi32(rows[t][k].correction));
+    }
+    for (q, _) in rows[0][k].values.iter().enumerate() {
+        let w = quads(q);
+        for t in 0..T {
+            let quad = rows[t][k].values[q].map(i8::cast_unsigned);
+            let x = cpu!(_mm_set1_epi32(i32::from_ne_bytes(quad)));
+            narrow[t] = cpu!(_mm_adds_epi16(narrow[t], _mm_maddubs_epi16(w, x)));
+        }
+    }
+    for x in &mut narrow {
+        *x = cpu!(_mm_madd_epi16(*x, _mm_set1_epi16(1)));
+    }
+    narrow
+}
+
+#[cfg(feature = "bench")]
+#[inline(always)]
+fn compact_dot<S: Simd, const T: usize>(
+    s: S,
+    rows: &[&[InputBlock]; T],
+    k: usize,
+    planes: &[[u8; 16]; 5],
+) -> [__m128i; T] {
+    let mut high = cpu!(_mm_loadu_si128(planes[0].as_ptr().cast()));
+    let mut low = cpu!(_mm_setzero_si128());
+    four_dot(
+        s,
+        rows,
+        k,
+        #[inline(always)]
+        |q| {
+            if q % 2 == 0 {
+                low = cpu!(_mm_loadu_si128(planes[1 + q / 2].as_ptr().cast()));
+            }
+            let nibble = cpu!(_mm_and_si128(low, _mm_set1_epi8(15)));
+            low = cpu!(_mm_srli_epi16::<4>(low));
+            let fifth = cpu!(_mm_slli_epi16::<4>(_mm_and_si128(high, _mm_set1_epi8(1))));
+            high = cpu!(_mm_srli_epi16::<1>(high));
+            cpu!(_mm_or_si128(nibble, fifth))
+        },
+    )
+}
+
+#[cfg(feature = "bench")]
+#[inline(always)]
+fn decoded_dot<S: Simd, const T: usize>(
+    s: S,
+    rows: &[&[InputBlock]; T],
+    k: usize,
+    planes: &[[u8; 16]; 8],
+) -> [__m128i; T] {
+    four_dot(
+        s,
+        rows,
+        k,
+        #[inline(always)]
+        |q| cpu!(_mm_loadu_si128(planes[q].as_ptr().cast())),
+    )
 }

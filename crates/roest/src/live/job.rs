@@ -67,6 +67,7 @@ impl Drop for Pending {
 
 #[cfg_attr(test, derive(Clone))]
 pub(super) struct Request {
+    pub serial: usize,
     pub about: JobInfo,
     pub range: Range<usize>,
     pub clip: Arc<GrowingClip>,
@@ -80,6 +81,12 @@ impl Request {
         (
             pending,
             Self {
+                serial: {
+                    static NEXT: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(1);
+                    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                        .expect("request count")
+                },
                 about,
                 range,
                 clip,

@@ -1570,3 +1570,95 @@ fn an_old_hole_does_not_delay_the_final_in_a_pause() {
     assert_eq!(view.tentative, "430-875");
     assert!(live.job().is_none());
 }
+
+mod observations {
+    use super::*;
+    use crate::live::bench::{Bench, Event};
+
+    fn observed(disable: bool) -> (Script, std::sync::mpsc::Receiver<Event>) {
+        let mut bench = Bench::default();
+        let (events, _) = bench.observe(64);
+        bench.disable_ends = disable;
+        let mut script = live();
+        script.text = script.text.with_bench(bench);
+        (script, events)
+    }
+
+    #[test]
+    fn disabling_ends_keeps_the_pause_preview_trim_final_and_cut_guess() {
+        let (mut live, events) = observed(true);
+        live.push_frames(&[SPEECH; 50]);
+        live.push_frames(&[QUIET; KEPT + 10]);
+        assert!(
+            events
+                .try_iter()
+                .any(|e| matches!(e, Event::Pause { paused: true, .. }))
+        );
+        let preview = live.job().expect("tail");
+        assert!(preview.is_preview());
+        live.apply(&preview, &said(&preview.range()));
+        assert!(live.job().is_none());
+        live.end();
+        let job = live.job().expect("ordinary final");
+        assert_eq!(job.request().about.phase, Phase::Final);
+        assert_eq!(frames(&job.range()), (0, 50 + KEPT));
+
+        let (mut live, _events) = observed(true);
+        let mut scores = [SPEECH; PIECE_FRAMES - 19];
+        scores[400..420].fill(QUIET);
+        live.push_frames(&scores);
+        let cut = live.job().expect("cut prediction");
+        assert_eq!(cut.request().about.phase, Phase::Speculative);
+        assert_eq!(frames(&cut.range()), (0, 410));
+    }
+
+    #[test]
+    fn a_shown_prediction_can_be_discarded_or_committed_at_a_later_cut() {
+        for reused in [false, true] {
+            let (mut live, events) = observed(false);
+            live.push_frames(&[SPEECH; 600]);
+            live.push_frames(&[QUIET; 2 * KEPT]);
+            assert!(live.job().expect("preview").is_preview());
+            let job = live.job().expect("end");
+            let id = job.request().serial;
+            live.apply(&job, &said(&job.range()));
+            assert!(!live.snapshot().tentative.is_empty());
+            assert!(events.try_iter().any(|e| e == Event::Shown(id)));
+            if reused {
+                live.push_frames(&[SPEECH; PIECE_FRAMES - 600 - 2 * KEPT]);
+            } else {
+                live.push_frames(&[SPEECH; 10]);
+                live.end();
+            }
+            let events: Vec<_> = events.try_iter().collect();
+            assert_eq!(events.contains(&Event::Committed(id)), reused);
+            assert_eq!(events.contains(&Event::Discarded(id)), !reused);
+        }
+    }
+
+    #[test]
+    fn a_withdrawn_cut_and_its_replacement_have_distinct_identities() {
+        let (mut live, events) = observed(false);
+        let left = 62 - KEPT;
+        live.push_frames(&[SPEECH; 400]);
+        live.push_frames(&[QUIET; 60]);
+        live.push_frames(&[SPEECH; PIECE_FRAMES - 460 - 62]);
+        live.push_frames(&[QUIET; KEPT - 1]);
+        let cut = live.job().expect("cut");
+        assert!(live.job().expect("preview").is_preview());
+        live.silence_left = Some(crate::vad::Frames::new(left));
+        live.push_frames(&[QUIET]);
+        assert!(cut.cancelled());
+        let end = live.job().expect("end");
+        let next = live.job().expect("replacement cut");
+        assert_eq!(cut.range(), next.range());
+        assert_ne!(cut.request().serial, next.request().serial);
+        live.apply(&cut, &said(&cut.range()));
+        live.apply(&end, &said(&end.range()));
+        live.end();
+        let events: Vec<_> = events.try_iter().collect();
+        assert!(events.contains(&Event::Discarded(cut.request().serial)));
+        assert!(events.contains(&Event::Discarded(next.request().serial)));
+        assert!(events.contains(&Event::Committed(end.request().serial)));
+    }
+}

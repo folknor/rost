@@ -24,9 +24,9 @@
 # only rost runs. Commits from before the feature always had whisper.cpp and are built without it,
 # see [[bench.transcribe.before]]. Plain builds and score need only Rust.
 #
-# Every bench does enough work that what it measures takes a minute or so on bygg at its defaults,
+# Outside the short studies and brief cases, each bench does enough work that what it measures takes a minute or so on bygg at its defaults,
 # and several times that on kdbrain: a change of a few percent must stand clear of the noise between
-# rounds, which can be some hundred milliseconds. A faster engine still leaves more than 30 seconds.
+# rounds, which can be some hundred milliseconds. The short studies and brief cases can finish in seconds.
 #
 # The input is speech in speech/, committed, so that every run on every machine hears the same:
 # made-up English from flite (speech/make.sh) and real Norwegian from Stortinget, the `npsc-`
@@ -187,12 +187,32 @@ params.prompt = { from = "data.prompts", default = "none", help = "text the mode
 commit = "2d3ec00"
 features = []
 
+# --experiment on transcribe-rost, encode and both kernel benches. The default omits
+# the flag for older harnesses. For other settings use --isa avx on kernels. The speech
+# scripts select avx themselves. Separate arms with commas, combine settings with +.
+# In order, choose at most one per group:
+#   four or bytes: four decoder outputs at a time, compact q5_0 or decoded bytes.
+#   scratch16, scratch8, scratch4x16 or scratch8x8: expand encoder and projection
+#   panels once per band, multiply floats in tiles of 6x16, 6x8, 4x16 or 8x8.
+#   permanent instead keeps both in f32. Compare the scratch digests with this control.
+#   band1, band2 or band3: request that many bands per loop, limited by rows and threads.
+#   adjacent: store neighbouring bf16 halves together. Choose bf16 audio.
+#   blocks: independent prompt row blocks in place of strips.
+#   trace: time gaps between cancellation checks throughout each transcription.
+#   measure: unchanged AVX kernels with reporting, to compare against the others.
+# sandy.calls has band widths in positions by window and loop, cold and warm audio
+# projection times in us, and with trace the check count, maximum gap in us and stage.
+# A fit-then-full pass has two calls. Use encode with multiple passes to see warm projections.
+#
+#   brokkr bench --rounds 1 --versus experiment encode --recording npsc-window-brief --experiment measure,scratch16+band2
+#
 # The same program and script without whisper.cpp, whose C++ takes most of a build. For comparing our
 # own commits, options and models, above all on a slow machine. Runs of the two benches are not compared
 # with each other, since the builds differ.
 #
 #   brokkr bench --rounds 1 --commit OLD --commit NEW transcribe-rost --recording npsc-window-brief
 [bench.transcribe-rost]
+params.experiment = { free = true, default = "default", help = "AVX experiments in bench.toml, joined with + in the order shown" }
 uses = ["speech", "window"]
 script_file = "transcribe.lua"
 description = "Load a speech-to-text model and transcribe a recording many times, built without whisper.cpp"
@@ -207,7 +227,9 @@ params.prompt = { from = "data.prompts", default = "none", help = "text the mode
 # The engine from a recording to the moment it could decode the first token of the first window: the
 # spectrogram, the encoder, and the audio's keys and values for every decoder layer. Nothing is
 # decoded. The record names encoder_weights and decoder_weights. The latter governs the audio
-# projection and stays as-stored even with --encoder-weights f32. Older reports omit both fields.
+# projection and stays as-stored even with --encoder-weights f32. These names are the
+# requested formats. The scratch and permanent overrides are in sandy.settings.
+# Older reports omit both fields.
 # The decoder gets exactly as many rows as `--beam` says. A transcription can reserve more, for
 # the retries it starts together, so compare runs of this bench only at the same beam.
 # Where the encoder ends and the decoder begins may move; the work stays the same as long as
@@ -219,6 +241,7 @@ params.prompt = { from = "data.prompts", default = "none", help = "text the mode
 # times. `pass_us` has each pass, and `mel_us` the spectrogram's part of it. There is no verdict:
 # the transcribe bench and the engine's tests say whether the result is right.
 [bench.encode]
+params.experiment = { free = true, default = "default", help = "AVX experiments in bench.toml, joined with + in the order shown" }
 uses = ["speech", "window"]
 script_file = "encode.lua"
 description = "Load a speech-to-text model and make it ready for the first token of a recording many times"
@@ -230,6 +253,37 @@ changelog = [
 target = "rost-bench"
 profile = "release"
 params.context = { choices = ["fit", "full"], default = "fit", help = "fit: what the audio covers plus the margin; full: 30 s" }
+
+# Short studies. Read cases in the stored record. The process wall includes loading
+# the model and preparing the input. Prefill takes five timings per case, spectrogram one per request.
+#
+# Synthetic prompt tokens over projected noise at 300 and 1372 positions, without
+# running the encoder. Compare pass_us and the last row's logits digest at each of
+# 36, 37, 97 and 192 rows. Use measure to force avx for the strips on newer CPUs.
+#
+#   brokkr bench --rounds 1 --versus experiment prefill --experiment measure,blocks
+[bench.prefill]
+script_file = "prefill.lua"
+description = "Decode fixed prompt lengths without encoding audio"
+version = 1
+target = "rost-bench"
+profile = "release"
+params.model = { from = "data.models", default = "nb-whisper-small-q5_0", help = "the model" }
+params.threads = { integer = "u16", min = 1, default = "6", help = "threads to compute with" }
+params.experiment = { free = true, default = "default", help = "AVX experiments in bench.toml, joined with + in the order shown" }
+
+# Grow the recording a second at a time and repeat each request immediately.
+# request_ns includes scaling, copy_ns times the copy to the full convolution input.
+# Byte counts describe logical reads and writes, independent of hardware cache hits.
+#
+#   brokkr bench --iterations 1 spectrogram
+[bench.spectrogram]
+uses = ["speech"]
+script_file = "spectrogram.lua"
+description = "Time growing and repeated spectrograms and the copy to the encoder"
+version = 1
+target = "rost-bench"
+profile = "release"
 
 # Text while someone speaks: a recording replayed as if spoken now through roest::live::Dictation,
 # the driver røst and every other consumer runs, as one dictation with no wake word. Frames arrive
@@ -346,6 +400,7 @@ params.vad = { from = "data.vad", default_only = true, help = "the speech detect
 # output, which shows that a change altered the arithmetic, not whether it is right: the engine's
 # tests do that.
 [bench.kernel]
+params.experiment = { free = true, default = "default", help = "AVX experiments in bench.toml, joined with + in the order shown" }
 script_file = "kernel.lua"
 description = "Repeat one kernel of the engine"
 version = 2
@@ -361,6 +416,7 @@ params.threads = { integer = "u16", min = 1, default = "1", help = "threads to c
 # The same kernels with a fifteenth of the repeats, for a slow machine or for choosing between many
 # variants. A difference of a few percent needs more rounds here, or the bench above.
 [bench.kernel-brief]
+params.experiment = { free = true, default = "default", help = "AVX experiments in bench.toml, joined with + in the order shown" }
 script_file = "kernel.lua"
 description = "Repeat one kernel of the engine, a fifteenth as often"
 version = 1
@@ -478,6 +534,15 @@ feed-forward-encoder-f32 = { count = 650 }
 logits-q5_0 = { count = 40000 }
 logits-f32 = { count = 16000 }
 logits-one-q5_0 = { count = 100000 }
+# One or five rows through a decoder layer's expansion (768 to 3072, 1024 to 4096).
+# The two older q5_0 logits cases above cover the small vocabulary product.
+# Counts estimated from their weight traffic, allowing for more barriers on small products.
+layer-small-one-q5_0 = { count = 1500000 }
+layer-small-five-q5_0 = { count = 600000 }
+layer-medium-one-q5_0 = { count = 900000 }
+layer-medium-five-q5_0 = { count = 375000 }
+logits-medium-one-q5_0 = { count = 75000 }
+logits-medium-five-q5_0 = { count = 30000 }
 # The encoder's window through the decoder's attention, from before the encoder had its own.
 attention-encoder = { count = 1000 }
 # The encoder's own attention. Other input and layout, so the verdicts of the two differ.
@@ -512,6 +577,12 @@ feed-forward-encoder-f32 = { count = 43 }
 logits-q5_0 = { count = 2666 }
 logits-f32 = { count = 1066 }
 logits-one-q5_0 = { count = 6666 }
+layer-small-one-q5_0 = { count = 100000 }
+layer-small-five-q5_0 = { count = 40000 }
+layer-medium-one-q5_0 = { count = 60000 }
+layer-medium-five-q5_0 = { count = 25000 }
+logits-medium-one-q5_0 = { count = 5000 }
+logits-medium-five-q5_0 = { count = 2000 }
 attention-encoder = { count = 66 }
 attention-encoder-v2 = { count = 66 }
 attention-text = { count = 266666 }
@@ -530,3 +601,50 @@ layer-norm = { count = 26666 }
 gelu = { count = 2933333 }
 softmax = { count = 166666 }
 log-sum-exp = { count = 280000 }
+
+# One real-time whole dictation per pass, with the ordinary preview and final policies.
+# Each command runs each arm once. Read every pass, not the process wall.
+#
+#   brokkr bench --iterations 1 driver --plan sustained
+#   brokkr bench --rounds 1 --versus ends driver --plan short,long,resume --ends on,off
+#
+# The clips parameter binds the unique files for digest checks. Plans order them and
+# repeat the sequence before the inserted quiet. No samples are written to disk.
+# For endings we stop at the default Endpointer's silence decision, replaying up
+# to that frame as EOF. For resume we trim the adjacent clips to speech frames
+# before inserting 50 zero frames. The driver must actually enter and leave its
+# pause, and the endpoint must stay open. --ends off still predicts cuts.
+#
+# Mailbox peak (charged), sealed peak and waiting at each seal are in samples
+# (480000 is the admission limit). Seals include the last piece, after trimming.
+# refused_sample is the first frame refused, null for complete input. The digest
+# then covers only accepted audio. drain_us runs from its scheduled end to join.
+# All other _us times are from replay start except durations and group worker_us.
+# paused, unpaused, speech (first resumed speech frame) and endpoint are detector
+# frame ends on the audio clock. resume marks the join. Compare final_start_us
+# plus final_duration_us against confirmed_us (Ended), and done_us against both.
+# preview is the first job reaching resumed speech, even if cancelled. visible
+# is the first received change reaching it. Each has its own half-open sample
+# range. Missing observations are null. Predictions started = completed + cancelled,
+# completed = committed + discarded, discarded = shown_discarded + unused. Shown
+# means the owner published a change. A successful reply after withdrawal counts
+# as discarded. Committed includes predictions later reused for a cut.
+[bench.driver]
+iterations = 1
+script_file = "driver.lua"
+description = "Measure dictation backlog, early finals and resumption in real time"
+version = 1
+target = "rost-bench"
+profile = "release"
+params.model = { from = "data.models", default = "nb-whisper-small-q5_0", help = "the model" }
+params.vad = { from = "data.vad", default_only = true, help = "the speech detector" }
+params.threads = { integer = "u16", min = 1, default = "6", help = "threads to compute with" }
+params.ends = { choices = ["on", "off"], default = "on", help = "predict finals at possible ends" }
+params.plan = { from = "data.plans", default = "sustained", help = "ordered speech and pauses" }
+params.clips = { from = "data.recordings", many = true, default = "npsc-long,npsc-short,npsc-window,window,short", help = "pinned files used by the plans" }
+
+[data.plans]
+sustained = { order = ["npsc-long", "short", "npsc-window", "npsc-short", "window"], repeats = 2, quiet = 0, after = 0, passes = 1 }
+short = { order = ["npsc-short"], repeats = 1, quiet = 90, after = 0, passes = 9 }
+long = { order = ["npsc-short", "short", "npsc-short", "short"], repeats = 1, quiet = 90, after = 0, passes = 3 }
+resume = { order = ["short", "npsc-short", "short"], repeats = 1, quiet = 50, after = 1, passes = 4 }

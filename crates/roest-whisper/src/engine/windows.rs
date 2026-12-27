@@ -126,6 +126,8 @@ impl<'a> Walk<'a> {
                 return Ok(Some(window));
             };
             cancel.check()?;
+            #[cfg(feature = "bench")]
+            crate::bench::stage("window planning");
             // The two transcripts can have different numbers of segments before this window.
             let from = i.checked_sub(1).map_or(0, |i| earlier.steps[i].segments);
             let Step {

@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use roest_whisper::GrowingClip;
 
+use super::bench::Bench;
 use super::job::{Job, JobInfo, Pending, Request};
 use crate::transcribe::PieceText;
 
@@ -10,6 +11,7 @@ use crate::transcribe::PieceText;
 /// text in a pause, and becomes final only when the listener confirms that exact range.
 pub(super) struct Piece {
     pub range: Range<usize>,
+    pub tracked: Option<super::bench::Tracked>,
     state: State,
 }
 
@@ -26,6 +28,7 @@ impl Piece {
     pub fn new(range: Range<usize>) -> Self {
         Self {
             range,
+            tracked: None,
             state: State::Wanted,
         }
     }
@@ -49,27 +52,30 @@ impl Piece {
     /// Cancels a search that is running for a prediction. It can be asked for again.
     pub fn withdraw(&mut self) {
         if let State::Running(_) = self.state {
+            self.tracked = None;
             self.state = State::Wanted;
         }
     }
 
-    pub fn job(&mut self, about: JobInfo) -> Option<Job> {
+    pub fn job(&mut self, about: JobInfo, bench: &Bench) -> Option<Job> {
         let State::Frozen(clip) = &self.state else {
             return None;
         };
-        Some(self.start(about, Arc::clone(clip)))
+        Some(self.start(about, Arc::clone(clip), bench))
     }
 
     pub fn predict(
         &mut self,
         about: JobInfo,
+        bench: &Bench,
         clip: impl FnOnce() -> Arc<GrowingClip>,
     ) -> Option<Job> {
-        self.wanted().then(|| self.start(about, clip()))
+        self.wanted().then(|| self.start(about, clip(), bench))
     }
 
-    fn start(&mut self, about: JobInfo, clip: Arc<GrowingClip>) -> Job {
+    fn start(&mut self, about: JobInfo, clip: Arc<GrowingClip>, bench: &Bench) -> Job {
         let (pending, request) = Request::new(about, self.range.clone(), clip);
+        self.tracked = bench.track(request.serial);
         self.state = State::Running(pending);
         Job::Final(request)
     }

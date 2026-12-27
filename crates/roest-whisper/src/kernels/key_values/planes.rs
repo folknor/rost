@@ -175,3 +175,13 @@ impl<U: Store> Planes<U> {
         }
     }
 }
+
+#[cfg(feature = "bench")]
+impl Store for Adjacent {
+    fn pack(row: [f32; LINE]) -> Self {
+        Self(row.map(|x| Bf16::from(x).0))
+    }
+    fn put(&mut self, lane: usize, x: f32) {
+        self.0[lane] = Bf16::from(x).0;
+    }
+}

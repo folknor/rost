@@ -9,6 +9,7 @@ use crate::cli::{Cache, Weights};
 
 #[derive(Clone, Copy)]
 pub struct Settings {
+    pub kernels: crate::cli::Kernels,
     pub audio_cache: Cache,
     pub encoder_weights: Weights,
 }
@@ -30,7 +31,7 @@ pub fn transcribe(
         threads: Some(NonZeroUsize::from(args.threads)),
         ..EngineOptions::default()
     };
-    let engine = roest_whisper::Engine::load(args.model, &load_options)?;
+    let engine = config.kernels.load(args.model, &load_options)?;
     let load = start.elapsed();
 
     let first = engine.prepare_options(first)?;
@@ -38,6 +39,7 @@ pub fn transcribe(
         .map(|options| engine.prepare_options(options))
         .transpose()?;
     let mut outcome = Outcome {
+        traces: Vec::new(),
         load,
         passes: Vec::new(),
         text: None,
@@ -45,16 +47,24 @@ pub fn transcribe(
         work: None,
         build: crate::report::build(&engine),
     };
+    let mut transcribe = |options: &roest_whisper::PreparedOptions| {
+        let experiment = config.kernels.experiment;
+        if experiment == roest_whisper::bench::Experiment::default() {
+            return engine.transcribe(samples, options, Cancel::never());
+        }
+        let (report, trace) = roest_whisper::bench::observe(experiment.trace, |cancel| {
+            engine.transcribe(samples, options, cancel)
+        });
+        outcome.traces.push(trace);
+        report
+    };
     for pass in 1..=args.passes.get() {
         let start = Instant::now();
-        let report = engine
-            .transcribe(samples, &first, Cancel::never())
-            .with_context(|| format!("pass {pass} failed"))?;
+        let report = transcribe(&first).with_context(|| format!("pass {pass} failed"))?;
         let mut text = report.transcript.text();
         let mut work = report.work();
         if let Some(second) = &second {
-            let report = engine
-                .transcribe(samples, second, Cancel::never())
+            let report = transcribe(second)
                 .with_context(|| format!("the full-context call of pass {pass} failed"))?;
             text.push('\n');
             text.push_str(&report.transcript.text());

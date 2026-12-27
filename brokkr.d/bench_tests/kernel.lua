@@ -64,3 +64,22 @@ test("a CPU without the instructions, a missing field or an unknown version fail
     r = kernel({ stdout = json.encode({ report_schema = 3 }) }, words)
     assert(r.outcome == "failed" and string.find(r.reason, "expected 2, got 3", 1, true), r.reason)
 end)
+
+test("both kernel lengths pass only explicit experiments", function()
+    for bench, count in pairs({ kernel = 1500000, ["kernel-brief"] = 100000 }) do
+        for _, name in ipairs({ "default", "four" }) do
+            local response = { report_schema = 2, isa = "avx", threads_requested = 1,
+                threads_used = 1, count = count, setup_us = 2, kernel_us = 45, output = report.output }
+            if name == "four" then response.sandy = { settings = name, calls = {} } end
+            local r = run { bench = bench, params = { "--kernel", "layer-small-one-q5_0",
+                "--isa", "avx", "--experiment", name }, calls = { { stdout = json.encode(response) } } }
+            assert(r.outcome == "completed", r.reason)
+            local argv = table.concat(r.calls[1].argv, " ")
+            if name == "four" then
+                assert(argv:find("--experiment four", 1, true) and r.record.sandy.settings == name)
+            else
+                assert(not argv:find("--experiment", 1, true) and not r.record.sandy)
+            end
+        end
+    end
+end)

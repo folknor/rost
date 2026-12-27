@@ -162,6 +162,7 @@ impl JobLog {
                 range,
                 took,
                 outcome,
+                ..
             } => {
                 let about = About::from(*job);
                 let (result, error) = match outcome {

@@ -12,6 +12,18 @@ use crate::model::{FeedForward, hidden_width};
 use crate::stimulus::{noise, random};
 use crate::{CacheFormat, Cancel};
 
+/// The stopwatch for the single-stage benchmarks. No scheduling or
+/// arithmetic decision depends on anything it reports.
+pub(crate) fn timed<R>(run: impl FnOnce() -> R) -> (R, Duration) {
+    let start = Instant::now();
+    let result = run();
+    (result, start.elapsed())
+}
+
+pub(crate) fn clock() -> Instant {
+    Instant::now()
+}
+
 type Result<T> = std::result::Result<T, MatrixError>;
 
 // The case names freeze these shapes for comparisons across commits, even
@@ -79,6 +91,14 @@ const HEADS: usize = SMALL.heads;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Kernel {
+    /// One decoder feed-forward expansion, including bias but before GELU.
+    LayerSmallOne,
+    LayerSmallFive,
+    LayerMediumOne,
+    LayerMediumFive,
+    /// The same vocabulary size as LogitsOneQ5_0, with medium's state width.
+    LogitsMediumOne,
+    LogitsMediumFive,
     /// The first product of a feed-forward block over a full window, through the decoder's driver.
     /// The encoder has a driver of its own, so this says nothing about its speed
     ExpandQ5_0,
@@ -143,9 +163,16 @@ pub struct Timed {
 pub(super) fn measure(kernel: Kernel, count: u32, compute: &Compute) -> Result<Timed> {
     let audio_layers =
         |dims, beams, format| attention_audio_layers(compute, count, dims, beams, format);
+    let layer = |state, rows| token_product(compute, count, state, hidden_width(state), rows);
     Ok(match kernel {
+        Kernel::LayerSmallOne => layer(SMALL.state, 1)?,
+        Kernel::LayerSmallFive => layer(SMALL.state, BEAMS)?,
+        Kernel::LayerMediumOne => layer(MEDIUM.state, 1)?,
+        Kernel::LayerMediumFive => layer(MEDIUM.state, BEAMS)?,
+        Kernel::LogitsMediumOne => token_product(compute, count, MEDIUM.state, VOCAB, 1)?,
+        Kernel::LogitsMediumFive => token_product(compute, count, MEDIUM.state, VOCAB, BEAMS)?,
         Kernel::ExpandQ5_0 => {
-            let weight = q5_0(compute, HIDDEN, STATE, 1)?;
+            let weight = token_q5(compute, HIDDEN, STATE, 1)?;
             linear(compute, count, weight, AUDIO, Epilogue::Gelu)
         }
         Kernel::ExpandF32 => {
@@ -157,11 +184,11 @@ pub(super) fn measure(kernel: Kernel, count: u32, compute: &Compute) -> Result<T
             feed_forward_encoder(compute, count, AUDIO, STATE, floats)?
         }
         Kernel::LogitsQ5_0 => {
-            let weight = q5_0(compute, VOCAB, STATE, 1)?;
+            let weight = token_q5(compute, VOCAB, STATE, 1)?;
             linear(compute, count, weight, BEAMS, Epilogue::Store)
         }
         Kernel::LogitsOneQ5_0 => {
-            let weight = q5_0(compute, VOCAB, STATE, 1)?;
+            let weight = token_q5(compute, VOCAB, STATE, 1)?;
             linear(compute, count, weight, 1, Epilogue::Store)
         }
         Kernel::LogitsF32 => {
@@ -399,7 +426,26 @@ fn floats(compute: &Compute, rows: usize, cols: usize, seed: u32) -> Result<Matr
     compute.matrix_f32(rows, cols, &noise(rows * cols, seed))
 }
 
+fn token_product(
+    compute: &Compute,
+    count: u32,
+    state: usize,
+    outputs: usize,
+    rows: usize,
+) -> Result<Timed> {
+    let weight = token_q5(compute, outputs, state, 1)?;
+    Ok(linear(compute, count, weight, rows, Epilogue::Store))
+}
+
+fn token_q5(compute: &Compute, rows: usize, cols: usize, seed: u32) -> Result<Matrix> {
+    compute.token_matrix(rows, cols, &q5_bytes(rows, cols, seed)?)
+}
+
 fn q5_0(compute: &Compute, rows: usize, cols: usize, seed: u32) -> Result<Matrix> {
+    compute.audio_matrix(rows, cols, &q5_bytes(rows, cols, seed)?)
+}
+
+fn q5_bytes(rows: usize, cols: usize, seed: u32) -> Result<Vec<u8>> {
     if !cols.is_multiple_of(Q5_0_BLOCK) {
         return Err(MatrixError::PartialBlock { cols });
     }
@@ -409,7 +455,7 @@ fn q5_0(compute: &Compute, rows: usize, cols: usize, seed: u32) -> Result<Matrix
         // The scale, 1/16 in IEEE binary16.
         block[..2].copy_from_slice(&0x2c00u16.to_le_bytes());
     }
-    compute.matrix_q5_0(rows, cols, &bytes)
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -421,6 +467,12 @@ mod tests {
     #[test]
     fn all_cases_keep_the_same_bits_on_more_threads() {
         let cases = [
+            Kernel::LayerSmallOne,
+            Kernel::LayerSmallFive,
+            Kernel::LayerMediumOne,
+            Kernel::LayerMediumFive,
+            Kernel::LogitsMediumOne,
+            Kernel::LogitsMediumFive,
             Kernel::ExpandQ5_0,
             Kernel::ExpandF32,
             Kernel::FeedForwardEncoderQ5_0,
@@ -455,6 +507,123 @@ mod tests {
                 assert!(expected.iter().all(|x| x.is_finite()), "{case:?} {isa:?}");
                 assert!(expected.iter().any(|&x| x != 0.0), "{case:?} {isa:?}");
                 assert_eq!(bits(&expected), bits(&run(&three)), "{case:?} {isa:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn four_output_panels_match_avx() {
+        use crate::bench::DecoderPanel;
+        let Ok(isa) = Isa::new(crate::KernelLevel::Avx) else {
+            return;
+        };
+        let (rows, cols) = (43, 32 * 9);
+        let mut bytes = q5_bytes(rows, cols, 91).expect("whole blocks");
+        for (i, b) in bytes.as_chunks_mut::<22>().0.iter_mut().enumerate() {
+            if i % 7 == 0 {
+                b[..2].copy_from_slice(&1u16.to_le_bytes());
+            }
+            if i % 3 == 0 {
+                b[2..].fill(if i % 2 == 0 { 0 } else { 255 });
+            }
+        }
+        let mut data = noise(cols * 37, 12);
+        data[..32].fill(1.0);
+        data[32..64].fill(-1.0);
+        let base = compute(isa, 1);
+        let layer = |c: &Compute| Linear {
+            weight: c.token_matrix(rows, cols, &bytes).expect("whole blocks"),
+            bias: Some(noise(rows, 4)),
+        };
+        let reference = layer(&base);
+        for variant in [DecoderPanel::Four, DecoderPanel::Bytes] {
+            let mut team = compute(isa, 3);
+            team.experiment.decoder = variant;
+            let other = layer(&team);
+            for i in 0..rows {
+                let mut a = vec![0.; cols];
+                let mut b = a.clone();
+                reference.weight.read_row(i, &mut a);
+                other.weight.read_row(i, &mut b);
+                assert_eq!(bits(&a), bits(&b));
+            }
+            for n in [1, 2, 3, 4, 5, 37] {
+                let input = Rows::dense(&data[..cols * n], cols);
+                let mut a = vec![0.; rows * n];
+                let mut b = a.clone();
+                base.linear(&reference, input, &mut a, Epilogue::Store);
+                team.linear(&other, input, &mut b, Epilogue::Store);
+                assert_eq!(bits(&a), bits(&b));
+                team.window_linear(&other, input, &mut b, Epilogue::Store);
+                assert_eq!(bits(&a), bits(&b));
+            }
+        }
+    }
+
+    #[test]
+    fn scratch_matches_permanent_across_depth_and_row_tails() {
+        use crate::bench::EncoderPanel;
+        let Ok(isa) = Isa::new(crate::KernelLevel::Avx) else {
+            return;
+        };
+        let (rows, cols) = (53, 32 * 11);
+        let bytes = q5_bytes(rows, cols, 17).expect("whole blocks");
+        let data = noise(cols * 103, 93);
+        let run = |tile, threads| {
+            let mut team = compute(isa, threads);
+            team.experiment.encoder = tile;
+            let layer = Linear {
+                weight: team.audio_matrix(rows, cols, &bytes).expect("panel"),
+                bias: Some(noise(rows, 19)),
+            };
+            let mut out = vec![0.; 103 * rows];
+            team.window_linear(&layer, Rows::dense(&data, cols), &mut out, Epilogue::Gelu);
+            bits(&out)
+        };
+        let expected = run(EncoderPanel::Permanent, 1);
+        for tile in [
+            EncoderPanel::Permanent,
+            EncoderPanel::Scratch16,
+            EncoderPanel::Scratch8,
+            EncoderPanel::Scratch4x16,
+            EncoderPanel::Scratch8x8,
+        ] {
+            for threads in [1, 3, 6] {
+                assert_eq!(run(tile, threads), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn adjacent_matches_split_on_partial_panels() {
+        let Ok(isa) = Isa::new(crate::KernelLevel::Avx) else {
+            return;
+        };
+        for state in [45, 96] {
+            let rows = noise(71 * 2 * state, 1);
+            let queries = noise(37 * state, 2);
+            for count in [1, 5, 37] {
+                let run = |adjacent| {
+                    let mut team = compute(isa, 3);
+                    team.experiment.adjacent = adjacent;
+                    let mut cache = team.audio_cache(
+                        CacheShape {
+                            heads: 3,
+                            state,
+                            capacity: 79,
+                        },
+                        CacheFormat::Bf16,
+                    );
+                    cache.store(0, Rows::dense(&rows, 2 * state));
+                    let mut out = vec![0.; count * state];
+                    team.attention(
+                        Rows::dense(&queries[..state * count], state),
+                        &[cache.all(count)],
+                        &mut out,
+                    );
+                    (cache.bits(), bits(&out))
+                };
+                assert_eq!(run(true), run(false));
             }
         }
     }

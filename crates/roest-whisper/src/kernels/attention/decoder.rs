@@ -441,6 +441,18 @@ fn attention_body<S: Simd>(
                 result,
             );
         }
+        #[cfg(feature = "bench")]
+        Source::Adjacent(heads) => {
+            audio(
+                s,
+                queries,
+                group,
+                heads.head(head),
+                positions,
+                scores,
+                result,
+            );
+        }
         Source::Bf16(heads) => {
             audio(
                 s,

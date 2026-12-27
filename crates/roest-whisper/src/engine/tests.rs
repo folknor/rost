@@ -964,3 +964,30 @@ fn an_engine_and_a_clip_can_be_shared_between_threads() {
     shared::<Engine>();
     shared::<GrowingClip>();
 }
+
+#[cfg(feature = "bench")]
+#[test]
+fn repeated_mel_requests_and_projection_trace() {
+    let engine = engine(2);
+    let samples = sound(157);
+    let length = ContextLength::try_from(101usize).expect("positions");
+    let cases = spectrogram(&engine, &samples, length).expect("spectrogram");
+    assert_eq!(cases.len(), 4);
+    for [a, b] in cases.as_chunks::<2>().0 {
+        assert!(!a.repeated && b.repeated);
+        assert_eq!(a.samples, b.samples);
+        assert_eq!(a.reused + a.computed, b.reused + b.computed);
+        assert!(a.reused < b.reused);
+        assert_eq!(a.copy_read, (a.reused + a.computed) * a.bins * 4);
+        assert_eq!(b.copy_written, 202 * b.bins * 4);
+    }
+    let options = engine.prepare_options(options(fixed())).expect("options");
+    for cold in [true, false] {
+        let (result, trace) =
+            crate::bench::observe(true, |cancel| engine.transcribe(&samples, &options, cancel));
+        result.expect("never cancelled");
+        assert!(trace.checks > 1);
+        assert_eq!(trace.projections.first().map(|p| p.0), Some(cold));
+        assert!(!trace.bands.is_empty());
+    }
+}

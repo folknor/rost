@@ -206,6 +206,8 @@ pub fn log_mel(
     cancel: Cancel<'_>,
 ) -> Result<Mel> {
     cancel.check()?;
+    #[cfg(feature = "bench")]
+    crate::bench::stage("spectrogram");
     let bins = filters.bins();
     let mut data = vec![0.0; stored_frames(samples.len()) * bins];
     let floor = log_energy(0.0);
@@ -231,6 +233,8 @@ fn transform(
     let mut peaks = vec![0.0; data.len() / bins];
     for (batch, rows) in data.chunks_mut(BATCH_FRAMES * bins).enumerate() {
         cancel.check()?;
+        #[cfg(feature = "bench")]
+        crate::bench::stage("spectrogram");
         let base = batch * BATCH_FRAMES;
         let local = &mut peaks[base..base + rows.len() / bins];
         let fill = |first: usize, rows: &mut [f32], peaks: &mut [f32]| {
@@ -278,6 +282,8 @@ fn scaled(
     let floor = log_energy(0.0);
     for rows in data.chunks_mut(BATCH_FRAMES * bins) {
         cancel.check()?;
+        #[cfg(feature = "bench")]
+        crate::bench::stage("spectrogram");
         for x in rows {
             *x = scale(*x, max);
         }

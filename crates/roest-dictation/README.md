@@ -19,7 +19,8 @@ layout were US, so some punctuation comes out wrong on a Norwegian one. The text
 - For typing: `ydotool` 1.0.4 with its daemon `ydotoold`
 
 A processor with AVX, or better AVX2 and FMA, is much faster than one without. On a six-core Xeon E5-1650
-from 2012, which has AVX only, the small model takes about 3 seconds for 27 seconds of speech.
+from 2012 (Sandy Bridge, AVX only), 25 seconds of speech take the small model under 3 seconds and the medium
+model about 8.
 
 The models write standard Bokmål, or Nynorsk if you ask for it, also when you speak dialect. Expect
 mistakes, and many more of them in dialect than in standard speech.

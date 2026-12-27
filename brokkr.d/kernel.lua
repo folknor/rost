@@ -4,12 +4,14 @@
 local fields = require("report")
 
 function bench(params, keys)
-    local r = binary_with({ measured = true }, "kernel", {
+    local flags = {
         kernel = keys.kernel,
         count = params.kernel.count,
         isa = params.isa,
         threads = params.threads,
-    }):ok()
+    }
+    fields.experiment(params, flags)
+    local r = binary_with({ measured = true }, "kernel", flags):ok()
     local report = fields.decode(r.stdout, "kernel", {
         -- Kernels are compared with those of commits from before version 2. Its `threads` was the
         -- number asked for, and it already ran `count` times for each thread that the kernel had.
@@ -24,5 +26,7 @@ function bench(params, keys)
     local team = single and 1 or threads
     fields.expect(record, { isa = params.isa, threads_requested = threads,
         threads_used = team, count = params.kernel.count * team })
+    local encoder = keys.kernel == "feed-forward-encoder-q5_0" or keys.kernel == "feed-forward-encoder-f32"
+    fields.sandy(report, params, encoder and 1 or 0)
     return report.output
 end

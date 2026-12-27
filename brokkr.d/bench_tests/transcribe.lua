@@ -183,3 +183,25 @@ test("speech in a known field cannot reach the record or verdict", function()
     expect_failure(transcribe({ stdout = json.encode(report({ build = "whisper.cpp SPEECH_MARKER" })) }),
         "invalid build")
 end)
+
+test("only experiments on transcribe-rost force AVX and record the cancellation gap", function()
+    local result = report({ engine = "rost", threads_used = 6, audio_cache = "f32",
+        pass_us = pass_list(1), build = "rost-whisper, Avx" })
+    local function check(name)
+        return run { bench = "transcribe-rost", params = { "--experiment", name,
+            "--recording", "npsc-window-once" }, calls = { { stdout = json.encode(result) } } }
+    end
+    local r = check("default")
+    assert(r.outcome == "completed", r.reason)
+    assert(not value_of(r.calls[1].argv, "--isa") and not value_of(r.calls[1].argv, "--experiment"))
+    assert(not r.record.sandy)
+    result.sandy = { settings = "trace", calls = { { checks = 13, stage = "decoder layer group",
+        max_gap_us = 18, bands = { { { 1447 } } }, projections = { { cold = true, us = 5 } } } } }
+    r = check("trace")
+    assert(r.outcome == "completed", r.reason)
+    assert(value_of(r.calls[1].argv, "--isa") == "avx")
+    assert(value_of(r.calls[1].argv, "--experiment") == "trace")
+    assert(r.record.sandy.calls[1].max_gap_us == 18)
+    result.build = "rost-whisper, Avx2"
+    assert(check("trace").outcome == "failed")
+end)

@@ -168,6 +168,7 @@ pub(super) fn replay(
         done: ClockTime::default(),
         busy: Duration::ZERO,
         busy_on_clock: ClockTime::default(),
+        last_job: ClockTime::default(),
         jobs: 0,
         work: roest_whisper::Work::default(),
         cancelled: 0,
@@ -200,13 +201,17 @@ pub(super) fn replay(
         lost == 0,
         "diagnostics were lost, so the job counts are wrong"
     );
-    count_jobs(&mut replay, jobs.try_iter())?;
+    count_jobs(&mut replay, jobs.try_iter(), clock)?;
     replay.busy_on_clock = clock.on_clock(replay.busy);
     Ok(replay)
 }
 
 /// Add what every transcription job cost. A job that failed fails the replay.
-fn count_jobs(replay: &mut Replay, jobs: impl Iterator<Item = Diagnostic>) -> Result<()> {
+fn count_jobs(
+    replay: &mut Replay,
+    jobs: impl Iterator<Item = Diagnostic>,
+    clock: Clock,
+) -> Result<()> {
     for event in jobs {
         let (job, range, took, outcome) = match event {
             Diagnostic::Job {
@@ -214,7 +219,12 @@ fn count_jobs(replay: &mut Replay, jobs: impl Iterator<Item = Diagnostic>) -> Re
                 range,
                 took,
                 outcome,
-            } => (job, range, took, outcome),
+                started,
+                ..
+            } => {
+                replay.last_job = clock.at(started + took);
+                (job, range, took, outcome)
+            }
             Diagnostic::VadFailed { at, error } => {
                 anyhow::bail!("speech detection failed at sample {at}: {error}")
             }

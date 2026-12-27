@@ -23,6 +23,8 @@ use crate::report;
 
 #[derive(clap::Args)]
 pub struct Args {
+    #[command(flatten)]
+    kernels: cli::Kernels,
     /// Print prompts, answers and transcripts alongside the counts
     #[arg(long)]
     show_text: bool,
@@ -263,8 +265,11 @@ pub fn run(args: &Args) -> Result<()> {
             audio_cache: args.audio_cache.into(),
             ..EngineOptions::default()
         };
-        let mut engine = Arc::new(Engine::load(model, &options)?);
+        let mut engine = Arc::new(args.kernels.load(model, &options)?);
         say!("Whisper compute {}", report::compute(&engine))?;
+        if args.kernels.experiment != roest_whisper::bench::Experiment::default() {
+            say!("Experiment {}", args.kernels.experiment)?;
+        }
         for (((index, prompt), tail), end) in prompts
             .iter()
             .enumerate()

@@ -101,6 +101,8 @@ impl EncoderScratch {
         for (i, layer) in layers.iter().enumerate() {
             let next = layers.get(i + 1);
             cancel.check()?;
+            #[cfg(feature = "bench")]
+            crate::bench::stage("encoder attention");
             let found = found.attend(compute, heads, &layer.attention.out);
             let mut to = next.map(|_| heads.begin(count));
             in_bands(window, bands, rows, to.as_mut(), |band, to| {
@@ -153,6 +155,8 @@ fn in_bands(
     let mut first = 0;
     for count in compute.band_loops(shape.count) {
         cancel.check()?;
+        #[cfg(feature = "bench")]
+        crate::bench::stage("encoder band products");
         let counts = compute.bands(count);
         if scratch.len() < counts.len() {
             scratch.resize_with(counts.len(), ProductScratch::default);

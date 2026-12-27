@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use roest::wav;
 use roest_whisper::bench::FirstWindow;
-use roest_whisper::{BeamWidth, Engine, EngineOptions, Positions, WeightFormat};
+use roest_whisper::{BeamWidth, EngineOptions, Positions, WeightFormat};
 
 use crate::cli::{self, Cache, Weights, Window};
 use crate::report::micros;
@@ -28,11 +28,21 @@ pub fn weight_name(format: WeightFormat) -> &'static str {
 
 #[derive(clap::Args)]
 pub struct Args {
+    #[command(flatten)]
+    kernels: cli::Kernels,
     #[arg(long)]
     model: PathBuf,
     /// A 16 kHz mono PCM-16 WAV file
-    #[arg(long)]
-    recording: PathBuf,
+    #[arg(long, required_unless_present = "prefill")]
+    recording: Option<PathBuf>,
+    /// Synthetic decoder prompts over projected noise, without an encoder run
+    #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1,
+        default_missing_value = "true", default_value = "false", conflicts_with = "recording")]
+    prefill: bool,
+    /// Measure growing and repeated spectrograms and convolution input copies
+    #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1,
+        default_missing_value = "true", default_value = "false", conflicts_with = "prefill")]
+    spectrogram: bool,
     /// Decoder rows to prepare. Transcription may reserve more for temperature retries
     #[arg(long)]
     beam: BeamWidth,
@@ -55,7 +65,6 @@ pub struct Args {
 }
 
 pub fn run(args: &Args) -> Result<()> {
-    let samples = wav::read(&args.recording)?;
     let start = Instant::now();
     let options = EngineOptions {
         threads: Some(NonZeroUsize::from(args.threads)),
@@ -63,15 +72,31 @@ pub fn run(args: &Args) -> Result<()> {
         audio_cache: args.audio_cache.into(),
         ..EngineOptions::default()
     };
-    let engine = Engine::load(&args.model, &options)?;
+    let engine = args.kernels.load(&args.model, &options)?;
     let load = start.elapsed();
+    if args.prefill {
+        return prefill(args, &engine);
+    }
+    let samples = wav::read(args.recording.as_deref().context("missing recording")?)?;
     let length = args.context.fixed(args.margin, samples.len());
+    if args.spectrogram {
+        return spectrogram(args, &engine, &samples, length);
+    }
     let mut first = FirstWindow::new(&engine, length, args.beam);
     let mut mel_times: Vec<Duration> = Vec::new();
     let mut passes: Vec<Duration> = Vec::new();
+    let mut traces = Vec::new();
     for _ in 0..args.passes.get() {
         let start = Instant::now();
-        first.run(&samples, || mel_times.push(start.elapsed()))?;
+        if args.kernels.experiment == roest_whisper::bench::Experiment::default() {
+            first.run(&samples, || mel_times.push(start.elapsed()))?;
+        } else {
+            let (result, trace) = roest_whisper::bench::observe(false, |_| {
+                first.run(&samples, || mel_times.push(start.elapsed()))
+            });
+            result?;
+            traces.push(trace);
+        }
         passes.push(start.elapsed());
     }
     let pass_us: Vec<u64> = passes.into_iter().map(micros).collect();
@@ -101,5 +126,126 @@ pub fn run(args: &Args) -> Result<()> {
         pass_us,
         mel_us,
     };
-    crate::report::print("fixed-context-beam-rows", &report)
+    cli::print(
+        "fixed-context-beam-rows",
+        &report,
+        args.kernels.experiment,
+        &traces,
+    )
+}
+
+fn prefill(args: &Args, engine: &roest_whisper::Engine) -> Result<()> {
+    let timings = roest_whisper::bench::prefill(engine, args.passes)?
+        .context("model too small for prompt grid")?;
+    let cases: Vec<_> = timings
+        .iter()
+        .map(|case| {
+            let bytes = case.logits.iter().flat_map(|x| x.to_bits().to_le_bytes());
+            crate::report::PromptCase {
+                positions: case.positions,
+                rows: case.rows,
+                pass_us: case.times.iter().copied().map(micros).collect(),
+                output: crate::digest::Digest::of(bytes),
+            }
+        })
+        .collect();
+    cli::print(
+        "prompt-prefill",
+        &serde_json::json!({
+            "report_schema":crate::report::STUDY_SCHEMA,
+            "build":crate::report::build(engine),
+            "threads_used":engine.threads(),
+            "audio_cache":match args.audio_cache {Cache::F32=>"f32",Cache::Bf16=>"bf16"},
+            "settings":args.kernels.experiment.to_string(),
+            "cases":cases
+        }),
+        args.kernels.experiment,
+        &[],
+    )
+}
+
+fn spectrogram(
+    args: &Args,
+    engine: &roest_whisper::Engine,
+    samples: &[f32],
+    length: roest_whisper::ContextLength,
+) -> Result<()> {
+    let mut cases = Vec::new();
+    for pass in 0..args.passes.get() {
+        for m in roest_whisper::bench::spectrogram(engine, samples, length)? {
+            let row = m.bins * size_of::<f32>();
+            cases.push(crate::report::MelCase {
+                pass: pass + 1,
+                samples: m.samples,
+                repeated: m.repeated,
+                request_ns: m.request.as_nanos(),
+                copy_ns: m.copy.as_nanos(),
+                reused_frames: m.reused,
+                computed_frames: m.computed,
+                cached_read_bytes: m.reused * row,
+                fresh_bytes: m.computed * row,
+                scaled_bytes: (m.computed + m.reused) * row,
+                copy_read_bytes: m.copy_read,
+                copy_written_bytes: m.copy_written,
+            });
+        }
+    }
+    crate::report::print(
+        "spectrogram-requests",
+        &serde_json::json!({
+            "report_schema":crate::report::STUDY_SCHEMA,"build":crate::report::build(engine),
+            "threads_used":engine.threads(),"frames":length.frames().get(),"samples":samples.len(),
+            "settings":args.kernels.experiment.to_string(),"cases":cases
+        }),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    #[test]
+    fn study_arguments_match_the_scripts() {
+        let parse = |extra: &[&str]| {
+            let words = [
+                "rost-bench",
+                "encode",
+                "--model",
+                "model.bin",
+                "--threads",
+                "6",
+                "--passes",
+                "5",
+                "--beam",
+                "1",
+                "--context",
+                "full",
+                "--margin",
+                "0",
+                "--audio-cache",
+                "f32",
+                "--encoder-weights",
+                "as-stored",
+            ];
+            crate::Cli::try_parse_from(words.into_iter().chain(extra.iter().copied()))
+        };
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--spectrogram", "true"]).is_err());
+        assert!(parse(&["--recording", "clip.wav", "--prefill", "true"]).is_err());
+        assert!(parse(&["--recording", "clip.wav", "--spectrogram", "true"]).is_ok());
+        let cli = parse(&[
+            "--prefill",
+            "true",
+            "--isa",
+            "avx",
+            "--experiment",
+            "blocks",
+        ])
+        .expect("prefill");
+        let crate::Command::Encode(args) = cli.command else {
+            panic!("another command");
+        };
+        assert!(args.prefill && args.kernels.experiment.blocks && args.recording.is_none());
+        assert_eq!(args.kernels.isa, Some(roest_whisper::KernelLevel::Avx));
+    }
 }

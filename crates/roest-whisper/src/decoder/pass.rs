@@ -143,6 +143,8 @@ impl<'s> Pass<'s> {
             .activations
             .forward(&network.decoder, compute, block, &mut streams, cancel)?;
         cancel.check()?;
+        #[cfg(feature = "bench")]
+        crate::bench::stage("vocabulary scoring");
         let answers = compute
             .pool()
             .region(|| scratch.score(network, compute, block, &wanted, &questions, raw));

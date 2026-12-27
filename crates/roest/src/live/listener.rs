@@ -67,11 +67,17 @@ impl LiveListener {
         Self {
             listener: Listening::new(listener),
             sessions: Sessions {
+                bench: Default::default(),
                 submit,
                 preview_wait,
                 finished: VecDeque::new(),
             },
         }
+    }
+
+    pub fn with_bench(mut self, bench: super::bench::Bench) -> Self {
+        self.sessions.bench = bench;
+        self
     }
 
     pub fn process(&mut self, audio: &[Sample], handle: impl FnMut(ListenerEvent)) {
@@ -175,6 +181,7 @@ impl LiveListener {
 }
 
 struct Sessions {
+    bench: super::bench::Bench,
     submit: bool,
     preview_wait: Option<Frames>,
     finished: VecDeque<Finished>,
@@ -191,6 +198,7 @@ impl<F: FnMut(ListenerEvent)> RecordingHook for Driver<'_, F> {
     fn started(&mut self, id: DictationId) -> TextState {
         (self.handle)(ListenerEvent::Started { id });
         TextState::new(id, self.sessions.submit, self.sessions.preview_wait)
+            .with_bench(self.sessions.bench.clone())
     }
 
     fn continued(

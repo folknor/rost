@@ -104,6 +104,40 @@ impl Compute {
     ) {
         let state = queries.width();
         assert_eq!(project.weight.cols(), state);
+        #[cfg(feature = "bench")]
+        if self.experiment.blocks {
+            self.check_runs(queries, runs);
+            assert_eq!(rows.len(), state * queries.count());
+            self.for_blocks(
+                rows,
+                state,
+                self.schedule.decoder_queries,
+                &|first, rows| {
+                    let count = rows.len() / state;
+                    let mut block = [runs[0]; ATTENTION_BLOCK];
+                    let runs = Run::slice(runs, first, count, &mut block);
+                    let queries = queries.slice(first, count);
+                    if runs[0].shape.head_width.is_multiple_of(super::Q5_0_BLOCK)
+                        && let Some(product) = self.block_product(project)
+                    {
+                        product.add_blocks(count, rows, |out| {
+                            decoder::blocks(self, product.isa(), queries, runs, out);
+                        });
+                    } else {
+                        buffer::with_floats(rows.len(), |found| {
+                            self.attention(queries, runs, found);
+                            self.product(
+                                project,
+                                Rows::dense(found, state),
+                                rows,
+                                super::Epilogue::Add,
+                            );
+                        });
+                    }
+                },
+            );
+            return;
+        }
         if runs[0].shape.head_width.is_multiple_of(super::Q5_0_BLOCK)
             && let Some(product) = self.block_product(project)
         {

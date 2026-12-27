@@ -77,6 +77,7 @@ impl ByHand {
                 input_ended: false,
             },
             handle: Dictation {
+                mailbox_peak: 0,
                 mailbox,
                 queued,
                 room: Mutex::new(room),
@@ -273,9 +274,11 @@ fn overflow_allows_more_audio_but_end_of_input_does_not() {
 fn two_cuts_while_the_worker_is_blocked_keep_the_last_text_through_done() {
     let (release, blocked) = mpsc::channel();
     let mut first_final = true;
+    let mut settings = Settings::default();
+    let (events, lost) = settings.bench.observe(32);
     let (mut driver, updates) = Dictation::start_with(
         LiveListener::new(speech(), Some(Frames::ZERO)),
-        Settings::default(),
+        settings,
         Arc::default(),
         thread,
         move |job| {
@@ -312,6 +315,25 @@ fn two_cuts_while_the_worker_is_blocked_keep_the_last_text_through_done() {
     driver.end_of_input();
     let end = updates.recv_timeout(Duration::from_secs(5)).expect("end");
     assert!(matches!(end, Update::Ended { .. }), "{end:?}");
+    assert_eq!(driver.mailbox_peak(), 801 * FRAME_SAMPLES);
+    let waiting: Vec<_> = events
+        .try_iter()
+        .filter_map(|event| match event {
+            crate::live::bench::Event::Seal {
+                through,
+                waiting,
+                last,
+            } => {
+                assert_eq!(waiting, through);
+                Some((waiting, last))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(!lost.load(Ordering::Relaxed));
+    assert_eq!(waiting.len(), 3);
+    assert!(waiting[0].0 < waiting[1].0);
+    assert_eq!(waiting[2], (1200 * FRAME_SAMPLES, true));
     release.send(()).expect("worker");
     let rest = drain(&updates);
     driver.join();
@@ -1219,6 +1241,7 @@ fn the_last_decision_on_a_text_is_when_it_is_sent() {
 fn reply(reply: Reply) -> Completion {
     Completion {
         reply,
+        started: Instant::now(),
         took: Duration::ZERO,
     }
 }

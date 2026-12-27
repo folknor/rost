@@ -34,7 +34,13 @@ local function time(value)
     return type(value) == "number" and value >= 0 and value < 9007199254740992
 end
 
+local function boolean(value) return type(value) == "boolean" end
+
+local driver_groups = { started = true, completed = true, cancelled = true, committed = true,
+    discarded = true, shown_discarded = true, unused = true }
 local checks = {
+    repeated = boolean,
+    ends = boolean, last = boolean, preview_cancelled = boolean, final_predicted = boolean,
     previews = function(value) return type(value) == "boolean" end,
     busy_us = time,
     first_update_us = time,
@@ -72,7 +78,8 @@ function M.decode(stdout, family, older)
         local modes = { ["isolated-kernel"] = true, ["fixed-context-beam-rows"] = true,
             ["fixed-context"] = true, ["fixed-context-fresh-state"] = true,
             ["whole-previews"] = true, ["whole-finals"] = true, ["one-wake-word"] = true,
-            ["speech-detector"] = true }
+            ["prompt-prefill"] = true, ["spectrogram-requests"] = true,
+            driver = true, ["speech-detector"] = true }
         if not modes[report.mode] then fail("invalid measurement mode") end
         record.mode = report.mode
         if type(report.rustflags) ~= "string" then fail("invalid compiler flags") end
@@ -113,11 +120,21 @@ function M.copy(source, target, bench)
     for field, required in pairs(schema[bench]) do
         local value = source[field]
         if value == nil or value == json.null then
-            if required then
+            if required or (bench == "driver_pass" and value == nil) then
                 if bench == "work" then fail("missing count for " .. field) end
                 fail("the harness reported no " .. (labels[field] or field))
             end
             target[field] = value
+        elseif bench == "driver_pass" and driver_groups[field] then
+            target[field] = {}
+            M.copy(value, target[field], "group")
+        elseif bench == "driver_pass" and field == "seals" then
+            if not array(value, object) then fail("invalid seals") end
+            target.seals = {}
+            for i, seal in ipairs(value) do
+                target.seals[i] = {}
+                M.copy(seal, target.seals[i], "seal")
+            end
         elseif field == "work" then
             target.work = {}
             M.copy(value, target.work, "work")
@@ -144,8 +161,80 @@ function M.expect(actual, expected)
     end
 end
 
-function M.speech(report, params, bench)
-    M.copy(report, record, bench)
+-- Brokkr separates comparison arms with commas. Use + within an arm and
+-- send the harness its canonical spelling. Never store arbitrary strings.
+local order = { four = 1, bytes = 1, scratch16 = 2, scratch8 = 2, scratch4x16 = 2,
+    scratch8x8 = 2, permanent = 2, band1 = 3, band2 = 3, band3 = 3,
+    adjacent = 4, blocks = 5, trace = 6, measure = 7 }
+
+local function settings(params)
+    local value = params.experiment or "default"
+    if value == "default" then return value end
+    local last, names = 0, {}
+    for name in value:gmatch("[^+,]+") do
+        if not order[name] or order[name] <= last then fail("unknown or out of order experiment") end
+        names[#names + 1] = name
+        last = order[name]
+    end
+    if last == 0 or table.concat(names, ",") ~= value:gsub("%+", ",") then fail("invalid experiment") end
+    return table.concat(names, ",")
+end
+
+function M.experiment(params, flags)
+    local wanted = settings(params)
+    if wanted ~= "default" then
+        if flags.isa and flags.isa ~= "avx" then fail("experiments require --isa avx") end
+        flags.experiment = wanted
+        flags.isa = "avx"
+    end
+end
+
+local stages = { [""] = true, start = true, spectrogram = true, ["spectrogram request"] = true,
+    ["spectrogram rows"] = true, ["window planning"] = true, ["first convolution"] = true,
+    ["second convolution"] = true, ["encoder attention"] = true, ["encoder band products"] = true,
+    ["audio normalization"] = true, ["audio projection"] = true, ["audio projection rows"] = true,
+    ["audio publish"] = true, ["decoder layer group"] = true, ["vocabulary scoring"] = true,
+    search = true }
+
+local function list(value, check)
+    return object(value) and (next(value) == nil or array(value, check))
+end
+
+local function window(value)
+    return array(value, function(loop)
+        return array(loop, function(n) return uint(n) and n > 0 end)
+    end)
+end
+
+function M.sandy(report, params, count)
+    local wanted = settings(params)
+    if wanted == "default" then
+        if report.sandy ~= nil then fail("unexpected experiment") end
+        return
+    end
+    if params.isa == nil then M.expect(report, { build = "rost-whisper, Avx" }) end
+    local data = report.sandy
+    if not object(data) or data.settings ~= wanted then fail("wrong experiment") end
+    if not list(data.calls, object) or #data.calls ~= count then fail("invalid experiment calls") end
+    local calls = {}
+    for i, call in ipairs(data.calls) do
+        if not list(call.bands, window) then fail("invalid bands") end
+        if not uint(call.checks) or not uint(call.max_gap_us) or not stages[call.stage] then
+            fail("invalid cancellation trace")
+        end
+        if not list(call.projections, object) then fail("invalid projections") end
+        local projections = {}
+        for j, p in ipairs(call.projections) do
+            if not boolean(p.cold) or not uint(p.us) then fail("invalid projection") end
+            projections[j] = { cold = p.cold, us = p.us }
+        end
+        calls[i] = { bands = call.bands, checks = call.checks, stage = call.stage,
+            max_gap_us = call.max_gap_us, projections = projections }
+    end
+    record.sandy = { settings = wanted, calls = calls }
+end
+
+local function model_digest(params)
     -- Brokkr stores the build commit and the pinned input digests with the run.
     -- Copy only the validated model digest here so exported records identify it too.
     local model = params.model.xxhash
@@ -153,6 +242,32 @@ function M.speech(report, params, bench)
         fail("invalid model digest")
     end
     record.model_xxhash = model
+end
+
+function M.study(stdout, params, mode, kind)
+    local report = M.decode(stdout, "study")
+    local wanted = settings(params)
+    M.expect(report, { mode = mode, threads_used = tonumber(params.threads), settings = wanted })
+    if not build(report.build) or not array(report.cases, object) then fail("invalid study") end
+    model_digest(params)
+    M.sandy(report, params, 0)
+    record.build = report.build
+    record.threads_used = report.threads_used
+    record.settings = wanted
+    local cases = {}
+    for i, case in ipairs(report.cases) do
+        local entry = {}
+        M.copy(case, entry, kind)
+        if kind == "prompt_case" then entry.output = case.output end
+        cases[i] = entry
+    end
+    record.cases = cases
+    return report, cases
+end
+
+function M.speech(report, params, bench)
+    M.copy(report, record, bench)
+    model_digest(params)
     local threads = tonumber(params.threads)
     M.expect(record, { threads_requested = threads })
     if params.engine == "whisper.cpp" then
@@ -164,12 +279,13 @@ function M.speech(report, params, bench)
         if bench == "transcribe" and (not record.work or record.work == json.null) then fail("missing work") end
     end
     if record.samples == 0 then fail("empty recording") end
-    if bench == "live" then return end
+    if bench == "live" or bench == "driver" then return end
 
     local passes = params.recording.passes[bench]
     if #record.pass_us ~= passes then
         fail("the harness reported " .. #record.pass_us .. " passes, not " .. passes)
     end
+    M.sandy(report, params, passes * (params.context == "fit-then-full" and 2 or 1))
     local best = record.pass_us[1]
     for i, elapsed in ipairs(record.pass_us) do
         best = math.min(best, elapsed)

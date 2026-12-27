@@ -223,6 +223,8 @@ The three crates share one version. Before 1.0 the API can change in any release
 - `live::Diagnostic::Job` has a `JobInfo` instead of `preview`: the dictation, the piece and the `Phase`. `JobOutcome`
   has the cause of a failure and of a failed second decode, and is no longer `Copy`. `Settings::notes` gets the
   `JobInfo` too.
+- `live::Diagnostic::Job` also says when the job started, and has a serial number that tells two jobs for the same
+  range apart.
 - `live::Diagnostic::VadFailed` is new, for frames of a `Source::Whole` that speech detection failed on.
 - When there is more text than fits in the audio, `transcribe::Cleaner` no longer decodes again what is known to come
   out the same, and computes the spectrogram once. `transcribe::Note::TooLong` says with `again` whether there is a

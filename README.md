@@ -6,6 +6,10 @@ into the window that has focus.
 **To install and use it, see [the program's README](crates/roest-dictation/README.md).** This page is about the
 repository.
 
+It also runs on old processors. On a six-core Sandy Bridge Xeon from 2012, without AVX2, the medium model takes
+about 8 seconds for 25 seconds of speech, where whisper.cpp takes 38, and the small one under 3 seconds against 14.
+[How that was measured](crates/roest-whisper/README.md#speed-and-cpus).
+
 Built with LLMs. See [LLM.md](LLM.md).
 
 ## The crates

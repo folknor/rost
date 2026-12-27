@@ -112,6 +112,8 @@ impl Activations {
         for first in (0..layers).step_by(together) {
             // Nothing of the pool is held here. No text can be continued until the end of the pass.
             cancel.check()?;
+            #[cfg(feature = "bench")]
+            crate::bench::stage("decoder layer group");
             let some = first..layers.min(first + together);
             compute
                 .pool()

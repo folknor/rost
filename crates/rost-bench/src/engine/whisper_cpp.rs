@@ -22,6 +22,7 @@ pub fn transcribe(args: &Run<'_>, samples: &[f32], options: &TranscribeOptions) 
         "whisper.cpp comparison requires a standard 30 s audio window"
     );
     let mut outcome = Outcome {
+        traces: Vec::new(),
         load,
         passes: Vec::new(),
         text: None,

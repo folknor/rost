@@ -9,13 +9,17 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
 use roest_whisper::KernelLevel;
-use roest_whisper::bench::{Compute, Kernel};
+#[cfg(test)]
+use roest_whisper::bench::Compute;
+use roest_whisper::bench::Kernel;
 
 use crate::digest::Digest;
 use crate::report::{self, micros};
 
 #[derive(clap::Args)]
 pub struct Args {
+    #[arg(long, default_value = "default")]
+    experiment: roest_whisper::bench::Experiment,
     #[arg(long, value_parser = kernel())]
     kernel: Kernel,
     /// The instructions to compute with. This fails on a CPU without them
@@ -126,6 +130,12 @@ const CASES: &[(&str, Kernel, &str)] = &[
         Kernel::AttentionAudioMediumBeam5Bf16,
         "",
     ),
+    ("layer-small-one-q5_0", Kernel::LayerSmallOne, ""),
+    ("layer-small-five-q5_0", Kernel::LayerSmallFive, ""),
+    ("layer-medium-one-q5_0", Kernel::LayerMediumOne, ""),
+    ("layer-medium-five-q5_0", Kernel::LayerMediumFive, ""),
+    ("logits-medium-one-q5_0", Kernel::LogitsMediumOne, ""),
+    ("logits-medium-five-q5_0", Kernel::LogitsMediumFive, ""),
     ("layer-norm", Kernel::LayerNorm, ""),
     (
         "gelu",
@@ -155,7 +165,7 @@ fn kernel() -> impl TypedValueParser<Value = Kernel> {
 }
 
 /// Reads the name of a level. The engine has the names, and no dependency on clap.
-fn level() -> impl TypedValueParser<Value = KernelLevel> {
+pub(crate) fn level() -> impl TypedValueParser<Value = KernelLevel> {
     PossibleValuesParser::new(KernelLevel::ALL.map(KernelLevel::name)).map(|name| {
         KernelLevel::ALL
             .into_iter()
@@ -165,8 +175,9 @@ fn level() -> impl TypedValueParser<Value = KernelLevel> {
 }
 
 pub fn run(args: &Args) -> Result<()> {
+    crate::cli::validate(args.isa, args.experiment)?;
     let start = Instant::now();
-    let compute = Compute::with_level(args.isa, args.threads.into())?;
+    let compute = args.experiment.compute(args.isa, args.threads.into())?;
     let team = args.kernel.team(&compute);
     // A kernel that shares its work runs once more per thread, so that every thread count takes
     // about as long and stays long enough to measure.
@@ -186,7 +197,19 @@ pub fn run(args: &Args) -> Result<()> {
         kernel_us: micros(timed.time),
         output: Digest::of(timed.out.iter().flat_map(|x| x.to_bits().to_le_bytes())),
     };
-    report::print("isolated-kernel", &report)
+    let mut traces = Vec::new();
+    if args.experiment != roest_whisper::bench::Experiment::default()
+        && matches!(
+            args.kernel,
+            Kernel::FeedForwardEncoderQ5_0 | Kernel::FeedForwardEncoderF32
+        )
+    {
+        traces.push(roest_whisper::bench::Trace {
+            bands: vec![compute.bands(1500)],
+            ..Default::default()
+        });
+    }
+    crate::cli::print("isolated-kernel", &report, args.experiment, &traces)
 }
 
 #[cfg(test)]
