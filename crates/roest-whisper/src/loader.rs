@@ -126,16 +126,12 @@ pub(crate) fn build(
         file: &mut file,
         compute,
         format: encoder_weights,
-        #[cfg(feature = "bench")]
-        token: false,
     }
     .encoder(layout.dims())?;
     let decoder = Weights {
         file: &mut file,
         compute,
         format: decoder_weights,
-        #[cfg(feature = "bench")]
-        token: true,
     }
     .decoder(layout.dims())?;
     let (mel_filters, vocab) = file.finish()?;
@@ -162,8 +158,6 @@ struct Weights<'a, 'p, R> {
     file: &'a mut ModelFile<'p, R>,
     compute: &'a Compute,
     format: WeightFormat,
-    #[cfg(feature = "bench")]
-    token: bool,
 }
 
 impl<R: Read + Seek> Weights<'_, '_, R> {
@@ -191,17 +185,8 @@ impl<R: Read + Seek> Weights<'_, '_, R> {
     fn decoder(mut self, dims: &Dims) -> Result<DecoderWeights> {
         let state = dims.state;
         let embedding = self.matrix(&["decoder.token_embedding.weight"], dims.vocab, state)?;
-        #[cfg(feature = "bench")]
-        {
-            self.token = false;
-        }
-        let audio = self.audio(dims)?;
-        #[cfg(feature = "bench")]
-        {
-            self.token = true;
-        }
         Ok(DecoderWeights {
-            audio,
+            audio: self.audio(dims)?,
             embedding: Linear {
                 weight: embedding,
                 bias: None,
@@ -333,13 +318,6 @@ impl<R: Read + Seek> Weights<'_, '_, R> {
                 blocks.extend_from_slice(&bytes);
             }
             return match self.format {
-                #[cfg(feature = "bench")]
-                WeightFormat::AsStored if self.token => {
-                    self.compute.token_matrix(rows, cols, &blocks)
-                }
-                #[cfg(feature = "bench")]
-                WeightFormat::AsStored => self.compute.audio_matrix(rows, cols, &blocks),
-                #[cfg(not(feature = "bench"))]
                 WeightFormat::AsStored => self.compute.matrix_q5_0(rows, cols, &blocks),
                 WeightFormat::F32 => {
                     let mut weights =

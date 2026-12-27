@@ -11,22 +11,19 @@ in the code and remove it here.
 - **plantasjen: a real microphone.** Unplug it while idle and during a dictation, plug it in again, and check
   that røst types what it heard and hears the wake word. Also suspend the machine during a dictation: the recording
   should end there. That has only been tried on a clock that a test moves.
-- **kdbrain, when it is back:** run the `roest-whisper` tests. Then time bf16 against f32 audio caches, medium
-  against whisper.cpp, and live text with small and medium. The commands are in `brokkr.d/bench.toml`. Also time
-  `transcribe` with small and medium at 6 threads across `ceecb10`, and for `5600f26`: how long a final takes against
-  the 0.8 s head start, how much work goes into finals of pauses that were not the end, and how much those delay the
-  previews when speech resumes.
+- **Should bf16 be the audio cache on the Xeon?** It takes 5 to 9 percent off a transcription there, but gave a few more
+  invented words on the dialect clips. The user decides.
+- **kdbrain, at the next opportunity:** more rounds of `transcribe-rost` with small from `eac3566` to `15a57ac`. The encoder got
+  faster there and whole transcriptions seemed 3 percent slower, in one round.
 - **Speed still to measure here:** live text with previews across `5600f26`, previews with a draft and `transcribe` with
   small and medium across `ceecb10`, and three rounds of `brokkr bench wake` from `4baa233` to `30e3341`, on bygg too.
 - **When comparing versions at the end of the round**, fill these gaps in the measurements:
   - From `eac3566` to `cf65693`, time `encode` on npsc-window and check `transcribe` times and digests on
     npsc-short and npsc-window with 12 threads. Compare `attention-encoder-v2` with AVX and AVX2 at 6 threads.
-    The encoder change still needs a run on kdbrain.
-  - From `15a57ac` to `2e660d9`, store a `brokkr bench vad` comparison. The detector changes have not been
-    tried on bygg or kdbrain. Include the new Fourier test in the browser run and check both x86-64 and
-    sandybridge builds in the release workflows.
+  - From `15a57ac` to `2e660d9`, store a `brokkr bench vad` comparison on bygg. Include the new Fourier test in the
+    browser run and check both x86-64 and sandybridge builds in the release workflows.
   - From `2e660d9` to `45cb46e`, compare preview ages, gaps and `final_after_end_us` in `brokkr bench live`
-    here and on kdbrain. The timing of urgent calls on one engine did not exercise the driver.
+    here. The timing of urgent calls on one engine did not exercise the driver.
 - **bygg: `rustup target add wasm32-unknown-unknown`**, which `brokkr check` needs since `f8ff4d2`. Not checked there.
 - **The answer keys** in `recordings`, `recordings/second` and `recordings/dialect` have an older form than
   `rost-bench score` reads: the language code `nb`, fields it refuses and no digests. So scoring those folders as
@@ -50,16 +47,17 @@ in the code and remove it here.
   and its parent to see if leaving out the silence loses them, and try a longer end if so.
 - **A microphone after `9177af4`**, where the reader feeds the driver without a relay. Dictate, unplug it and plug it in again.
   Only tested against a made-up sound server.
-- **kdbrain: does transcription keep up?** Since `964e15a` a dictation ends as overflowed when more than 30 s of sound waits to
-  be transcribed.
+- **Can a full piece and a cut soon after it end a dictation on a slow machine?** Since `964e15a` a dictation ends as overflowed
+  when 30 s of sealed sound waits. Both models kept up on kdbrain for 3.5 minutes, but one piece alone was 27 s, and medium
+  needs about 7 s for it. A cut with more than 3 s in that time would reach the limit. Not seen, found by reasoning.
 - **A real sound server, PulseAudio and PipeWire.** The code that reads its messages was rewritten and has only met the fake
   server. Try `rost devices`, a dictation, the wake sound, a chosen speaker, unplugging the microphone, and restarting the server.
 - **The submit word with a live microphone.** Say it after a pause, straight after speech, and alone right after the wake
   word, and see in the log what was removed and why. The check that listens again was tried on seven recordings of one
   person only, the same ones its values were chosen on.
 - **A real terminal.** `brokkr run live` with a long dictation, a narrow window and a resize. Ctrl+C once and twice while typing.
-- **The next release must be 0.2.0.** The API of the libraries changed, and natle takes any 0.1. Run the workflows, which have
-  new steps that have never run on GitHub.
+- **Before 0.2.0:** run the release workflow, which has new steps that have never run on GitHub, and put the date in the
+  changelog.
 - **A verified SHA-256 of `20170110-095504.wav`** from NPSC 1.1, to pin in `brokkr.d/speech/npsc.sh`. The script now
   asks for one, since nothing else shows that the source is the right recording.
 - **Two compiler bugs on bygg**, rust-lang/rust 165204 and 164295, can hit any project. Drop this when the
@@ -70,11 +68,9 @@ in the code and remove it here.
 - Measure words lost to the speech detection, with silence, noise and low volume added to the NPSC clips and
   the user's recordings. As they are, the user's recordings lose no more words through the live driver than as
   whole clips. `.plans/score/rescore.py`, on bygg only, scores them.
-- Live text on slow machines: sweep `brokkr bench live --preview-margin` and `--preview-wait` on kdbrain before
-  shortening the preview window.
 - Measure memory and speed of several transcriptions at once on one engine. It keeps one spare workspace.
 - A tool that downloads the models into `models/` and checks them. The user: not now.
-- Try other kernel tile sizes on kdbrain. They were tuned on the 5900X. ARM kernels only if someone needs them.
+- ARM kernels only if someone needs them.
 - Ending a window early to avoid a scrap can lose words at its start. Decoding it as before first, and
   keeping the earlier end only if no words are lost, would catch that. See "When a scrap is left at the end"
   in `reference/whisper-omissions.md`.

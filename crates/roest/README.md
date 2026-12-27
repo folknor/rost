@@ -21,7 +21,7 @@ transcription defaults were tuned on Norwegian.
 
 ```toml
 [dependencies]
-roest = "0.1"
+roest = "0.2"
 
 # Without these, a debug build is far too slow for live audio.
 [profile.dev.package.roest]
@@ -31,12 +31,12 @@ opt-level = 3
 ```
 
 It needs Rust 1.97 or newer. Before 1.0 the API can change in any release, so write
-`roest = "=0.1.0"` if an update must not break your build.
+`roest = "=0.2.0"` if an update must not break your build.
 
 ## Features
 
 All are on by default. Each is a module of the same name. For one part alone, turn the defaults
-off, as in `roest = { version = "0.1", default-features = false, features = ["vad"] }`.
+off, as in `roest = { version = "0.2", default-features = false, features = ["vad"] }`.
 
 | Feature | What it does | Also turns on |
 |---|---|---|

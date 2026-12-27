@@ -5,11 +5,12 @@ use anyhow::{Context, Result, ensure};
 use roest_whisper::{Cancel, EngineOptions, TranscribeOptions};
 
 use super::{Outcome, Run};
-use crate::cli::{Cache, Weights};
+use crate::cli::{Cache, Diagnostics, Weights};
 
 #[derive(Clone, Copy)]
 pub struct Settings {
-    pub kernels: crate::cli::Kernels,
+    pub isa: Option<roest_whisper::KernelLevel>,
+    pub diagnostics: Diagnostics,
     pub audio_cache: Cache,
     pub encoder_weights: Weights,
 }
@@ -26,12 +27,13 @@ pub fn transcribe(
 ) -> Result<Outcome> {
     let start = Instant::now();
     let load_options = EngineOptions {
+        level: config.isa,
         audio_cache: config.audio_cache.into(),
         encoder_weights: config.encoder_weights.into(),
         threads: Some(NonZeroUsize::from(args.threads)),
         ..EngineOptions::default()
     };
-    let engine = config.kernels.load(args.model, &load_options)?;
+    let engine = roest_whisper::Engine::load(args.model, &load_options)?;
     let load = start.elapsed();
 
     let first = engine.prepare_options(first)?;
@@ -48,13 +50,13 @@ pub fn transcribe(
         build: crate::report::build(&engine),
     };
     let mut transcribe = |options: &roest_whisper::PreparedOptions| {
-        let experiment = config.kernels.experiment;
-        if experiment == roest_whisper::bench::Experiment::default() {
+        if config.diagnostics == Diagnostics::Off {
             return engine.transcribe(samples, options, Cancel::never());
         }
-        let (report, trace) = roest_whisper::bench::observe(experiment.trace, |cancel| {
-            engine.transcribe(samples, options, cancel)
-        });
+        let (report, trace) =
+            roest_whisper::bench::observe(config.diagnostics == Diagnostics::Trace, |cancel| {
+                engine.transcribe(samples, options, cancel)
+            });
         outcome.traces.push(trace);
         report
     };

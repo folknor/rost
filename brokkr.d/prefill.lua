@@ -10,7 +10,6 @@ function bench(params)
     local flags = { model = params.model.file, threads = params.threads, prefill = "true",
         passes = 5, beam = 1, context = "full", margin = 0,
         ["audio-cache"] = "f32", ["encoder-weights"] = "as-stored" }
-    fields.experiment(params, flags)
     local r = binary_with({ warm = { params.model.file }, measured = true }, "encode", flags):ok()
     local report, cases = fields.study(r.stdout, params, "prompt-prefill", "prompt_case")
     fields.expect(report, { audio_cache = "f32" })

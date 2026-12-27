@@ -14,8 +14,12 @@ use crate::report::{self, micros};
 
 #[derive(clap::Args)]
 pub struct Args {
-    #[command(flatten)]
-    kernels: cli::Kernels,
+    /// Override CPU detection, including score reductions
+    #[arg(long, value_parser = crate::kernel::level())]
+    isa: Option<roest_whisper::KernelLevel>,
+    /// Record bands and projections, or also time cancellation checks with trace
+    #[arg(long, value_enum, default_value = "off")]
+    diagnostics: cli::Diagnostics,
     #[arg(long)]
     engine: Engine,
     #[arg(long)]
@@ -136,11 +140,12 @@ pub fn run(args: &Args) -> Result<()> {
 
             // An empty prompt is refused too, as a flag that means nothing here.
             ensure!(
-                args.kernels == cli::Kernels::default()
+                args.isa.is_none()
+                    && args.diagnostics == cli::Diagnostics::Off
                     && args.prompt.is_none()
                     && args.encoder_weights.is_none()
                     && args.audio_cache.is_none(),
-                "whisper.cpp takes no --isa, --experiment, --prompt, --encoder-weights or --audio-cache"
+                "whisper.cpp takes no --isa, --diagnostics, --prompt, --encoder-weights or --audio-cache"
             );
             let calls = args.calls(None, samples.len());
             ensure!(
@@ -152,7 +157,8 @@ pub fn run(args: &Args) -> Result<()> {
         }
         Engine::Rost => {
             let settings = engine::rost::Settings {
-                kernels: args.kernels,
+                isa: args.isa,
+                diagnostics: args.diagnostics,
                 audio_cache: args.audio_cache.context("rost requires --audio-cache")?,
                 encoder_weights: args
                     .encoder_weights
@@ -210,7 +216,7 @@ pub fn run(args: &Args) -> Result<()> {
         #[cfg(feature = "comparison")]
         Engine::WhisperCpp => "fixed-context-fresh-state",
     };
-    cli::print(mode, &report, args.kernels.experiment, &outcome.traces)
+    cli::print(mode, &report, args.diagnostics, &outcome.traces)
 }
 
 #[cfg(test)]

@@ -24,15 +24,13 @@ pub(super) enum Consumer<'a> {
 #[derive(Clone, Copy)]
 pub(super) enum FloatWeights<'a> {
     Scalar(ScalarProduct<'a>),
-    #[cfg(feature = "bench")]
-    Scratch(VectorProduct<'a>, &'a [Packed], crate::bench::EncoderPanel),
     Panels(VectorProduct<'a>, &'a [Line]),
 }
 
 #[derive(Clone, Copy)]
 pub(in crate::kernels) struct BlockWeights<'a> {
     pub(super) product: VectorProduct<'a>,
-    pub(super) weights: IntegerPanels<'a>,
+    pub(super) weights: &'a [Packed],
 }
 
 impl Compute {
@@ -40,17 +38,10 @@ impl Compute {
         match self.bind(layer) {
             Product::Scalar(p) => Consumer::Floats(FloatWeights::Scalar(p)),
             Product::Vector(p) => match p.panels {
-                #[cfg(feature = "bench")]
-                Panels::Scratch(w, tile) => Consumer::Floats(FloatWeights::Scratch(p, w, *tile)),
                 Panels::F32(w) => Consumer::Floats(FloatWeights::Panels(p, w.lines())),
                 Panels::Q5_0(weights) => Consumer::Blocks(BlockWeights {
                     product: p,
-                    weights: IntegerPanels::Packed(weights),
-                }),
-                #[cfg(feature = "bench")]
-                Panels::Four(w) => Consumer::Blocks(BlockWeights {
-                    product: p,
-                    weights: IntegerPanels::Four(w),
+                    weights,
                 }),
             },
         }
@@ -63,15 +54,6 @@ impl<'a> FloatWeights<'a> {
             Self::Scalar(p) => {
                 assert_eq!(rows.width(), p.layer.weight.cols());
                 Gemm::Scalar(p, rows)
-            }
-            #[cfg(feature = "bench")]
-            Self::Scratch(p, w, tile) => {
-                assert_eq!(rows.width(), p.layer.weight.cols());
-                Gemm::Vector(VectorGemm::new(
-                    p,
-                    Pair::Scratch(w, rows, tile),
-                    rows.count(),
-                ))
             }
             Self::Panels(p, w) => {
                 assert_eq!(rows.width(), p.layer.weight.cols());
@@ -120,10 +102,8 @@ pub(crate) enum Gemm<'a> {
 
 #[derive(Clone, Copy)]
 enum Pair<'a> {
-    #[cfg(feature = "bench")]
-    Scratch(&'a [Packed], Rows<'a>, crate::bench::EncoderPanel),
     Floats(&'a [Line], Rows<'a>),
-    Blocks(IntegerPanels<'a>, BlockRows<'a>),
+    Blocks(&'a [Packed], BlockRows<'a>),
 }
 
 pub(crate) struct VectorGemm<'a> {
@@ -226,8 +206,6 @@ impl<'a> VectorGemm<'a> {
 
     fn slice(&self, first: usize, count: usize) -> Self {
         let pair = match self.pair {
-            #[cfg(feature = "bench")]
-            Pair::Scratch(w, x, tile) => Pair::Scratch(w, x.slice(first, count), tile),
             Pair::Floats(w, x) => Pair::Floats(w, x.slice(first, count)),
             Pair::Blocks(w, x) => {
                 let rows = &x.row_start(first)[..count * x.per_row.count()];
@@ -248,8 +226,6 @@ impl<'a> VectorGemm<'a> {
         // strip. Cut across positions too. Keep a band together to share weight unpacking.
         let height = match self.pair {
             Pair::Floats(..) => self.schedule.encoder_rows,
-            #[cfg(feature = "bench")]
-            Pair::Scratch(..) => self.count,
             Pair::Blocks(..) => self.count,
         };
         self.pool
@@ -315,18 +291,6 @@ impl<'a> VectorGemm<'a> {
         let isa = self.isa;
         let count = self.count;
         buffer::with_floats(count * STRIP, |sums| match self.pair {
-            #[cfg(feature = "bench")]
-            Pair::Scratch(w, x, tile) => {
-                let sums = sums.as_chunks_mut::<LINE>().0;
-                for (i, y) in sums
-                    .chunks_exact_mut(count)
-                    .take(width.div_ceil(LINE))
-                    .enumerate()
-                {
-                    scratch(isa, tile, w, col + i * LINE, x, y);
-                }
-                gather(sums, count, |i, row| emit(i, &row[..width], bias));
-            }
             Pair::Floats(w, x) => {
                 let first = col / LINE * x.width();
                 let weights = &w[first..][..width.div_ceil(LINE) * x.width()];
@@ -334,19 +298,7 @@ impl<'a> VectorGemm<'a> {
                 floats(self.schedule, isa, weights, x, sums);
                 gather(sums, count, |i, row| emit(i, &row[..width], bias));
             }
-            #[cfg(feature = "bench")]
-            Pair::Blocks(IntegerPanels::Four(w), x) => {
-                let sums = sums.as_chunks_mut::<GROUP>().0;
-                for (p, panel) in sums
-                    .chunks_exact_mut(count)
-                    .take(width.div_ceil(GROUP))
-                    .enumerate()
-                {
-                    four(isa, w, col + p * GROUP, x, panel);
-                }
-                gather(sums, count, |i, row| emit(i, &row[..width], bias));
-            }
-            Pair::Blocks(IntegerPanels::Packed(w), x) => {
+            Pair::Blocks(w, x) => {
                 let blocks_per_row = x.per_row.count();
                 let first = col / GROUP * blocks_per_row;
                 let weights = &w[first..][..width.div_ceil(GROUP) * blocks_per_row];
@@ -397,6 +349,9 @@ fn floats(
     }
 }
 
+// Xeon E5-1650, six threads, 27 Dec 2026 - expanding encoder weights to f32 in scratch
+// took 2.1 to 2.9 times the integer feed-forward time across tiles, and keeping them
+// in f32 took 2.3 times as long.
 fn integers(
     schedule: &Schedule,
     isa: VectorIsa,
@@ -471,42 +426,4 @@ fn integer_panels<const N: usize, G>(
             }
         }
     }
-}
-
-// Keep the K slice in L1 until all positions in this band have used it.
-#[cfg(feature = "bench")]
-pub(super) fn scratch(
-    isa: VectorIsa,
-    tile: crate::bench::EncoderPanel,
-    w: &[Packed],
-    col: usize,
-    input: Rows<'_>,
-    out: &mut [[f32; LINE]],
-) {
-    const DEPTH: usize = 256 / BLOCK;
-    let blocks = input.width() / BLOCK;
-    let first = col / GROUP * blocks;
-    let multiply = match tile {
-        crate::bench::EncoderPanel::Scratch8 => micro::narrow,
-        crate::bench::EncoderPanel::Scratch4x16 => micro::short,
-        crate::bench::EncoderPanel::Scratch8x8 => micro::eight,
-        _ => micro::float_products,
-    };
-    buffer::with_lines(DEPTH * BLOCK, |panel| {
-        for k in (0..blocks).step_by(DEPTH) {
-            let n = DEPTH.min(blocks - k);
-            let lines = &mut panel[..n * BLOCK];
-            for side in 0..2 {
-                let at = first + side * blocks + k;
-                if at < w.len() {
-                    micro::expand(isa, &w[at..][..n], side, lines);
-                } else {
-                    for line in &mut *lines {
-                        line.0[GROUP..].fill(0.0);
-                    }
-                }
-            }
-            multiply(isa, k == 0, input.columns(k * BLOCK, n * BLOCK), lines, out);
-        }
-    });
 }

@@ -91,10 +91,7 @@ impl encoder::BlockWeights<'_> {
         );
         buffer::with_inputs(Blocks::covering(count * width), |blocks| {
             fill(blocks);
-            let wide = product.schedule.wide_pass(count);
-            #[cfg(feature = "bench")]
-            let wide = wide && !product.independent;
-            if wide {
+            if product.schedule.wide_pass(count) {
                 self.with(blocks, width).write(out, Epilogue::Add);
                 return;
             }
@@ -202,44 +199,16 @@ impl VectorProduct<'_> {
     fn prepared(self, input: Rows<'_>, spread: impl FnOnce(usize, &Task<'_>)) {
         let Self { isa, panels, .. } = self;
         match panels {
-            #[cfg(feature = "bench")]
-            Panels::Scratch(w, tile) => spread(LINE, &|mut to| {
-                buffer::with_floats(input.count() * LINE, |sums| {
-                    let y = sums.as_chunks_mut::<LINE>().0;
-                    for at in to.panels(LINE) {
-                        encoder::scratch(isa, *tile, w, at, input, y);
-                        to.panel(at, y);
-                    }
-                });
-            }),
             Panels::F32(weights) => {
                 spread(LINE, &|to| {
                     floats(self.schedule.float_depth, weights.lines(), input, to);
-                });
-            }
-            #[cfg(feature = "bench")]
-            Panels::Four(groups) => {
-                InputBlock::with_rows(isa, input, |blocks| {
-                    spread(GROUP, &|to| {
-                        integers(
-                            self.schedule.decoder_blocks,
-                            IntegerPanels::Four(groups),
-                            BlockRows::new(blocks, input.width()),
-                            to,
-                        );
-                    });
                 });
             }
             Panels::Q5_0(groups) => {
                 InputBlock::with_rows(isa, input, |blocks| {
                     spread(GROUP, &|to| {
                         let inputs = BlockRows::new(blocks, input.width());
-                        integers(
-                            self.schedule.decoder_blocks,
-                            IntegerPanels::Packed(groups),
-                            inputs,
-                            to,
-                        );
+                        integers(self.schedule.decoder_blocks, groups, inputs, to);
                     });
                 });
             }
@@ -292,28 +261,10 @@ fn floats(depth: usize, weights: &[Line], input: Rows<'_>, mut to: Finish<'_, '_
     });
 }
 
-fn integers(
-    depth: usize,
-    groups: IntegerPanels<'_>,
-    inputs: BlockRows<'_>,
-    mut to: Finish<'_, '_>,
-) {
+fn integers(depth: usize, groups: &[Packed], inputs: BlockRows<'_>, mut to: Finish<'_, '_>) {
     let per_row = inputs.per_row.count();
     buffer::with_floats(inputs.data.len() / per_row * GROUP, |sums| {
         let (sums, _) = sums.as_chunks_mut::<GROUP>();
-        #[cfg(not(feature = "bench"))]
-        let IntegerPanels::Packed(groups) = groups;
-        #[cfg(feature = "bench")]
-        let groups = match groups {
-            IntegerPanels::Packed(w) => w,
-            IntegerPanels::Four(w) => {
-                for at in to.panels(GROUP) {
-                    four(to.isa, w, at, inputs, sums);
-                    to.panel(at, sums);
-                }
-                return;
-            }
-        };
         let packed = sums.len() <= micro::PACKED_INPUTS;
         for at in to.panels(GROUP) {
             let panel = &groups[at / GROUP * per_row..][..per_row];

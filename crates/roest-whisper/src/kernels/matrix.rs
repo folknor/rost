@@ -85,10 +85,6 @@ pub(super) enum Panels {
     F32(Buffer),
     /// `[rows / 8][cols / 32]`, filled up in the same way.
     Q5_0(Vec<Packed>),
-    #[cfg(feature = "bench")]
-    Four(Fours),
-    #[cfg(feature = "bench")]
-    Scratch(Vec<Packed>, crate::bench::EncoderPanel),
 }
 
 #[derive(Clone, Debug)]
@@ -97,9 +93,15 @@ pub(super) struct Block {
     pub weights: [i8; BLOCK],
 }
 
+// Xeon E5-1650, six threads, 27 Dec 2026 - four decoder outputs in 128 bits gave the same
+// bits and vocabulary time, but took 4 to 7% longer on three layer cases and 8% less on
+// medium with five rows. Transcriptions took 0 to 1% longer on small and 6 to 9% on medium.
 /// Rows per [`Group`]: one vector holds a sum for each.
 pub(super) const GROUP: usize = LANES;
 
+// Xeon E5-1650, six threads, 27 Dec 2026 - keeping decoded offset bytes and f32 scales
+// (288 bytes per group instead of 176) cut layer product times by 18 to 29% but raised
+// vocabulary times by 6 to 47%. Transcriptions took 2% longer on small and 3 to 7% on medium.
 /// One block from each of eight rows, as the kernels read it.
 #[derive(Clone, Debug, Default)]
 #[repr(C, align(32))]
@@ -233,51 +235,6 @@ impl Compute {
         })
     }
 
-    #[cfg(feature = "bench")]
-    pub(crate) fn audio_matrix(
-        &self,
-        rows: usize,
-        cols: usize,
-        blocks: &[u8],
-    ) -> Result<Matrix, MatrixError> {
-        use crate::bench::EncoderPanel;
-        let mut matrix = self.matrix_q5_0(rows, cols, blocks)?;
-        match self.experiment.encoder {
-            EncoderPanel::Standard => (),
-            EncoderPanel::Permanent => {
-                // The compact pass has already checked the shape and every scale.
-                drop(matrix);
-                let count = rows.checked_mul(cols).ok_or(MatrixError::Allocation)?;
-                let mut weights = packing_space(count)?;
-                weights.resize(count, 0.0);
-                super::dequantize(blocks, &mut weights);
-                return self.matrix_f32(rows, cols, &weights);
-            }
-            tile => {
-                if let Weights::Panels(Panels::Q5_0(groups)) = &mut matrix.weights {
-                    matrix.weights = Weights::Panels(Panels::Scratch(std::mem::take(groups), tile));
-                }
-            }
-        }
-        Ok(matrix)
-    }
-
-    #[cfg(feature = "bench")]
-    pub(crate) fn token_matrix(
-        &self,
-        rows: usize,
-        cols: usize,
-        blocks: &[u8],
-    ) -> Result<Matrix, MatrixError> {
-        let mut matrix = self.matrix_q5_0(rows, cols, blocks)?;
-        if let Weights::Panels(Panels::Q5_0(groups)) = &matrix.weights
-            && let Some(panels) = Fours::pack(self.experiment.decoder, groups)?
-        {
-            matrix.weights = Weights::Panels(Panels::Four(panels));
-        }
-        Ok(matrix)
-    }
-
     /// The public kernel API can receive a layer from another compute pool.
     /// Check layout and bias here for both the window and decoder products.
     pub(super) fn bind<'a>(&'a self, layer: &'a Linear) -> Product<'a> {
@@ -297,8 +254,6 @@ impl Compute {
                 isa,
                 layer,
                 panels,
-                #[cfg(feature = "bench")]
-                independent: self.experiment.blocks,
             }),
             _ => panic!("weights packed for a different kernel layout"),
         }
@@ -320,8 +275,6 @@ pub(crate) struct ScalarProduct<'a> {
 
 #[derive(Clone, Copy)]
 pub(crate) struct VectorProduct<'a> {
-    #[cfg(feature = "bench")]
-    pub(super) independent: bool,
     pub(super) pool: &'a Pool,
     pub(super) schedule: &'static super::Schedule,
     pub(super) isa: VectorIsa,
@@ -341,8 +294,6 @@ impl Matrix {
     #[cfg(test)]
     pub(crate) fn is_quantized(&self) -> bool {
         match self.weights {
-            #[cfg(feature = "bench")]
-            Weights::Panels(Panels::Four(_) | Panels::Scratch(..)) => true,
             Weights::Rows(Plain::Q5_0(_)) | Weights::Panels(Panels::Q5_0(_)) => true,
             Weights::Rows(Plain::F32(_)) | Weights::Panels(Panels::F32(_)) => false,
         }
@@ -369,18 +320,6 @@ impl Matrix {
                 let panel = &panels[row / LINE * LINE * self.cols..];
                 for (out, &weight) in out.iter_mut().zip(panel[row % LINE..].iter().step_by(LINE)) {
                     *out = weight;
-                }
-            }
-            #[cfg(feature = "bench")]
-            Weights::Panels(Panels::Scratch(groups, _)) => {
-                for (out, group) in blocks.zip(&groups[row / GROUP * per_row..]) {
-                    group.get(row % GROUP).read(out);
-                }
-            }
-            #[cfg(feature = "bench")]
-            Weights::Panels(Panels::Four(groups)) => {
-                for (i, out) in blocks.enumerate() {
-                    groups.get(row / GROUP * per_row + i, row % GROUP).read(out);
                 }
             }
             Weights::Panels(Panels::Q5_0(groups)) => {
@@ -455,12 +394,6 @@ fn check(rows: usize, cols: usize, got: usize, expected: Option<usize>) -> Resul
     }
     Ok(())
 }
-
-#[cfg(feature = "bench")]
-#[path = "four.rs"]
-mod four;
-#[cfg(feature = "bench")]
-pub(in crate::kernels) use four::{Compact, Decoded, Fours};
 
 #[cfg(test)]
 mod tests {

@@ -164,9 +164,9 @@ impl Listener {
     /// One dictation, starting at the first sample and ending with the input.
     ///
     /// Use this or [`Source::Whole`](crate::live::Source::Whole) for finite input.
-    /// The driver keeps the recording until it hands off the final text or abandons
-    /// the dictation. Cutting pieces bounds each decode, but the samples alone
-    /// take 64 kB per second for the whole recording, plus spare capacity.
+    /// Samples take 64 kB per second, plus spare capacity. The listener lets go of
+    /// a piece once it is cut, and the driver once its text is done. Without cuts
+    /// the whole recording stays in memory.
     /// For a microphone, [`Self::new`] limits each recording with [`EndpointOptions::max`].
     pub fn open_ended(mut vad: Stream, threshold: Threshold) -> Self {
         vad.reset();

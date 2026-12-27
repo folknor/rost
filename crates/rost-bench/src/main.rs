@@ -157,12 +157,12 @@ mod tests {
                 .get_arguments()
                 .filter(|arg| arg.get_action().takes_values())
             {
-                // Existing scripts omit the experiment flags on old harnesses. Previews
+                // Existing scripts omit the diagnostics flag on old harnesses. Previews
                 // were always on before the live flag. The studies opt in explicitly.
                 if matches!(
                     (bench.get_name(), arg.get_id().as_str()),
                     ("live", "previews")
-                        | ("encode" | "transcribe" | "kernel", "experiment")
+                        | ("encode" | "transcribe" | "kernel", "diagnostics")
                         | ("encode" | "transcribe", "isa")
                         | ("encode", "prefill" | "spectrogram")
                 ) {

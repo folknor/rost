@@ -303,33 +303,3 @@ fn paired_body<S: Simd>(
         }
     });
 }
-
-#[cfg(feature = "bench")]
-entry! { expand => expand_body(groups:&[Packed],side:usize,lines:&mut [Line]) }
-
-// Select one byte of each quad with a one-hot dot. Both halves of
-// each pair are nonnegative and the unselected pair contributes zero.
-#[cfg(feature = "bench")]
-#[inline(always)]
-fn expand_body<S: Simd>(s: S, groups: &[Packed], side: usize, lines: &mut [Line]) {
-    for (group, lines) in groups.iter().zip(lines.as_chunks_mut::<BLOCK>().0) {
-        let scales = s.load_f16_scales(&group.scales);
-        quads(
-            s,
-            group,
-            #[inline(always)]
-            |q, w| {
-                for i in 0..QUAD {
-                    let mut mask = [0; QUAD];
-                    mask[i] = 1;
-                    let offset = s.to_floats(s.widen(s.dot_pairs(w, s.repeat(mask))));
-                    let signed = s.sub(offset, s.splat(16.0));
-                    s.store(
-                        s.mul(signed, scales),
-                        &mut lines[q * QUAD + i].0.as_chunks_mut::<LANES>().0[side],
-                    );
-                }
-            },
-        );
-    }
-}

@@ -9,17 +9,16 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
 use roest_whisper::KernelLevel;
-#[cfg(test)]
-use roest_whisper::bench::Compute;
-use roest_whisper::bench::Kernel;
+use roest_whisper::bench::{Compute, Kernel};
 
 use crate::digest::Digest;
 use crate::report::{self, micros};
 
 #[derive(clap::Args)]
 pub struct Args {
-    #[arg(long, default_value = "default")]
-    experiment: roest_whisper::bench::Experiment,
+    /// Record the band partition for encoder feed-forward products
+    #[arg(long, default_value = "off", value_parser = crate::cli::measurements())]
+    diagnostics: crate::cli::Diagnostics,
     #[arg(long, value_parser = kernel())]
     kernel: Kernel,
     /// The instructions to compute with. This fails on a CPU without them
@@ -175,9 +174,8 @@ pub(crate) fn level() -> impl TypedValueParser<Value = KernelLevel> {
 }
 
 pub fn run(args: &Args) -> Result<()> {
-    crate::cli::validate(args.isa, args.experiment)?;
     let start = Instant::now();
-    let compute = args.experiment.compute(args.isa, args.threads.into())?;
+    let compute = Compute::with_level(args.isa, args.threads.into())?;
     let team = args.kernel.team(&compute);
     // A kernel that shares its work runs once more per thread, so that every thread count takes
     // about as long and stays long enough to measure.
@@ -198,18 +196,15 @@ pub fn run(args: &Args) -> Result<()> {
         output: Digest::of(timed.out.iter().flat_map(|x| x.to_bits().to_le_bytes())),
     };
     let mut traces = Vec::new();
-    if args.experiment != roest_whisper::bench::Experiment::default()
-        && matches!(
-            args.kernel,
-            Kernel::FeedForwardEncoderQ5_0 | Kernel::FeedForwardEncoderF32
-        )
+    if args.diagnostics == crate::cli::Diagnostics::Measure
+        && let Some(bands) = args.kernel.bands(&compute)
     {
         traces.push(roest_whisper::bench::Trace {
-            bands: vec![compute.bands(1500)],
+            bands: vec![bands],
             ..Default::default()
         });
     }
-    crate::cli::print("isolated-kernel", &report, args.experiment, &traces)
+    crate::cli::print("isolated-kernel", &report, args.diagnostics, &traces)
 }
 
 #[cfg(test)]

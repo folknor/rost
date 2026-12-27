@@ -48,38 +48,15 @@ weights again cost about as much as 1.4 positions per band. So there is less to 
 - *Hidden slabs.* A band keeps all its hidden channels between expansion and contraction. A slab of them at a time
   would bound that to L2, at the price of a wait per slab.
 - *Placement.* Nothing keeps a band and its helpers in one L3 group. That belongs to PERF-024.
-- *The Xeon.* Every band unpacks all the weights of its products. Its 12 MB L3 and six cores have not been measured. If
-  bands lose there, a larger `band_rows` or weight panels owned across bands are the first things to try. The longest time
-  between two cancellation checks has not been measured there either.
 
 **Risks.** Trading activation traffic for repeated weight traffic. Small's two q5 matrices are 3.09 MiB per layer.
 
-## PERF-002 - Encoder arithmetic on the Xeon E5-1650
-
-On kdbrain, compare the AVX integer kernel with expanding compact q5_0 panels to floats in scratch.
-The integer kernel takes two positions at a time and runs each byte dot and saturating add on two
-128-bit halves. The Xeon has neither AVX2 nor F16C. Forcing AVX on a Ryzen cannot settle this.
-
-Pair adjacent packed groups into the float kernel's 16-column lines. Decode signed coefficients and
-apply each scale once per K panel, outside the position loop. Feed it unquantized norm, GELU and
-attention outputs. Start with `float_tile` and specialize for separate multiply and add. Check for
-spills with 6 x 16 (12 accumulators) and a narrower tile. Compare short and long windows. Permanent
-`WeightFormat::F32` is an arithmetic control that takes 128 bytes per block instead of 22.
-
-Include the final audio projection. In `loader.rs`, `Weights::audio` uses the decoder weight policy,
-so setting only the encoder to f32 misses it. Keep the token decoder compact. Verify text because
-skipping activation quantization changes the arithmetic. Select only by CPU class and matrix or
-window shape, independently of worker count, cache warmth and preview history.
-
 ## PERF-004 - Precision of the audio cache and cost of the projection
 
-- On the Xeon measure the contiguous audio planes with one and five beams, f32 and bf16. Compare
-  the AVX split shifts and joins with storing adjacent halves and unpacking 128-bit loads with zero.
-  Forcing AVX on a Ryzen does not test Sandy Bridge.
 - Rounding all layers added invented words on dialect clips (see `reference/performance.md`). Before
   changing the default, test whether keeping sensitive layers in f32, fixed per model, avoids that loss.
   Include timestamps, silence and recovery decisions.
-- Measure cold and warm projection separately. A worker reserves and initializes its own planes for
+- Measure cold and warm projection separately on the Ryzens. On the Xeon the first took 4 to 5% longer. A worker reserves and initializes its own planes for
   ordinary heads. Widths that share a 32-column strip still use `audio_rows` in `kernels/gemm/encoder.rs`,
   revisiting the stack every 16 positions. Measure before adding a second packing path.
 - For long prompts and paired recovery windows measure scheduling by stream as well as head and piece,
@@ -132,23 +109,13 @@ query head and merging the pieces on the last arrival. Keep `Split::of`, query g
 merge order independent of the team. Measure uneven head counts and mixed histories, where
 only piece zero does whole groups, against the cost of synchronization and broken weight streams.
 
-## PERF-009 - The five-row integer product does not fit Sandy Bridge
+## PERF-009 - The five-row integer product on AVX2
 
-Reported by decoder step. A large target and a machine-dependent bet.
+Reported by decoder step. The part about Sandy Bridge is settled: neither redesign helped there, see "Kernels tried on
+the Xeon" in `reference/performance.md`.
 
-**Bottleneck.** `packed_products` in `kernels/gemm/decoder.rs` takes up to five inputs. For each 176-byte group,
-`quads` rebuilds eight vectors from nibbles and a fifth plane, and five rows mean 40 pair dots plus 40 narrow
-additions. On AVX each integer operation is two 128-bit halves, and five narrow sums alone need ten XMM registers
-beside five float totals. The general loop limits AVX to two rows and AVX2 to four, but the direct path overrides
-that. The source implies register pressure, not proof of spills. Layer weights are 65.0 MiB per step on small and
-231.0 on medium, plus 26.1 and 34.8 for the output weights.
-
-**Redesign.** A Sandy Bridge kernel in native four-output integer panels, kept in 128-bit form from unpack through
-pair sums and widening, reusing each decoded quad across the rows and joining only at block conversion. Pack the
-planes in that order at load. Keep the per-block correction and the exact i16 bound. Compare a second layout with
-decoded offset bytes and f32 scales, 288 instead of 176 bytes per group. The hunter bets on compact panels first on
-the 12 MB Xeon. Keep the eight-output AVX2 loop, but separate its scale, high and low streams or pack several groups
-to align 32-byte loads. `Packed` is only 16-byte aligned.
+**AVX2.** Keep the eight-output loop, but separate its scale, high and low streams or pack several groups to align
+32-byte loads. `Packed` is only 16-byte aligned.
 
 **Local.** An independently checked F16C scale conversion on Ryzen: `cpu.rs` checks AVX2 and FMA, which do not by
 themselves permit F16C. For a single greedy row, try independent output panels in parallel to cover latency.
@@ -161,8 +128,8 @@ Reported by decoder step and threads. On plantasjen the medium model with 12 thr
 took 188.58 ms with strips against 183.01 ms with independent blocks, four faster pairs in ten. See
 `reference/performance.md`. Measure the cost of the team waiting after every attention tile and of keeping
 the hidden rows for a whole pass. Try grouping tiles of a head to reuse audio across the 24-query boundary.
-Keep the split and merge order for each query and never multiply by a masked future value. Measure the
-Xeon too.
+Keep the split and merge order for each query and never multiply by a masked future value. On the Xeon
+strips won at every length up to 192 rows.
 
 In `decoder/activations.rs`, all positions still go through the whole last layer even when only a few need
 scores. After writing self K/V, try carrying only the requested rows with their original histories and audio.
@@ -220,9 +187,9 @@ parent's encoder rows cannot be sliced. Its tokens could serve as proposals only
 
 With live text enabled, `Boundary::preview` still refreshes a growing window after as little as one
 frame of new speech. Until it rolls at 6 to 8 s, refreshing every 256 ms for 8.192 s encodes
-135.168 s of prefixes plus 64 s of margin. Try revising 2 to 3 s with a short overlap. Sweep margin
-and agreement wait on kdbrain first (see `notes/todo.md`). Judge by time to a correct stable word,
-churn and omissions. A shorter context can lose words and the margin and prompt cost work each time.
+135.168 s of prefixes plus 64 s of margin. Try revising 2 to 3 s with a short overlap. On the Xeon a
+smaller margin or wait erased more words (see `reference/performance.md`). Judge by time to a correct
+stable word, churn and omissions. A shorter context can lose words and the margin and prompt cost work each time.
 
 A cut still waits for its final. When speech between the cut and the first surviving window
 cannot stand alone, or a long pause prediction straddles the cut, several windows may need
@@ -245,7 +212,17 @@ read several windows at the scale of one clip.
 Before expanding the single-start cache, measure how much overlap has the same grid. Detector
 frames of 512 samples against a hop of 160 give five phases. Only interior rows on that grid
 can be shared. Rebuild reflected and padded edges and use only the requested range for peaks,
-even after a longer preview. Check traffic on the Xeon before caching wider intermediates.
+even after a longer preview. On the Xeon a second more of sound costs under half a millisecond, so
+wider intermediates are not worth caching there.
+
+## PERF-036 - A preview can take the head start of an early final
+
+Seen on the Xeon with medium on 27 December 2026, with `brokkr bench driver --plan long`. After 17 s of speech the
+predicted final began 0.47 and 0.06 s before the confirmed end, and once not before it, where 0.77 s is possible. Small
+always got all of it. After 5 s of speech medium did too. The cause has not been traced. A preview with medium takes
+0.7 s or more, and `TextState` lets one that shows the last words go before the prediction, so that is where to look first. Try
+starting the final without it when a preview is expected to outlast the pause, and judge both the time to the final
+text and how long the last words are missing from the screen.
 
 ## PERF-022 - A second attempt decodes a recovered window again whole
 
@@ -287,7 +264,7 @@ Measure the cost of that second allocation against the memory retained by a seco
 
 # What the hunters would do first
 
-- *Encoder:* PERF-002 on the Xeon, then what is left of PERF-001.
+- *Encoder:* What is left of PERF-001.
 - *Decoder step:* The dense products of PERF-008 and PERF-009, PERF-010,
   then PERF-011.
 - *Search:* PERF-015.

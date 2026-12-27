@@ -169,8 +169,6 @@ fn only_chunks_that_were_written_are_initialized() {
                 Source::Rows(data) => data.len(),
                 Source::Floats(data) => data.len() * LINE,
                 Source::Audio(data) => data.lines() * LINE,
-                #[cfg(feature = "bench")]
-                Source::Adjacent(data) => data.lines() * LINE,
                 Source::Bf16(data) => data.lines() * LINE,
             };
             assert_eq!(visible, shape.size(3).0);
@@ -191,8 +189,6 @@ fn views_end_with_the_chunk_of_the_last_visible_position() {
     let elements = |run: Run<'_>| match run.source {
         Source::Rows(data) => data.len(),
         Source::Floats(data) => data.len() * LINE,
-        #[cfg(feature = "bench")]
-        Source::Adjacent(_) => unreachable!("text"),
         Source::Audio(_) | Source::Bf16(_) => unreachable!("text"),
     };
     for isa in Isa::all() {

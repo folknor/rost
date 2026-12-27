@@ -44,7 +44,7 @@ function bench(params)
     if params.engine == "rost" then
         flags["encoder-weights"] = params["encoder-weights"]
         flags["audio-cache"] = params["audio-cache"]
-        fields.experiment(params, flags)
+        fields.diagnostics(params, flags)
         flags.prompt = params.prompt.text
     end
     local r = binary_with({ warm = inputs, measured = true }, "transcribe", flags):ok()

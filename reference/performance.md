@@ -54,6 +54,117 @@ One round on 21 December 2026 at commit 07d88d9: q5_0 models, 6 threads, beam 5,
 | small | 3.17 |
 | medium | 9.6 |
 
+The rest of this section is from 27 December 2026, 6 threads, q5_0 models, at 43b62ce or d85dc29 except where two
+commits are compared. `npsc-window` is 25 s of read Norwegian speech. One round unless it says otherwise, so differences
+of a few percent are not certain. The texts were the same within every comparison.
+
+### Against whisper.cpp on the Xeon
+
+`brokkr bench transcribe`, whisper.cpp 1.8.3 with OpenBLAS, `npsc-window`, beam 5, fallback on, the same fitted context. Seconds
+for a process that loads the model and transcribes once, two rounds. Invocations `420fbfa6548d4efca62789e27b79b1b9` and
+`c750a8c567844947addc364d6f8f22fe`.
+
+| Model | roest-whisper | whisper.cpp |
+|---|---|---|
+| small | 2.8, 2.8 | 14.1, 14.3 |
+| medium | 8.3, 8.2 | 38.2, 37.9 |
+
+With one beam and no fallback, medium took 5.7 s against 22.5, without loading.
+
+### Changes measured on the Xeon
+
+| Change | Measured | Before | After |
+|---|---|---|---|
+| 15a57ac to 2e660d9 | One frame of speech detection | 125 us | 56 us |
+| 5600f26 to 30e3341, encoder products in bands | 20 or 80 `encode` passes, small short and long, medium short and long | 15.5, 22.7, 51.7, 72.1 s | 15.5, 22.6, 50.0, 70.6 s |
+| 30e3341 to eac3566, vocabulary in units | 10 transcriptions, small and medium | 26.4, 83 s | 26.1, 76 s |
+| eac3566 to 15a57ac, keys written in place | 20 `encode` passes, small and medium | 22.6, 69.3 s | 21.5, 67.8 s |
+| The same | Encoder attention alone | 16.1 s | 14.7 s |
+| The same | Transcriptions with small, short and long clip | 16.7, 26.0 s | 17.3, 26.7 s |
+
+The last two rows disagree about the same change, and nobody has looked into why.
+
+### Audio cache on the Xeon
+
+Ten transcriptions of `npsc-window`, seconds with model loading, f32 always first:
+
+| Model and beams | f32 | bf16 |
+|---|---|---|
+| small, 1 | 19.5 | 17.8 |
+| small, 5 | 25.1 | 23.7 |
+| medium, 1 | 56.9 | 52.7 |
+| medium, 5 | 74 | 70 |
+
+Projecting the audio took 99 ms the first time and 94 after that with small, 334 and 321 with medium, both in bf16. The extra
+invented words on dialect clips, see "Audio attention kernel", still speak against bf16 as the default.
+
+### Live text on the Xeon
+
+`brokkr bench live`, one replay each. The clips end with the speech, so no final begins in a pause.
+
+| | small, 25 s | medium, 25 s | small, 45 s | medium, 45 s |
+|---|---|---|---|---|
+| Median age of the sound on screen, s | 0.20 | 0.67 | 0.21 | 0.74 |
+| Highest age, s | 0.35 | 1.18 | 3.13 | 9.24 |
+| Longest gap between updates, s | 2.48 | 2.03 | 3.47 | 8.30 |
+| Final after the end, s | 2.48 | 7.46 | 1.73 | 5.14 |
+
+The 45 s clip is cut into two pieces. 2e660d9 against 45cb46e on it, and 37bfd50 against 5600f26 on the shorter clip, showed no
+difference beyond the spread of single replays.
+
+Preview margins of 25, 50 and 100 positions with waits of 0, 4 and 8 frames, on the 25 s clip. With small, the defaults of 100
+and 8 erased 75 words, the others 105 to 271, for a median age of 0.20 s against 0.14 to 0.18. With medium, margin 100 erased
+41 to 50 words, margin 25 erased 68 to 112, with a median age of 0.57 to 0.68 s against 0.41 to 0.53. The wait made no
+clear difference there. The time to the final text did not depend on either.
+
+### Keeping up on the Xeon
+
+`brokkr bench driver --plan sustained`, 211 s of real and synthetic clips without long gaps, previews on, one replay for each
+model. No audio was refused. The most sealed audio that waited was 27 s with both models, which was a single piece, and no
+earlier piece still waited at any later cut. The final text came 2.3 s after the end with small and 6.6 with medium.
+
+### Early finals on the Xeon
+
+`brokkr bench driver`, predicted ends on and off, 9, 3 and 4 replays. Joined clips, some synthetic, and digital silence for
+the pauses, so this shows how the mechanism works and not how often real pauses set it off.
+
+| Seconds from the confirmed end to the text | On | Off |
+|---|---|---|
+| small, 5 s dictation | 0.00 | 0.44 to 0.49 |
+| small, 17 s | 1.22 to 1.30 | 2.02 to 2.08 |
+| medium, 5 s | 0.58 to 0.70 | 1.35 to 1.44 |
+| medium, 17 s | 6.63 to 7.01 | 6.84 to 7.18 |
+
+The final can start 0.77 s before the end. With medium after 17 s it started 0.47 and 0.06 s before, and once not at all until
+the end. When speech resumed after a pause of 1.6 s, small had spent 0.45 s on a final that was cancelled, and new words
+showed 0.11 s later, against 0.11 to 0.14 with predicted ends off. Medium had not started a final by then.
+
+### Kernels tried on the Xeon
+
+`brokkr bench kernel-brief` at d85dc29, seconds. Four-output panels keep the integer products in 128 bits. Decoded bytes take
+288 bytes a group in place of 176.
+
+| Case | Kept | Four-output panels | Decoded bytes |
+|---|---|---|---|
+| Layer product, small, 1 and 5 rows | 18.0, 20.8 | 19.1, 21.7 | 12.8, 17.1 |
+| Layer product, medium, 1 and 5 rows | 18.2, 24.7 | 19.5, 22.8 | 12.9, 17.6 |
+| Vocabulary, small, 1 and 5 rows | 33.2, 24.3 | 33.0, 24.9 | 48.2, 35.6 |
+| Vocabulary, medium, 1 and 5 rows | 32.7, 24.1 | 32.5, 24.4 | 47.2, 25.5 |
+| Transcription, small, two rounds | 2.47, 2.46 | 2.47, 2.48 | 2.51, 2.51 |
+| Transcription, medium, two rounds | 7.36, 7.30 | 8.00, 7.76 | 7.90, 7.48 |
+
+The layer cases repeat one matrix, which fits in the cache. A real step reads all layers in turn.
+
+- Encoder weights expanded to floats in scratch took 45.8 to 62.3 s on the feed-forward block, and permanent f32 49.9,
+  against 21.8 for the integer kernel. The whole encoder with f32 weights took 1.6 to 2 times as long.
+- One, two and three bands took 22.1, 22.4 and 22.1 s there, against 21.8 with six.
+- A bf16 cache with adjacent halves was 0.3 to 3.4% slower to read and no faster to write.
+- Prompts of 36 to 192 rows took 2 to 46% less time in strips than in independent blocks of rows, in all sixteen cases, over
+  300 and 1372 audio positions with small and medium.
+- The longest time between two cancellation checks in a transcription was 34 ms with small and 53 with medium, in the
+  encoder's attention.
+- Adding a second of sound to a growing clip took 0.17 to 0.45 ms, and the copy to the convolution input 0.04 to 0.14 ms.
+
 ## Rows shared by temperature retries
 
 On 27 December 2026, the scripted decoder tests counted rows after the
@@ -470,7 +581,7 @@ Every bit of the rows was the same.
 Separate trials with the small model at 1372 positions and 6 threads, milliseconds with the spectrogram and the
 projection: 361 before, 350 with tiles that the loop still filled, 347 with products that wrote straight into
 chunks of 16 positions for each head, and 343 with products that wrote straight into tiles. Vector instructions for turning
-the keys around in the loop saved nothing: its time was moving lines between cores. Not measured on the Xeon.
+the keys around in the loop saved nothing: its time was moving lines between cores. For the Xeon see "Changes measured on the Xeon".
 
 ## Waiting for the wake word
 

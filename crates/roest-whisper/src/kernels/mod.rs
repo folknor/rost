@@ -163,8 +163,6 @@ pub enum Epilogue {
 
 /// The instruction set and the threads to compute with.
 pub struct Compute {
-    #[cfg(feature = "bench")]
-    pub(crate) experiment: crate::bench::Experiment,
     isa: Isa,
     pool: Pool,
     schedule: &'static Schedule,
@@ -172,25 +170,10 @@ pub struct Compute {
 
 impl Compute {
     pub(crate) fn new(isa: Isa, threads: NonZeroUsize) -> Result<Self> {
-        Self::configured(
-            isa,
-            threads,
-            #[cfg(feature = "bench")]
-            crate::bench::Experiment::default(),
-        )
-    }
-
-    pub(crate) fn configured(
-        isa: Isa,
-        threads: NonZeroUsize,
-        #[cfg(feature = "bench")] experiment: crate::bench::Experiment,
-    ) -> Result<Self> {
         Ok(Self {
             isa,
             pool: Pool::new(threads)?,
             schedule: &Schedule::DEFAULT,
-            #[cfg(feature = "bench")]
-            experiment,
         })
     }
 

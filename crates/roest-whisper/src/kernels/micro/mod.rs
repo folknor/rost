@@ -74,8 +74,3 @@ macro_rules! in_tiles {
     };
 }
 use {in_tiles, sized};
-
-#[cfg(feature = "bench")]
-pub(super) use floats::{eight, narrow, short};
-#[cfg(feature = "bench")]
-pub(super) use integers::expand;

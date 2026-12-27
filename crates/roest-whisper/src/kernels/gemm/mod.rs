@@ -91,29 +91,3 @@ impl Compute {
         self.consumer(layer).write_rows(input, out, op);
     }
 }
-
-// Without the experiments this is just the original slice, including its ABI.
-#[cfg_attr(not(feature = "bench"), repr(transparent))]
-#[derive(Clone, Copy)]
-enum IntegerPanels<'a> {
-    Packed(&'a [Packed]),
-    #[cfg(feature = "bench")]
-    Four(&'a super::matrix::Fours),
-}
-
-#[cfg(feature = "bench")]
-fn four(
-    isa: VectorIsa,
-    weights: &super::matrix::Fours,
-    first: usize,
-    inputs: BlockRows<'_>,
-    sums: &mut [[f32; GROUP]],
-) {
-    use super::{matrix::Fours, simd};
-    let width = inputs.per_row.count();
-    let start = first / GROUP * width;
-    match weights {
-        Fours::Compact(w) => simd::compact(isa, inputs.data, &w[start..][..width], sums),
-        Fours::Bytes(w) => simd::decoded(isa, inputs.data, &w[start..][..width], sums),
-    }
-}

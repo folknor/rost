@@ -25,7 +25,7 @@ function bench(params)
         ["encoder-weights"] = params["encoder-weights"],
         ["audio-cache"] = params["audio-cache"],
     }
-    fields.experiment(params, flags)
+    fields.diagnostics(params, flags)
     local r = binary_with({ warm = inputs, measured = true }, "encode", flags):ok()
     local report = fields.decode(r.stdout, "speech")
     fields.speech(report, params, "encode")

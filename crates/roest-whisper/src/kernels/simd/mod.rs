@@ -26,10 +26,7 @@ pub trait Simd: Copy {
     fn transpose(self, rows: [Self::F; LANES]) -> [Self::F; LANES];
     /// Uses that the memory is aligned. Built for Sandy Bridge, every other 256-bit load is split.
     fn load_line(self, x: &Line) -> [Self::F; 2];
-    /// Consecutive bf16 values in their original lane order.
-    #[cfg(feature = "bench")]
-    fn adjacent(self, x: &[u16; 16]) -> [Self::F; 2];
-    /// A split line in 16 bits, widened exactly.
+    /// The same for a line in 16 bits, widened exactly.
     fn load_bf16(self, x: &Bf16Line) -> [Self::F; 2];
     /// Widen eight finite IEEE binary16 scales, including signed zeros and subnormals.
     fn load_f16_scales(self, bits: &[F16; LANES]) -> Self::F;
@@ -120,16 +117,3 @@ macro_rules! entry {
 }
 
 pub(super) use entry;
-
-#[cfg(feature = "bench")]
-use super::{
-    gemm::InputBlock,
-    matrix::{Compact, Decoded},
-};
-#[cfg(all(feature = "bench", target_arch = "x86_64"))]
-use x86::{compact_body, decoded_body};
-
-#[cfg(feature = "bench")]
-entry! { compact => compact_body(inputs: &[InputBlock], panel: &[Compact], sums: &mut [[f32; LANES]]) }
-#[cfg(feature = "bench")]
-entry! { decoded => decoded_body(inputs: &[InputBlock], panel: &[Decoded], sums: &mut [[f32; LANES]]) }

@@ -116,30 +116,6 @@ impl Engine {
     ) -> Result<Self> {
         let threads = options.threads.unwrap_or_else(physical_cores);
         let compute = Compute::new(isa, threads)?;
-        Self::assemble(file, options, compute)
-    }
-
-    #[cfg(feature = "bench")]
-    pub(crate) fn experimental(
-        path: &Path,
-        options: &EngineOptions,
-        experiment: crate::bench::Experiment,
-    ) -> Result<Self> {
-        let isa = options.level.map_or_else(|| Ok(Isa::detect()), Isa::new)?;
-        let file = loader::open(path)?;
-        let compute = Compute::configured(
-            isa,
-            options.threads.unwrap_or_else(physical_cores),
-            experiment,
-        )?;
-        Self::assemble(file, options, compute)
-    }
-
-    fn assemble(
-        file: loader::ModelFile<'_, impl Read + Seek>,
-        options: &EngineOptions,
-        compute: Compute,
-    ) -> Result<Self> {
         let model = loader::build(
             file,
             &compute,

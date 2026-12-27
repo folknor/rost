@@ -1,5 +1,5 @@
 //! Shared engine settings for the speech benchmarks. Timed commands receive
-//! their parameters from bench.toml. Experiments are optional so older harnesses can still run.
+//! their parameters from bench.toml. Diagnostics are optional for older harnesses.
 
 use clap::ValueEnum;
 use roest::transcribe::policy;
@@ -143,66 +143,34 @@ pub fn report_job_retry(job: roest::live::JobInfo, note: roest::transcribe::Note
     }
 }
 
-#[derive(Clone, Copy, clap::Args, Default, PartialEq, Eq)]
-pub struct Kernels {
-    /// Override CPU detection, including score reductions
-    #[arg(long, value_parser = crate::kernel::level())]
-    pub isa: Option<roest_whisper::KernelLevel>,
-    /// Comma-separated AVX experiments. Choose four or bytes, scratch16,
-    /// scratch8, scratch4x16, scratch8x8 or permanent, band1, band2 or band3.
-    /// Also accepts adjacent (bf16), blocks (prompts), measure and trace (transcription gaps).
-    #[arg(long, default_value = "default")]
-    pub experiment: bench::Experiment,
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Diagnostics {
+    Off,
+    Measure,
+    Trace,
 }
 
-pub fn validate(
-    level: roest_whisper::KernelLevel,
-    experiment: bench::Experiment,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        experiment == bench::Experiment::default() || level == roest_whisper::KernelLevel::Avx,
-        "use --isa avx for Sandy Bridge experiments"
-    );
-    Ok(())
-}
-
-impl Kernels {
-    pub fn load(
-        self,
-        path: &std::path::Path,
-        options: &roest_whisper::EngineOptions,
-    ) -> anyhow::Result<Engine> {
-        validate(
-            self.isa.unwrap_or_else(roest_whisper::KernelLevel::detect),
-            self.experiment,
-        )?;
-        anyhow::ensure!(
-            !self.experiment.adjacent || options.audio_cache == CacheFormat::Bf16,
-            "adjacent needs --audio-cache bf16"
-        );
-        anyhow::ensure!(
-            self.experiment.encoder == bench::EncoderPanel::Standard
-                || options.encoder_weights == WeightFormat::AsStored,
-            "choose --encoder-weights as-stored for encoder experiments"
-        );
-        Ok(self.experiment.load(
-            path,
-            &roest_whisper::EngineOptions {
-                level: self.isa,
-                ..*options
-            },
-        )?)
-    }
+// Only transcription asks the cancellation questions that trace times.
+pub fn measurements() -> impl clap::builder::TypedValueParser<Value = Diagnostics> {
+    use clap::builder::{PossibleValuesParser, TypedValueParser};
+    PossibleValuesParser::new(["off", "measure"]).map(|s| {
+        if s == "off" {
+            Diagnostics::Off
+        } else {
+            Diagnostics::Measure
+        }
+    })
 }
 
 /// Keep the established reports unchanged for ordinary runs.
 pub fn print(
     mode: &str,
     report: &impl serde::Serialize,
-    experiment: bench::Experiment,
+    diagnostics: Diagnostics,
     traces: &[bench::Trace],
 ) -> anyhow::Result<()> {
-    if experiment == bench::Experiment::default() {
+    if diagnostics == Diagnostics::Off {
         return crate::report::print(mode, report);
     }
     let mut report = serde_json::to_value(report)?;
@@ -226,7 +194,7 @@ pub fn print(
             })
         })
         .collect();
-    report["sandy"] = serde_json::json!({"settings":experiment.to_string(),"calls":calls});
+    report["diagnostics"] = serde_json::json!({"mode":diagnostics,"calls":calls});
     crate::report::print(mode, &report)
 }
 
@@ -332,9 +300,12 @@ mod tests {
                     (!values.is_empty()).then_some((flag, values))
                 })
                 .collect();
-            // Only the kernel benches offer --isa. The speech scripts set it for experiments.
+            // Only the kernel benches offer --isa. The speech scripts set it for diagnostics.
             if matches!(command.get_name(), "encode" | "transcribe") {
                 taken.remove("isa");
+            }
+            if matches!(name.as_str(), "transcribe" | "prefill" | "spectrogram") {
+                taken.remove("diagnostics");
             }
             if command.get_name() == "encode" {
                 // The script selects the study. Neither switch is a bench parameter.

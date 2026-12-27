@@ -28,8 +28,13 @@ pub fn weight_name(format: WeightFormat) -> &'static str {
 
 #[derive(clap::Args)]
 pub struct Args {
-    #[command(flatten)]
-    kernels: cli::Kernels,
+    /// Override CPU detection, including score reductions
+    #[arg(long, value_parser = crate::kernel::level())]
+    isa: Option<roest_whisper::KernelLevel>,
+    /// Record band partitions and projection times
+    #[arg(long, default_value = "off", value_parser = cli::measurements(),
+        conflicts_with_all = ["prefill", "spectrogram"])]
+    diagnostics: cli::Diagnostics,
     #[arg(long)]
     model: PathBuf,
     /// A 16 kHz mono PCM-16 WAV file
@@ -67,12 +72,13 @@ pub struct Args {
 pub fn run(args: &Args) -> Result<()> {
     let start = Instant::now();
     let options = EngineOptions {
+        level: args.isa,
         threads: Some(NonZeroUsize::from(args.threads)),
         encoder_weights: args.encoder_weights.into(),
         audio_cache: args.audio_cache.into(),
         ..EngineOptions::default()
     };
-    let engine = args.kernels.load(&args.model, &options)?;
+    let engine = roest_whisper::Engine::load(&args.model, &options)?;
     let load = start.elapsed();
     if args.prefill {
         return prefill(args, &engine);
@@ -88,7 +94,7 @@ pub fn run(args: &Args) -> Result<()> {
     let mut traces = Vec::new();
     for _ in 0..args.passes.get() {
         let start = Instant::now();
-        if args.kernels.experiment == roest_whisper::bench::Experiment::default() {
+        if args.diagnostics == cli::Diagnostics::Off {
             first.run(&samples, || mel_times.push(start.elapsed()))?;
         } else {
             let (result, trace) = roest_whisper::bench::observe(false, |_| {
@@ -129,7 +135,7 @@ pub fn run(args: &Args) -> Result<()> {
     cli::print(
         "fixed-context-beam-rows",
         &report,
-        args.kernels.experiment,
+        args.diagnostics,
         &traces,
     )
 }
@@ -149,18 +155,15 @@ fn prefill(args: &Args, engine: &roest_whisper::Engine) -> Result<()> {
             }
         })
         .collect();
-    cli::print(
+    crate::report::print(
         "prompt-prefill",
         &serde_json::json!({
             "report_schema":crate::report::STUDY_SCHEMA,
             "build":crate::report::build(engine),
             "threads_used":engine.threads(),
             "audio_cache":match args.audio_cache {Cache::F32=>"f32",Cache::Bf16=>"bf16"},
-            "settings":args.kernels.experiment.to_string(),
             "cases":cases
         }),
-        args.kernels.experiment,
-        &[],
     )
 }
 
@@ -195,7 +198,7 @@ fn spectrogram(
         &serde_json::json!({
             "report_schema":crate::report::STUDY_SCHEMA,"build":crate::report::build(engine),
             "threads_used":engine.threads(),"frames":length.frames().get(),"samples":samples.len(),
-            "settings":args.kernels.experiment.to_string(),"cases":cases
+            "cases":cases
         }),
     )
 }
@@ -230,22 +233,17 @@ mod tests {
             crate::Cli::try_parse_from(words.into_iter().chain(extra.iter().copied()))
         };
         assert!(parse(&[]).is_err());
+        assert!(parse(&["--recording", "clip.wav", "--diagnostics", "measure"]).is_ok());
+        assert!(parse(&["--recording", "clip.wav", "--diagnostics", "trace"]).is_err());
+        assert!(parse(&["--prefill", "true", "--diagnostics", "measure"]).is_err());
         assert!(parse(&["--spectrogram", "true"]).is_err());
         assert!(parse(&["--recording", "clip.wav", "--prefill", "true"]).is_err());
         assert!(parse(&["--recording", "clip.wav", "--spectrogram", "true"]).is_ok());
-        let cli = parse(&[
-            "--prefill",
-            "true",
-            "--isa",
-            "avx",
-            "--experiment",
-            "blocks",
-        ])
-        .expect("prefill");
+        let cli = parse(&["--prefill", "true", "--isa", "avx"]).expect("prefill");
         let crate::Command::Encode(args) = cli.command else {
             panic!("another command");
         };
-        assert!(args.prefill && args.kernels.experiment.blocks && args.recording.is_none());
-        assert_eq!(args.kernels.isa, Some(roest_whisper::KernelLevel::Avx));
+        assert!(args.prefill && args.recording.is_none());
+        assert_eq!(args.isa, Some(roest_whisper::KernelLevel::Avx));
     }
 }

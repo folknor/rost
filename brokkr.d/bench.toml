@@ -187,24 +187,15 @@ params.prompt = { from = "data.prompts", default = "none", help = "text the mode
 commit = "2d3ec00"
 features = []
 
-# --experiment on transcribe-rost, encode and both kernel benches. The default omits
-# the flag for older harnesses. For other settings use --isa avx on kernels. The speech
-# scripts select avx themselves. Separate arms with commas, combine settings with +.
-# In order, choose at most one per group:
-#   four or bytes: four decoder outputs at a time, compact q5_0 or decoded bytes.
-#   scratch16, scratch8, scratch4x16 or scratch8x8: expand encoder and projection
-#   panels once per band, multiply floats in tiles of 6x16, 6x8, 4x16 or 8x8.
-#   permanent instead keeps both in f32. Compare the scratch digests with this control.
-#   band1, band2 or band3: request that many bands per loop, limited by rows and threads.
-#   adjacent: store neighbouring bf16 halves together. Choose bf16 audio.
-#   blocks: independent prompt row blocks in place of strips.
-#   trace: time gaps between cancellation checks throughout each transcription.
-#   measure: unchanged AVX kernels with reporting, to compare against the others.
-# sandy.calls has band widths in positions by window and loop, cold and warm audio
-# projection times in us, and with trace the check count, maximum gap in us and stage.
-# A fit-then-full pass has two calls. Use encode with multiple passes to see warm projections.
+# --diagnostics measure records band widths by window and loop, and cold and warm
+# audio projection times in us, in diagnostics.calls. A fit-then-full pass has two
+# calls. Use encode with multiple passes to see warm projections. On transcribe-rost,
+# trace also records the cancellation check count, maximum gap in us and stage.
+# Both speech scripts select AVX for diagnostics. With diagnostics off they omit
+# both flags so older harnesses can still run. The kernel benches use their own
+# --isa and report only the band partition of the encoder feed-forward cases.
 #
-#   brokkr bench --rounds 1 --versus experiment encode --recording npsc-window-brief --experiment measure,scratch16+band2
+#   brokkr bench --rounds 1 encode --recording npsc-window-brief --diagnostics measure
 #
 # The same program and script without whisper.cpp, whose C++ takes most of a build. For comparing our
 # own commits, options and models, above all on a slow machine. Runs of the two benches are not compared
@@ -212,7 +203,7 @@ features = []
 #
 #   brokkr bench --rounds 1 --commit OLD --commit NEW transcribe-rost --recording npsc-window-brief
 [bench.transcribe-rost]
-params.experiment = { free = true, default = "default", help = "AVX experiments in bench.toml, joined with + in the order shown" }
+params.diagnostics = { choices = ["off", "measure", "trace"], default = "off", help = "AVX bands and projection times, trace also times cancellation checks" }
 uses = ["speech", "window"]
 script_file = "transcribe.lua"
 description = "Load a speech-to-text model and transcribe a recording many times, built without whisper.cpp"
@@ -227,9 +218,7 @@ params.prompt = { from = "data.prompts", default = "none", help = "text the mode
 # The engine from a recording to the moment it could decode the first token of the first window: the
 # spectrogram, the encoder, and the audio's keys and values for every decoder layer. Nothing is
 # decoded. The record names encoder_weights and decoder_weights. The latter governs the audio
-# projection and stays as-stored even with --encoder-weights f32. These names are the
-# requested formats. The scratch and permanent overrides are in sandy.settings.
-# Older reports omit both fields.
+# projection and stays as-stored even with --encoder-weights f32. Older reports omit both fields.
 # The decoder gets exactly as many rows as `--beam` says. A transcription can reserve more, for
 # the retries it starts together, so compare runs of this bench only at the same beam.
 # Where the encoder ends and the decoder begins may move; the work stays the same as long as
@@ -241,7 +230,7 @@ params.prompt = { from = "data.prompts", default = "none", help = "text the mode
 # times. `pass_us` has each pass, and `mel_us` the spectrogram's part of it. There is no verdict:
 # the transcribe bench and the engine's tests say whether the result is right.
 [bench.encode]
-params.experiment = { free = true, default = "default", help = "AVX experiments in bench.toml, joined with + in the order shown" }
+params.diagnostics = { choices = ["off", "measure"], default = "off", help = "record AVX bands and projection times" }
 uses = ["speech", "window"]
 script_file = "encode.lua"
 description = "Load a speech-to-text model and make it ready for the first token of a recording many times"
@@ -259,9 +248,9 @@ params.context = { choices = ["fit", "full"], default = "fit", help = "fit: what
 #
 # Synthetic prompt tokens over projected noise at 300 and 1372 positions, without
 # running the encoder. Compare pass_us and the last row's logits digest at each of
-# 36, 37, 97 and 192 rows. Use measure to force avx for the strips on newer CPUs.
+# 36, 37, 97 and 192 rows.
 #
-#   brokkr bench --rounds 1 --versus experiment prefill --experiment measure,blocks
+#   brokkr bench --rounds 1 prefill
 [bench.prefill]
 script_file = "prefill.lua"
 description = "Decode fixed prompt lengths without encoding audio"
@@ -270,7 +259,6 @@ target = "rost-bench"
 profile = "release"
 params.model = { from = "data.models", default = "nb-whisper-small-q5_0", help = "the model" }
 params.threads = { integer = "u16", min = 1, default = "6", help = "threads to compute with" }
-params.experiment = { free = true, default = "default", help = "AVX experiments in bench.toml, joined with + in the order shown" }
 
 # Grow the recording a second at a time and repeat each request immediately.
 # request_ns includes scaling, copy_ns times the copy to the full convolution input.
@@ -400,7 +388,7 @@ params.vad = { from = "data.vad", default_only = true, help = "the speech detect
 # output, which shows that a change altered the arithmetic, not whether it is right: the engine's
 # tests do that.
 [bench.kernel]
-params.experiment = { free = true, default = "default", help = "AVX experiments in bench.toml, joined with + in the order shown" }
+params.diagnostics = { choices = ["off", "measure"], default = "off", help = "record bands for encoder feed-forward cases" }
 script_file = "kernel.lua"
 description = "Repeat one kernel of the engine"
 version = 2
@@ -416,7 +404,7 @@ params.threads = { integer = "u16", min = 1, default = "1", help = "threads to c
 # The same kernels with a fifteenth of the repeats, for a slow machine or for choosing between many
 # variants. A difference of a few percent needs more rounds here, or the bench above.
 [bench.kernel-brief]
-params.experiment = { free = true, default = "default", help = "AVX experiments in bench.toml, joined with + in the order shown" }
+params.diagnostics = { choices = ["off", "measure"], default = "off", help = "record bands for encoder feed-forward cases" }
 script_file = "kernel.lua"
 description = "Repeat one kernel of the engine, a fifteenth as often"
 version = 1

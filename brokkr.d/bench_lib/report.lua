@@ -161,31 +161,11 @@ function M.expect(actual, expected)
     end
 end
 
--- Brokkr separates comparison arms with commas. Use + within an arm and
--- send the harness its canonical spelling. Never store arbitrary strings.
-local order = { four = 1, bytes = 1, scratch16 = 2, scratch8 = 2, scratch4x16 = 2,
-    scratch8x8 = 2, permanent = 2, band1 = 3, band2 = 3, band3 = 3,
-    adjacent = 4, blocks = 5, trace = 6, measure = 7 }
-
-local function settings(params)
-    local value = params.experiment or "default"
-    if value == "default" then return value end
-    local last, names = 0, {}
-    for name in value:gmatch("[^+,]+") do
-        if not order[name] or order[name] <= last then fail("unknown or out of order experiment") end
-        names[#names + 1] = name
-        last = order[name]
-    end
-    if last == 0 or table.concat(names, ",") ~= value:gsub("%+", ",") then fail("invalid experiment") end
-    return table.concat(names, ",")
-end
-
-function M.experiment(params, flags)
-    local wanted = settings(params)
-    if wanted ~= "default" then
-        if flags.isa and flags.isa ~= "avx" then fail("experiments require --isa avx") end
-        flags.experiment = wanted
-        flags.isa = "avx"
+-- Leave both flags out on ordinary runs for older harnesses.
+function M.diagnostics(params, flags)
+    if params.diagnostics and params.diagnostics ~= "off" then
+        flags.diagnostics = params.diagnostics
+        flags.isa = flags.isa or "avx"
     end
 end
 
@@ -206,16 +186,16 @@ local function window(value)
     end)
 end
 
-function M.sandy(report, params, count)
-    local wanted = settings(params)
-    if wanted == "default" then
-        if report.sandy ~= nil then fail("unexpected experiment") end
+function M.calls(report, params, count)
+    local wanted = params.diagnostics or "off"
+    if wanted == "off" then
+        if report.diagnostics ~= nil then fail("unexpected diagnostics") end
         return
     end
     if params.isa == nil then M.expect(report, { build = "rost-whisper, Avx" }) end
-    local data = report.sandy
-    if not object(data) or data.settings ~= wanted then fail("wrong experiment") end
-    if not list(data.calls, object) or #data.calls ~= count then fail("invalid experiment calls") end
+    local data = report.diagnostics
+    if not object(data) or data.mode ~= wanted then fail("wrong diagnostics") end
+    if not list(data.calls, object) or #data.calls ~= count then fail("invalid diagnostics calls") end
     local calls = {}
     for i, call in ipairs(data.calls) do
         if not list(call.bands, window) then fail("invalid bands") end
@@ -231,7 +211,7 @@ function M.sandy(report, params, count)
         calls[i] = { bands = call.bands, checks = call.checks, stage = call.stage,
             max_gap_us = call.max_gap_us, projections = projections }
     end
-    record.sandy = { settings = wanted, calls = calls }
+    record.diagnostics = { mode = wanted, calls = calls }
 end
 
 local function model_digest(params)
@@ -246,14 +226,11 @@ end
 
 function M.study(stdout, params, mode, kind)
     local report = M.decode(stdout, "study")
-    local wanted = settings(params)
-    M.expect(report, { mode = mode, threads_used = tonumber(params.threads), settings = wanted })
+    M.expect(report, { mode = mode, threads_used = tonumber(params.threads) })
     if not build(report.build) or not array(report.cases, object) then fail("invalid study") end
     model_digest(params)
-    M.sandy(report, params, 0)
     record.build = report.build
     record.threads_used = report.threads_used
-    record.settings = wanted
     local cases = {}
     for i, case in ipairs(report.cases) do
         local entry = {}
@@ -285,7 +262,7 @@ function M.speech(report, params, bench)
     if #record.pass_us ~= passes then
         fail("the harness reported " .. #record.pass_us .. " passes, not " .. passes)
     end
-    M.sandy(report, params, passes * (params.context == "fit-then-full" and 2 or 1))
+    M.calls(report, params, passes * (params.context == "fit-then-full" and 2 or 1))
     local best = record.pass_us[1]
     for i, elapsed in ipairs(record.pass_us) do
         best = math.min(best, elapsed)
