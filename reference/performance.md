@@ -14,6 +14,36 @@ As recorded on 21 December 2026, from the user's own recordings scored against t
 
 The dialect errors are mostly place names and dialect words.
 
+## From 37bfd50 to 349b74c
+
+The performance work of 26 December 2026 as a whole, on plantasjen, a Ryzen 5900X, with 12 threads, beam 5 and q5_0
+models. `brokkr bench transcribe`, medians, seconds a pass, the same text digest in every run:
+
+| Model | Recording | Rounds | 37bfd50 | 349b74c |
+|---|---|---|---|---|
+| small | `npsc-window` | 2 | 0.900 | 0.784 |
+| small | `npsc-short` | 2 | 0.119 | 0.106 |
+| medium | `npsc-window` | 1 | 2.71 | 2.36 |
+
+`brokkr bench live` with medium on `npsc-window`, one round of two replays, the same final text. The recording ends with the
+speech, so a final begun in a pause does not show here:
+
+| | 37bfd50 | 349b74c |
+|---|---|---|
+| Final after the end, s | 2.76, 2.64 | 2.52, 2.55 |
+| Highest age of the sound on screen, s | 0.46, 0.47 | 0.33, 0.27 |
+| Words erased while speaking | 59, 57 | 71, 74 |
+
+Wrong, missing and invented words with `rost-bench score --clean --live`, over 48 of the user's clips and the five `npsc-`
+and other clips in `brokkr.d/speech`:
+
+| Model | 37bfd50 | 349b74c |
+|---|---|---|
+| small | 88, 38, 47 | 88, 40, 41 |
+| medium | 62, 35, 43 | 61, 38, 42 |
+
+The three more words that medium misses are all in the four dialect clips. Which change loses them was not tried.
+
 ## Speed on the Xeon E5-1650
 
 One round on 21 December 2026 at commit 07d88d9: q5_0 models, 6 threads, beam 5, the 27 s recording
@@ -463,6 +493,10 @@ that became 30e3341. One round.
 
 With a fast Fourier transform in place of the matrix in the model file, the spectrogram and embedding take 1.8, the
 median of 400 passes, on the same machine and day. One hop took 200 us before and 150 after, timed in one process.
+
+With the classifier's dense weights in panels of 32 outputs, scoring `hey_jarvis` takes 0.11 in place of 0.13. The
+spectrogram and embedding cost the same with the check for digital silence as without. 4adf551 against b9bd769, two rounds
+on 27 December 2026, every score with the same bits.
 
 Between the first two versions every embedding and score had the same bits. The transform rounds otherwise. Over 155
 recordings and test signals, 104 classifiers and 5.9 million scores, all 261 rises across the threshold were the same,

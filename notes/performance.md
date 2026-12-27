@@ -285,15 +285,6 @@ One long run interrupted by successive urgent calls can reuse the same spare for
 calls after the first. When both finish only one workspace survives for the next pair.
 Measure the cost of that second allocation against the memory retained by a second spare.
 
-# Always on
-
-## PERF-031 - Measure the packed word classifiers
-
-Compare `brokkr bench wake` with 3722c6e on plantasjen. Check the digest, `word_us` for the 32-output panels
-in `wake/classifier.rs` and `front_end_us` for the cost of checking for digital silence on ordinary audio.
-The whole classifier for `hey_jarvis` cost about 0.13 ms of one core per second of audio. Drop the packing
-if it does not pay. The sandbox could not prepare the model files warm.
-
 # What the hunters would do first
 
 - *Encoder:* PERF-002 on the Xeon, then what is left of PERF-001.
@@ -302,7 +293,6 @@ if it does not pay. The sandbox could not prepare the model files warm.
 - *Search:* PERF-015.
 - *Live:* PERF-017, PERF-021.
 - *Threads:* PERF-008, on the runtime of PERF-024.
-- *Always-on:* PERF-031.
 
 # How the hunters would judge a result
 

@@ -44,8 +44,14 @@ in the code and remove it here.
   has measured. `3a17b24` on bad samples also makes the pause search compute in `f64`, which can change a cut, and so words,
   in rare close cases. `db376ff` on clocks changed the checks in the thread pool's waits, and gave the `live` benchmark a new
   version that measures differently, so its results from before and after that commit are not the same thing. `5600f26`, which
-  leaves out silence after the last sound, and `ceecb10`, which rounds probabilities differently, can both change words, and
-  neither has been scored as committed.
+  leaves out silence after the last sound, and `ceecb10`, which rounds probabilities differently, can both change words.
+  `975440f`, `790950b` and `37bfd50` have been scored, and `349b74c` against `37bfd50`, see `reference/performance.md`.
+- **Three more words missing with medium in the dialect clips**, 7 in place of 4, from `37bfd50` to `349b74c`. Score `5600f26`
+  and its parent to see if leaving out the silence loses them, and try a longer end if so.
+- **A microphone after `9177af4`**, where the reader feeds the driver without a relay. Dictate, unplug it and plug it in again.
+  Only tested against a made-up sound server.
+- **kdbrain: does transcription keep up?** Since `964e15a` a dictation ends as overflowed when more than 30 s of sound waits to
+  be transcribed.
 - **A real sound server, PulseAudio and PipeWire.** The code that reads its messages was rewritten and has only met the fake
   server. Try `rost devices`, a dictation, the wake sound, a chosen speaker, unplugging the microphone, and restarting the server.
 - **The submit word with a live microphone.** Say it after a pause, straight after speech, and alone right after the wake
