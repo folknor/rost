@@ -2,7 +2,7 @@
 
 The three crates share one version. Before 1.0 the API can change in any release.
 
-## 0.2.0 - unreleased
+## 0.2.0 - 2026-12-27
 
 - Debug formatting in all three crates hides prompts, dictated text, tokens and audio. Times, lengths and causes of
   failure still show.
