@@ -12,25 +12,32 @@ debug = true
 [test]
 debug = true
 
-# Everything that `brokkr check` compiles has all features, so the engine has its `bench` module
-# there. This is what programs build: without it, and without what only it uses.
+# The all-features check includes the engine's bench module. Check each published crate
+# with its own defaults too, so a sibling cannot supply a missing feature.
 [[lint_sweep]]
 name = "without-bench"
+resolve = "alone"
 packages = ["roest-whisper", "roest", "roest-dictation"]
+without = ["roest-whisper/bench"]
 
 # And the benchmarks as they are built without whisper.cpp, which `score` and `live` need not have.
 [[lint_sweep]]
 name = "without-comparison"
+resolve = "group"
 packages = ["rost-bench"]
+without = ["rost-bench/comparison"]
 
 # Speech detection alone, as programs compile it for a browser. It needs the target's standard library,
 # from `rustup target add wasm32-unknown-unknown`. This runs nothing: the Linux workflow runs the tests,
 # with .github/wasm-tests.mjs.
 [[lint_sweep]]
 name = "vad-in-a-browser"
+resolve = "group"
 packages = ["roest"]
 no_default_features = true
 features = ["vad"]
+requires = ["roest/vad"]
+without = ["roest/default", "roest/wake", "roest/listen", "roest/live", "roest/transcribe", "roest/wav"]
 target = "wasm32-unknown-unknown"
 
 # Instructions are checked for and enabled in one place each, and a helper that is not inlined there
